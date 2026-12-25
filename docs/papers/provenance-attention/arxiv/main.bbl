@@ -1,0 +1,44 @@
+\begin{thebibliography}{5}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Chen et~al.(2025{\natexlab{a}})Chen, Piet, Sitawarin, and
+  Wagner]{chen2025struq}
+Si-Zhe Chen, Julien Piet, Chawin Sitawarin, and David Wagner.
+\newblock {StruQ}: Defending against prompt injection with structured queries.
+\newblock In \emph{USENIX Security Symposium}, 2025{\natexlab{a}}.
+
+\bibitem[Chen et~al.(2025{\natexlab{b}})Chen, Zharmagambetov, Mahloujifar,
+  Chaudhuri, Wagner, and Guo]{chen2025secalign}
+Si-Zhe Chen, Arman Zharmagambetov, Saeed Mahloujifar, Kamalika Chaudhuri, David
+  Wagner, and Chuan Guo.
+\newblock {SecAlign}: Defending against prompt injection with preference
+  optimization.
+\newblock In \emph{ACM Conference on Computer and Communications Security
+  (CCS)}, 2025{\natexlab{b}}.
+
+\bibitem[Hines et~al.(2024)Hines, Lopez, Hall, Zarfati, Zunger, and
+  K{\i}c{\i}man]{hines2024spotlighting}
+Keegan Hines, Gary Lopez, Matthew Hall, Federico Zarfati, Yonatan Zunger, and
+  Emre K{\i}c{\i}man.
+\newblock Defending against indirect prompt injection attacks with
+  spotlighting, 2024.
+
+\bibitem[von Holst and Mittelstaedt(1950)]{vonholst1950reafferenz}
+Erich von Holst and Horst Mittelstaedt.
+\newblock Das {R}eafferenzprinzip ({W}echselwirkungen zwischen
+  {Z}entralnervensystem und {P}eripherie).
+\newblock \emph{Naturwissenschaften}, 37\penalty0 (20):\penalty0 464--476,
+  1950.
+
+\bibitem[Wallace et~al.(2024)Wallace, Xiao, Leike, Weng, Heidecke, and
+  Beutel]{wallace2024hierarchy}
+Eric Wallace, Kai Xiao, Reimar Leike, Lilian Weng, Johannes Heidecke, and Alex
+  Beutel.
+\newblock The instruction hierarchy: Training {LLM}s to prioritize privileged
+  instructions, 2024.
+
+\end{thebibliography}

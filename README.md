@@ -239,10 +239,10 @@ python3 tools/pack_qwen38_nvfp4.py /models/Qwen3.8-Flash-Next-NVFP4
 
 ### Prebuilt Binary (Linux)
 
-Prebuilt release bundles cover `x86_64/sm_120a` (with an `aarch64` Zig-only
-fallback until native `sm_121a` runners publish). For `sm_86`, `sm_89`, native
-`sm_121a`, or AMD `gfx1151`, build from source below. The `x86_64` programs need a
-CPU with AVX2.
+Prebuilt release bundles cover `x86_64/sm_120a` built for **`x86_64_v3` (AVX2,
+no AVX-512)**, plus an `aarch64` Zig-only fallback until native `sm_121a`
+runners publish. For `sm_86`, `sm_89`, native `sm_121a`, AMD `gfx1151`, or
+pre-AVX2 CPUs (`ZIG_CPU=baseline`), build from source below.
 
 ```bash
 # Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local
@@ -267,6 +267,11 @@ Python 3.10+ (audits/tools), Lean 4.35.0 (optional specification certificates).
 ```bash
 # Build native Zig server (outputs to zig/zig-out/bin/)
 make zig-build && make zig-test
+
+# Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
+#   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
+#   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.3.1 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
@@ -303,8 +308,15 @@ Run `make help` for all targets. Compiled binaries in `zig/zig-out/bin/`:
 
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the full module-by-module
 implementation breakdown across `engines/`, `zig/`, `formal/lean/`, `tests/`,
-and `tools/`. The technical report on the engine—with proofs, measurements,
-and limitations—is in **[docs/papers/neutr-engine/](docs/papers/neutr-engine/)**.
+and `tools/`. Technical reports and inference research papers—each with reference
+PDF, arXiv LaTeX sources, and GitHub Markdown—are indexed in
+**[docs/papers/](docs/papers/README.md)**:
+
+- **[docs/papers/neutr-engine/](docs/papers/neutr-engine/)** — NeuTR Engine technical report (proofs, measurements, and limitations).
+- **[docs/papers/neutr-single-graph/](docs/papers/neutr-single-graph/)** — Original NeuTR research paper of 6 December 2026 (single-graph research predecessor).
+- **[docs/papers/sperling-deferred-kv/](docs/papers/sperling-deferred-kv/)** — Deferred partial-report KV eviction, centered-NVFP4 cold NVMe re-cueing, and KV x speculative draft coupling.
+- **[docs/papers/provenance-attention/](docs/papers/provenance-attention/)** — Out-of-band 3-bit token provenance attention logit biases (`NEUTRPRV` v1/v2) over frozen weights.
+- **[docs/papers/non-evicting-kv-and-halting/](docs/papers/non-evicting-kv-and-halting/)** — Non-evicting `MXFP4+KIVI2` KV rescue, diagonal Fisher rank allocation, Weitzman hybrid Bellman adaptive-depth halting, token-0 branching, and calibration.
 
 ```text
 engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)

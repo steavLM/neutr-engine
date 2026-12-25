@@ -2100,7 +2100,7 @@ test "README launch CLI invocations parse cleanly and satisfy :8085/:8086 policy
         }, opts.common.max_context);
     }
 
-    // 4. Launch Example #2 from README.md:128-133 (:8085 Lossless Qwen 3.8 tiered expert cache)
+    // 4. Launch Example #2 from README.md (:8085 Lossless Qwen 3.8 tiered expert cache)
     {
         var opts = CliOptions.init(alloc);
         defer opts.deinit();
@@ -2117,7 +2117,7 @@ test "README launch CLI invocations parse cleanly and satisfy :8085/:8086 policy
             "--exec-mode",
             "strata_tiered_cache",
             "--vram-budget-gib",
-            "28",
+            "26",
             "--hyperdrive",
             "lossless",
             "--host",
@@ -2133,7 +2133,58 @@ test "README launch CLI invocations parse cleanly and satisfy :8085/:8086 policy
         try std.testing.expectEqual(@as(i32, 1), opts.exec_mode);
         try std.testing.expect(opts.exec_mode_explicit);
         try std.testing.expect(opts.vram_budget_explicit);
-        try std.testing.expectApproxEqAbs(@as(f64, 28.0), opts.vram_budget_gib, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 26.0), opts.vram_budget_gib, 1e-9);
+        try std.testing.expectEqual(hyperdrive.Tier.lossless, opts.hyperdrive_tier);
+        try std.testing.expectEqualStrings("0.0.0.0", opts.common.host);
+        try std.testing.expectEqual(@as(u16, 8085), opts.common.port);
+        try validateQwenLosslessCliPolicy(
+            opts.hyperdrive_tier,
+            opts.common.port,
+            opts.allow_request_hotswap,
+            opts.q3_alias,
+            opts.q3_pruned_alias,
+        );
+        try validateWave5CliPolicy(opts.hyperdrive_tier, .{
+            .port = opts.common.port,
+            .kv_mode = opts.wave5_cli.kv_mode,
+        }, opts.common.max_context);
+    }
+
+    // 5. Launch Example #3 from README.md (:8085 Lossless Qwen 4 with DFlash-2 draft model)
+    {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{
+            "strata-openai-server",
+            "--arch",
+            "qwen",
+            "--model-dir",
+            "/models/Qwen4-35B-A3B-NVFP4",
+            "--dflash2-dir",
+            "/models/Qwen4-35B-A3B-Dflash2",
+            "--lib-path",
+            "./engines/qwen/libstrata_qwen38_cuda.so",
+            "--splines-dir",
+            "./splines",
+            "--max-slots",
+            "1",
+            "--max-context",
+            "16384",
+            "--hyperdrive",
+            "lossless",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8085",
+        };
+        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
+        try std.testing.expectEqualStrings("qwen", opts.arch_arg);
+        try std.testing.expectEqualStrings("/models/Qwen4-35B-A3B-NVFP4", opts.model_dir);
+        try std.testing.expectEqualStrings("/models/Qwen4-35B-A3B-Dflash2", opts.dflash2_dir);
+        try std.testing.expectEqualStrings("./engines/qwen/libstrata_qwen38_cuda.so", opts.common.lib_path);
+        try std.testing.expectEqualStrings("./splines", opts.splines_dir_arg);
+        try std.testing.expectEqual(@as(usize, 1), opts.common.max_slots);
+        try std.testing.expectEqual(@as(i32, 16_384), opts.common.max_context);
         try std.testing.expectEqual(hyperdrive.Tier.lossless, opts.hyperdrive_tier);
         try std.testing.expectEqualStrings("0.0.0.0", opts.common.host);
         try std.testing.expectEqual(@as(u16, 8085), opts.common.port);

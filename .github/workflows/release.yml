@@ -83,28 +83,32 @@ jobs:
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
           "$ZIG_DIR/zig" version
 
-      - name: Build Zig ReleaseFast binaries (x86_64 Linux + aarch64 cross-compile)
+      - name: Build Zig ReleaseFast binaries (x86_64 AVX2 x86_64_v3 + aarch64 baseline)
         working-directory: zig
         shell: bash
         run: |
           set -euo pipefail
-          # Without -Dcpu, Zig targets the build runner's own CPU, and the published
-          # binaries stop with an illegal instruction on CPUs that lack AVX-512.
-          zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3
-          zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/zig-out-aarch64"
+          # Without -Dcpu, Zig defaults to -Dcpu=native (the build runner's CPU),
+          # which emits AVX-512 instructions and causes SIGILL on non-AVX-512 CPUs.
+          # Default published x86_64 binaries to x86_64_v3 (AVX2, zero AVX-512)
+          # and aarch64 binaries to baseline.
+          zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
+          zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/zig-out-aarch64"
 
-      - name: Check that the x86_64 binaries run without AVX-512
+      - name: Verify x86_64 binaries use AVX2 without AVX-512
         shell: bash
         run: |
           set -euo pipefail
           command -v objdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq binutils >/dev/null; }
           for bin in zig/zig-out/bin/*; do
             objdump -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
-            grep -q '%ymm' "$RUNNER_TEMP/disasm.txt" || { echo "::error::$bin has no AVX2 code; the disassembly looks wrong." >&2; exit 1; }
-            # zmm, mask, and high-numbered registers exist only in AVX-512.
-            count="$(grep -cE '%zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' "$RUNNER_TEMP/disasm.txt" || true)"
+            awk '/^[[:space:]]+[0-9a-f]+:/ { print }' "$RUNNER_TEMP/disasm.txt" > "$RUNNER_TEMP/insns.txt"
+            [ -s "$RUNNER_TEMP/insns.txt" ] || { echo "::error::$bin disassembly is empty." >&2; exit 1; }
+            grep -q '%ymm' "$RUNNER_TEMP/insns.txt" || { echo "::error::$bin has no AVX2 code; disassembly looks wrong." >&2; exit 1; }
+            # zmm, opmask k0-k7, and xmm16-31/ymm16-31 exist only in AVX-512.
+            count="$(grep -cE '%zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' "$RUNNER_TEMP/insns.txt" || true)"
             echo "$bin: $count AVX-512 instructions"
-            [ "$count" -eq 0 ] || { echo "::error::$bin needs AVX-512." >&2; exit 1; }
+            [ "$count" -eq 0 ] || { echo "::error::$bin requires AVX-512." >&2; exit 1; }
           done
 
       - name: Build CUDA 13.0 sm_120a libraries (Glimmer strict 0 B spill + Qwen ratchet & C ABI)
@@ -233,7 +237,7 @@ jobs:
           fi
           export PATH="$(dirname "$NVCC_BIN"):$PATH"
           nvcc --version
-          ( cd zig && zig build -Doptimize=ReleaseFast )
+          ( cd zig && zig build -Dcpu=baseline -Doptimize=ReleaseFast )
           STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh --arch "$CUDA_ARCH"
           python3 tools/check_cabi_exports.py \
             --header engines/glimmer/glimmer_cabi.h \

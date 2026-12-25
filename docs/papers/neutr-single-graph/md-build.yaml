@@ -1,0 +1,6 @@
+md_title: "NeuTR: Single-Graph Neural Execution from Formally Verified Integer Circuits to a 27B LLM Application on the GPU"
+md_lines:
+  - "**Nicholas Tran**, STEAV"
+  - "Code, proofs, and reproducibility receipts: <https://github.com/steavLM/NeuTR>"
+md_appendix_start: "app:provenance"
+md_pdf: "NeuTR-arxiv.pdf"

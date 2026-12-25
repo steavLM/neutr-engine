@@ -162,13 +162,25 @@ jobs:
         working-directory: zig
         run: zig build test --summary all
 
-      - name: ReleaseFast build (x86_64 Linux)
+      - name: ReleaseFast build (x86_64 Linux AVX2 x86_64_v3, 0 AVX-512)
         working-directory: zig
-        run: zig build -Doptimize=ReleaseFast
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
+          for bin in zig-out/bin/*; do
+            objdump -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
+            awk '/^[[:space:]]+[0-9a-f]+:/ { print }' "$RUNNER_TEMP/disasm.txt" > "$RUNNER_TEMP/insns.txt"
+            [ -s "$RUNNER_TEMP/insns.txt" ] || { echo "::error::$bin disassembly is empty." >&2; exit 1; }
+            grep -q '%ymm' "$RUNNER_TEMP/insns.txt" || { echo "::error::$bin has no AVX2 code; disassembly looks wrong." >&2; exit 1; }
+            count="$(grep -cE '%zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' "$RUNNER_TEMP/insns.txt" || true)"
+            echo "$bin: $count AVX-512 instructions"
+            [ "$count" -eq 0 ] || { echo "::error::$bin requires AVX-512." >&2; exit 1; }
+          done
 
-      - name: ReleaseFast cross-compile check (aarch64 Linux / DGX Spark)
+      - name: ReleaseFast cross-compile check (aarch64 Linux / DGX Spark baseline)
         working-directory: zig
-        run: zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast
+        run: zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseFast
 
   lean4-formal-certs:
     name: Lean 4.35.0 Formal Certificates (Zero Sorry / Standard Axioms)

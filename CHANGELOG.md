@@ -7,16 +7,31 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- **The `x86_64` download now runs on CPUs without AVX-512.** The v1.3.0 programs
-  stopped with `Illegal instruction` on those CPUs. They now need only AVX2. If the
-  v1.3.0 download failed this way, install v1.3.1. The engine code is unchanged.
-- The release build now fails if an `x86_64` program contains AVX-512 instructions.
+- **Portable `x86_64` AVX2 (`x86_64_v3`) release & Docker binaries (zero AVX-512):**
+  The `v1.3.0` Zig release binaries were built without `-Dcpu`, causing Zig to
+  target the build runner's native AVX-512 CPU and crash with
+  `Illegal instruction` on CPUs without AVX-512. Prebuilt `x86_64` releases and
+  `amd64` Docker builds now default to `-Dcpu=x86_64_v3` (AVX2, zero AVX-512),
+  and `aarch64` builds target `-Dcpu=baseline`. Users on pre-AVX2 CPUs can build
+  pure SSE2 binaries with `make zig-build ZIG_CPU=baseline` (or
+  `docker build --build-arg ZIG_CPU=baseline ...`). If `v1.3.0` failed with
+  `Illegal instruction`, install `v1.3.1`. Engine CUDA code is unchanged.
+- Both CI and the release workflow now disassemble every `x86_64` Zig binary
+  and fail closed if any AVX-512 instruction is emitted.
 
 ### Documentation
 
-- README: added the Qwen download and packing steps, and a Qwen 4 launch example.
-- README: the Qwen 3.8 example for the RTX 5090 now uses `--vram-budget-gib 26`. The
-  previous value, 28, ran out of GPU memory.
+- Added research whitepapers under [`docs/papers/`](docs/papers/README.md) with
+  reference PDFs, self-contained arXiv LaTeX sources, GitHub Markdown, and
+  SHA-256 media pins: the original NeuTR single-graph paper (6 December 2026),
+  deferred partial-report KV eviction and cold-tier NVMe re-cueing,
+  out-of-band `NEUTRPRV` provenance attention logit biases, and non-evicting
+  `MXFP4+KIVI2` KV rescue with Weitzman hybrid Bellman adaptive-depth halting.
+- README: added Qwen download and packing steps, a Qwen 4 launch example
+  (covered by `zig/src/cli_config.zig` README CLI tests), and `ZIG_CPU` /
+  `-Dcpu` build override instructions for pre-AVX2 or native CPUs.
+- README: updated the RTX 5090 Qwen 3.8 tiered-cache example from
+  `--vram-budget-gib 28` to `26` (28 GiB could OOM on 32 GiB cards).
 
 ## [1.3.0] - 2026-12-25
 

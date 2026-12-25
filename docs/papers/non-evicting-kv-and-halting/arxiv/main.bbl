@@ -1,0 +1,65 @@
+\begin{thebibliography}{9}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Boiteux(1956)]{boiteux1956peak}
+Marcel Boiteux.
+\newblock Sur la gestion des monopoles publics astreints \`a l'\'equilibre
+  budg\'etaire.
+\newblock \emph{Econometrica}, 24\penalty0 (1):\penalty0 22--40, 1956.
+
+\bibitem[Felsenstein(1985)]{felsenstein1985pic}
+Joseph Felsenstein.
+\newblock Phylogenies and the comparative method.
+\newblock \emph{The American Naturalist}, 125\penalty0 (1):\penalty0 1--15,
+  1985.
+
+\bibitem[James(1890)]{james1890principles}
+William James.
+\newblock \emph{The Principles of Psychology}.
+\newblock Henry Holt and Company, 1890.
+
+\bibitem[Liu et~al.(2024)Liu, Yuan, Jin, Zhong, Xu, Braverman, Chen, and
+  Hu]{liu2024kivi}
+Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir
+  Braverman, Beidi Chen, and Xia Hu.
+\newblock {KIVI}: A tuning-free asymmetric 2bit quantization for {KV} cache,
+  2024.
+
+\bibitem[Myerson(1981)]{myerson1981optimal}
+Roger~B. Myerson.
+\newblock Optimal auction design.
+\newblock \emph{Mathematics of Operations Research}, 6\penalty0 (1):\penalty0
+  58--73, 1981.
+
+\bibitem[Ramsey(1927)]{ramsey1927taxation}
+Frank~P. Ramsey.
+\newblock A contribution to the theory of taxation.
+\newblock \emph{The Economic Journal}, 37\penalty0 (145):\penalty0 47--61,
+  1927.
+
+\bibitem[Wang and Zhou(2024)]{wang2024cotdecoding}
+Xuezhi Wang and Denny Zhou.
+\newblock Chain-of-thought reasoning without prompting.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2024.
+
+\bibitem[Weitzman(1979)]{weitzman1979optimal}
+Martin~L. Weitzman.
+\newblock Optimal search for the best alternative.
+\newblock \emph{Econometrica}, 47\penalty0 (3):\penalty0 641--654, 1979.
+
+\bibitem[Zhang et~al.(2023)Zhang, Sheng, Zhou, Chen, Zheng, Cai, Song, Tian,
+  R{\'e}, Barrett, Wang, and Chen]{zhang2023h2o}
+Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai,
+  Zhao Song, Yuandong Tian, Christopher R{\'e}, Clark Barrett, Zhangyang Wang,
+  and Beidi Chen.
+\newblock {H2O}: Heavy-hitter oracle for efficient generative inference of
+  large language models.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2023.
+
+\end{thebibliography}
