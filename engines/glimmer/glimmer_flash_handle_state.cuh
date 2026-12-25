@@ -1111,6 +1111,24 @@ struct GlimmerHandle {
     }
   }
 
+  int32_t init_full_prov_bias_for_mode(uint64_t tier_commit_hash) {
+    const bool prov_is_lossless = (!is_superluminal_tier()) || (tier_commit_hash == 0ULL) || is_tp();
+    const int32_t prc = full_prov_bias.init_from_env(
+        GLIMMER_NUM_LAYERS, GLIMMER_NUM_HEADS, max_slots, max_ctx,
+        /*is_lossless_8085=*/prov_is_lossless);
+    if (prc != glimmer_prov::PROV_OK) {
+      full_prov_bias.destroy();
+      return prc;
+    }
+    if (full_prov_bias.enabled) {
+      for (int32_t s = 0; s < max_slots; ++s) {
+        (void)full_prov_bias.reset_slot(s, stream);
+      }
+      invalidate_graphs();
+    }
+    return GLIMMER_OK;
+  }
+
   void dispatch_qsa4m_sparse_attn_layer(
       int32_t              il,
       int32_t              slot_id,
@@ -1121,7 +1139,11 @@ struct GlimmerHandle {
       int32_t              eff_splits,
       __half*              pre_f16,
       bool&                out_wrote_pre_f16,
-      cudaStream_t         s) {
+      cudaStream_t         s,
+      const float*         d_prov_layer_bias = nullptr,
+      const uint8_t*       d_kv_prov = nullptr,
+      int32_t              prov_n_tags = 0,
+      int32_t              prov_max_ctx = 0) {
     using namespace glimmer_engine;
     const __nv_bfloat16* gate_ptr = d_qkvg + (kQDim + 2 * kKvDim);
     const void* kv_ptr = static_cast<const void*>(kv.global_nvfp4_ptr(slot_id, il));
@@ -1141,7 +1163,8 @@ struct GlimmerHandle {
           d_q_rot, kv_ptr, size_t(0),
           static_cast<const int32_t*>(nullptr), d_pos0, pos0_host,
           qsa_ws.d_sel_blks, qsa_ws.d_n_sel,
-          qsa_ws.d_part_m, qsa_ws.d_part_l, qsa_ws.d_part_o, 1, ns, cfg.attn_scale);
+          qsa_ws.d_part_m, qsa_ws.d_part_l, qsa_ws.d_part_o, 1, ns, cfg.attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       glimmer_attn::launch_kernel_pdl(
           glimmer_attn::k_glimmer_attn_reduce_gate,
           dim3(1u, glimmer_qsa::kHq), dim3(glimmer_qsa::kHd), 0, s,
@@ -1166,7 +1189,8 @@ struct GlimmerHandle {
             static_cast<const glimmer_qsa::GlimmerQsaSeqDesc*>(nullptr), 1,
             d_pos0, pos0_host, 0, M, static_cast<const uint16_t*>(nullptr), d_tree_mask,
             qsa_ws.d_sel_blks, qsa_ws.d_n_sel,
-            qsa_ws.d_part_m, qsa_ws.d_part_l, qsa_ws.d_part_o, ns, cfg.attn_scale);
+            qsa_ws.d_part_m, qsa_ws.d_part_l, qsa_ws.d_part_o, ns, cfg.attn_scale,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         glimmer_attn::launch_kernel_pdl(
             glimmer_attn::k_glimmer_attn_reduce_gate,
             dim3(static_cast<unsigned>(M), glimmer_qsa::kHq), dim3(glimmer_qsa::kHd), 0, s,
@@ -1185,7 +1209,8 @@ struct GlimmerHandle {
             d_pos0, pos0_host, 0, M, static_cast<const uint16_t*>(nullptr), d_tree_mask,
             qsa_ws.d_sel_blks, qsa_ws.d_n_sel,
             static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
-            1, cfg.attn_scale);
+            1, cfg.attn_scale,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       }
     } else {
       const int32_t q_tiles = (M + 3) >> 2;
@@ -1199,7 +1224,8 @@ struct GlimmerHandle {
             static_cast<const glimmer_qsa::GlimmerQsaSeqDesc*>(nullptr), 1,
             d_pos0, pos0_host, 0, M, static_cast<const uint16_t*>(nullptr), d_tree_mask,
             qsa_ws.d_sel_blks, qsa_ws.d_n_sel,
-            qsa_ws.d_part_m, qsa_ws.d_part_l, qsa_ws.d_part_o, ns, cfg.attn_scale);
+            qsa_ws.d_part_m, qsa_ws.d_part_l, qsa_ws.d_part_o, ns, cfg.attn_scale,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         glimmer_attn::launch_kernel_pdl(
             glimmer_attn::k_glimmer_attn_reduce_gate,
             dim3(static_cast<unsigned>(M), glimmer_qsa::kHq), dim3(glimmer_qsa::kHd), 0, s,
@@ -1218,7 +1244,8 @@ struct GlimmerHandle {
             d_pos0, pos0_host, 0, M, static_cast<const uint16_t*>(nullptr), d_tree_mask,
             qsa_ws.d_sel_blks, qsa_ws.d_n_sel,
             static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
-            1, cfg.attn_scale);
+            1, cfg.attn_scale,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       }
     }
   }

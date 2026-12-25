@@ -1266,6 +1266,25 @@ __device__ __forceinline__ void rt_warp_unpack_bf16_16_to_smem(
 //    Grid: (n_splits, kHkv), Block: 128 (4 warps x 16 tok per 64-tok block!)
 // =============================================================================
 
+__device__ __forceinline__ void rt_add_prov_bias_pair(
+    float&                      s_h0,
+    float&                      s_h1,
+    int32_t                     kv_pos,
+    const float* __restrict__   b0_p,
+    const float* __restrict__   b1_p,
+    const uint8_t* __restrict__ d_kv_prov,
+    int32_t                     prov_n_tags,
+    int32_t                     prov_max_ctx,
+    float                       bias_scale) {
+  if (kv_pos >= 0 && kv_pos < prov_max_ctx) {
+    const uint8_t tg = __ldg(d_kv_prov + kv_pos);
+    if (tg < static_cast<uint8_t>(prov_n_tags)) {
+      s_h0 = fmaf(__ldg(b0_p + tg), bias_scale, s_h0);
+      s_h1 = fmaf(__ldg(b1_p + tg), bias_scale, s_h1);
+    }
+  }
+}
+
 template <bool IS_KEEPKV, bool HI_IS_KIVI4, bool SPARSE = false>
 __global__ void __launch_bounds__(128, 2)
 k_kivi2_rt_attn_decode_splitk(
@@ -1284,7 +1303,11 @@ k_kivi2_rt_attn_decode_splitk(
     float                                      attn_scale,
     const uint32_t* __restrict__               d_sel_64 = nullptr,
     const int32_t* __restrict__                d_cnt_64 = nullptr,
-    int32_t                                    cap64 = 0) {
+    int32_t                                    cap64 = 0,
+    const float* __restrict__                  d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__                d_kv_prov = nullptr,
+    int32_t                                    prov_n_tags = 0,
+    int32_t                                    prov_max_ctx = 0) {
   const int32_t sp      = blockIdx.x;
   const int32_t h_kv    = blockIdx.y;
   const int32_t tid     = threadIdx.x;
@@ -1386,6 +1409,17 @@ k_kivi2_rt_attn_decode_splitk(
     }
     s0 *= scale_log2e; s1 *= scale_log2e; s2 *= scale_log2e; s3 *= scale_log2e;
     s4 *= scale_log2e; s5 *= scale_log2e; s6 *= scale_log2e; s7 *= scale_log2e;
+    if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+        (prov_n_tags == 5 || prov_n_tags == 6)) {
+      const int32_t h0_p = h_kv * kGqaRatio + groupID;
+      const float* b0_p = d_prov_layer_bias + static_cast<int64_t>(h0_p) * prov_n_tags;
+      const float* b1_p = d_prov_layer_bias + static_cast<int64_t>(h0_p + 8) * prov_n_tags;
+      const int32_t kp0 = (blk << 6) + (warp << 4) + tid4 * 2;
+      rt_add_prov_bias_pair(s0, s2, kp0,     b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+      rt_add_prov_bias_pair(s1, s3, kp0 + 1, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+      rt_add_prov_bias_pair(s4, s6, kp0 + 8, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+      rt_add_prov_bias_pair(s5, s7, kp0 + 9, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+    }
 
     float mt0 = fmaxf(fmaxf(s0, s1), fmaxf(s4, s5));
     mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 1));
@@ -1477,12 +1511,19 @@ void k_kivi2_rt_reduce_tail_gate(
     int32_t                           n_splits,
     const int32_t* __restrict__       d_pos0,
     int32_t                           tail_len_host,
-    float                             attn_scale) {
+    float                             attn_scale,
+    int32_t                           tail_base_pos_host = 0,
+    const float* __restrict__         d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__       d_kv_prov = nullptr,
+    int32_t                           prov_n_tags = 0,
+    int32_t                           prov_max_ctx = 0) {
   const int32_t h        = static_cast<int32_t>(blockIdx.x);
   const int32_t h_kv     = h / kGqaRatio;
   const int32_t lane     = static_cast<int32_t>(threadIdx.x);  // 0..31
   const int32_t d0       = lane * 4;                           // 4 dims/lane (8B BF16 / 16B float4)
   const int32_t tail_len = (d_pos0 != nullptr) ? ((*d_pos0) & (kBlkTok - 1)) : tail_len_host;
+  const int32_t tail_base_pos =
+      (d_pos0 != nullptr) ? ((*d_pos0) & ~(kBlkTok - 1)) : tail_base_pos_host;
 
   float ma = -1.0e30f;
   float la = 0.0f;
@@ -1529,6 +1570,16 @@ void k_kivi2_rt_reduce_tail_gate(
     const float2 kf1 = __bfloat1622float2(kb[1]);
     float sc = (q0 * kf0.x + q1 * kf0.y) + (q2 * kf1.x + q3 * kf1.y);
     sc = glimmer_attn::warp_reduce_sum(sc);
+    if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+        (prov_n_tags == 5 || prov_n_tags == 6)) {
+      const int32_t kv_pos = tail_base_pos + t;
+      if (kv_pos >= 0 && kv_pos < prov_max_ctx) {
+        const uint8_t tg = __ldg(d_kv_prov + kv_pos);
+        if (tg < static_cast<uint8_t>(prov_n_tags)) {
+          sc = fmaf(__ldg(d_prov_layer_bias + static_cast<int64_t>(h) * prov_n_tags + tg), kLog2E, sc);
+        }
+      }
+    }
     if (d_tail_h2o != nullptr && lane == 0) s_sc[t] = sc;
     const float m_new = fmaxf(ma, sc);
     const float w_old = (la > 0.0f) ? exp2f(ma - m_new) : 0.0f;
@@ -1598,7 +1649,11 @@ k_kivi2_rt_attn_prefill_gqa16(
     int32_t                                          n_sealed_blk,
     int32_t                                          tail_len,
     int32_t                                          M,
-    float                                            attn_scale) {
+    float                                            attn_scale,
+    const float* __restrict__                        d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__                      d_kv_prov = nullptr,
+    int32_t                                          prov_n_tags = 0,
+    int32_t                                          prov_max_ctx = 0) {
   // Reverse CTA order so longest causal rows launch first!
   const int32_t q_tile  = (static_cast<int32_t>(gridDim.x) - 1) - static_cast<int32_t>(blockIdx.x);
   const int32_t h_kv    = static_cast<int32_t>(blockIdx.y);
@@ -1643,7 +1698,7 @@ k_kivi2_rt_attn_prefill_gqa16(
   #pragma unroll
   for (int j = 0; j < 16; ++j) { o[j][0] = 0.0f; o[j][1] = 0.0f; o[j][2] = 0.0f; o[j][3] = 0.0f; }
 
-  auto attend_tile16_idx = [&](int32_t sub_idx, int32_t valid_n) {
+  auto attend_tile16_idx = [&](int32_t sub_idx, int32_t valid_n, int32_t k0_abs) {
     if (!active || valid_n <= 0) return;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
@@ -1663,6 +1718,16 @@ k_kivi2_rt_attn_prefill_gqa16(
     s2 = v0 ? (s2 * scale_log2e) : -1.0e30f; s3 = v1 ? (s3 * scale_log2e) : -1.0e30f;
     s4 = v4 ? (s4 * scale_log2e) : -1.0e30f; s5 = v5 ? (s5 * scale_log2e) : -1.0e30f;
     s6 = v4 ? (s6 * scale_log2e) : -1.0e30f; s7 = v5 ? (s7 * scale_log2e) : -1.0e30f;
+    if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+        (prov_n_tags == 5 || prov_n_tags == 6)) {
+      const int32_t h0_p = h_kv * kGqaRatio + groupID;
+      const float* b0_p = d_prov_layer_bias + static_cast<int64_t>(h0_p) * prov_n_tags;
+      const float* b1_p = d_prov_layer_bias + static_cast<int64_t>(h0_p + 8) * prov_n_tags;
+      if (v0) rt_add_prov_bias_pair(s0, s2, k0_abs + kp0,     b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+      if (v1) rt_add_prov_bias_pair(s1, s3, k0_abs + kp0 + 1, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+      if (v4) rt_add_prov_bias_pair(s4, s6, k0_abs + kp0 + 8, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+      if (v5) rt_add_prov_bias_pair(s5, s7, k0_abs + kp0 + 9, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+    }
 
     float mt0 = fmaxf(fmaxf(s0, s1), fmaxf(s4, s5));
     mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 1));
@@ -1727,7 +1792,7 @@ k_kivi2_rt_attn_prefill_gqa16(
     __syncthreads();
     #pragma unroll
     for (int32_t sub = 0; sub < kNumSub; ++sub) {
-      attend_tile16_idx(sub, 16);
+      attend_tile16_idx(sub, 16, (blk << 6) + (sub << 4));
     }
     __syncthreads();
   }
@@ -1743,7 +1808,7 @@ k_kivi2_rt_attn_prefill_gqa16(
           vn, lane);
     }
     __syncthreads();
-    attend_tile16_idx(0, vn);
+    attend_tile16_idx(0, vn, (n_sealed_blk << 6) + off);
     __syncthreads();
   }
 
@@ -1760,7 +1825,7 @@ k_kivi2_rt_attn_prefill_gqa16(
     }
     __syncthreads();
     const int32_t vn_causal = active ? min(vn_tile, max(0, q_t - off + 1)) : 0;
-    attend_tile16_idx(0, vn_causal);
+    attend_tile16_idx(0, vn_causal, (n_sealed_blk << 6) + tail_len + off);
     __syncthreads();
   }
 
@@ -2051,7 +2116,15 @@ __device__ __forceinline__ void rt_q16_attend_tile64(
     int32_t tid4,
     int32_t m_id,
     int32_t r_in_8,
-    float   scale_log2e) {
+    float   scale_log2e,
+    int32_t h_kv,
+    int32_t groupID,
+    int32_t k0_abs,
+    float   inv_attn_scale,
+    const float* __restrict__   d_prov_layer_bias,
+    const uint8_t* __restrict__ d_kv_prov,
+    int32_t                     prov_n_tags,
+    int32_t                     prov_max_ctx) {
   if constexpr (!FULL_TILE) {
     if (valid_n <= 0) return;
   }
@@ -2089,6 +2162,24 @@ __device__ __forceinline__ void rt_q16_attend_tile64(
   }
 
   // 2. Single 64-tok FP32 online softmax (unscaled row-max + FMA exp2f + __all_sync skip)
+  if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+      (prov_n_tags == 5 || prov_n_tags == 6)) {
+    const int32_t h0_p = h_kv * kGqaRatio + groupID;
+    const float* b0_p = d_prov_layer_bias + static_cast<int64_t>(h0_p) * prov_n_tags;
+    const float* b1_p = d_prov_layer_bias + static_cast<int64_t>(h0_p + 8) * prov_n_tags;
+    #pragma unroll
+    for (int32_t n = 0; n < 8; ++n) {
+      const int32_t kp_loc = n * 8 + tid4 * 2;
+      if (FULL_TILE || kp_loc < valid_n) {
+        rt_add_prov_bias_pair(s[n][0], s[n][2], k0_abs + kp_loc,
+                              b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, inv_attn_scale);
+      }
+      if (FULL_TILE || (kp_loc + 1) < valid_n) {
+        rt_add_prov_bias_pair(s[n][1], s[n][3], k0_abs + kp_loc + 1,
+                              b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, inv_attn_scale);
+      }
+    }
+  }
   float mt0 = -1.0e30f;
   float mt1 = -1.0e30f;
   if constexpr (FULL_TILE) {
@@ -2230,7 +2321,11 @@ k_kivi2_rt_attn_verify_splitk(
     float                                            attn_scale,
     const uint32_t* __restrict__                     d_sel_64 = nullptr,
     const int32_t* __restrict__                      d_cnt_64 = nullptr,
-    int32_t                                          cap64 = 0) {
+    int32_t                                          cap64 = 0,
+    const float* __restrict__                        d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__                      d_kv_prov = nullptr,
+    int32_t                                          prov_n_tags = 0,
+    int32_t                                          prov_max_ctx = 0) {
   const int32_t sp      = static_cast<int32_t>(blockIdx.x);
   const int32_t h_kv    = static_cast<int32_t>(blockIdx.y);
   const int32_t q_tile  = static_cast<int32_t>(blockIdx.z);
@@ -2331,6 +2426,17 @@ k_kivi2_rt_attn_verify_splitk(
         }
         s0 *= scale_log2e; s1 *= scale_log2e; s2 *= scale_log2e; s3 *= scale_log2e;
         s4 *= scale_log2e; s5 *= scale_log2e; s6 *= scale_log2e; s7 *= scale_log2e;
+        if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+            (prov_n_tags == 5 || prov_n_tags == 6)) {
+          const int32_t h0_p = h_kv * kGqaRatio + groupID;
+          const float* b0_p = d_prov_layer_bias + static_cast<int64_t>(h0_p) * prov_n_tags;
+          const float* b1_p = d_prov_layer_bias + static_cast<int64_t>(h0_p + 8) * prov_n_tags;
+          const int32_t kp0 = (blk << 6) + (sub << 4) + tid4 * 2;
+          rt_add_prov_bias_pair(s0, s2, kp0,     b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+          rt_add_prov_bias_pair(s1, s3, kp0 + 1, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+          rt_add_prov_bias_pair(s4, s6, kp0 + 8, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+          rt_add_prov_bias_pair(s5, s7, kp0 + 9, b0_p, b1_p, d_kv_prov, prov_n_tags, prov_max_ctx, kLog2E);
+        }
         float mt0 = fmaxf(fmaxf(s0, s1), fmaxf(s4, s5));
         mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 1));
         mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 2));
@@ -2403,7 +2509,12 @@ void k_kivi2_rt_reduce_verify_tail_gate(
     __half* __restrict__              d_pre_f16,    // optional [M, kHq, 128]
     int32_t                           n_splits,
     int32_t                           tail_len,
-    float                             attn_scale) {
+    float                             attn_scale,
+    int32_t                           tail_base_pos = 0,
+    const float* __restrict__         d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__       d_kv_prov = nullptr,
+    int32_t                           prov_n_tags = 0,
+    int32_t                           prov_max_ctx = 0) {
   const int32_t h    = static_cast<int32_t>(blockIdx.x);
   const int32_t q_t  = static_cast<int32_t>(blockIdx.y);
   const int32_t h_kv = h / kGqaRatio;
@@ -2454,6 +2565,16 @@ void k_kivi2_rt_reduce_verify_tail_gate(
     const float2 kf1 = __bfloat1622float2(kb[1]);
     float sc = (q0 * kf0.x + q1 * kf0.y) + (q2 * kf1.x + q3 * kf1.y);
     sc = glimmer_attn::warp_reduce_sum(sc);
+    if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+        (prov_n_tags == 5 || prov_n_tags == 6)) {
+      const int32_t kv_pos = tail_base_pos + t;
+      if (kv_pos >= 0 && kv_pos < prov_max_ctx) {
+        const uint8_t tg = __ldg(d_kv_prov + kv_pos);
+        if (tg < static_cast<uint8_t>(prov_n_tags)) {
+          sc = fmaf(__ldg(d_prov_layer_bias + static_cast<int64_t>(h) * prov_n_tags + tg), kLog2E, sc);
+        }
+      }
+    }
     const float m_new = fmaxf(ma, sc);
     const float w_old = (la > 0.0f) ? exp2f(ma - m_new) : 0.0f;
     const float p = exp2f(sc - m_new);
@@ -2513,7 +2634,11 @@ k_kivi2_rt_attn_prefill_q16(
     float                                            attn_scale,
     const uint32_t* __restrict__                     d_sel_64 = nullptr,
     const int32_t* __restrict__                      d_cnt_64 = nullptr,
-    int32_t                                          cap64 = 0) {
+    int32_t                                          cap64 = 0,
+    const float* __restrict__                        d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__                      d_kv_prov = nullptr,
+    int32_t                                          prov_n_tags = 0,
+    int32_t                                          prov_max_ctx = 0) {
   static constexpr size_t kSmemBytes = (64u + 64u + 16u * kGqaRatio) * kHd * sizeof(uint16_t);
   static_assert(kSmemBytes == 98304u, "q16 dynamic SMEM must be exactly 96 KiB");
 
@@ -2566,6 +2691,7 @@ k_kivi2_rt_attn_prefill_q16(
   __syncthreads();
 
   const float scale_log2e = attn_scale * kLog2E;
+  const float inv_attn_scale = 1.0f / attn_scale;
   float m0_0 = -1.0e30f, l0_0 = 0.0f, m0_1 = -1.0e30f, l0_1 = 0.0f;
   float m1_0 = -1.0e30f, l1_0 = 0.0f, m1_1 = -1.0e30f, l1_1 = 0.0f;
   float o0[16][4];
@@ -2616,11 +2742,13 @@ k_kivi2_rt_attn_prefill_q16(
     __syncthreads();
     if (act0) {
       rt_q16_attend_tile64<true>(
-          s_Q[warp], s_K, s_V, o0, m0_0, l0_0, m0_1, l0_1, 64, tid4, m_id, r_in_8, scale_log2e);
+          s_Q[warp], s_K, s_V, o0, m0_0, l0_0, m0_1, l0_1, 64, tid4, m_id, r_in_8, scale_log2e,
+          h_kv, groupID, blk << 6, inv_attn_scale, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
     if (act1) {
       rt_q16_attend_tile64<true>(
-          s_Q[warp + 8], s_K, s_V, o1, m1_0, l1_0, m1_1, l1_1, 64, tid4, m_id, r_in_8, scale_log2e);
+          s_Q[warp + 8], s_K, s_V, o1, m1_0, l1_0, m1_1, l1_1, 64, tid4, m_id, r_in_8, scale_log2e,
+          h_kv, groupID, blk << 6, inv_attn_scale, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
     __syncthreads();
   }
@@ -2637,11 +2765,13 @@ k_kivi2_rt_attn_prefill_q16(
     __syncthreads();
     if (act0) {
       rt_q16_attend_tile64<false>(
-          s_Q[warp], s_K, s_V, o0, m0_0, l0_0, m0_1, l0_1, tail_len, tid4, m_id, r_in_8, scale_log2e);
+          s_Q[warp], s_K, s_V, o0, m0_0, l0_0, m0_1, l0_1, tail_len, tid4, m_id, r_in_8, scale_log2e,
+          h_kv, groupID, n_sealed_blk << 6, inv_attn_scale, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
     if (act1) {
       rt_q16_attend_tile64<false>(
-          s_Q[warp + 8], s_K, s_V, o1, m1_0, l1_0, m1_1, l1_1, tail_len, tid4, m_id, r_in_8, scale_log2e);
+          s_Q[warp + 8], s_K, s_V, o1, m1_0, l1_0, m1_1, l1_1, tail_len, tid4, m_id, r_in_8, scale_log2e,
+          h_kv, groupID, n_sealed_blk << 6, inv_attn_scale, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
     __syncthreads();
   }
@@ -2661,12 +2791,16 @@ k_kivi2_rt_attn_prefill_q16(
     if (act0) {
       const int32_t vn0 = min(vn_tile, max(0, t0 - off + 1));
       rt_q16_attend_tile64<false>(
-          s_Q[warp], s_K, s_V, o0, m0_0, l0_0, m0_1, l0_1, vn0, tid4, m_id, r_in_8, scale_log2e);
+          s_Q[warp], s_K, s_V, o0, m0_0, l0_0, m0_1, l0_1, vn0, tid4, m_id, r_in_8, scale_log2e,
+          h_kv, groupID, (n_sealed_blk << 6) + tail_len + off, inv_attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
     if (act1) {
       const int32_t vn1 = min(vn_tile, max(0, t1 - off + 1));
       rt_q16_attend_tile64<false>(
-          s_Q[warp + 8], s_K, s_V, o1, m1_0, l1_0, m1_1, l1_1, vn1, tid4, m_id, r_in_8, scale_log2e);
+          s_Q[warp + 8], s_K, s_V, o1, m1_0, l1_0, m1_1, l1_1, vn1, tid4, m_id, r_in_8, scale_log2e,
+          h_kv, groupID, (n_sealed_blk << 6) + tail_len + off, inv_attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
     __syncthreads();
   }
@@ -2729,7 +2863,11 @@ static inline void launch_kivi2_rt_attn_prefill_q16(
     cudaStream_t                        stream,
     const uint32_t*                     d_sel_64 = nullptr,
     const int32_t*                      d_cnt_64 = nullptr,
-    int32_t                             cap64 = 0) {
+    int32_t                             cap64 = 0,
+    const float*                        d_prov_layer_bias = nullptr,
+    const uint8_t*                      d_kv_prov = nullptr,
+    int32_t                             prov_n_tags = 0,
+    int32_t                             prov_max_ctx = 0) {
   static constexpr size_t kDynSmem = (64u + 64u + 16u * kGqaRatio) * kHd * sizeof(uint16_t);
   static std::atomic<uint32_t> s_attr_mask{0u};
   int dev = 0;
@@ -2748,7 +2886,8 @@ static inline void launch_kivi2_rt_attn_prefill_q16(
       d_q, d_gate, d_attn_out, d_pre_f16,
       d_k2_layer, d_k4_layer, d_nv4_layer, d_blk_tier, d_blk_phys,
       d_tail_k, d_tail_v, d_chunk_k, d_chunk_v,
-      n_sealed_blk, tail_len, M, attn_scale, d_sel_64, d_cnt_64, cap64);
+      n_sealed_blk, tail_len, M, attn_scale, d_sel_64, d_cnt_64, cap64,
+      d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
 }
 
 // =============================================================================
@@ -2890,14 +3029,10 @@ struct GlimmerKivi2Runtime {
       }
     }
     (void)cudaMemset(d_chunk_h2o, 0, static_cast<size_t>(chunk_cap) * sizeof(float));
-    // Opt-in F6-v2 5-tag provenance bias (strictly isolated from :8085 lossless; 0 B when unset).
-    const bool prov_is_lossless =
-        (tier_port != glimmer_sperling::kTierSuperluminal8086) || (tier_commit_hash == 0ULL);
-    if (prov_bias.init_from_env(GLIMMER_NUM_LAYERS, GLIMMER_NUM_HEADS, slots_n, ctx_max,
-                                /*is_lossless_8085=*/prov_is_lossless) != glimmer_prov::PROV_OK) {
-      destroy();
-      return false;
-    }
+    // Provenance bias (`d_bias` + `d_kv_prov`) is owned centrally by GlimmerHandle::full_prov_bias
+    // (populated via glimmer_slot_set_prov_spans and passed into launch_global_qknorm_and_attn),
+    // avoiding duplicate [max_slots, max_ctx] VRAM allocation here!
+    prov_bias.destroy();
     // Default-OFF opt-in F5 Sperling ring buffer (strictly isolated from :8085 lossless).
     const glimmer_sperling::SperlingConfig sp_cfg =
         glimmer_sperling::SperlingConfig::from_env(tier_port, tier_commit_hash, ctx_max);
@@ -3136,7 +3271,11 @@ struct GlimmerKivi2Runtime {
       int32_t M, float attn_scale, int32_t hw_sms, cudaStream_t stream,
       bool defer_commit = false,
       const Kivi2SparseSelHook* sparse_hook = nullptr,
-      int32_t sealed_blk_limit_opt = -1) {
+      int32_t sealed_blk_limit_opt = -1,
+      const float* d_prov_layer_bias = nullptr,
+      const uint8_t* d_kv_prov = nullptr,
+      int32_t prov_n_tags = 0,
+      int32_t prov_max_ctx = 0) {
     const int32_t g_idx = glimmer_attn::global_layer_idx(layer_id);
     auto& st = slots[s];
     const bool    has_blk_limit = (sealed_blk_limit_opt >= 0);
@@ -3204,31 +3343,39 @@ struct GlimmerKivi2Runtime {
           k_kivi2_rt_attn_decode_splitk<true, true><<<dim3(static_cast<unsigned>(ns), kHkv), 128u, 0, stream>>>(
               d_q_rot, k2_l, k4_l, nullptr, st.d_blk_tier, st.d_blk_phys,
               attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
-              eff_pos0, eff_n_sealed, ns, attn_scale);
+              eff_pos0, eff_n_sealed, ns, attn_scale,
+              nullptr, nullptr, 0,
+              d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         } else {
           k_kivi2_rt_attn_decode_splitk<true, false><<<dim3(static_cast<unsigned>(ns), kHkv), 128u, 0, stream>>>(
               d_q_rot, k2_l, nullptr, nv4_l, st.d_blk_tier, st.d_blk_phys,
               attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
-              eff_pos0, eff_n_sealed, ns, attn_scale);
+              eff_pos0, eff_n_sealed, ns, attn_scale,
+              nullptr, nullptr, 0,
+              d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         }
       } else if (do_sparse) {
         k_kivi2_rt_attn_decode_splitk<false, false, true><<<dim3(static_cast<unsigned>(ns), kHkv), 128u, 0, stream>>>(
             d_q_rot, k2_l, nullptr, nullptr, nullptr, nullptr,
             attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
             nullptr, eff_n_sealed, ns, attn_scale,
-            sparse_hook->d_sel_64, sparse_hook->d_cnt_64, sparse_hook->cap64);
+            sparse_hook->d_sel_64, sparse_hook->d_cnt_64, sparse_hook->cap64,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       } else {
         k_kivi2_rt_attn_decode_splitk<false, false><<<dim3(static_cast<unsigned>(ns), kHkv), 128u, 0, stream>>>(
             d_q_rot, k2_l, nullptr, nullptr, nullptr, nullptr,
             attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
-            eff_pos0, eff_n_sealed, ns, attn_scale);
+            eff_pos0, eff_n_sealed, ns, attn_scale,
+            nullptr, nullptr, 0,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       }
       k_kivi2_rt_reduce_tail_gate<<<dim3(kHq), 32u, 0, stream>>>(
           attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
           d_q_rot, tk, tv, ck, cv, d_qkvg + (kQDim + 2 * kKvDim),
           d_attn_out, d_pre_f16,
           (is_keepkv20 && use_h2o && !defer_commit) ? st.d_tail_h2o : nullptr,
-          ns, eff_pos0, eff_tail_len, attn_scale);
+          ns, eff_pos0, eff_tail_len, attn_scale,
+          eff_n_sealed * kBlkTok, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     } else if (M >= 2 && M <= kVerifySaveCap && eff_n_sealed >= 4 &&
                M <= attn_ws.max_M_splitk && attn_ws.d_part_m && attn_ws.d_part_l && attn_ws.d_part_o) {
       // Split-K verify path (saturates all 48 GB10 / 170 5090 SMs on M=2..16 DFlash-2 verify!)
@@ -3242,29 +3389,37 @@ struct GlimmerKivi2Runtime {
           k_kivi2_rt_attn_verify_splitk<true, true><<<vgrid, 256u, 0, stream>>>(
               d_q_rot, k2_l, k4_l, nullptr, st.d_blk_tier, st.d_blk_phys,
               attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
-              eff_n_sealed, ns, M, attn_scale);
+              eff_n_sealed, ns, M, attn_scale,
+              nullptr, nullptr, 0,
+              d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         } else {
           k_kivi2_rt_attn_verify_splitk<true, false><<<vgrid, 256u, 0, stream>>>(
               d_q_rot, k2_l, nullptr, nv4_l, st.d_blk_tier, st.d_blk_phys,
               attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
-              eff_n_sealed, ns, M, attn_scale);
+              eff_n_sealed, ns, M, attn_scale,
+              nullptr, nullptr, 0,
+              d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         }
       } else if (do_sparse) {
         k_kivi2_rt_attn_verify_splitk<false, false, true><<<vgrid, 256u, 0, stream>>>(
             d_q_rot, k2_l, nullptr, nullptr, nullptr, nullptr,
             attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
             eff_n_sealed, ns, M, attn_scale,
-            sparse_hook->d_sel_64, sparse_hook->d_cnt_64, sparse_hook->cap64);
+            sparse_hook->d_sel_64, sparse_hook->d_cnt_64, sparse_hook->cap64,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       } else {
         k_kivi2_rt_attn_verify_splitk<false, false><<<vgrid, 256u, 0, stream>>>(
             d_q_rot, k2_l, nullptr, nullptr, nullptr, nullptr,
             attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
-            eff_n_sealed, ns, M, attn_scale);
+            eff_n_sealed, ns, M, attn_scale,
+            nullptr, nullptr, 0,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       }
       k_kivi2_rt_reduce_verify_tail_gate<<<dim3(kHq, static_cast<unsigned>(M)), 32u, 0, stream>>>(
           attn_ws.d_part_m, attn_ws.d_part_l, attn_ws.d_part_o,
           d_q_rot, tk, tv, ck, cv, d_qkvg + (kQDim + 2 * kKvDim),
-          d_attn_out, d_pre_f16, ns, eff_tail_len, attn_scale);
+          d_attn_out, d_pre_f16, ns, eff_tail_len, attn_scale,
+          eff_n_sealed * kBlkTok, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       if (is_keepkv20 && use_h2o && !defer_commit) {
         const int32_t w_obs   = std::min<int32_t>(kH2oObsWin, M);
         const int32_t q_start = M - w_obs;
@@ -3277,12 +3432,14 @@ struct GlimmerKivi2Runtime {
           launch_kivi2_rt_attn_prefill_q16<true, true>(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
               k2_l, k4_l, nullptr, st.d_blk_tier, st.d_blk_phys, tk, tv, ck, cv,
-              eff_n_sealed, eff_tail_len, M, attn_scale, stream);
+              eff_n_sealed, eff_tail_len, M, attn_scale, stream,
+              nullptr, nullptr, 0, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         } else {
           launch_kivi2_rt_attn_prefill_q16<true, false>(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
               k2_l, nullptr, nv4_l, st.d_blk_tier, st.d_blk_phys, tk, tv, ck, cv,
-              eff_n_sealed, eff_tail_len, M, attn_scale, stream);
+              eff_n_sealed, eff_tail_len, M, attn_scale, stream,
+              nullptr, nullptr, 0, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         }
         if (use_h2o && !defer_commit) {
           const int32_t w_obs = std::min<int32_t>(kH2oObsWin, M);
@@ -3295,12 +3452,14 @@ struct GlimmerKivi2Runtime {
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
             k2_l, nullptr, nullptr, nullptr, nullptr, tk, tv, ck, cv,
             eff_n_sealed, eff_tail_len, M, attn_scale, stream,
-            sparse_hook->d_sel_64, sparse_hook->d_cnt_64, sparse_hook->cap64);
+            sparse_hook->d_sel_64, sparse_hook->d_cnt_64, sparse_hook->cap64,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       } else {
         launch_kivi2_rt_attn_prefill_q16<false, false>(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
             k2_l, nullptr, nullptr, nullptr, nullptr, tk, tv, ck, cv,
-            eff_n_sealed, eff_tail_len, M, attn_scale, stream);
+            eff_n_sealed, eff_tail_len, M, attn_scale, stream,
+            nullptr, nullptr, 0, d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       }
     } else {
       const dim3 grid(static_cast<unsigned>((M + 7) / 8), kHkv);
@@ -3309,12 +3468,14 @@ struct GlimmerKivi2Runtime {
           k_kivi2_rt_attn_prefill_gqa16<true, true><<<grid, 256u, 0, stream>>>(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
               k2_l, k4_l, nullptr, st.d_blk_tier, st.d_blk_phys, tk, tv, ck, cv,
-              eff_n_sealed, eff_tail_len, M, attn_scale);
+              eff_n_sealed, eff_tail_len, M, attn_scale,
+              d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         } else {
           k_kivi2_rt_attn_prefill_gqa16<true, false><<<grid, 256u, 0, stream>>>(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
               k2_l, nullptr, nv4_l, st.d_blk_tier, st.d_blk_phys, tk, tv, ck, cv,
-              eff_n_sealed, eff_tail_len, M, attn_scale);
+              eff_n_sealed, eff_tail_len, M, attn_scale,
+              d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
         }
         if (use_h2o && !defer_commit) {
           const int32_t w_obs = std::min<int32_t>(kH2oObsWin, M);
@@ -3326,7 +3487,8 @@ struct GlimmerKivi2Runtime {
         k_kivi2_rt_attn_prefill_gqa16<false, false><<<grid, 256u, 0, stream>>>(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), d_attn_out, d_pre_f16,
             k2_l, nullptr, nullptr, nullptr, nullptr, tk, tv, ck, cv,
-            eff_n_sealed, eff_tail_len, M, attn_scale);
+            eff_n_sealed, eff_tail_len, M, attn_scale,
+            d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       }
     }
   }

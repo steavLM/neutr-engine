@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -63,6 +64,28 @@ static constexpr int32_t kPhotonMinTailExact   = 2048;                         /
 static constexpr int32_t kPhotonEarlyLayersDef = 3;                            // L0..L2 exact
 static constexpr int32_t kPhotonSkipTileToks   = 1024;
 static constexpr int32_t kPhotonMaxSkipHidden  = 2048;
+static constexpr int32_t kPhotonSalienceBlkTok = 32;   // matches QSA-4M L1 32-tok block granularity
+static constexpr int32_t kPhotonMaxSalienceBlk = kPhotonMaxWinToks / kPhotonSalienceBlkTok;  // 256
+static constexpr int32_t kPhotonMaxSaliencePerWin = 2;  // strict <= 2 salient spans per 8K window
+
+// Regime-1 / Regime-3 band-pass constants for forward-only intrinsic salience:
+//   Regime 1 (< 0.08): repetitive/flat prose -> shed (score = 0)
+//   Regime 2 ([0.08, 1.45], non-uniform): structured surprising facts -> score > 0
+//   Regime 3 (> 1.45, or > 1.15 with flat burst_ratio < 0.25): random noise flood -> shed (score = 0)
+static constexpr float kSalienceRegime1Floor   = 0.08f;
+static constexpr float kSalienceRegime3Ceil    = 1.45f;
+static constexpr float kSalienceHighNoiseMean  = 1.15f;
+static constexpr float kSalienceHighNoiseBurst = 0.25f;
+static constexpr float kSalienceMinAbsScore    = 0.18f;
+
+// Opt-in (:8086 Superluminal ONLY) Stage-1 intrinsic salience gate.
+// Strictly returns false on :8085 lossless or multi-GPU TP regardless of env var.
+inline bool intrinsic_salience_enabled(bool is_superluminal, bool is_tp) noexcept {
+  if (!is_superluminal || is_tp) return false;
+  const char* ev = std::getenv("STRATA_PHOTON_INTRINSIC_SALIENCE");
+  if (ev == nullptr || ev[0] == '\0') return false;
+  return (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "true") == 0 || std::strcmp(ev, "on") == 0);
+}
 
 // Error codes aligned with GLIMMER_W8_*
 static constexpr int32_t kPhotonOk             = 0;
@@ -556,6 +579,130 @@ void k_glimmer_photon_write_global_kv(
   }
 }
 
+// 3g. Forward-only Stage-1 per-32-tok-block intrinsic salience with Regime-3 band-pass filter.
+//     Reads early-layer exact hidden states `d_hbar` ([win_tokens, 6656] BF16) and writes
+//     one band-pass salience score per 32-token block (`n_blks <= 256`).
+//     Zero local arrays -> guaranteed 0 B stack/spills across sm_86/sm_89/sm_120a/sm_121a.
+//     Grid: n_blks, Block: 256.
+__global__ __launch_bounds__(256)
+void k_glimmer_photon_block_salience_bf16(
+    const __nv_bfloat16* __restrict__ h_bar,       // [win_tokens, 6656] BF16
+    float*               __restrict__ d_scores,    // [n_blks] FP32
+    int32_t                           win_tokens,
+    int32_t                           n_blks) {
+  const int32_t b   = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (b >= n_blks) return;
+
+  const int32_t tok_base = b * kPhotonSalienceBlkTok;
+  if (tok_base + kPhotonSalienceBlkTok > win_tokens) {
+    if (tid == 0) d_scores[b] = 0.0f;
+    return;
+  }
+
+  __shared__ float s_innov[kPhotonSalienceBlkTok];
+  __shared__ float s_energy[kPhotonSalienceBlkTok];
+  __shared__ float s_red0[8];
+  __shared__ float s_red1[8];
+  __shared__ float s_red2[8];
+
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  for (int32_t t = 0; t < kPhotonSalienceBlkTok; ++t) {
+    const int32_t g_cur  = tok_base + t;
+    const int32_t g_prev = (g_cur > 0) ? (g_cur - 1) : 0;
+    const __nv_bfloat16* p_cur  = h_bar + static_cast<size_t>(g_cur) * kPhotonHidden;
+    const __nv_bfloat16* p_prev = h_bar + static_cast<size_t>(g_prev) * kPhotonHidden;
+
+    float sq_cur  = 0.0f;
+    float sq_prev = 0.0f;
+    float sq_diff = 0.0f;
+    for (int32_t d = tid; d < kPhotonHidden; d += 256) {
+      const float hc = __bfloat162float(__ldg(p_cur + d));
+      const float hp = __bfloat162float(__ldg(p_prev + d));
+      const float df = hc - hp;
+      sq_cur  = fmaf(hc, hc, sq_cur);
+      sq_prev = fmaf(hp, hp, sq_prev);
+      sq_diff = fmaf(df, df, sq_diff);
+    }
+
+    sq_cur  = photon_warp_sum(sq_cur);
+    sq_prev = photon_warp_sum(sq_prev);
+    sq_diff = photon_warp_sum(sq_diff);
+    if (lane == 0) {
+      s_red0[warp] = sq_cur;
+      s_red1[warp] = sq_prev;
+      s_red2[warp] = sq_diff;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      float tc = 0.0f, tp = 0.0f, td = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        tc += s_red0[w];
+        tp += s_red1[w];
+        td += s_red2[w];
+      }
+      s_energy[t] = tc * (1.0f / static_cast<float>(kPhotonHidden));
+      if (g_cur == 0) {
+        s_innov[t] = 0.0f;
+      } else {
+        const float denom = 0.5f * (tc + tp) + 1.0e-6f;
+        s_innov[t] = td / denom;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const int32_t i_start = (tok_base == 0) ? 1 : 0;
+    const int32_t i_cnt   = kPhotonSalienceBlkTok - i_start;
+    float sum_in = 0.0f;
+    float peak_in = 0.0f;
+    for (int32_t t = i_start; t < kPhotonSalienceBlkTok; ++t) {
+      const float v = s_innov[t];
+      sum_in += v;
+      if (v > peak_in) peak_in = v;
+    }
+    const float mean_in = sum_in / static_cast<float>(i_cnt);
+
+    float var_in = 0.0f;
+    for (int32_t t = i_start; t < kPhotonSalienceBlkTok; ++t) {
+      const float dv = s_innov[t] - mean_in;
+      var_in = fmaf(dv, dv, var_in);
+    }
+    const float std_in = sqrtf(var_in / static_cast<float>(i_cnt));
+
+    // 4 x 8-token sub-block energy variance (captures localized structural/topic transitions)
+    float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f, sb3 = 0.0f;
+    for (int32_t k = 0; k < 8; ++k) {
+      sb0 += s_energy[k];
+      sb1 += s_energy[8 + k];
+      sb2 += s_energy[16 + k];
+      sb3 += s_energy[24 + k];
+    }
+    sb0 *= 0.125f; sb1 *= 0.125f; sb2 *= 0.125f; sb3 *= 0.125f;
+    const float mean_e = 0.25f * ((sb0 + sb1) + (sb2 + sb3));
+    const float e0 = sb0 - mean_e, e1 = sb1 - mean_e, e2 = sb2 - mean_e, e3 = sb3 - mean_e;
+    const float var_e = 0.25f * (e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3);
+    const float sub_rel_std = sqrtf(var_e) / (mean_e + 1.0e-5f);
+
+    // Regime-1 / Regime-3 band-pass ceiling: shed flat padding AND uniform random noise floods!
+    const float burst_ratio = (peak_in - mean_in) / (mean_in + 1.0e-4f);
+    float score = 0.0f;
+    if (isfinite(mean_in) && isfinite(std_in) && isfinite(sub_rel_std) &&
+        mean_in >= kSalienceRegime1Floor && mean_in <= kSalienceRegime3Ceil &&
+        !(mean_in > kSalienceHighNoiseMean && burst_ratio < kSalienceHighNoiseBurst)) {
+      const float burst_gain = 1.0f + 0.5f * fminf(fmaxf(burst_ratio, 0.0f), 3.0f);
+      score = std_in * burst_gain + 0.5f * fminf(sub_rel_std, 2.0f);
+      if (!isfinite(score) || score < 0.0f) score = 0.0f;
+    }
+    d_scores[b] = score;
+  }
+}
+
 // =============================================================================
 // 4. Runtime Manager (0 B VRAM when unloaded; strictly :8086 fail-closed)
 // =============================================================================
@@ -578,11 +725,12 @@ struct GlimmerPhotonRuntime {
   __nv_bfloat16* d_k_full     = nullptr;  // [1024, 256] BF16 (0.5 MiB)
   __nv_bfloat16* d_v_full     = nullptr;  // [1024, 256] BF16 (0.5 MiB)
   int32_t        max_mc_cap   = 0;
-  __half*        d_skip_xn    = nullptr;  // [1024, 6656] FP16 (13 MiB)
-  __half*        d_skip_mid   = nullptr;  // [1024, SH] FP16 (2 MiB @ SH=1024)
-  float*         d_skip_out   = nullptr;  // [1024, 512] FP32 (2 MiB)
-  float*         d_subwin_rms = nullptr;  // [kPhotonMaxSubWins] FP32 (32 B)
-  cublasHandle_t cublas_h     = nullptr;
+  __half*        d_skip_xn         = nullptr;  // [1024, 6656] FP16 (13 MiB)
+  __half*        d_skip_mid        = nullptr;  // [1024, SH] FP16 (2 MiB @ SH=1024)
+  float*         d_skip_out        = nullptr;  // [1024, 512] FP32 (2 MiB)
+  float*         d_subwin_rms      = nullptr;  // [kPhotonMaxSubWins] FP32 (32 B)
+  float*         d_salience_scores = nullptr;  // [kPhotonMaxSalienceBlk] FP32 (1 KiB; 0 B when unloaded)
+  cublasHandle_t cublas_h          = nullptr;
   std::vector<void*> weight_allocs{};
 
   size_t total_vram_bytes() const noexcept { return weight_bytes + scratch_bytes; }
@@ -590,19 +738,23 @@ struct GlimmerPhotonRuntime {
   // Only compress ranges strictly before [total_prompt_len - tail_exact, total_prompt_len),
   // guaranteeing the live SWA-2048 ring is 100% bit-exact at decode start.
   // Per-slot Glimmer-PHOTON telemetry (host-only, 0 B VRAM; reset on glimmer_slot_reset / final chunk).
-  static constexpr int32_t kStatSlots          = 64;
-  static constexpr int32_t kStage3bPadLeft     = 64;
-  static constexpr int32_t kStage3bPadRight    = 32;
-  static constexpr int32_t kStage3bMaxRefresh  = 8192;
+  static constexpr int32_t kStatSlots                 = 64;
+  static constexpr int32_t kStage3bPadLeft            = 64;
+  static constexpr int32_t kStage3bPadRight           = 32;
+  static constexpr int32_t kStage3bMaxRefresh         = 8192;
+  static constexpr int32_t kStage3bMaxSalienceRefresh = 2048;  // hard cap so unsolicited salience never crowds out ORBS
   int64_t  slot_windows[kStatSlots]{};
   int64_t  slot_comp_toks[kStatSlots]{};
   int64_t  slot_exact_toks[kStatSlots]{};
   int64_t  slot_refresh_spans[kStatSlots]{};
   int64_t  slot_refresh_toks[kStatSlots]{};
-  uint64_t total_windows       = 0;
-  uint64_t total_comp_toks     = 0;
-  uint64_t total_refresh_spans = 0;
-  uint64_t total_refresh_toks  = 0;
+  int64_t  slot_salience_spans[kStatSlots]{};
+  int64_t  slot_salience_toks[kStatSlots]{};
+  uint64_t total_windows        = 0;
+  uint64_t total_comp_toks      = 0;
+  uint64_t total_refresh_spans  = 0;
+  uint64_t total_refresh_toks   = 0;
+  uint64_t total_salience_spans = 0;
 
   void reset_slot_stats(int32_t slot) noexcept {
     if (slot < 0 || slot >= kStatSlots) return;
@@ -611,6 +763,8 @@ struct GlimmerPhotonRuntime {
     slot_exact_toks[slot] = 0;
     slot_refresh_spans[slot] = 0;
     slot_refresh_toks[slot] = 0;
+    slot_salience_spans[slot] = 0;
+    slot_salience_toks[slot] = 0;
   }
 
   bool should_compress_range(int32_t pos0, int32_t len, int32_t total_prompt_len) const noexcept {
@@ -645,10 +799,11 @@ struct GlimmerPhotonRuntime {
     if (d_k_full)     { (void)cudaFree(d_k_full);     d_k_full     = nullptr; }
     if (d_v_full)     { (void)cudaFree(d_v_full);     d_v_full     = nullptr; }
     max_mc_cap = 0;
-    if (d_skip_xn)    { (void)cudaFree(d_skip_xn);    d_skip_xn    = nullptr; }
-    if (d_skip_mid)   { (void)cudaFree(d_skip_mid);   d_skip_mid   = nullptr; }
-    if (d_skip_out)   { (void)cudaFree(d_skip_out);   d_skip_out   = nullptr; }
-    if (d_subwin_rms) { (void)cudaFree(d_subwin_rms); d_subwin_rms = nullptr; }
+    if (d_skip_xn)         { (void)cudaFree(d_skip_xn);         d_skip_xn         = nullptr; }
+    if (d_skip_mid)        { (void)cudaFree(d_skip_mid);        d_skip_mid        = nullptr; }
+    if (d_skip_out)        { (void)cudaFree(d_skip_out);        d_skip_out        = nullptr; }
+    if (d_subwin_rms)      { (void)cudaFree(d_subwin_rms);      d_subwin_rms      = nullptr; }
+    if (d_salience_scores) { (void)cudaFree(d_salience_scores); d_salience_scores = nullptr; }
     for (int32_t g = 0; g < kPhotonGlobalLayers; ++g) {
       layers[g] = GlimmerPhotonSkipLayer{};
     }
@@ -658,6 +813,7 @@ struct GlimmerPhotonRuntime {
     total_comp_toks = 0;
     total_refresh_spans = 0;
     total_refresh_toks = 0;
+    total_salience_spans = 0;
     loaded = false;
     teacher_taps_armed = false;
     weight_bytes = 0;
@@ -862,6 +1018,7 @@ struct GlimmerPhotonRuntime {
     const size_t mid_b    = static_cast<size_t>(kPhotonSkipTileToks) * SH * sizeof(__half);
     const size_t out_b    = static_cast<size_t>(kPhotonSkipTileToks) * SO * sizeof(float);
     const size_t rms_b    = static_cast<size_t>(kPhotonMaxSubWins) * sizeof(float);
+    const size_t sal_b    = static_cast<size_t>(kPhotonMaxSalienceBlk) * sizeof(float);
 
     if (cudaMalloc(&d_hbar, hbar_b) != cudaSuccess ||
         cudaMalloc(&d_coarse, coarse_b) != cudaSuccess ||
@@ -873,14 +1030,16 @@ struct GlimmerPhotonRuntime {
         cudaMalloc(&d_skip_mid, mid_b) != cudaSuccess ||
         cudaMalloc(&d_skip_out, out_b) != cudaSuccess ||
         cudaMalloc(&d_subwin_rms, rms_b) != cudaSuccess ||
+        cudaMalloc(&d_salience_scores, sal_b) != cudaSuccess ||
         cublasCreate(&cublas_h) != CUBLAS_STATUS_SUCCESS) {
       destroy();
       if (err_out) *err_out = "CUDA/cuBLAS scratch alloc failed for GHF1";
       return kPhotonErrCuda;
     }
     max_mc_cap = mc_cap;
-    scratch_bytes = hbar_b + coarse_b + 2u * kc_b + 2u * kf_b + xn_b + mid_b + out_b + rms_b;
+    scratch_bytes = hbar_b + coarse_b + 2u * kc_b + 2u * kf_b + xn_b + mid_b + out_b + rms_b + sal_b;
     (void)cudaMemsetAsync(d_subwin_rms, 0, rms_b, stream);
+    (void)cudaMemsetAsync(d_salience_scores, 0, sal_b, stream);
     if (cudaStreamSynchronize(stream) != cudaSuccess) {
       destroy();
       if (err_out) *err_out = "CUDA sync failed after GHF1 load";
@@ -898,6 +1057,78 @@ struct GlimmerPhotonRuntime {
         teacher_taps_armed ? 1 : 0);
     return kPhotonOk;
 #endif
+  }
+
+  // Stage-1 forward-only intrinsic salience: score each 32-tok block in d_hbar[0..cur_win)
+  // and select <= kPhotonMaxSaliencePerWin (2) peak non-overlapping blocks passing the
+  // Regime-3 band-pass filter and relative-over-median threshold.
+  int32_t select_stage1_salient_blocks(
+      int32_t      cur_win_toks,
+      int32_t*     out_rel_blks,  // caller array of size >= kPhotonMaxSaliencePerWin
+      cudaStream_t stream) const {
+    if (!loaded || d_hbar == nullptr || d_salience_scores == nullptr || out_rel_blks == nullptr) {
+      return 0;
+    }
+    const int32_t n_blks = std::min<int32_t>(cur_win_toks / kPhotonSalienceBlkTok, kPhotonMaxSalienceBlk);
+    if (n_blks <= 0) return 0;
+
+    k_glimmer_photon_block_salience_bf16<<<static_cast<unsigned>(n_blks), 256u, 0, stream>>>(
+        d_hbar, d_salience_scores, cur_win_toks, n_blks);
+
+    float h_scores[kPhotonMaxSalienceBlk]{};
+    if (cudaMemcpyAsync(h_scores, d_salience_scores,
+                        static_cast<size_t>(n_blks) * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      return 0;
+    }
+
+    // Compute robust median + MAD across positive band-pass scores so homogeneous filler
+    // prose and pure-noise windows emit 0 false-positive spans, while genuine topic/entity/
+    // language/SQL outliers (> max(0.18, 2.0*med, med + 3.0*sigma_rob)) are pinned.
+    float pos_vals[kPhotonMaxSalienceBlk]{};
+    int32_t n_pos = 0;
+    for (int32_t b = 0; b < n_blks; ++b) {
+      if (std::isfinite(h_scores[b]) && h_scores[b] > 0.0f) {
+        pos_vals[n_pos++] = h_scores[b];
+      }
+    }
+    if (n_pos == 0) return 0;
+    std::nth_element(pos_vals, pos_vals + (n_pos / 2), pos_vals + n_pos);
+    const float med = pos_vals[n_pos / 2];
+
+    float abs_dev[kPhotonMaxSalienceBlk]{};
+    for (int32_t i = 0; i < n_pos; ++i) {
+      abs_dev[i] = std::fabs(pos_vals[i] - med);
+    }
+    std::nth_element(abs_dev, abs_dev + (n_pos / 2), abs_dev + n_pos);
+    const float sigma_rob = 1.4826f * abs_dev[n_pos / 2];
+    const float thresh = std::max<float>(
+        kSalienceMinAbsScore,
+        std::max<float>(med * 2.0f, med + 3.0f * sigma_rob));
+
+    int32_t picked = 0;
+    for (int32_t k = 0; k < kPhotonMaxSaliencePerWin; ++k) {
+      int32_t best_b = -1;
+      float best_sc = thresh;
+      for (int32_t b = 0; b < n_blks; ++b) {
+        const float sc = h_scores[b];
+        if (!std::isfinite(sc) || sc <= best_sc) continue;
+        bool too_close = false;
+        for (int32_t p = 0; p < picked; ++p) {
+          if (std::abs(b - out_rel_blks[p]) < 4) {
+            too_close = true;
+            break;
+          }
+        }
+        if (too_close) continue;
+        best_sc = sc;
+        best_b = b;
+      }
+      if (best_b < 0) break;
+      out_rel_blks[picked++] = best_b;
+    }
+    return picked;
   }
 
   // Stage 1 -> Stage 2 pool launch (BF16 `d_hbar` [C * M_c, 6656] -> `d_coarse` [M_c, 6656]).

@@ -687,20 +687,8 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
 
   if (kv_mode == GLIMMER_KV_FULL_VMM) {
     h->teardown_wave5_kv_modes();
-    const bool prov_is_lossless = (!h->is_superluminal_tier()) || (tier_commit_hash == 0ULL);
-    const int32_t prc = h->full_prov_bias.init_from_env(
-        GLIMMER_NUM_LAYERS, GLIMMER_NUM_HEADS, h->max_slots, h->max_ctx,
-        /*is_lossless_8085=*/prov_is_lossless);
-    if (prc != glimmer_prov::PROV_OK) {
-      h->full_prov_bias.destroy();
-      return prc;
-    }
-    if (h->full_prov_bias.enabled) {
-      for (int32_t s = 0; s < h->max_slots; ++s) {
-        (void)h->full_prov_bias.reset_slot(s, h->stream);
-      }
-      h->invalidate_graphs();
-    }
+    const int32_t prc = h->init_full_prov_bias_for_mode(tier_commit_hash);
+    if (prc != GLIMMER_OK) return prc;
     return GLIMMER_OK;
   }
 
@@ -718,7 +706,13 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
       h->nope_slots[s].destroy();
     }
     h->nope_gist_ws.destroy();
+    h->narmer_prov_bias.destroy();
     if (!h->qsa_cache.ready) return -1;
+    const int32_t prc = h->init_full_prov_bias_for_mode(tier_commit_hash);
+    if (prc != GLIMMER_OK) {
+      h->teardown_wave5_kv_modes();
+      return prc;
+    }
     h->kv_mode             = GLIMMER_KV_QSA;
     h->kv_tier_commit_hash = tier_commit_hash;
     h->invalidate_graphs();
@@ -771,6 +765,12 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
 
     h->kv_mode             = GLIMMER_KV_ORBITAL_QSA;
     h->kv_tier_commit_hash = tier_commit_hash;
+    h->narmer_prov_bias.destroy();
+    const int32_t prc = h->init_full_prov_bias_for_mode(tier_commit_hash);
+    if (prc != GLIMMER_OK) {
+      h->teardown_wave5_kv_modes();
+      return prc;
+    }
     h->invalidate_graphs();
     h->graph_kv_mode       = h->kv_mode;
 
@@ -800,6 +800,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     h->kv_tier_commit_hash = tier_commit_hash;
     h->narmer_bounded_global_vmm = false;
     h->narmer_prov_bias.destroy();
+    h->full_prov_bias.destroy();
     h->invalidate_graphs();
     h->graph_kv_mode       = h->kv_mode;
 
@@ -904,6 +905,12 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     }
     h->kv_mode             = kv_mode;
     h->kv_tier_commit_hash = tier_commit_hash;
+    h->narmer_prov_bias.destroy();
+    const int32_t prc = h->init_full_prov_bias_for_mode(tier_commit_hash);
+    if (prc != GLIMMER_OK) {
+      h->teardown_wave5_kv_modes();
+      return prc;
+    }
     h->invalidate_graphs();
     h->graph_kv_mode       = h->kv_mode;
     if (want_qsa) {
@@ -972,6 +979,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     // Global NoPE VMM and releasing excess pages beyond page 0 (avoids 3.66 GiB @ 1M on 24 GiB!).
     h->narmer_bounded_global_vmm = false;
     h->narmer_prov_bias.destroy();
+    h->full_prov_bias.destroy();
     h->invalidate_graphs();
     h->graph_kv_mode       = h->kv_mode;
 

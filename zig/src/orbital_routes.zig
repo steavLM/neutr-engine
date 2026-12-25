@@ -31,7 +31,7 @@ const sendErrorJson = server_ctx.sendErrorJson;
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_QUERY_BYTES: usize = 4096;
-pub const MAX_APPEND_MESSAGES: usize = 4096;
+pub const MAX_APPEND_MESSAGES: usize = 8192;
 
 pub const OrbitalRouteMeta = struct {
     method: []const u8,
@@ -124,6 +124,54 @@ pub fn parseJsonF32ArrayAlloc(allocator: std.mem.Allocator, val_opt: ?std.json.V
     return out;
 }
 
+/// Parses an array of dense float32 vectors (`[[f32...], ...]`, up to `MAX_QUERY_VECS`).
+pub fn parseJsonF32MatrixAlloc(allocator: std.mem.Allocator, val_opt: ?std.json.Value) !?[][]f32 {
+    const v = val_opt orelse return null;
+    if (v != .array or v.array.items.len == 0) return null;
+    const cap = @min(v.array.items.len, orbital_sessions.MAX_QUERY_VECS);
+    var rows = std.ArrayList([]f32).init(allocator);
+    errdefer {
+        for (rows.items) |r| allocator.free(r);
+        rows.deinit();
+    }
+    for (v.array.items[0..cap]) |item| {
+        if (try parseJsonF32ArrayAlloc(allocator, item)) |vec| {
+            try rows.append(vec);
+        }
+    }
+    if (rows.items.len == 0) {
+        rows.deinit();
+        return null;
+    }
+    return try rows.toOwnedSlice();
+}
+
+pub fn freeJsonF32Matrix(allocator: std.mem.Allocator, mat: [][]f32) void {
+    for (mat) |r| allocator.free(r);
+    allocator.free(mat);
+}
+
+/// Extracts batch items (`messages`, `items`, or `records`) OR wraps a single-record object
+/// (`{content|text, role, tokens, embedding|dense_vec, surprisal_nll}`) for `/ingest`.
+pub fn extractIngestItems(
+    obj: std.json.ObjectMap,
+    root_val: std.json.Value,
+    single_buf: *[1]std.json.Value,
+) ?[]const std.json.Value {
+    const batch_keys = [_][]const u8{ "messages", "items", "records" };
+    for (batch_keys) |k| {
+        if (obj.get(k)) |v| {
+            if (v != .array or v.array.items.len > MAX_APPEND_MESSAGES) return null;
+            return v.array.items;
+        }
+    }
+    if (obj.get("content") != null or obj.get("text") != null) {
+        single_buf[0] = root_val;
+        return single_buf[0..1];
+    }
+    return null;
+}
+
 fn findOrbitalOpt(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     if (obj.get(key)) |v| return v;
     if (obj.get("extra_body")) |eb| {
@@ -177,6 +225,12 @@ pub const RewrittenMessages = struct {
     /// Index of the ORB1 memory message in `messages` (after the live hot-tail messages and
     /// just before the final one with `orbital_memory_after_tail`, else before them).
     memory_index: usize = 0,
+    /// Feature #2: prefix-cache-safe pinned + delta recall metadata (`orbital_delta_recall=true`).
+    delta_mode: bool = false,
+    has_delta_message: bool = true,
+    pinned_memory_index: ?usize = null,
+    pinned_context_text: []const u8 = "",
+    pinned_prov_spans: []const orbital_sessions.ProvByteSpan = &.{},
 
     pub fn deinit(self: *RewrittenMessages) void {
         const child = self.arena.child_allocator;
@@ -661,6 +715,8 @@ fn appendRecalledMediaParts(
 pub const AppendBatchOut = struct {
     added_msgs: usize = 0,
     added_recs: usize = 0,
+    first_record_id: ?u32 = null,
+    last_record_id: ?u32 = null,
     total_ms: f64 = 0.0,
     added_media: usize = 0,
     media_bytes: u64 = 0,
@@ -846,7 +902,7 @@ pub fn appendMessagesBatch(
     items: []const std.json.Value,
     err_out: *?AppendBatchError,
 ) !AppendBatchOut {
-    return appendMessagesBatchWithCap(allocator, sess, items, MAX_APPEND_BATCH_MEDIA_BYTES, err_out);
+    return appendMessagesBatchEx(allocator, sess, items, MAX_APPEND_BATCH_MEDIA_BYTES, true, err_out);
 }
 
 pub fn appendMessagesBatchWithCap(
@@ -856,12 +912,24 @@ pub fn appendMessagesBatchWithCap(
     max_batch_media_bytes: u64,
     err_out: *?AppendBatchError,
 ) !AppendBatchOut {
+    return appendMessagesBatchEx(allocator, sess, items, max_batch_media_bytes, true, err_out);
+}
+
+pub fn appendMessagesBatchEx(
+    allocator: std.mem.Allocator,
+    sess: *orbital_sessions.OrbitalSession,
+    items: []const std.json.Value,
+    max_batch_media_bytes: u64,
+    default_auto_embed: bool,
+    err_out: *?AppendBatchError,
+) !AppendBatchOut {
     const eff_batch_cap: u64 = @min(max_batch_media_bytes, MAX_APPEND_BATCH_MEDIA_BYTES);
     // Pass 1: atomic validation (0 bytes retained across messages).
     var batch_media_bytes: u64 = 0;
     for (items) |item| {
         if (item != .object) continue;
-        validateAppendContent(allocator, item.object.get("content"), &batch_media_bytes, eff_batch_cap) catch |err| {
+        const content_val = item.object.get("content") orelse item.object.get("text");
+        validateAppendContent(allocator, content_val, &batch_media_bytes, eff_batch_cap) catch |err| {
             err_out.* = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidInlineImage => .{ .code = 400, .message = "Invalid inline image (expected data:<mime>;base64,<payload>)" },
@@ -879,7 +947,8 @@ pub fn appendMessagesBatchWithCap(
         if (item != .object) continue;
         var msg_arena = std.heap.ArenaAllocator.init(allocator);
         defer msg_arena.deinit();
-        const pm = parseAppendContent(msg_arena.allocator(), item.object.get("content")) catch |err| {
+        const content_val = item.object.get("content") orelse item.object.get("text");
+        const pm = parseAppendContent(msg_arena.allocator(), content_val) catch |err| {
             err_out.* = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidInlineImage => .{ .code = 400, .message = "Invalid inline image (expected data:<mime>;base64,<payload>)" },
@@ -895,9 +964,19 @@ pub fn appendMessagesBatchWithCap(
             (if (tv == .integer and tv.integer > 0) @intCast(@min(tv.integer, 1_000_000)) else null)
         else
             null;
-        const dvec = parseJsonF32ArrayAlloc(allocator, item.object.get("dense_vec")) catch null;
+        // Support `"embedding"` as alias for `"dense_vec"` (`[f32...]`).
+        const dvec = parseJsonF32ArrayAlloc(allocator, item.object.get("embedding") orelse item.object.get("dense_vec")) catch null;
         defer if (dvec) |dv| allocator.free(dv);
-        const res = sess.appendOneWithMedia(role, pm.text, exp_tok, dvec, 0.0, pm.media) catch |err| {
+        const surprisal_nll: f32 = if (item.object.get("surprisal_nll")) |sv| switch (sv) {
+            .float => |fv| if (std.math.isFinite(fv) and fv >= 0.0) @floatCast(fv) else 0.0,
+            .integer => |iv| if (iv >= 0) @floatFromInt(iv) else 0.0,
+            else => 0.0,
+        } else 0.0;
+        const item_auto_embed: bool = if (item.object.get("auto_embed")) |aev|
+            (if (aev == .bool) aev.bool else default_auto_embed)
+        else
+            default_auto_embed;
+        const res = sess.appendOneWithMediaEx(role, pm.text, exp_tok, dvec, surprisal_nll, pm.media, item_auto_embed) catch |err| {
             err_out.* = switch (err) {
                 error.InvalidBlobId => .{ .code = 400, .message = @errorName(err) },
                 error.BlobTooLarge, error.SpillSizeLimitExceeded => .{ .code = 413, .message = @errorName(err) },
@@ -908,6 +987,12 @@ pub fn appendMessagesBatchWithCap(
         };
         out.added_msgs += res.base.n_messages_added;
         out.added_recs += res.base.n_records_added;
+        if (res.base.first_record_id) |frid| {
+            if (out.first_record_id == null) out.first_record_id = frid;
+        }
+        if (res.base.last_record_id) |lrid| {
+            out.last_record_id = lrid;
+        }
         out.total_ms += res.base.ingest_ms;
         out.skipped_media += pm.skipped;
         if (res.media_stored > 0) {
@@ -918,11 +1003,26 @@ pub fn appendMessagesBatchWithCap(
             if (res.first_record_id == orb2.NO_RECORD_ID) out.unlinked_media += res.media_stored;
         }
     }
+    if (out.added_msgs > 0 or out.added_media > 0) {
+        sess.syncPersistedMeta();
+    }
     return out;
 }
 
-/// Writes the trailing ORB2 fields of an `/append` response (leading comma included).
+/// Writes the trailing ORB2 + record-id fields of an `/append` or `/ingest` response (leading comma included).
 pub fn writeAppendMediaFieldsJson(w: anytype, out: AppendBatchOut, ss: orbital_sessions.SessionStats) !void {
+    try w.writeAll(",\"first_record_id\":");
+    if (out.first_record_id) |frid| {
+        try w.print("{d}", .{frid});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"last_record_id\":");
+    if (out.last_record_id) |lrid| {
+        try w.print("{d}", .{lrid});
+    } else {
+        try w.writeAll("null");
+    }
     try w.print(
         ",\"added_media\":{d},\"media_bytes\":{d},\"skipped_media\":{d},\"unlinked_media\":{d},\"first_blob_id\":{d},\"last_blob_id\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d}",
         .{ out.added_media, out.media_bytes, out.skipped_media, out.unlinked_media, out.first_blob_id, out.last_blob_id, ss.orb2_blobs, ss.orb2_bytes },
@@ -983,23 +1083,35 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
 
     const sq = try extractQueryText(allocator, msgs);
     defer allocator.free(sq);
-    const qvec_opt = parseJsonF32ArrayAlloc(allocator, findOrbitalOpt(obj, "orbital_query_vec")) catch null;
+    const qvec_opt = parseJsonF32ArrayAlloc(
+        allocator,
+        findOrbitalOpt(obj, "orbital_query_vec") orelse findOrbitalOpt(obj, "orbital_embedding"),
+    ) catch null;
     defer if (qvec_opt) |qv| allocator.free(qv);
+    const qvecs_mat = parseJsonF32MatrixAlloc(allocator, findOrbitalOpt(obj, "orbital_query_vecs")) catch null;
+    defer if (qvecs_mat) |qm| freeJsonF32Matrix(allocator, qm);
+    var qvec_views: [orbital_sessions.MAX_QUERY_VECS][]const f32 = undefined;
+    var qvecs_slice_opt: ?[]const []const f32 = null;
+    if (qvecs_mat) |qm| {
+        const n_mv = @min(qm.len, qvec_views.len);
+        for (0..n_mv) |i| qvec_views[i] = qm[i];
+        qvecs_slice_opt = qvec_views[0..n_mv];
+    }
 
     const as_of_tok: ?u32 = if (findOrbitalOpt(obj, "orbital_as_of_tokens")) |av|
         (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, orbital.MAX_100M_TOKENS)) else null)
     else
         null;
     const max_hops: u8 = if (findOrbitalOpt(obj, "orbital_max_hops")) |hv|
-        (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, 5)) else 4)
+        (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
     else
-        4;
+        5;
     const top_k: usize = if (findOrbitalOpt(obj, "orbital_top_k")) |kv|
-        (if (kv == .integer and kv.integer >= 1) @intCast(@min(kv.integer, 32)) else 16)
+        (if (kv == .integer and kv.integer >= 1) @intCast(@min(kv.integer, @as(i64, orbital_sessions.MAX_SESSION_TOP_K))) else 16)
     else
         16;
     const r_budget: usize = if (findOrbitalOpt(obj, "orbital_recall_budget_tokens")) |bv|
-        (if (bv == .integer and bv.integer >= 64) @intCast(@min(bv.integer, 8192)) else default_budget)
+        (if (bv == .integer and bv.integer >= 64) @intCast(@min(bv.integer, 16384)) else default_budget)
     else
         default_budget;
     const hot_tail_cap: usize = if (gpu_kv_cap > 4096) gpu_kv_cap - 4096 else gpu_kv_cap / 2;
@@ -1011,6 +1123,29 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         (mf == .bool and mf.bool)
     else
         false;
+    const delta_recall: bool = if (findOrbitalOpt(obj, "orbital_delta_recall")) |df|
+        (df == .bool and df.bool)
+    else
+        false;
+    const chain_id_opt: ?[]const u8 = if (findOrbitalOpt(obj, "orbital_chain_id")) |cv|
+        (if (cv == .string and cv.string.len > 0) cv.string else null)
+    else
+        null;
+    const reset_delta: bool = if (findOrbitalOpt(obj, "orbital_reset_delta")) |rf|
+        (rf == .bool and rf.bool)
+    else
+        false;
+    var excl_ids_buf = std.ArrayList(u32).init(allocator);
+    defer excl_ids_buf.deinit();
+    if (findOrbitalOpt(obj, "orbital_exclude_record_ids")) |ev| {
+        if (ev == .array) {
+            for (ev.array.items) |it| {
+                if (it == .integer and it.integer >= 0 and it.integer <= std.math.maxInt(u32)) {
+                    try excl_ids_buf.append(@intCast(it.integer));
+                }
+            }
+        }
+    }
     const d_min_score: f32 = if (findOrbitalOpt(obj, "orbital_dense_min_score")) |dv|
         switch (dv) {
             .float => |fv| @floatCast(std.math.clamp(fv, 0.0, 0.99)),
@@ -1028,15 +1163,32 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
     else
         0.08;
 
+    const auto_embed: bool = if (findOrbitalOpt(obj, "orbital_auto_embed")) |aev|
+        (if (aev == .bool) aev.bool else true)
+    else
+        true;
+
+    var pinned_ctx = if (delta_recall)
+        try sess.buildPinnedContextAlloc(allocator)
+    else
+        orbital_sessions.PinnedContext{ .context_text = &.{}, .prov_spans = &.{}, .pinned_ids = &.{} };
+    defer pinned_ctx.deinit(allocator);
+
     var qr = try sess.query(allocator, .{
         .query_text = sq,
         .query_vec = qvec_opt,
+        .query_vecs = qvecs_slice_opt,
         .as_of_tokens = as_of_tok,
         .max_hops = max_hops,
         .top_k = top_k,
         .recall_budget_tokens = r_budget,
         .dense_min_score = d_min_score,
         .dense_margin = d_margin,
+        .auto_embed = auto_embed,
+        .delta_mode = delta_recall,
+        .chain_id = chain_id_opt,
+        .reset_delta = reset_delta,
+        .exclude_record_ids = if (excl_ids_buf.items.len > 0) excl_ids_buf.items else null,
     });
     defer qr.deinit(allocator);
 
@@ -1047,6 +1199,11 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
     const aa = arena.allocator();
     const ctx_copy = try aa.dupe(u8, qr.context_text);
     const spans_copy = try aa.dupe(orbital_sessions.ProvByteSpan, qr.prov_spans);
+    const pinned_ctx_copy = if (pinned_ctx.context_text.len > 0) try aa.dupe(u8, pinned_ctx.context_text) else "";
+    const pinned_spans_copy = if (pinned_ctx.prov_spans.len > 0)
+        try aa.dupe(orbital_sessions.ProvByteSpan, pinned_ctx.prov_spans)
+    else
+        &[_]orbital_sessions.ProvByteSpan{};
 
     var s_msgs = std.ArrayList(std.json.Value).init(aa);
     const has_sys0 = (msgs[0] == .object and blk_sys: {
@@ -1076,6 +1233,7 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
     var media_open_marker: []const u8 = "";
     var media_close_marker: []const u8 = "";
     var media_block_max_bytes: usize = 0;
+    var has_media_parts = false;
     const mopts = parseMediaRecallOpts(obj);
     if (mopts.enabled) {
         var eff_env = media_env;
@@ -1093,6 +1251,7 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         media_close_marker = resolved.close_marker;
         media_block_max_bytes = resolved.block_max_bytes;
         if (parts.items.len > 1) {
+            has_media_parts = true;
             var arr = std.json.Array.init(aa);
             try arr.appendSlice(parts.items);
             try mem_obj.put("content", .{ .array = arr });
@@ -1104,7 +1263,29 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
     }
 
     var memory_index: usize = 0;
-    if (mem_after_tail) {
+    var pinned_memory_index: ?usize = null;
+    var has_delta_message = true;
+    if (delta_recall) {
+        // Feature #2 layout: [system?, PINNED_MEMORY?, hot_tail[0..n-1], DELTA_MEMORY?, hot_tail[n-1]]
+        if (pinned_ctx_copy.len > 0) {
+            var pin_obj = std.json.ObjectMap.init(aa);
+            try pin_obj.put("role", .{ .string = "user" });
+            try pin_obj.put("content", .{ .string = pinned_ctx_copy });
+            pinned_memory_index = s_msgs.items.len;
+            try s_msgs.append(.{ .object = pin_obj });
+        }
+        if (hot_tail.len > 1) {
+            for (hot_tail[0 .. hot_tail.len - 1]) |hm| try s_msgs.append(hm);
+        }
+        if (ctx_copy.len > 0 or has_media_parts) {
+            memory_index = s_msgs.items.len;
+            try s_msgs.append(.{ .object = mem_obj });
+        } else {
+            has_delta_message = false;
+            memory_index = s_msgs.items.len;
+        }
+        try s_msgs.append(hot_tail[hot_tail.len - 1]);
+    } else if (mem_after_tail) {
         if (hot_tail.len > 1) {
             for (hot_tail[0 .. hot_tail.len - 1]) |hm| try s_msgs.append(hm);
         }
@@ -1132,6 +1313,11 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         .media_close_marker = media_close_marker,
         .media_block_max_bytes = media_block_max_bytes,
         .memory_index = memory_index,
+        .delta_mode = delta_recall,
+        .has_delta_message = has_delta_message,
+        .pinned_memory_index = pinned_memory_index,
+        .pinned_context_text = pinned_ctx_copy,
+        .pinned_prov_spans = pinned_spans_copy,
     };
 }
 
@@ -1403,6 +1589,387 @@ fn orb2ResolutionName(r: orb2.MediaResolution) []const u8 {
         .fallback_compressed => "fallback_compressed",
         .fallback_text_stub => "fallback_text_stub",
     };
+}
+
+/// Shared Feature #4 first-class memory operations subrouter for BOTH Glimmer & Qwen:
+///   - `POST /v1/orbital/sessions/{id}/pin`
+///   - `POST /v1/orbital/sessions/{id}/forget`
+///   - `POST /v1/orbital/sessions/{id}/supersede`
+///   - `POST /v1/orbital/sessions/{id}/branch`
+///   - `GET  /v1/orbital/sessions/{id}/records` (`?prov=0` / `?pinned_only=true` optional)
+/// Caller MUST enforce `:8085` lossless 403 gate & auth before invoking.
+/// Returns `true` if `sub` matched and a response was written (`Connection: close`).
+pub fn handleMemoryOpsSubroute(
+    allocator: std.mem.Allocator,
+    mgr: *orbital_sessions.SessionManager,
+    sid: []const u8,
+    owner_hash: [32]u8,
+    method: []const u8,
+    sub: []const u8,
+    query_str: []const u8,
+    body_bytes: []const u8,
+    writer: anytype,
+) !bool {
+    const is_head = std.mem.eql(u8, method, "HEAD");
+
+    if (std.mem.eql(u8, sub, "/pin")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJson(allocator, writer, 404, "Session not found", "not_found_error");
+            return true;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const obj = parsed.value.object;
+        const pinned_val: bool = if (obj.get("pinned")) |pv| (pv == .bool and pv.bool) else true;
+        const owner_ver: bool = if (obj.get("owner_verified")) |ov| (ov == .bool and ov.bool) else pinned_val;
+        var acted = false;
+
+        if (obj.get("record_id")) |rv| {
+            if (rv != .integer or rv.integer < 0 or rv.integer > std.math.maxInt(u32)) {
+                try sendErrorJson(allocator, writer, 400, "Invalid 'record_id'", "invalid_request_error");
+                return true;
+            }
+            _ = sess.pinRecord(@intCast(rv.integer), pinned_val, owner_ver) catch |err| {
+                const code: u16 = if (err == error.RecordNotFound or err == error.RecordTombstoned) 404 else 400;
+                try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
+                return true;
+            };
+            acted = true;
+        }
+        if (obj.get("record_ids")) |rvs| {
+            if (rvs != .array) {
+                try sendErrorJson(allocator, writer, 400, "'record_ids' must be an array", "invalid_request_error");
+                return true;
+            }
+            for (rvs.array.items) |it| {
+                if (it != .integer or it.integer < 0 or it.integer > std.math.maxInt(u32)) {
+                    try sendErrorJson(allocator, writer, 400, "Invalid entry in 'record_ids'", "invalid_request_error");
+                    return true;
+                }
+                _ = sess.pinRecord(@intCast(it.integer), pinned_val, owner_ver) catch |err| {
+                    const code: u16 = if (err == error.RecordNotFound or err == error.RecordTombstoned) 404 else 400;
+                    try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
+                    return true;
+                };
+                acted = true;
+            }
+        }
+        if (!acted) {
+            const text_s = server_ctx.jsonNonEmptyStr(obj, "content") orelse server_ctx.jsonNonEmptyStr(obj, "text") orelse {
+                try sendErrorJson(allocator, writer, 400, "Expected 'record_id', 'record_ids', or 'content'/'text'", "invalid_request_error");
+                return true;
+            };
+            const role_s = server_ctx.jsonNonEmptyStr(obj, "role") orelse "document";
+            const role = orbital_sessions.parseRole(role_s, text_s);
+            const exp_tok: ?u32 = if (obj.get("tokens")) |tv|
+                (if (tv == .integer and tv.integer > 0) @intCast(@min(tv.integer, 1_000_000)) else null)
+            else
+                null;
+            const dvec = parseJsonF32ArrayAlloc(allocator, obj.get("embedding") orelse obj.get("dense_vec")) catch null;
+            defer if (dvec) |dv| allocator.free(dv);
+            const pin_auto_embed: bool = if (obj.get("auto_embed")) |aev|
+                (if (aev == .bool) aev.bool else true)
+            else
+                true;
+            _ = sess.pinNewRecordEx(role, text_s, exp_tok, dvec, 10.0, owner_ver, pin_auto_embed) catch |err| {
+                try sendErrorJson(allocator, writer, 500, @errorName(err), "server_error");
+                return true;
+            };
+        }
+
+        const pids = try sess.pinnedIdsAlloc(allocator);
+        defer allocator.free(pids);
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.writeAll(",\"pinned_record_ids\":[");
+        for (pids, 0..) |pid, i| {
+            if (i > 0) try ow.writeByte(',');
+            try ow.print("{d}", .{pid});
+        }
+        try ow.print("],\"pinned_count\":{d}}}", .{pids.len});
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
+
+    if (std.mem.eql(u8, sub, "/forget")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJson(allocator, writer, 404, "Session not found", "not_found_error");
+            return true;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const obj = parsed.value.object;
+        var ids = std.ArrayList(u32).init(allocator);
+        defer ids.deinit();
+        if (obj.get("record_id")) |rv| {
+            if (rv != .integer or rv.integer < 0 or rv.integer > std.math.maxInt(u32)) {
+                try sendErrorJson(allocator, writer, 400, "Invalid 'record_id'", "invalid_request_error");
+                return true;
+            }
+            try ids.append(@intCast(rv.integer));
+        }
+        if (obj.get("record_ids")) |rvs| {
+            if (rvs != .array) {
+                try sendErrorJson(allocator, writer, 400, "'record_ids' must be an array", "invalid_request_error");
+                return true;
+            }
+            for (rvs.array.items) |it| {
+                if (it != .integer or it.integer < 0 or it.integer > std.math.maxInt(u32)) {
+                    try sendErrorJson(allocator, writer, 400, "Invalid entry in 'record_ids'", "invalid_request_error");
+                    return true;
+                }
+                try ids.append(@intCast(it.integer));
+            }
+        }
+        const match_s = server_ctx.jsonNonEmptyStr(obj, "match") orelse server_ctx.jsonNonEmptyStr(obj, "query");
+        if (ids.items.len == 0 and match_s == null) {
+            try sendErrorJson(allocator, writer, 400, "Expected 'record_id', 'record_ids', or 'match'/'query'", "invalid_request_error");
+            return true;
+        }
+        const fg = try sess.forgetRecords(allocator, ids.items, match_s);
+        defer allocator.free(fg);
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.print(",\"forgotten_count\":{d},\"forgotten_record_ids\":[", .{fg.len});
+        for (fg, 0..) |rid, i| {
+            if (i > 0) try ow.writeByte(',');
+            try ow.print("{d}", .{rid});
+        }
+        try ow.writeAll("]}");
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
+
+    if (std.mem.eql(u8, sub, "/supersede")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJson(allocator, writer, 404, "Session not found", "not_found_error");
+            return true;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const obj = parsed.value.object;
+        const old_v = obj.get("old_record_id") orelse {
+            try sendErrorJson(allocator, writer, 400, "Missing 'old_record_id'", "invalid_request_error");
+            return true;
+        };
+        if (old_v != .integer or old_v.integer < 0 or old_v.integer > std.math.maxInt(u32)) {
+            try sendErrorJson(allocator, writer, 400, "Invalid 'old_record_id'", "invalid_request_error");
+            return true;
+        }
+        const new_id_opt: ?u32 = if (obj.get("new_record_id")) |nv| blk_n: {
+            if (nv != .integer or nv.integer < 0 or nv.integer > std.math.maxInt(u32)) {
+                try sendErrorJson(allocator, writer, 400, "Invalid 'new_record_id'", "invalid_request_error");
+                return true;
+            }
+            break :blk_n @intCast(nv.integer);
+        } else null;
+        const new_txt_opt = server_ctx.jsonNonEmptyStr(obj, "content") orelse server_ctx.jsonNonEmptyStr(obj, "text");
+        const role_s = server_ctx.jsonNonEmptyStr(obj, "role") orelse "document";
+        const role = orbital_sessions.parseRole(role_s, new_txt_opt orelse "");
+        const exp_tok: ?u32 = if (obj.get("tokens")) |tv|
+            (if (tv == .integer and tv.integer > 0) @intCast(@min(tv.integer, 1_000_000)) else null)
+        else
+            null;
+        const dvec = parseJsonF32ArrayAlloc(allocator, obj.get("embedding") orelse obj.get("dense_vec")) catch null;
+        defer if (dvec) |dv| allocator.free(dv);
+        const sup_auto_embed: bool = if (obj.get("auto_embed")) |aev|
+            (if (aev == .bool) aev.bool else true)
+        else
+            true;
+
+        const sup = sess.supersedeRecordEx(@intCast(old_v.integer), new_id_opt, new_txt_opt, role, exp_tok, dvec, 10.0, sup_auto_embed) catch |err| {
+            const code: u16 = switch (err) {
+                error.RecordNotFound, error.RecordTombstoned => 404,
+                error.InvalidSupersedeOrder, error.MissingSupersedeTarget => 400,
+                else => 500,
+            };
+            try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
+            return true;
+        };
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.print(",\"old_record_id\":{d},\"new_record_id\":{d},\"start_tok\":{d}}}", .{
+            sup.old_record_id, sup.new_record_id, sup.start_tok,
+        });
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
+
+    if (std.mem.eql(u8, sub, "/branch")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const obj = parsed.value.object;
+        const new_id = server_ctx.jsonNonEmptyStr(obj, "new_session_id") orelse
+            server_ctx.jsonNonEmptyStr(obj, "branch_session_id") orelse
+            server_ctx.jsonNonEmptyStr(obj, "session_id") orelse {
+            try sendErrorJson(allocator, writer, 400, "Missing 'new_session_id'", "invalid_request_error");
+            return true;
+        };
+        const br = mgr.branchForOwner(sid, new_id, owner_hash) catch |err| {
+            const code: u16 = switch (err) {
+                error.SessionNotFound => 404,
+                error.SessionAlreadyExists => 409,
+                error.TooManySessions => 429,
+                else => 400,
+            };
+            try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
+            return true;
+        };
+        defer br.release();
+        const ss = br.stats();
+        const pids = try br.pinnedIdsAlloc(allocator);
+        defer allocator.free(pids);
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"source_session_id\":");
+        try std.json.stringify(sid, .{}, ow);
+        try ow.writeAll(",\"session_id\":");
+        try std.json.stringify(ss.session_id, .{}, ow);
+        try ow.print(
+            ",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"pinned_count\":{d},\"dense_records\":{d}}}",
+            .{ ss.total_messages, ss.total_tokens, ss.total_records, pids.len, ss.dense_records },
+        );
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
+
+    if (std.mem.eql(u8, sub, "/records")) {
+        if (!std.mem.eql(u8, method, "GET") and !is_head) {
+            try sendErrorJson(allocator, writer, 405, "Method not allowed", "invalid_request_error");
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJsonMaybeHead(allocator, writer, 404, "Session not found", "not_found_error", is_head);
+            return true;
+        };
+        defer sess.release();
+        const prov_filter: ?u8 = if (parseQueryParam(query_str, "prov")) |ps| blk_p: {
+            if (std.ascii.eqlIgnoreCase(ps, "all")) break :blk_p null;
+            break :blk_p std.fmt.parseInt(u8, ps, 10) catch null;
+        } else null;
+        const pinned_only: bool = if (parseQueryParam(query_str, "pinned_only")) |po|
+            (std.mem.eql(u8, po, "1") or std.ascii.eqlIgnoreCase(po, "true"))
+        else
+            false;
+        const recs = try sess.exportRecordsAlloc(allocator, prov_filter, pinned_only);
+        defer {
+            for (recs) |r| allocator.free(r.text);
+            allocator.free(recs);
+        }
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.writeAll(",\"records\":[");
+        for (recs, 0..) |r, i| {
+            if (i > 0) try ow.writeByte(',');
+            const role_s: []const u8 = switch (r.role) {
+                .user => "user",
+                .assistant => "assistant",
+                .tool => "tool",
+                .document => "doc",
+            };
+            try ow.print(
+                "{{\"record_id\":{d},\"role\":\"{s}\",\"start_tok\":{d},\"end_tok\":{d},\"pinned\":{s},\"owner_verified\":{s},\"superseded\":{s},\"superseded_by\":",
+                .{
+                    r.record_id,
+                    role_s,
+                    r.start_tok,
+                    r.end_tok,
+                    if (r.pinned) "true" else "false",
+                    if (r.owner_verified) "true" else "false",
+                    if (r.superseded) "true" else "false",
+                },
+            );
+            if (r.superseded_by) |sb| {
+                try ow.print("{d}", .{sb});
+            } else {
+                try ow.writeAll("null");
+            }
+            try ow.print(",\"prov_level\":{d},\"text\":", .{r.prov_level});
+            try std.json.stringify(r.text, .{}, ow);
+            try ow.writeByte('}');
+        }
+        try ow.writeAll("]}");
+        try sendJsonMaybeHead(writer, 200, out.items, is_head);
+        return true;
+    }
+
+    return false;
 }
 
 /// Shared ORB2 multimodal sidecar subrouter for `/v1/orbital/sessions/{id}/blobs*`.
@@ -1844,7 +2411,11 @@ pub fn handleOrbitalSessionRequestForOwner(
         return;
     }
 
-    if (std.mem.eql(u8, sub, "/append")) {
+    if (try handleMemoryOpsSubroute(allocator, mgr, sid, owner_hash, method, sub, query_str, body_bytes, writer)) {
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "/append") or std.mem.eql(u8, sub, "/ingest")) {
         if (!std.mem.eql(u8, method, "POST")) {
             try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
             return;
@@ -1867,16 +2438,29 @@ pub fn handleOrbitalSessionRequestForOwner(
             try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
             return;
         }
-        const mv = parsed.value.object.get("messages") orelse {
-            try sendErrorJson(allocator, writer, 400, "Missing 'messages' array", "invalid_request_error");
-            return;
+        var single_item_buf: [1]std.json.Value = undefined;
+        const items_slice: []const std.json.Value = if (std.mem.eql(u8, sub, "/append")) blk_app: {
+            const mv = parsed.value.object.get("messages") orelse {
+                try sendErrorJson(allocator, writer, 400, "Missing 'messages' array", "invalid_request_error");
+                return;
+            };
+            if (mv != .array or mv.array.items.len > MAX_APPEND_MESSAGES) {
+                try sendErrorJson(allocator, writer, 400, "'messages' must be an array (<= 8192 items)", "invalid_request_error");
+                return;
+            }
+            break :blk_app mv.array.items;
+        } else blk_ing: {
+            break :blk_ing extractIngestItems(parsed.value.object, parsed.value, &single_item_buf) orelse {
+                try sendErrorJson(allocator, writer, 400, "Expected 'messages'/'items'/'records' array (<= 8192 items) or single item with 'content'/'text'", "invalid_request_error");
+                return;
+            };
         };
-        if (mv != .array or mv.array.items.len > MAX_APPEND_MESSAGES) {
-            try sendErrorJson(allocator, writer, 400, "'messages' must be an array (<= 4096 items)", "invalid_request_error");
-            return;
-        }
+        const batch_auto_embed: bool = if (parsed.value.object.get("auto_embed")) |aev|
+            (if (aev == .bool) aev.bool else true)
+        else
+            true;
         var batch_err: ?AppendBatchError = null;
-        const ab = try appendMessagesBatch(allocator, sess, mv.array.items, &batch_err);
+        const ab = try appendMessagesBatchEx(allocator, sess, items_slice, MAX_APPEND_BATCH_MEDIA_BYTES, batch_auto_embed, &batch_err);
         if (batch_err) |be| {
             try sendErrorJson(allocator, writer, be.code, be.message, if (be.code >= 500) "server_error" else "invalid_request_error");
             return;
@@ -1923,31 +2507,46 @@ pub fn handleOrbitalSessionRequestForOwner(
         const obj = parsed.value.object;
         const qtext = server_ctx.jsonNonEmptyStr(obj, "query") orelse
             server_ctx.jsonNonEmptyStr(obj, "query_text") orelse "";
-        const qvec_opt = parseJsonF32ArrayAlloc(allocator, obj.get("query_vec")) catch null;
+        const qvec_opt = parseJsonF32ArrayAlloc(allocator, obj.get("query_vec") orelse obj.get("embedding")) catch null;
         defer if (qvec_opt) |qv| allocator.free(qv);
+        const qvecs_mat = parseJsonF32MatrixAlloc(allocator, obj.get("query_vecs")) catch null;
+        defer if (qvecs_mat) |qm| freeJsonF32Matrix(allocator, qm);
+        var qvec_views: [orbital_sessions.MAX_QUERY_VECS][]const f32 = undefined;
+        var qvecs_slice_opt: ?[]const []const f32 = null;
+        if (qvecs_mat) |qm| {
+            const n_mv = @min(qm.len, qvec_views.len);
+            for (0..n_mv) |i| qvec_views[i] = qm[i];
+            qvecs_slice_opt = qvec_views[0..n_mv];
+        }
         const as_of_tok: ?u32 = if (obj.get("as_of_tokens")) |av|
             (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, orbital.MAX_100M_TOKENS)) else null)
         else
             null;
         const max_hops: u8 = if (obj.get("max_hops")) |hv|
-            (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, 5)) else 4)
+            (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
         else
-            4;
+            5;
         const top_k: usize = if (obj.get("top_k")) |kv|
-            (if (kv == .integer and kv.integer >= 1) @intCast(@min(kv.integer, 32)) else 16)
+            (if (kv == .integer and kv.integer >= 1) @intCast(@min(kv.integer, @as(i64, orbital_sessions.MAX_SESSION_TOP_K))) else 16)
         else
             16;
         const r_budget: usize = if (obj.get("recall_budget_tokens")) |bv|
-            (if (bv == .integer and bv.integer >= 64) @intCast(@min(bv.integer, 8192)) else 1536)
+            (if (bv == .integer and bv.integer >= 64) @intCast(@min(bv.integer, 16384)) else 1536)
         else
             1536;
+        const q_auto_embed: bool = if (obj.get("auto_embed")) |aev|
+            (if (aev == .bool) aev.bool else true)
+        else
+            true;
         var qr = sess.query(allocator, .{
             .query_text = qtext,
             .query_vec = qvec_opt,
+            .query_vecs = qvecs_slice_opt,
             .as_of_tokens = as_of_tok,
             .max_hops = max_hops,
             .top_k = top_k,
             .recall_budget_tokens = r_budget,
+            .auto_embed = q_auto_embed,
         }) catch |err| {
             try sendErrorJson(allocator, writer, 500, @errorName(err), "server_error");
             return;
