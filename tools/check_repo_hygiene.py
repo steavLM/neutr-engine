@@ -112,6 +112,17 @@ CERTIFIED_SPLINE_SHA256 = {
 # strictly SHA-256 pinned like splines (new or rebuilt PDFs fail until pinned).
 CERTIFIED_PAPER_MEDIA_SHA256 = {
     "docs/papers/neutr-engine/NeuTR-Engine-report.pdf": "123234fb6133bb2b7077b7c0cc9d279f6792316af0cbebc5aa8a1b3407046f27",
+    "docs/papers/neutr-single-graph/NeuTR-arxiv.pdf": "b91ed015525ba27592cc027b3b850804db98adfe8b496af6e34ffd7752ed4357",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig1_architecture.pdf": "ccaa1978390d6a385c495adf6652e8030a8672661be6ea22f40c14dfd35d503e",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig2_census_and_fp16.pdf": "e3a4529ccbfc95ba006cbfef9d998454da0bef0ad3af882c8e2ff380b50b167c",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig3_fastpath_prefill.pdf": "5243b25414849d8b58c124dc00f157ab7c86e5ab153dbe60eed855c06e7fcd06",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig4_27b_ondevice.pdf": "1edc5326e33e300d768b354c6615467a0516ad94538cf1396f062e3d25eb65da",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig5_verification_stack.pdf": "a750404f4ddc02b2561bfa7c0b1aa7230afaa78eb4c9bf0d2250206d9e926cbf",
+    "docs/papers/neutr-single-graph/figures/fig1_architecture.png": "4949e95aba393bdb9cb766cee0871f1c135a6c01e30f3b0093c4db4b05d94dbd",
+    "docs/papers/neutr-single-graph/figures/fig2_census_and_fp16.png": "67896d47ead144136c782a34fa882aa730b1b6bbf6c4a101115eb18d6403895a",
+    "docs/papers/neutr-single-graph/figures/fig3_fastpath_prefill.png": "d458dae36d4b9a2392b5bc7b005e33acc823544ccb1c309547c407524fc68fb6",
+    "docs/papers/neutr-single-graph/figures/fig4_27b_ondevice.png": "2b14027581109e125ce9d171a853e365dbd47ffa8b06340caeb1ae8a05fcf484",
+    "docs/papers/neutr-single-graph/figures/fig5_verification_stack.png": "59924162de2362183463f8caeb7a1b7bbfe61c982e014917b58e2478341ce318",
 }
 
 

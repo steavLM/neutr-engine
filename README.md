@@ -305,6 +305,9 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the full module-by-modu
 implementation breakdown across `engines/`, `zig/`, `formal/lean/`, `tests/`,
 and `tools/`. The technical report on the engine—with proofs, measurements,
 and limitations—is in **[docs/papers/neutr-engine/](docs/papers/neutr-engine/)**.
+The original research paper of 6 December 2026, which describes earlier research
+code rather than this engine, is in
+**[docs/papers/neutr-single-graph/](docs/papers/neutr-single-graph/)**.
 
 ```text
 engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)

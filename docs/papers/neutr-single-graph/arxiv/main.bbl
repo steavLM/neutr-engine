@@ -1,0 +1,201 @@
+\begin{thebibliography}{30}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Ainslie et~al.(2023)Ainslie, Lee-Thorp, de~Jong, Zemlyanskiy,
+  Lebr{\'o}n, and Sanghai]{ainslie2023gqa}
+J.~Ainslie, J.~Lee-Thorp, M.~de~Jong, Y.~Zemlyanskiy, F.~Lebr{\'o}n, and
+  S.~Sanghai.
+\newblock {GQA}: Training generalized multi-query transformer models from
+  multi-head checkpoints.
+\newblock In \emph{Proceedings of the 2023 Conference on Empirical Methods in
+  Natural Language Processing (EMNLP)}, 2023.
+
+\bibitem[Allal et~al.(2025)Allal, Lozhkov, Bakouch, Bl{\'a}zquez, Penedo,
+  Tunstall, Marafioti, Kydl{\'i}{\v{c}}ek, Lajar{\'i}n, Srivastav, Lochner,
+  Fahlgren, Nguyen, Fourrier, Burtenshaw, Larcher, Zhao, Zakka, Morlon, Raffel,
+  von Werra, and Wolf]{allal2025smollm2}
+L.~B. Allal, A.~Lozhkov, E.~Bakouch, G.~M. Bl{\'a}zquez, G.~Penedo,
+  L.~Tunstall, A.~Marafioti, H.~Kydl{\'i}{\v{c}}ek, A.~P. Lajar{\'i}n,
+  V.~Srivastav, J.~Lochner, C.~Fahlgren, X.-S. Nguyen, C.~Fourrier,
+  B.~Burtenshaw, H.~Larcher, H.~Zhao, C.~Zakka, M.~Morlon, C.~Raffel, L.~von
+  Werra, and T.~Wolf.
+\newblock {SmolLM2}: When smol goes big -- data-centric training of a small
+  language model, 2025.
+
+\bibitem[Appel and Kellison(2024)]{appel2024vcfloat2}
+A.~W. Appel and A.~E. Kellison.
+\newblock {VCFloat2}: Floating-point error analysis in {Coq}.
+\newblock In \emph{Proceedings of the 13th ACM SIGPLAN International Conference
+  on Certified Programs and Proofs (CPP)}, 2024.
+
+\bibitem[Boldo and Melquiond(2011)]{boldo2011flocq}
+S.~Boldo and G.~Melquiond.
+\newblock Flocq: A unified library for proving floating-point algorithms in
+  {Coq}.
+\newblock In \emph{Proceedings of the 20th IEEE Symposium on Computer
+  Arithmetic (ARITH)}, pages 243--252, 2011.
+
+\bibitem[de~Moura and Bj{\o}rner(2008)]{demoura2008z3}
+L.~de~Moura and N.~Bj{\o}rner.
+\newblock {Z3}: An efficient {SMT} solver.
+\newblock In \emph{Tools and Algorithms for the Construction and Analysis of
+  Systems (TACAS)}, pages 337--340. Springer, 2008.
+
+\bibitem[de~Moura and Ullrich(2021)]{demoura2021lean4}
+L.~de~Moura and S.~Ullrich.
+\newblock The {Lean 4} theorem prover and programming language.
+\newblock In \emph{Automated Deduction -- CADE 28}, pages 625--635. Springer,
+  2021.
+
+\bibitem[Gerganov and Contributors(2024)]{gerganov2024llamacpp}
+G.~Gerganov and Contributors.
+\newblock \texttt{llama.cpp}: {LLM} inference in {C/C++}.
+\newblock \url{https://github.com/ggml-org/llama.cpp}, 2024.
+
+\bibitem[Giannou et~al.(2023)Giannou, Rajput, yong Sohn, Lee, Lee, and
+  Papailiopoulos]{giannou2023looped}
+A.~Giannou, S.~Rajput, J.~yong Sohn, K.~Lee, J.~D. Lee, and D.~Papailiopoulos.
+\newblock Looped transformers as programmable computers.
+\newblock In \emph{Proceedings of the 40th International Conference on Machine
+  Learning (ICML)}, 2023.
+
+\bibitem[Grattafiori et~al.(2024)Grattafiori, Dubey,
+  et~al.]{grattafiori2024llama3}
+A.~Grattafiori, A.~Dubey, et~al.
+\newblock The {Llama 3} herd of models, 2024.
+
+\bibitem[Graves et~al.(2014)Graves, Wayne, and Danihelka]{graves2014ntm}
+A.~Graves, G.~Wayne, and I.~Danihelka.
+\newblock Neural {Turing} machines, 2014.
+
+\bibitem[{IEEE}(2019)]{ieee754_2019}
+{IEEE}.
+\newblock {IEEE} standard for floating-point arithmetic.
+\newblock Technical Report IEEE Std 754-2019, Institute of Electrical and
+  Electronics Engineers, 2019.
+
+\bibitem[Katz et~al.(2019)Katz, Huang, Ibeling, Julian, Lazarus, Lim, Shah,
+  Thakoor, Wu, Zelji{\'c}, Dill, Kochenderfer, and Barrett]{katz2019marabou}
+G.~Katz, D.~A. Huang, D.~Ibeling, K.~Julian, C.~Lazarus, R.~Lim, P.~Shah,
+  S.~Thakoor, H.~Wu, A.~Zelji{\'c}, D.~L. Dill, M.~J. Kochenderfer, and
+  C.~Barrett.
+\newblock The {Marabou} framework for verification and analysis of deep neural
+  networks.
+\newblock In \emph{Computer Aided Verification (CAV)}, pages 443--452.
+  Springer, 2019.
+
+\bibitem[Kwon et~al.(2023)Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang,
+  and Stoica]{kwon2023vllm}
+W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H. Yu, J.~E. Gonzalez,
+  H.~Zhang, and I.~Stoica.
+\newblock Efficient memory management for large language model serving with
+  {PagedAttention}.
+\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems
+  Principles (SOSP)}, pages 611--626, 2023.
+
+\bibitem[Lindner et~al.(2023)Lindner, Kram{\'a}r, Farquhar, Rahtz, McGrath, and
+  Mikulik]{lindner2023tracr}
+D.~Lindner, J.~Kram{\'a}r, S.~Farquhar, M.~Rahtz, T.~McGrath, and V.~Mikulik.
+\newblock Tracr: Compiled transformers as a laboratory for interpretability.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2023.
+
+\bibitem[Lou(2026)]{lou2025handwired}
+C.~Lou.
+\newblock Handwired.
+\newblock \url{https://github.com/chenglou/handwired}, 2026.
+\newblock Pinned revision \texttt{257856e3}.
+
+\bibitem[{NVIDIA}(2024)]{tensorrtllm2024}
+{NVIDIA}.
+\newblock {TensorRT-LLM}: A {TensorRT} toolbox for optimized large language
+  model inference.
+\newblock \url{https://github.com/NVIDIA/TensorRT-LLM}, 2024.
+
+\bibitem[{ONNX Runtime Developers}(2024)]{ort2024}
+{ONNX Runtime Developers}.
+\newblock {ONNX Runtime} and {ONNX Runtime GenAI}.
+\newblock \url{https://onnxruntime.ai} and
+  \url{https://github.com/microsoft/onnxruntime-genai}, 2024.
+
+\bibitem[P{\'e}rez et~al.(2021)P{\'e}rez, Barcel{\'o}, and
+  Marinkovic]{perez2021turing}
+J.~P{\'e}rez, P.~Barcel{\'o}, and J.~Marinkovic.
+\newblock Attention is {Turing}-complete.
+\newblock \emph{Journal of Machine Learning Research}, 22\penalty0
+  (75):\penalty0 1--35, 2021.
+
+\bibitem[Sennrich et~al.(2016)Sennrich, Haddow, and Birch]{sennrich2016bpe}
+R.~Sennrich, B.~Haddow, and A.~Birch.
+\newblock Neural machine translation of rare words with subword units.
+\newblock In \emph{Proceedings of the 54th Annual Meeting of the Association
+  for Computational Linguistics (ACL)}, pages 1715--1725, 2016.
+
+\bibitem[Shazeer(2020)]{shazeer2020glu}
+N.~Shazeer.
+\newblock {GLU} variants improve transformer, 2020.
+
+\bibitem[Siegelmann and Sontag(1995)]{siegelmann1995}
+H.~T. Siegelmann and E.~D. Sontag.
+\newblock On the computational power of neural nets.
+\newblock \emph{Journal of Computer and System Sciences}, 50\penalty0
+  (1):\penalty0 132--150, 1995.
+
+\bibitem[Su et~al.(2024)Su, Ahmed, Lu, Pan, Bo, and Liu]{su2024roformer}
+J.~Su, M.~Ahmed, Y.~Lu, S.~Pan, W.~Bo, and Y.~Liu.
+\newblock {RoFormer}: Enhanced transformer with rotary position embedding.
+\newblock \emph{Neurocomputing}, 568:\penalty0 127063, 2024.
+
+\bibitem[Wang et~al.(2024)]{wang2024qwen2vl}
+P.~Wang et~al.
+\newblock {Qwen2-VL}: Enhancing vision-language model's perception of the world
+  at any resolution, 2024.
+
+\bibitem[Wang et~al.(2021)Wang, Zhang, Xu, Lin, Jana, Hsieh, and
+  Kolter]{wang2021betacrown}
+S.~Wang, H.~Zhang, K.~Xu, X.~Lin, S.~Jana, C.-J. Hsieh, and J.~Z. Kolter.
+\newblock {Beta-CROWN}: Efficient bound propagation with per-neuron split
+  constraints for neural network robustness verification.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2021.
+
+\bibitem[Weiss et~al.(2021)Weiss, Goldberg, and Yahav]{weiss2021rasp}
+G.~Weiss, Y.~Goldberg, and E.~Yahav.
+\newblock Thinking like transformers.
+\newblock In \emph{Proceedings of the 38th International Conference on Machine
+  Learning (ICML)}, 2021.
+
+\bibitem[Yang et~al.(2024)]{yang2024qwen25}
+A.~Yang et~al.
+\newblock {Qwen2.5} technical report, 2024.
+
+\bibitem[Yang et~al.(2025{\natexlab{a}})]{yang2025qwen3}
+A.~Yang et~al.
+\newblock {Qwen3} technical report, 2025{\natexlab{a}}.
+
+\bibitem[Yang et~al.(2025{\natexlab{b}})Yang, Kautz, and
+  Hatamizadeh]{yang2025gateddeltanet}
+S.~Yang, J.~Kautz, and A.~Hatamizadeh.
+\newblock Gated delta networks: Improving {Mamba2} with delta rule.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2025{\natexlab{b}}.
+
+\bibitem[Zhang and Sennrich(2019)]{zhang2019rmsnorm}
+B.~Zhang and R.~Sennrich.
+\newblock Root mean square layer normalization.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2019.
+
+\bibitem[Zheng et~al.(2024)Zheng, Yin, Xie, Sun, Huang, Yu, Cao, Kozyrakis,
+  Stoica, Gonzalez, Barrett, and Sheng]{zheng2024sglang}
+L.~Zheng, L.~Yin, Z.~Xie, C.~Sun, J.~Huang, C.~H. Yu, S.~Cao, C.~Kozyrakis,
+  I.~Stoica, J.~E. Gonzalez, C.~Barrett, and Y.~Sheng.
+\newblock {SGLang}: Efficient execution of structured language model programs.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2024.
+
+\end{thebibliography}
