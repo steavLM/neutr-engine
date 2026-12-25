@@ -1,0 +1,480 @@
+\pdfoutput=1
+\documentclass[10pt,letterpaper]{article}
+
+% Standard arXiv-compatible TeX Live packages (dual pdflatex + XeTeX/Tectonic safe)
+\usepackage{iftex}
+\ifXeTeX
+  \pdfoutput=0
+\fi
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+\fi
+\usepackage[T1]{fontenc}
+\usepackage[sc]{mathpazo}
+\linespread{1.07}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\ttdefault}{lmtt}
+\usepackage[margin=0.95in,top=0.92in,bottom=0.92in,headheight=19pt]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage[dvipsnames,table]{xcolor}
+\usepackage{booktabs,multirow,tabularx,array}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage[nobottomtitles*]{titlesec}
+\usepackage{fancyhdr}
+\usepackage[numbers,sort&compress]{natbib}
+\ifXeTeX
+  \usepackage[xetex]{hyperref}
+\else
+  \usepackage{hyperref}
+\fi
+\usepackage[capitalise,noabbrev]{cleveref}
+\emergencystretch=2.6em
+
+% Airy, readable technical-report spacing
+\setlength{\parskip}{0.32em}
+\setlength{\parindent}{1.15em}
+
+% Float placement
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.82}
+\renewcommand{\textfraction}{0.10}
+\renewcommand{\floatpagefraction}{0.75}
+
+% Refined colorblind-safe academic palette
+\definecolor{NeuNavy}{HTML}{1B365D}
+\definecolor{NeuSteel}{HTML}{3B7EA1}
+\definecolor{NeuTeal}{HTML}{1B8A6B}
+\definecolor{NeuAmber}{HTML}{B45309}
+\definecolor{NeuCoral}{HTML}{B91C1C}
+\definecolor{NeuSlate}{HTML}{475569}
+\definecolor{NeuIce}{HTML}{F1F5F9}
+\definecolor{NeuMint}{HTML}{ECFDF5}
+\definecolor{NeuRule}{HTML}{CBD5E1}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=NeuNavy,
+  citecolor=NeuSteel,
+  urlcolor=NeuNavy,
+  pdftitle={NeuTR Engine: Device-Resident Speculative Decoding for Mixture-of-Experts Serving},
+  pdfauthor={Nicholas Tran}
+}
+
+% Section typography (modern MLSys / DeepMind technical-report aesthetic)
+\titleformat{\section}
+  {\sffamily\large\bfseries\color{NeuNavy}}
+  {\thesection}{0.6em}{}
+  [\vspace{-0.28em}{\color{NeuRule}\titlerule[0.7pt]}]
+\titlespacing*{\section}{0pt}{1.45em}{0.65em}
+
+\titleformat{\subsection}
+  {\sffamily\normalsize\bfseries\color{NeuNavy!90!black}}
+  {\thesubsection}{0.55em}{}
+\titlespacing*{\subsection}{0pt}{1.10em}{0.42em}
+
+\titleformat{\subsubsection}
+  {\sffamily\small\bfseries\color{NeuSlate}}
+  {\thesubsubsection}{0.5em}{}
+\titlespacing*{\subsubsection}{0pt}{0.75em}{0.25em}
+
+% Running headers & footers
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\footnotesize\color{NeuSlate} NeuTR Engine: Device-Resident Speculative Decoding for MoE Serving}
+\fancyhead[R]{\sffamily\footnotesize\color{NeuSlate} Technical Report}
+\fancyfoot[C]{\sffamily\footnotesize\color{NeuSlate}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{NeuRule}\leaders\hrule height \headrulewidth\hfill}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\sffamily\footnotesize\color{NeuSlate}\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+% Lightweight arXiv-safe callout box (uses only xcolor + array/tabular)
+\newenvironment{takeaway}[1][Key Takeaway]{%
+  \par\medskip\noindent
+  \setlength{\arrayrulewidth}{2.2pt}%
+  \arrayrulecolor{NeuNavy}%
+  \begin{tabular}{!{\vrule width 2.2pt}>{\columncolor{NeuIce}}p{\dimexpr\textwidth-2\tabcolsep-2.2pt\relax}}
+  \vspace{-0.35em}\sffamily\small\textbf{\color{NeuNavy}#1}\par\smallskip\rmfamily\small
+}{%
+  \vspace{0.15em}
+  \end{tabular}%
+  \arrayrulecolor{black}%
+  \setlength{\arrayrulewidth}{0.4pt}%
+  \par\medskip
+}
+
+% Theorem environments
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+% Convenience macros
+\newcommand{\neutr}{\textnormal{\textsc{NeuTR}}}
+\newcommand{\relu}{\mathrm{ReLU}}
+\DeclareRobustCommand{\code}[1]{{\begingroup\def\_{\textunderscore\discretionary{}{}{}}\ttfamily\small #1\endgroup}}
+\DeclareRobustCommand{\fpath}[1]{{\small\nolinkurl{#1}}}
+\newcommand{\cmark}{\textcolor{NeuTeal}{\textbf{\checkmark}}}
+\newcommand{\xmark}{\textcolor{NeuCoral}{\textbf{$\times$}}}
+\newcommand{\pmark}{\textcolor{NeuAmber}{\textbf{$\triangle$}}}
+
+\setlist[itemize]{leftmargin=1.4em,itemsep=0.28em,topsep=0.35em}
+\setlist[enumerate]{leftmargin=1.6em,itemsep=0.28em,topsep=0.35em}
+
+\begin{document}
+
+% Custom title block (same layout as the 6 December 2026 NeuTR paper)
+\thispagestyle{plain}
+\begin{center}
+  {\color{NeuNavy}\rule{\textwidth}{1.6pt}}\vspace{0.85em}
+  {\sffamily\LARGE\bfseries\color{NeuNavy}
+    NeuTR Engine: Device-Resident Speculative Decoding\\[0.18em]
+    for Mixture-of-Experts Serving\par}
+  \vspace{0.75em}
+  {\sffamily\normalsize\bfseries Nicholas Tran}\\[0.20em]
+  {\sffamily\small\color{NeuSlate} STEAV}\\[0.22em]
+  {\sffamily\footnotesize\color{NeuSlate} Source: \url{https://github.com/steavLM/neutr-engine} (PolyForm Noncommercial 1.0.0)}\\[0.12em]
+  {\sffamily\footnotesize\color{NeuSlate} Revision of the NeuTR technical report of 6 December 2026, rewritten to describe the released engine}
+  \vspace{0.55em}
+  {\color{NeuRule}\rule{\textwidth}{0.7pt}}
+\end{center}
+\vspace{0.15em}
+
+\begin{abstract}
+\noindent
+NeuTR Engine is the source-available serving engine that grew out of the NeuTR research project~\citep{tran2026neutr}. It serves Muse Glimmer 1.5 30B, a mixture-of-experts language model with a built-in draft head, in NVFP4 on NVIDIA GPUs from \code{sm\_86} to \code{sm\_121a}, and Qwen 3.8 and Qwen 4 mixture-of-experts models on NVIDIA GPUs and on AMD Strix Halo. A single Zig binary serves the OpenAI and Anthropic APIs and loads the GPU engines as shared libraries.
+
+The engine is not the single-graph system of the research paper. Tokenization, chat framing and detokenization run on the host. The GPU runs bursts of speculative decoding rounds inside CUDA conditional graphs, or inside self-re-enqueuing AQL packet chains on AMD, and token ids return to the host after every burst. A lossless tier, the default, accepts a draft token only under an acceptance rule that is exact with respect to the model's own quantized distribution, and refuses lossy flags and checkpoint formats at startup; three lossy expert paths in the Qwen engine are not gated by it.
+
+Five Lean~4 files (633 theorems, core library only, no \code{sorry}) prove properties of models of the speculative verifiers, caches, reduction order and the lossless/experimental firewall. They do not cover the compiled kernels. On one RTX~5090, against Meta's muse-inference 0.1.0rc7 on the same machine, the measured NeuTR build decodes code 19.8\% and prose 5.6\% faster and returns the first token 28.3\% sooner; it ties on math and raw decode, is 6.6\% slower on an agentic tool call, and prefills 22.5--26.8\% slower from 4K tokens up. Greedy output matches plain one-token decoding on only one of the GPUs we tested, the H200. Every number names its build, and the builds predate the released code.
+\end{abstract}
+
+\vspace{0.25em}
+\noindent\textbf{\sffamily\small Keywords:} LLM Serving, Speculative Decoding, Mixture of Experts, NVFP4, Conditional CUDA Graphs, Lean 4, Reproducible Benchmarks.
+
+% ==============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+The 6 December 2026 NeuTR report~\citep{tran2026neutr} asked what happens when a whole language-model application, including the tokenizer, the decode loop and the detokenizer, runs inside one fixed neural graph. Its evidence came from research code: ONNX graphs on an NVIDIA L4, dense models from 135M to 8B parameters, a 27B hybrid model on an A100, and Lean proofs about integer circuits.
+
+NeuTR Engine is a different system. It serves two large mixture-of-experts model families through hand-written CUDA and HIP engines, behind a native server. Almost none of the research report's measurements were made with its code, and several of the research report's claims are false of it: it contains no ONNX path, tokenizes on the host, and returns token ids to the host during a request. This revision describes the engine as released and keeps only what carried over. \Cref{app:revision} lists every change from the 6 December report.
+
+\paragraph{What carried over.} Three ideas survive in changed form: a decode loop that stays on the device for several steps at a time, fail-closed numerical telemetry on spline-approximated activations, and machine-checked models of the algorithms with the same rule that a proof about a model is not a proof about a kernel. The research report also found that moving only the decode loop onto the device changed decode time per token by $-0.67\%$ to $+1.37\%$ for large models at batch one. We keep that finding: the engine's speed comes from speculative decoding and its kernels, not from where the loop runs.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+  \item A description of the released engine: server, engines, where each step of a request runs, and how the lossless tier is enforced (\cref{sec:design}).
+  \item An account of what the five Lean files prove and what they assume (\cref{sec:proofs}).
+  \item Measurements on eight GPU configurations, including a same-machine comparison with Meta's muse-inference, with each number tied to a named build, and the failures and gaps that go with them (\cref{sec:eval,sec:limits}).
+\end{enumerate}
+
+% ==============================================================================
+\section{Design}
+\label{sec:design}
+
+\subsection{Server}
+\label{sec:server}
+One Zig~0.14.1 binary serves the OpenAI chat and completions APIs and the Anthropic messages API, with streaming and tool calls; with the Glimmer engine it also serves the OpenAI responses API and output constrained to a JSON schema. It loads each GPU engine as a shared library through a C ABI; CI enforces a header-driven exact C ABI export match (both missing and extra symbols fail the build) for both Glimmer and Qwen. No Python runs while serving. The server owns tokenization (\code{zig/src/tokenizer.zig}), chat templates, the request scheduler, a prefix cache that can spill to NVMe, and the HTTP layer.
+
+\subsection{Engines}
+\label{sec:engines}
+\textbf{Glimmer.} A CUDA engine for Muse Glimmer 1.5 30B with NVFP4 weights and the model's DFlash-2 draft head. It implements chain and tree speculative verifiers, a hybrid sliding-window (2,048 tokens) and global KV cache in virtual-memory-mapped pages, and tensor parallelism over two, four or eight GPUs. Desktop build targets in this repository are \code{sm\_86}, \code{sm\_89}, \code{sm\_120a} and \code{sm\_121a} (datacenter GPU targets are licensed separately under the Commercial Datacenter Edition and are not included in this repository).
+
+\textbf{Qwen.} A CUDA engine (\code{sm\_86}, \code{sm\_89}, \code{sm\_120a}, \code{sm\_121a}) and a HIP engine (\code{gfx1151}, AMD Strix Halo) for Qwen3.8-Flash-Next, a 176.94B-parameter mixture-of-experts model, and for Qwen4-35B-A3B. Draft tokens come from the model's multi-token-prediction head, a DFlash-2 draft model or suffix lookup. Weights load as NVFP4; on Strix Halo the default path converts the NVFP4 experts to INT4 at load time, and a third-party 3-bit checkpoint is also supported.
+
+\subsection{Where each step of a request runs}
+\label{sec:placement}
+
+\Cref{tab:placement} answers the question the research report was built around: which steps run on the GPU. The answer is a split. On Glimmer, when one request is active, the host calls the engine once per \emph{burst}: on one GPU, a persistent conditional CUDA graph (\code{cudaGraphCondTypeWhile}) runs up to \code{max\_rounds} draft-and-verify rounds, stopping early on an end-of-sequence token or the output budget. The server uses 4 rounds per burst by default and at most 16, and picks 1 to 4 adaptively for streamed requests. Under tensor parallelism the engine launches the rounds of a burst one at a time from the host instead. With several active requests, each call runs one round. On Qwen, a single speculative request with a DFlash-2 draft model and no grammar runs a device loop of several rounds, returning up to 256 tokens per call. A single greedy request with speculation switched off runs in a device-resident loop that reuses the research report's 27B design (a seed kernel, a conditional WHILE graph body and a device-side control kernel) in chunks of up to 4,096 tokens. Other requests take one step per host call. HIP has no conditional graph nodes, so on Strix Halo the engine captures the decode step's AQL packets once and a device kernel re-enqueues them on a dedicated HSA queue, while the host waits on one flag.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Where each step of a request runs in the released engine.} ``Device'' means on the GPU and ``host'' on the CPU.}
+  \label{tab:placement}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.6cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Step} & \textbf{Glimmer engine} & \textbf{Qwen engine} \\
+    \midrule
+    Tokenization, chat framing & Host (Zig) & Host (Zig) \\
+    Prefill & Device, chunked by the server & Device, chunked by the server \\
+    Decode loop & One request: host loop over bursts of 1--16 speculative rounds (default 4), in a conditional graph on one GPU and round by round under tensor parallelism; several requests: one round per call & One speculative request with a DFlash-2 draft model: device loops of up to 256 tokens; one greedy request without speculation: device loop in chunks of up to 4,096 tokens; otherwise one host call per step \\
+    Draft and verify & Device (DFlash-2 draft head) & Device; drafts from the multi-token-prediction head or a DFlash-2 model, or from suffix lookup on the host \\
+    Token choice & Device, including batched sampling; host on the single-request fallback & Device, including sampling and grammar and thinking masks; host only on fallback paths such as repetition penalty \\
+    Stop checks & Device inside a burst, again on the host; string stop sequences on the host & Same \\
+    Detokenization & Host (Zig) & Host (Zig) \\
+    Token ids to the host & After every burst or round & After every chunk, burst or step \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Lossless and experimental tiers}
+\label{sec:tiers}
+The server runs in one of two tiers, chosen by \code{-{}-hyperdrive}: lossless, the default, or an experimental tier (\code{superluminal}). Both default to port 8085; by convention the experimental tier runs on 8086.
+
+\textbf{What ``lossless'' means.} On the lossless tier a draft token is accepted only under an acceptance rule that leaves the output distribution equal to the target model's own distribution, the property proved for models of the verifiers in \cref{sec:proofs}. This is exactness with respect to the quantized model, not with respect to a BF16 or FP32 reference, and it is a different property from producing the same text as plain one-token greedy decoding. \Cref{sec:parity} shows that the second property does not hold on most GPUs we tested.
+
+\textbf{Enforcement.} At startup, on both engines, the lossless tier refuses lossy KV-cache modes, the experimental attention, NVMe-recall and decoding flags, and checkpoints in the EXL3, INT4 and GGUF formats. On Glimmer, a run-time latch turns \code{/health} to HTTP 503 if the engine reports an experimental feature active, and the engine's experimental C-ABI calls return an error on the lossless tier. Three lossy paths in the Qwen engine are not gated by the tier: the INT4 expert conversion that is the default on Strix Halo; 3-bit checkpoints, which the checkpoint check does not flag and one of which, W3-QAD, the server labels as not lossy relative to NVFP4; and an administrator-only endpoint that switches the experts to 3-bit while serving. \Cref{sec:qwen} reports how far the INT4 path and a 3-bit checkpoint move the output from NVFP4.
+
+\subsection{Numerical guards}
+\label{sec:guards}
+Both engines carry spline-approximated activations with domain guards from the research project. The Qwen engine uses seven frozen spline tables, checked at load against full 256-bit SHA-256 digests, with 16 telemetry channels. Their summed out-of-domain excess is the \code{unsafe\_excess} counter; once it latches above zero, the engine rejects requests and \code{/health} returns HTTP 503. The Glimmer engine builds one guarded spline, for the final logit soft-cap, at startup. It reports excess in an \code{X-NeuTR-Unsafe-Excess} header on every response and, in its strict mode, turns \code{/health} to 503, but it does not refuse requests. The Qwen server sends the header only on non-streaming responses. The counter measures spline excess only; it does not record whether speculative acceptance was exact.
+
+% ==============================================================================
+\section{What the proofs cover}
+\label{sec:proofs}
+
+The repository's \code{formal/lean} directory holds five Lean~4.35 files with no imports beyond Lean's core library: no Mathlib and no \code{Float}. They contain 633 \code{theorem} declarations and 125 \code{\#print axioms} commands. A source scan finds no \code{sorry}, \code{admit}, \code{native\_decide} or custom \code{axiom}. \Cref{tab:lean} summarizes them.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{The five Lean files in \code{formal/lean}.} All model algorithms over integers and rationals; none is linked to the CUDA, HIP or Zig code, although their comments name the code they model.}
+  \label{tab:lean}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.3cm} r >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{File} & \textbf{Thms} & \textbf{What it models} \\
+    \midrule
+    \code{NeuTRGlimmerCert} & 29 & The spline range audit and domain guard, assuming an offline certificate of each table's error bound; exact equivalence of a zero-entropy tree verifier to sequential decoding; a dominance result for its sampled variant, scoped to full-vocabulary verification \\
+    \code{NeuTRGlimmerWave5Cert} & 77 & Cascaded draft trees (acyclicity, exact verification, causal masks); prefix-cache isolation between the two tiers, eviction safety and sliding-window resume; bounds for a long-context attention index and its exclusion from the lossless tier \\
+    \code{NeuTRGlimmerWave8Cert} & 251 & Exact marginals for multi-step speculative coupling, with three counterexamples that leak probability mass; a fixed pairwise reduction order that makes TP=1, 2 and 4 sums identical; sliding-window ring coverage for draft trees of up to 64 nodes; an online entropy accumulator; a KV reference-count automaton with no use after free \\
+    \code{NeuTRGlimmerWave9Cert} & 243 & Exact equivalence of a 64-node tree verifier to sequential decoding and expected-acceptance dominance over a 16-node tree; soundness of grammar-constrained decoding with forced splices; bounded time to first token and freedom from starvation for a 64-slot chunked-prefill scheduler; an injective 2.875-bit codec kept off the lossless tier \\
+    \code{NeuTRGlimmerWave11Cert} & 33 & The firewall between tiers: experimental flags are disjoint from the lossless mask; each experimental command on a lossless state is rejected without changing it, and any sequence of commands keeps the lossless invariant; NVMe page layouts \\
+    \midrule
+    \textbf{Total} & \textbf{633} & \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\textbf{What CI checks.} On pull requests and on pushes to the main branch, CI compiles each file with warnings as errors, rejects any \code{sorry}, \code{admit}, \code{unsafe}, \code{implemented\_by}, \code{extern}, \code{native\_decide} or custom \code{axiom} in the source, and parses every emitted \code{\#print axioms} line against the standard-axiom allowlist (\code{propext}, \code{Classical.choice}, \code{Quot.sound}), failing if \code{sorryAx}, \code{Lean.ofReduceBool}, \code{Lean.trustCompiler}, or zero audit lines appear.
+
+\textbf{What the proofs do not cover.} They prove that the modelled algorithms have the stated properties. They do not prove that the CUDA, HIP or Zig code implements those models, that floating-point arithmetic in the kernels behaves as the rational models do, or that a spline table meets its certified error bound, which is an assumption. The research report's integer-circuit, IEEE-754 and hardware-boundary proofs are not in this repository.
+
+% ==============================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Method}
+\label{sec:method}
+Every Muse Glimmer 1.5 30B number comes from the lossless tier, in NVFP4, through the HTTP API, at temperature~0, and the \code{unsafe\_excess} counter read 0.0 before and after every run reported here. The Qwen rows come from the predecessor codebase and are described with \cref{tab:qwen}. Decode speed depends on what is being written, because the acceptance rate of draft tokens does, so we report six workloads separately: prose, prose with reasoning switched off, code, math, an agentic tool call, and JSON constrained to a schema. \emph{Raw decode} switches the draft head off and produces one token per step; it is the fairest single number for comparing two engines on one GPU. Each table names its builds, power limits and the number of runs behind each value. Raw receipts are archived but not yet published.
+
+\subsection{Against muse-inference on one RTX 5090}
+\label{sec:h2h}
+We ran Meta's muse-inference 0.1.0rc7 and NeuTR build \code{6dac512} back to back on one rented 600~W RTX~5090, with the same weights, prompts and harness (\cref{tab:h2h}). A later build, \code{0880391}, ran on a second 600~W RTX~5090 of the same class; it is shown without a percentage because a different machine is not a fair comparison.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Muse Glimmer 1.5 30B NVFP4 on an RTX 5090.} Medians of three runs at temperature 0, except the single JSON request. Throughput in tokens per second unless marked.}
+  \label{tab:h2h}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r@{}}
+    \toprule
+    \textbf{Workload} & \textbf{muse-inference} & \textbf{NeuTR \code{6dac512}} & \textbf{Difference} & \textbf{NeuTR \code{0880391}} \\
+    & \textbf{0.1.0rc7} & \textbf{same machine} & & \textbf{second machine} \\
+    \midrule
+    Prose & 272.4 & 287.5 & +5.6\% & 308.3 \\
+    Code & 242.9 & 291.0 & +19.8\% & 284.5 \\
+    Math & 401.4 & 400.5 & $-$0.2\% & 393.0 \\
+    Agentic tool call & 745.2 & 696.1 & $-$6.6\% & 693.8 \\
+    Raw decode & 92.4 & 92.2 & $-$0.2\% & 89.8 \\
+    Prose, reasoning off & rejected (HTTP 400) & 179.8 & NeuTR only & 188.5 \\
+    JSON schema, one request & rejected (HTTP 400) & 697.4 & NeuTR only & 701.2 \\
+    First token, prose, ms & 64.9 & 46.5 & $-$28.3\% & 46.3 \\
+    Prefill, 4K tokens & 10.2K & 7.9K & $-$22.5\% & 9.5K \\
+    Prefill, 8K tokens & 10.3K & 7.6K & $-$25.9\% & 9.2K \\
+    Prefill, 32K tokens & 9.2K & 6.7K & $-$26.8\% & 8.1K \\
+    Prefill, 128K tokens & 6.2K & 4.6K & $-$25.8\% & 5.6K \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+On the same machine, NeuTR is faster on code and prose and returns the first token sooner, and it serves two request types that muse-inference rejects. Math and raw decode are ties. Muse-inference is faster on the tool-call workload and at prefill from 4K tokens up. Build \code{0880391} narrows the prefill gap on the second machine (9.5K against 10.2K tokens per second at 4K), but only a same-machine run of the released code can settle it.
+
+Two rows are omitted because NeuTR's prefix cache stayed on in those runs although it had been set off: tool-call time to first token, where 948 of 1,046 prompt tokens came from the cache, and 1K prefill. In NeuTR's three runs, the one tool-call request served without the cache took 131--156~ms, against muse-inference's median of 126~ms. Muse-inference ran its ExecuTorch NVFP4 text export at a 135K context with four slots; NeuTR ran a 1M context with 64 slots. An opt-in path that keeps a second, packed copy of the MLP weights (\code{NEUTR\_SM120\_CUBLASLT\_MLP=1}) reached 331.9 tokens per second on prose and 742.6 on the tool call on the second machine, for 10.86~GiB of extra GPU memory; it is off by default and not in the table.
+
+\subsection{Single-stream decode across GPUs}
+\label{sec:gpus}
+\Cref{tab:gpus} lists standalone single-request runs. They are not a race between GPUs: builds, drivers and power limits differ, and \cref{app:builds} names them.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Single-stream decode, Muse Glimmer 1.5 30B NVFP4, tokens per second.} Workload columns average two runs; raw decode is the median of three to five; JSON is the median of 10 requests, all valid, except where marked. B300 and H200 rows are reference runs from the separately licensed Commercial Datacenter Edition (kernels not included in this desktop repository).}
+  \label{tab:gpus}
+  \footnotesize
+  \setlength{\tabcolsep}{3.6pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r r r@{}}
+    \toprule
+    \textbf{GPU} & \textbf{Raw} & \textbf{Reasoning off} & \textbf{Prose} & \textbf{Code} & \textbf{Math} & \textbf{Tool call} & \textbf{JSON} \\
+    \midrule
+    1$\times$ B300 SXM6 & 166.6 & 339 & 454 & 572 & 778 & 1,554 & 1,131 \\
+    4$\times$ RTX 5090, TP=4 & 215.3 & 251 & 416 & 414 & 642 & 989 & 1,026 \\
+    2$\times$ RTX 5090, TP=2 & 143.7 & 209 & 324 & 327 & 501 & 864 & 871 \\
+    1$\times$ RTX 5090 & 89.8 & 188 & 308 & 284 & 393 & 694 & 701$^{a}$ \\
+    1$\times$ RTX 4090 & 58.4 & 103 & 155 & 160 & 209 & 409 & 406 \\
+    1$\times$ H200 SXM & 75.1 & 83 & 132 & 132 & 194 & 398 & 411 \\
+    1$\times$ RTX 3090, 270~W cap$^{b}$ & 39.9 & 54 & 76 & 71 & 112 & 193 & 197 \\
+    DGX Spark (GB10)$^{c}$ & 16.2 & 33 & 47 & 47 & 72 & 145 & 127 \\
+    \bottomrule
+  \end{tabularx}
+
+  \vspace{0.3em}
+  \begin{minipage}{\textwidth}\footnotesize
+  $^{a}$One request. $^{b}$Capped against a 350~W rating; the suite failed our certification checks, and one of two tool-call runs produced an invalid call. $^{c}$The Spark was also running other model servers.
+  \end{minipage}
+\end{table}
+
+\subsection{Batches, prefill and latency under load}
+\label{sec:batch}
+\Cref{tab:batch} shows throughput with 64 requests in flight, prefill at three prompt sizes, and the median time to first token for four short requests sent while a prompt of about 4K tokens is being prefilled. That last column measures how well the scheduler interleaves work, not how long a 4K prompt takes: that prompt's own first token took 243~ms on the B300 and 1.1~s on the H200.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Batch, prefill and latency under load, Muse Glimmer 1.5 30B NVFP4.} Prefill cells give tokens per second at the measured prompt length. Prefill values are single runs on the B300 and H200 (separately licensed Commercial Datacenter Edition reference runs) and medians of two or three elsewhere.}
+  \label{tab:batch}
+  \footnotesize
+  \setlength{\tabcolsep}{3.6pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r@{}}
+    \toprule
+    \textbf{GPU} & \textbf{64 at once} & \textbf{Prefill near 1K} & \textbf{Prefill near 8K} & \textbf{Prefill 128K+} & \textbf{First token} \\
+    & \textbf{tok/s} & & & & \textbf{under load, P50} \\
+    \midrule
+    1$\times$ B300 SXM6 & 3,733 & 15.5K at 1,805 & 28.3K at 13,005 & 7.7K at 211,197 & 25 ms \\
+    4$\times$ RTX 5090 & 1,844 & not run & 7.0K at 7,366 & not run & 55 ms \\
+    2$\times$ RTX 5090 & 1,660 & not run & 6.2K at 7,366 & not run & 73 ms \\
+    1$\times$ RTX 5090 & 1,542 & 9.2K at 1,025$^{a}$ & 9.2K at 8,193 & 5.6K at 131,073 & 94 ms \\
+    1$\times$ H200 SXM & 1,079 & 5.4K at 1,343 & 5.8K at 9,407 & 3.4K at 153,839 & 138 ms \\
+    1$\times$ RTX 4090 & 384 & 3.3K at 1,176 & 3.1K at 8,176 & not run & 169 ms \\
+    DGX Spark (GB10) & 370 & 2.4K at 1,047 & 2.6K at 7,389 & not run & 261 ms \\
+    1$\times$ RTX 3090 & 173 & 1.3K at 1,176 & 1.2K at 8,176 & not run & 379 ms \\
+    \bottomrule
+  \end{tabularx}
+
+  \vspace{0.3em}
+  \begin{minipage}{\textwidth}\footnotesize
+  $^{a}$135 of the prompt tokens came from the prefix cache.
+  \end{minipage}
+\end{table}
+
+\subsection{Qwen 3.8 on DGX Spark and Strix Halo}
+\label{sec:qwen}
+\Cref{tab:qwen} gives Qwen3.8-Flash-Next results from the predecessor codebase, measured on 2 to 4 December 2026. Decode includes the model's built-in draft head with exact acceptance; prefill is measured end to end over HTTP. On Strix Halo the default INT4 conversion moves the output by 0.08 to 0.48 nats of KL from exact NVFP4, so that row is not like-for-like with the Spark. The 3-bit row runs a third-party distilled checkpoint at 0.45 to 0.63 nats of KL from NVFP4, with the top token agreeing 62.5\% to 74.6\% of the time; it has no accuracy score and is a speed ceiling, not a recommendation. The Spark receipt records no build identifier.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Qwen3.8-Flash-Next (177B MoE), tokens per second.} Medians of three, predecessor codebase.}
+  \label{tab:qwen}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r@{}}
+    \toprule
+    \textbf{Device and weights} & \textbf{Prose} & \textbf{Code} & \textbf{4 at once} & \textbf{Prefill 8K} & \textbf{Prefill 64K} \\
+    \midrule
+    DGX Spark (GB10), native NVFP4 & 50.3 & 57.6 & 97.0 & 4.5K & 4.8K \\
+    Strix Halo, NVFP4 converted to INT4 on load & 45.5 & 47.9 & 80.4 & 2.7K & 2.6K \\
+    Strix Halo, third-party 3-bit distilled & 66.0 & 100.0 & 129.4 & 3.2K & 3.4K \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Parity with plain decoding}
+\label{sec:parity}
+Exact acceptance (\cref{sec:tiers}) does not imply that greedy speculative decoding produces the same tokens as greedy one-token decoding, and our parity suites show it does not on most GPUs. On the RTX~5090, one greedy test matched plain decoding on 32 of 64 tokens; on the B300, one gate matched 53 of 64. Of the GPUs in \cref{tab:gpus}, only the H200 passed every parity test. We have not traced the cause. The repository's golden-parity test needs a reference file that is not in the repository, and no CI workflow runs it.
+
+% ==============================================================================
+\section{Limitations}
+\label{sec:limits}
+\begin{itemize}
+  \item \textbf{The measured builds are not the released code.} Every Glimmer number comes from a build that predates the release, and the release merges further changes that have not been benchmarked. The B300 and H200 reference rows come from build \code{2843994} of the separately licensed Commercial Datacenter Edition; datacenter kernels are not included in this desktop-only repository.
+  \item \textbf{Only one comparison shares a machine.} \Cref{tab:h2h}'s percentages compare runs on one machine. All other comparisons in this report cross machines, drivers or builds.
+  \item \textbf{Not measured.} Qwen4-35B-A3B is merged on \code{main} (reaching 540.3~tok/s at Q~91.4 on one RTX~5090 on \code{llm-bench.io}), while Qwen3.8 on the RTX~5090 has not run in this suite.
+  \item \textbf{CI coverage.} CI compiles both CUDA engines across all four desktop targets (\code{sm\_86}, \code{sm\_89}, \code{sm\_120a} and \code{sm\_121a}) with strict 0\,B register-spill and exact header-driven C ABI gates on Glimmer (default and experimental builds) and strict C ABI plus per-architecture spill ratchets on Qwen. The HIP engine (\code{gfx1151}) is not built in CI. Hosted CI runs the Zig unit tests (x86\_64 and aarch64 release builds), 16 host C++20 test invocations across 15 suites, Python tooling self-tests, all five Lean~4 certificates, and compiles 4 of the 39 CUDA test files without running them; GPU execution tests run only on GPU-equipped hosts.
+  \item \textbf{Proof scope.} \Cref{sec:proofs}: models, not kernels; spline error bounds are assumed.
+  \item \textbf{The device loop's contribution is unmeasured here.} We have not run the released engine with the device loop disabled. The research report's ablation, which included predecessor builds of the Qwen loop on DGX Spark and Strix Halo, found a change of at most 1.37\% per token.
+\end{itemize}
+
+% ==============================================================================
+\section{Related work}
+\label{sec:related}
+Speculative decoding with an exact acceptance rule was introduced by \citet{leviathan2023speculative} and \citet{chen2023speculative}, and extended to multiple drafts with optimal-transport couplings by \citet{sun2023spectr}; the engine's chain and tree verifiers follow this line, and its Lean files model their exactness. General-purpose serving systems such as vLLM~\citep{kwon2023vllm}, SGLang~\citep{zheng2024sglang}, TensorRT-LLM~\citep{tensorrtllm2024} and \code{llama.cpp}~\citep{gerganov2024llamacpp} support many models; NeuTR Engine supports two model families with model-specific kernels. Quantized KV caches such as KIVI~\citep{liu2024kivi} motivate the experimental tier's compressed-cache modes, which the lossless tier refuses. Meta's muse-inference is the reference engine for Muse Glimmer and the comparison in \cref{sec:h2h}.
+
+% ==============================================================================
+\section{Reproducibility}
+\label{sec:repro}
+\code{benchmarks/run\_suite.sh} starts or attaches to a server and writes a JSON receipt. Next to every measurement it records the GPU name, memory, compute capability and driver as \code{nvidia-smi} reports them (on Strix Halo these read ``unknown''). It measures decode with the draft head, and without it when asked; prefill; time to first token; KV memory on Glimmer; the \code{unsafe\_excess} counter; and a passkey check. \code{benchmarks/README.md} requires \code{unsafe\_excess} to read 0.0 on the lossless tier; the script records the value but does not check it. The suite reads the server's \code{/health} response as JSON. The Lean files check with \code{lean -DwarningAsError=true} on each file, as CI does.
+
+{\small
+  \bibliographystyle{abbrvnat}%
+  \bibliography{references}%
+}
+
+\appendix
+
+% ==============================================================================
+\section{Builds and hardware}
+\label{app:builds}
+
+\begin{table}[h]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Result} & \textbf{Build and hardware} \\
+    \midrule
+    \Cref{tab:h2h}, same machine & muse-inference 0.1.0rc7 and NeuTR \code{6dac512}; one 600~W RTX~5090, AMD EPYC 9115 with 12 vCPUs, driver 595.91 \\
+    \Cref{tab:h2h}, second machine & NeuTR \code{0880391}; 600~W RTX~5090, AMD EPYC 9115 with 12 vCPUs, driver 580.178 \\
+    B300, H200 (\cref{tab:gpus,tab:batch}) & \code{2843994} \\
+    1$\times$ RTX 5090 (\cref{tab:gpus}) & \code{0880391}, from the head-to-head harness: medians of three, JSON from one request \\
+    1$\times$ RTX 5090 (\cref{tab:batch}) & Fleet and first token from \code{c4d3096} at 575~W; prefill from \code{0880391} \\
+    2$\times$ and 4$\times$ RTX 5090 & \code{d33ef06} at 575~W; the four-GPU JSON value from \code{c4d3096} on another host \\
+    RTX 4090 (450~W), RTX 3090 (270~W) & Source tree of \code{6a972be} \\
+    DGX Spark (Glimmer) & \code{c4d3096}, on a Spark also running other model servers \\
+    Qwen3.8 (\cref{tab:qwen}) & Predecessor codebase, 2--4 December 2026; the Spark receipt records no build identifier \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+% ==============================================================================
+\section{Changes from the 6 December 2026 report}
+\label{app:revision}
+
+\begin{table}[h]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \renewcommand{\arraystretch}{1.12}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{5.4cm} >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{6 December claim} & \textbf{Status for NeuTR Engine} \\
+    \midrule
+    A whole application runs as one static ONNX graph (the strong form) & Removed. The engine has no ONNX, ONNX Runtime or TensorRT code \\
+    Tokenizer, detokenizer and chat framing run on the device; no token id reaches the host & Removed. These run in the Zig server, and token ids return after every burst (\cref{tab:placement}) \\
+    The decode loop runs on the device & Kept in changed form: device bursts and chunks inside a host loop (\cref{sec:placement}) \\
+    One launch for any model, with no hard-coded models & Removed. The engines are model-specific \\
+    Results on the L4 and A100 for dense 135M--8B models and a 27B hybrid model & Removed. Measured with research code; the engine serves none of these models \\
+    130 Lean theorems; IEEE-754 exactness of integer circuits; hardware-boundary proofs & Replaced by the engine's own five files and 633 theorems (\cref{sec:proofs}) \\
+    Fail-closed numerical telemetry & Kept: Qwen rejects requests; Glimmer reports but does not reject (\cref{sec:guards}) \\
+    Loop placement changes large-model decode time by at most about 1.4\% & Kept as the research finding; not re-measured on the engine \\
+    Proofs cover models, not kernels & Kept \\
+    License GPL-3.0; repository \code{steavLM/NeuTR} & Changed: PolyForm Noncommercial 1.0.0; \code{steavLM/neutr-engine} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\end{document}

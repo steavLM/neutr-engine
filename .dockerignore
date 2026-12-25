@@ -1,0 +1,11 @@
+.git
+.github
+docs/assets
+zig/.zig-cache
+zig/zig-out
+.zig-cache
+**/__pycache__
+*.pyc
+*.so
+*.o
+*.tmp.*

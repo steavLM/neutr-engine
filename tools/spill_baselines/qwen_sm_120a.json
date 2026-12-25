@@ -1,0 +1,872 @@
+{
+  "max_spill_bytes": 480,
+  "spilling": {
+    "_ZN10neutr_dist20k_dist_p2p_wait_slotEPKjNS_11P2PFlagPtrsEii": {
+      "local": 0,
+      "reg": 20,
+      "stack": 64
+    },
+    "_ZN10neutr_dist21k_dist_p2p_sync_readyEPjNS_11P2PFlagPtrsEii": {
+      "local": 0,
+      "reg": 20,
+      "stack": 64
+    },
+    "_ZN10neutr_dist22k_dist_p2p_signal_doneEPKjNS_11P2PFlagPtrsEi": {
+      "local": 0,
+      "reg": 20,
+      "stack": 64
+    },
+    "_ZN6strata10hyperdrive20k_hd_prune_mass_topkILi16ELi256EEEvPiPfiifiiPNS0_27HyperdriveSparsityTelemetryE": {
+      "local": 0,
+      "reg": 39,
+      "stack": 128
+    },
+    "_ZN6strata14k_vit_attn_f32EPKfS1_S1_Pfiiiiif": {
+      "local": 0,
+      "reg": 48,
+      "stack": 64
+    },
+    "_ZN6strata15k_dl_ple_lookupEPKiPNS_10DevLoopCtlEPKNS_13DevLoopPleCfgEPKhPf": {
+      "local": 0,
+      "reg": 62,
+      "stack": 64
+    },
+    "_ZN6strata17k_gemm_q8_1_typedILi12ELi8ELi8ELb1EEEvPKhiiiNS_7Q8_1MatEiiPfif": {
+      "local": 0,
+      "reg": 63,
+      "stack": 64
+    },
+    "_ZN6strata17k_gemm_q8_1_typedILi20ELi4ELi5ELb0EEEvPKhiiiNS_7Q8_1MatEiiPfif": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata18k_loop_bf16_gemv_aILi0EEEvPK13__nv_bfloat16PKvPfii": {
+      "local": 0,
+      "reg": 40,
+      "stack": 8
+    },
+    "_ZN6strata19k_moe_down_proj_mmaILi6EEEvPKhilPKS2_PKiS6_S6_S6_S6_iiNS_7Q8_1MatEPf": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata20k_b32_moe_down_p6_tcILi3ELb0EEEvPKhlPKiS4_S4_S4_S4_iiPKfPfS6_iS7_S6_S2_hiiPK6__half": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata20k_b32_moe_down_p6_tcILi4ELb0EEEvPKhlPKiS4_S4_S4_S4_iiPKfPfS6_iS7_S6_S2_hiiPK6__half": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata20k_gemm_nvfp4_dr_p6_tILb0ELi1ELi12ELi2ELb0EEEvPKhiiiPfPK6__halfiffhhi": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata20k_gemm_nvfp4_dr_p6_tILb0ELi1ELi16ELi2ELb0EEEvPKhiiiPfPK6__halfiffhhi": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata20k_gemm_nvfp4_dr_p6_tILb0ELi1ELi16ELi4ELb0EEEvPKhiiiPfPK6__halfiffhhi": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata20k_gemm_nvfp4_dr_p6_tILb0ELi1ELi32ELi8ELb1EEEvPKhiiiPfPK6__halfiffhhi": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata20k_gemm_nvfp4_dr_p6_tILb0ELi1ELi64ELi8ELb1EEEvPKhiiiPfPK6__halfiffhhi": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata20k_ple_conv_add_batchEPKfS1_S1_PfS2_iiiiiNS_16FastSplineTablesES2_S2_iii": {
+      "local": 0,
+      "reg": 64,
+      "stack": 160
+    },
+    "_ZN6strata21k_df2_swiglu_f32_vec4EPfPKfliNS_16FastSplineTablesES0_S0_P6__halfb": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata21k_m9_hc_up_q8p_soa_tcILi4ELb1ELb0ELb0EEEvPKhPKtiiPKvS6_PfP6__halfiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata21k_m9_hc_up_q8p_soa_tcILi4ELb1ELb0ELb1EEEvPKhPKtiiPKvS6_PfP6__halfiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata21k_m9_hc_up_q8p_soa_tcILi4ELb1ELb1ELb0EEEvPKhPKtiiPKvS6_PfP6__halfiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata21k_m9_hc_up_q8p_soa_tcILi4ELb1ELb1ELb1EEEvPKhPKtiiPKvS6_PfP6__halfiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata22k_gdn_recurrence_batchILb1ELi16EEEvPKfS2_S2_S2_S2_P13__nv_bfloat16PfiiiiiiiNS_16FastSplineTablesES5_S5_PKS3_S4_iii": {
+      "local": 0,
+      "reg": 128,
+      "stack": 48
+    },
+    "_ZN6strata22k_gemm_warp_fp32_typedILi0ELi8ELi5EEEvPKhiiiPKfiiPfif": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata22k_hc_lo_scale_silu_fp8EPKfS1_PhPfiifiNS_16FastSplineTablesES3_S3_iPK13__nv_bfloat16f": {
+      "local": 0,
+      "reg": 40,
+      "stack": 64
+    },
+    "_ZN6strata22k_mtp_top16_pick_batchEPKiPKfPKNS_14SlotSpecParamsEiPiPfS7_S7_S8_S8_PKjiii": {
+      "local": 0,
+      "reg": 60,
+      "stack": 192
+    },
+    "_ZN6strata22k_ple_conv_add_prefillEPKfS1_S1_S1_PfiiiiiNS_16FastSplineTablesES2_S2_": {
+      "local": 0,
+      "reg": 56,
+      "stack": 96
+    },
+    "_ZN6strata22k_sdl_ple_lookup_batchEPKiPKNS_14SpecDevLoopCtlEPKNS_13DevLoopPleCfgEPKhPf": {
+      "local": 0,
+      "reg": 40,
+      "stack": 80
+    },
+    "_ZN6strata23k_attn_gqa_splitk_mergeILb0ELb0EEEvPKfS2_S2_PKiiiiiiiNS_16FastSplineTablesEPfNS_7Q8_1MatES6_S6_S4_S4_P6__halfS4_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata23k_attn_gqa_splitk_mergeILb1ELb0EEEvPKfS2_S2_PKiiiiiiiNS_16FastSplineTablesEPfNS_7Q8_1MatES6_S6_S4_S4_P6__halfS4_": {
+      "local": 0,
+      "reg": 40,
+      "stack": 24
+    },
+    "_ZN6strata23k_attn_gqa_splitk_mergeILb1ELb1EEEvPKfS2_S2_PKiiiiiiiNS_16FastSplineTablesEPfNS_7Q8_1MatES6_S6_S4_S4_P6__halfS4_": {
+      "local": 0,
+      "reg": 40,
+      "stack": 24
+    },
+    "_ZN6strata23k_bsdl_ple_lookup_batchEPKiPKNS_19BatchSpecDevLoopCtlEPKNS_13DevLoopPleCfgEPKhPf": {
+      "local": 0,
+      "reg": 40,
+      "stack": 80
+    },
+    "_ZN6strata23k_moe_down_proj_q8_1_m1ILi12EEEvPKhilPKS2_PKiS6_iiNS_7Q8_1MatEPf": {
+      "local": 0,
+      "reg": 48,
+      "stack": 64
+    },
+    "_ZN6strata23k_sdl_commit_and_decideEPNS_14SpecDevLoopCtlEPNS_14SlotSpecParamsEPKiS5_S5_S5_S5_PKfS5_S7_S5_S7_PiS8_S8_S8_S8_S8_S8_iPfS9_yS8_S8_iS8_S5_S5_S5_S5_S8_S8_S8_S8_S8_iyNS_10hyperdrive20HyperdriveSpecConfigES7_S5_S7_S7_S7_iS5_iPNSA_21HyperdriveStreakStateEPNSA_23HyperdriveSpecTelemetryES9_S7_S5_S7_S8_S9_S9_iS5_S5_S8_S7_S5_S7_S9_S8_S9_": {
+      "local": 0,
+      "reg": 108,
+      "stack": 88
+    },
+    "_ZN6strata24k_attn_gqa_splitk_stage1IfLb0ELb0ELb0EEEvPKfS2_PKT_S5_mmPKiS7_iiiiiiiNS_16FastSplineTablesEPfS9_S9_NS_7Q8_1MatES9_S9_S7_S7_iS7_S7_P6__halfS7_S7_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 16
+    },
+    "_ZN6strata25k_m9_hc_down_q8p_1pass_tcILi16EEEvPKhiiS2_iiiiPK6__halfiPS3_PffiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 320
+    },
+    "_ZN6strata25k_m9_hc_down_q8p_1pass_tcILi4EEEvPKhiiS2_iiiiPK6__halfiPS3_PffiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 480
+    },
+    "_ZN6strata25k_m9_hc_down_q8p_1pass_tcILi8EEEvPKhiiS2_iiiiPK6__halfiPS3_PffiNS_16FastSplineTablesES7_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 320
+    },
+    "_ZN6strata25k_vit_precompute_rope_f32EPfS0_iiiiif": {
+      "local": 0,
+      "reg": 36,
+      "stack": 32
+    },
+    "_ZN6strata26k_moe_down_proj_grouped_w4ILi6ELb1EEEvPKhilPKS2_PKiS6_S6_S6_S6_iiNS_7Q8_1MatEPf": {
+      "local": 0,
+      "reg": 96,
+      "stack": 8
+    },
+    "_ZN6strata26k_moe_down_proj_prefill_w4ILi6EEEvPKhilPKS2_PKiS6_S6_S6_S6_iiNS_7Q8_1MatEPf": {
+      "local": 0,
+      "reg": 255,
+      "stack": 8
+    },
+    "_ZN6strata26k_spec_verify_logits_batchEPKfiiiPKiS3_PKNS_14SlotSpecParamsES3_S1_S3_S1_PiS7_S7_PfS7_S7_PKjiiS1_S3_S3_S1_SA_S1_S3_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 56
+    },
+    "_ZN6strata27k_moe_gate_up_swiglu_m1_f32ILi12EEEvPKhilS2_ilPKS2_S4_PKiS6_iiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 40,
+      "stack": 64
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi10ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 16
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi10ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi10ELi8ELi8ELb0ELi512EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi11ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 24
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi11ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi11ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 24
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi12ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi12ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 80
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi12ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi13ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 32
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi13ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 56
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi13ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 32
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi14ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 64
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi14ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 80
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi14ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 72
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi15ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 40
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi15ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 80
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi15ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 40
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi16ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 56
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi16ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 80
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi16ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 128,
+      "stack": 56
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi2ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi2ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi3ELi1ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi3ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi3ELi8ELi4ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi4ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi5ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata27k_moe_router_p5_coop_r4_d64ILi9ELi8ELi2ELb0ELi256EEEvPKhPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_iPKih": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata28k_attn_gqa_splitk_stage1_fp8ILb0ELb1ELb0EEEvPKfS2_PKhS4_S2_S2_mmmmPKiS6_iiiiiiiNS_16FastSplineTablesEPfS8_S8_NS_7Q8_1MatES8_S8_S6_S6_iS6_S6_P6__halfS6_S6_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata28k_moe_down_proj_grouped_q8_1ILi12EEEvPKhilPKS2_PKiS6_S6_S6_S6_iiNS_7Q8_1MatEPf": {
+      "local": 0,
+      "reg": 56,
+      "stack": 80
+    },
+    "_ZN6strata29k_b32_moe_down_p6_tc_s128_m16ILb0ELb1ELb0EEEvPKhlPKiS4_S4_S4_S4_iiPKfPfS6_iS7_S6_S2_hiPKmiPjiNS_15B32MoeShexpDescEPK6__half": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata30k_attn_gqa_splitk_stage1_nvfp4ILb0ELb0ELb0EEEvPKfS2_PKhS4_S4_S4_S2_S2_mmmmmmPKiS6_iiiiiiiNS_16FastSplineTablesEPfS8_S8_NS_7Q8_1MatES8_S8_S6_S6_iS6_S6_P6__halfS6_S6_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 16
+    },
+    "_ZN6strata30k_attn_gqa_splitk_stage1_nvfp4ILb1ELb1ELb0EEEvPKfS2_PKhS4_S4_S4_S2_S2_mmmmmmPKiS6_iiiiiiiNS_16FastSplineTablesEPfS8_S8_NS_7Q8_1MatES8_S8_S6_S6_iS6_S6_P6__halfS6_S6_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata30k_attn_gqa_splitk_stage1_nvfp4ILb1ELb1ELb1EEEvPKfS2_PKhS4_S4_S4_S2_S2_mmmmmmPKiS6_iiiiiiiNS_16FastSplineTablesEPfS8_S8_NS_7Q8_1MatES8_S8_S6_S6_iS6_S6_P6__halfS6_S6_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata30k_ple_conv_rollback_batch_seqsEPKfPfS1_mPKiS4_iiiiiS4_iiS4_S4_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 64
+    },
+    "_ZN6strata31k_attn_gqa8_splitk_stage1_nvfp4ILb0ELb0ELb0ELb0ELb0EEEvPKfS2_PKhS4_S4_S4_S2_S2_mmmmmmPKiS6_iiiiiiiNS_16FastSplineTablesEPfS8_S8_NS_7Q8_1MatES8_S8_S6_S6_iS6_S6_P6__halfS6_S6_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata31k_attn_qk_norm_rope_store_batchEPKfS1_S1_S1_S1_PfS2_S2_PKiiiiiffiiNS_16FastSplineTablesES2_S2_iS4_S4_": {
+      "local": 0,
+      "reg": 26,
+      "stack": 32
+    },
+    "_ZN6strata31k_convert_bf16_hc_up_to_fp8_mmaEPK13__nv_bfloat16Phiii": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi1ELi16ELi1EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi1ELi16ELi2EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi1ELi16ELi4EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi1ELi32ELi8EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi1ELi64ELi8EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi2ELi32ELi8EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 72,
+      "stack": 40
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb0ELi2ELi64ELi8EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 72,
+      "stack": 40
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi1ELi16ELi1EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi1ELi16ELi2EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi1ELi16ELi4EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi2ELi16ELi2EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi2ELi16ELi4EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi2ELi32ELi8EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 72,
+      "stack": 24
+    },
+    "_ZN6strata31k_gemm_nvfp4_dr_p6_hc_combine_tILb1ELi2ELi64ELi8EEEvPKhiiiPfPK6__halfiffhhiNS_23StrataDrP6HcCombineArgsE": {
+      "local": 0,
+      "reg": 72,
+      "stack": 24
+    },
+    "_ZN6strata31k_moe_gate_up_swiglu_grouped_w8ILi18ELb1EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata31k_moe_gate_up_swiglu_grouped_w8ILi21ELb1EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 48,
+      "stack": 8
+    },
+    "_ZN6strata31k_moe_gate_up_swiglu_prefill_w8ILi18EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata31k_moe_gate_up_swiglu_prefill_w8ILi21EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata31k_moe_gate_up_swiglu_prefill_w8ILi22EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata31k_moe_gate_up_swiglu_prefill_w8ILi23EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata32k_gdn_conv_silu_l2_batch_seqs_k4EPKfS1_PfmmS2_PKiiiifiNS_16FastSplineTablesES2_S2_iS2_S4_iS4_": {
+      "local": 0,
+      "reg": 40,
+      "stack": 16
+    },
+    "_ZN6strata32k_moe_gate_up_swiglu_grouped_f32ILi12EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 80
+    },
+    "_ZN6strata32k_moe_gate_up_swiglu_grouped_f32ILi21EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 16
+    },
+    "_ZN6strata32k_moe_gate_up_swiglu_grouped_f32ILi22EEEvPKhilS2_ilPKS2_S4_PKiS6_S6_S6_S6_iiiNS_7Q8_1MatEPfiNS_16FastSplineTablesES8_S8_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 32
+    },
+    "_ZN6strata33k_gdn_recurrence_batch_seqs_v4_s4EPKfS1_S1_S1_S1_P13__nv_bfloat16mmPfPKiiiiiiNS_16FastSplineTablesES4_S4_iS3_S6_S6_biS6_S4_S4_P6float2S6_S6_S6_mmmmmmmmmb": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata33k_moe_shexp_hc_combine_rmsnorm_f4ILi128EEEvPKfS2_S2_S2_S2_PfS2_S3_P13__nv_bfloat16iiifiNS_16FastSplineTablesES3_S3_bPKS4_S3_S5_S8_PK6__halfbbPhS3_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 96
+    },
+    "_ZN6strata35k_df2_lm_head_nvfp4_f16in_ef_topk16ILi1ELb1ELi2EEEvPKhiiiPK6__halfiPfPiffhhS6_S7_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata35k_df2_lm_head_nvfp4_f16in_ef_topk16ILi5ELb1ELi2EEEvPKhiiiPK6__halfiPfPiffhhS6_S7_": {
+      "local": 0,
+      "reg": 128,
+      "stack": 8
+    },
+    "_ZN6strata35k_gemm_multi_nvfp4_dr_p6_r32_ks1_efILb0ELi1ELb0ELb1ELi32ELb1ELb0ELb0EEEvPKhiiPfS2_iiS3_S2_iiS3_S2_iiS3_iPK6__halfifffffhhhhhhhhhS2_iiS3_S2_iiS3_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata35k_gemm_multi_nvfp4_dr_p6_r32_ks1_efILb1ELi1ELb0ELb1ELi16ELb0ELb0ELb0EEEvPKhiiPfS2_iiS3_S2_iiS3_S2_iiS3_iPK6__halfifffffhhhhhhhhhS2_iiS3_S2_iiS3_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata35k_gemm_multi_nvfp4_dr_p6_r32_ks1_efILb1ELi2ELb1ELb1ELi32ELb0ELb0ELb0EEEvPKhiiPfS2_iiS3_S2_iiS3_S2_iiS3_iPK6__halfifffffhhhhhhhhhS2_iiS3_S2_iiS3_": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata35k_moe_shexp_hc_combine_rmsnorm_q8_1EPKfS1_S1_S1_S1_PfS1_S2_NS_7Q8_1MatEiiifiNS_16FastSplineTablesES2_S2_": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata36k_attn_qk_norm_rope_store_batch_seqsEPKfS1_S1_S1_S1_PfS2_S2_mmPKiS4_iiiiffiNS_16FastSplineTablesES2_S2_iiS4_S4_S4_": {
+      "local": 0,
+      "reg": 26,
+      "stack": 32
+    },
+    "_ZN6strata38k_gdn_recurrence_batch_seqs_v4_w16c_2wILb1ELb0ELb0ELb0EEEvPKfS2_S2_S2_S2_P13__nv_bfloat16mmPfPKiiiiiiNS_16FastSplineTablesES5_S5_iS4_S7_S7_biS7_S5_S5_P6float2S7_S7_S7_mmmmmmmmmbS2_S2_P6__halffPjS2_S2_S2_mm": {
+      "local": 0,
+      "reg": 96,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi3ELb0ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi3ELb0ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi3ELb1ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi3ELb1ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi4ELb0ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi4ELb1ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi4ELb1ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi5ELb0ELi256ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi5ELb0ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi5ELb1ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi5ELb1ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi5ELb1ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi6ELb0ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi6ELb0ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi6ELb1ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi6ELb1ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi6ELb1ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi7ELb0ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi7ELb0ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi7ELb1ELi256ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi7ELb1ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi7ELb1ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi8ELb0ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 24
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi8ELb0ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 24
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi8ELb1ELi256ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 56,
+      "stack": 16
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi8ELb1ELi512ELi128EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata42k_moe_router_gemv_softmax_topk_group_smallILi8ELb1ELi512ELi64EEEvPKhiiiPKfPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 72,
+      "stack": 8
+    },
+    "_ZN6strata44k_moe_shexp_hc_combine_rmsnorm_f4_wide_batchILi2ELi128EEEvPKfS2_S2_S2_S2_PfS2_S3_P13__nv_bfloat16iiifiNS_16FastSplineTablesES3_S3_PjS3_bS5_PKS4_PK6__halfbb": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata44k_moe_shexp_hc_combine_rmsnorm_f4_wide_batchILi4ELi128EEEvPKfS2_S2_S2_S2_PfS2_S3_P13__nv_bfloat16iiifiNS_16FastSplineTablesES3_S3_PjS3_bS5_PKS4_PK6__halfbb": {
+      "local": 0,
+      "reg": 56,
+      "stack": 8
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi16ELb0ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 80,
+      "stack": 8
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi16ELb1ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 80,
+      "stack": 40
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi2ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi2ELb1ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi3ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi3ELb1ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi4ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi4ELb1ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi5ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi5ELb1ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi5ELb1ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi6ELb0ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi6ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi6ELb1ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi7ELb0ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi7ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi7ELb1ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi7ELb1ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 24
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi8ELb0ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 8
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi8ELb0ELi512ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 24
+    },
+    "_ZN6strata45k_moe_router_p5_gemm_softmax_topk_group_batchILi8ELb1ELi256ELi256EEEvPKhiiiPKfiPfPiS5_iiNS_16FastSplineTablesES5_S5_PjhhfS6_S6_S6_S6_S6_i": {
+      "local": 0,
+      "reg": 64,
+      "stack": 16
+    },
+    "_ZN6strata49k_moe_weighted_reduce_shexp_hc_combine_rmsnorm_f4ILi32ELi64EEEvPKfS2_S2_S2_S2_PfS2_S3_P13__nv_bfloat16iiifiNS_16FastSplineTablesES3_S3_PjS3_bS5_PKS4_PK6__halfbb": {
+      "local": 0,
+      "reg": 51,
+      "stack": 16
+    },
+    "_ZN6strata49k_moe_weighted_reduce_shexp_hc_combine_rmsnorm_f4ILi8ELi128EEEvPKfS2_S2_S2_S2_PfS2_S3_P13__nv_bfloat16iiifiNS_16FastSplineTablesES3_S3_PjS3_bS5_PKS4_PK6__halfbb": {
+      "local": 0,
+      "reg": 50,
+      "stack": 16
+    },
+    "_ZN6strata7lm_cert37k_lm_cert_refine_selfseed_and_cond_ifILb0ELb0EEEvPKhiiifhPKviiiPKfPKiS7_S9_S7_PiSA_SA_SA_PfSA_SA_SA_SA_PmSC_yNS0_19LmCertSlotMaskGuardE": {
+      "local": 0,
+      "reg": 40,
+      "stack": 8
+    },
+    "_ZN6strata7lm_cert37k_lm_cert_refine_selfseed_and_cond_ifILb0ELb1EEEvPKhiiifhPKviiiPKfPKiS7_S9_S7_PiSA_SA_SA_PfSA_SA_SA_SA_PmSC_yNS0_19LmCertSlotMaskGuardE": {
+      "local": 0,
+      "reg": 40,
+      "stack": 8
+    },
+    "_ZN6strata9gdn_tc_wy21k_gdn_tc_wy_bt64_bf16ILi0ELi2EEEvPKvPKfS5_S5_S5_P13__nv_bfloat16PviiiiPf": {
+      "local": 0,
+      "reg": 128,
+      "stack": 8
+    },
+    "_ZN6strata9gdn_tc_wy21k_gdn_tc_wy_bt64_bf16ILi1ELi2EEEvPKvPKfS5_S5_S5_P13__nv_bfloat16PviiiiPf": {
+      "local": 0,
+      "reg": 128,
+      "stack": 8
+    }
+  },
+  "spilling_count": 173,
+  "total_kernels": 2501
+}

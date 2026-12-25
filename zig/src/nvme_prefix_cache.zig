@@ -1,0 +1,1846 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// =============================================================================
+// NeuTR-Strata Tier 5B: NVMe Persistent Prefix-Cache Checkpoints (`NTRPCK01`)
+// =============================================================================
+// Eliminates 64s-256s cold prefills on 200K-450K sessions across Spark restarts
+// and RAM prefix-cache evictions by persisting bit-exact (0.0 KL) KV + GDN S +
+// Conv1d + PLE + QSA blk_k/L2 prefix checkpoints to NVMe (~1.4 GiB @ 200K NVFP4
+// -> ~0.25s sequential restore on GB10 NVMe!).
+//
+// Binary Layout (`NTRPCK01`):
+//   [0 .. 4096)                          4096-byte aligned Header (CRC-64/XZ protected)
+//   [4096 .. payload_offset)             Token IDs array (i32 LE) + zero pad to 4096B
+//   [payload_offset .. payload_offset+N) Raw bit-exact GPU/CPU state payload
+//                                        (BLAKE3-256 + XXH64 verified)
+//
+// Crash Safety & Zero-Corruption Guarantees:
+//   * Strict 256-bit model+quant+kv_dtype+QSA+mode fingerprint check on scan & load
+//   * Atomic writes: write `.tmp` -> `fsync()` -> atomic `rename()`
+//   * Async background writer thread on Grace CPU with bounded queue (never stalls decode!)
+//   * LRU disk quota eviction (`--prefix-cache-disk-gb`)
+//   * Minimum prompt threshold (`--prefix-cache-disk-min-tokens`, default 4096)
+//   * Supports exact match AND longest stored prefix <= prompt.len (or strict < prompt.len)
+// =============================================================================
+const std = @import("std");
+const builtin = @import("builtin");
+const cabi = @import("cabi.zig");
+const vision = @import("vision.zig");
+
+extern "c" fn geteuid() std.posix.uid_t;
+
+fn currentEuid() std.posix.uid_t {
+    if (builtin.os.tag == .linux) return std.os.linux.geteuid();
+    return geteuid();
+}
+
+fn validateCacheDirPath(dir_path: []const u8) ![]const u8 {
+    const norm_dir = std.mem.trimRight(u8, dir_path, "/");
+    if (norm_dir.len == 0) return error.InvalidCacheDir;
+    for (norm_dir) |c| {
+        if (c <= 0x1F or c == 0x7F or c == '\\') return error.InvalidCacheDir;
+    }
+    var segs = std.mem.splitScalar(u8, norm_dir, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return error.InvalidCacheDir;
+    }
+    return norm_dir;
+}
+
+/// Opens (and optionally creates with `0o700`) a cache directory using `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// verifying `S_ISDIR`, `st.uid == geteuid()`, and non-group/world-writable permissions (`(mode & 0o022) == 0`).
+pub fn openSecureCacheDir(dir_path: []const u8, create_if_missing: bool) !std.posix.fd_t {
+    const norm_dir = try validateCacheDirPath(dir_path);
+
+    if (create_if_missing) {
+        std.posix.mkdir(norm_dir, 0o700) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            error.FileNotFound => {
+                if (std.fs.path.dirname(norm_dir)) |parent| {
+                    try std.fs.cwd().makePath(parent);
+                }
+                std.posix.mkdir(norm_dir, 0o700) catch |mk_err| switch (mk_err) {
+                    error.PathAlreadyExists => {},
+                    else => return mk_err,
+                };
+            },
+            else => return err,
+        };
+    }
+
+    var dir_flags: std.posix.O = .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+    };
+    if (@hasField(std.posix.O, "NOFOLLOW")) dir_flags.NOFOLLOW = true;
+    if (@hasField(std.posix.O, "CLOEXEC")) dir_flags.CLOEXEC = true;
+
+    const dir_fd = std.posix.open(norm_dir, dir_flags, 0) catch |err| switch (err) {
+        error.SymLinkLoop, error.NotDir => return error.InvalidCacheDir,
+        else => return err,
+    };
+    errdefer std.posix.close(dir_fd);
+
+    const st = try std.posix.fstat(dir_fd);
+    if (!std.posix.S.ISDIR(st.mode)) return error.InvalidCacheDir;
+    if (st.uid != currentEuid()) return error.InsecureCacheDirOwner;
+    if ((st.mode & 0o022) != 0) return error.InsecureCacheDirPermissions;
+    return dir_fd;
+}
+
+fn openRegularFileInDir(dir_fd: std.posix.fd_t, file_name: []const u8) !std.fs.File {
+    var flags: std.posix.O = .{
+        .ACCMODE = .RDONLY,
+        .NONBLOCK = true,
+    };
+    if (@hasField(std.posix.O, "NOFOLLOW")) flags.NOFOLLOW = true;
+    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+
+    const fd = std.posix.openat(dir_fd, file_name, flags, 0) catch |err| switch (err) {
+        error.SymLinkLoop => return error.InvalidCacheFile,
+        else => return err,
+    };
+    errdefer std.posix.close(fd);
+
+    const st = try std.posix.fstat(fd);
+    if (!std.posix.S.ISREG(st.mode)) return error.InvalidCacheFile;
+    return std.fs.File{ .handle = fd };
+}
+
+pub const MAGIC: [8]u8 = "NTRPCK01".*;
+pub const FORMAT_VERSION: u32 = 1;
+pub const HEADER_SIZE: usize = 4096;
+pub const PAGE_ALIGN: usize = 4096;
+pub const MAX_PENDING_WRITES: usize = 2;
+pub const FILE_EXT: []const u8 = ".ntrpck";
+
+pub const KvDtype = enum(u32) {
+    fp32 = 0,
+    fp16 = 1,
+    fp8 = 2,
+    nvfp4 = 3,
+
+    pub fn parse(s: []const u8) KvDtype {
+        if (std.ascii.eqlIgnoreCase(s, "nvfp4") or std.ascii.eqlIgnoreCase(s, "fp4")) return .nvfp4;
+        if (std.ascii.eqlIgnoreCase(s, "fp8")) return .fp8;
+        if (std.ascii.eqlIgnoreCase(s, "fp16")) return .fp16;
+        return .fp32;
+    }
+
+    pub fn fromScaleInfo(kv_is_fp16: i32, fallback: []const u8) KvDtype {
+        return switch (kv_is_fp16) {
+            3 => .nvfp4,
+            2 => .fp8,
+            1 => .fp16,
+            else => parse(fallback),
+        };
+    }
+};
+
+pub const HEADER_FLAG_HAS_QSA: u32 = 1 << 0;
+pub const HEADER_FLAG_HAS_MTP: u32 = 1 << 1;
+pub const HEADER_FLAG_HAS_DFLASH2: u32 = 1 << 2;
+pub const HEADER_FLAG_HAS_VISION: u32 = 1 << 3;
+
+pub const ModelIdentity = struct {
+    n_layers: u32 = 0,
+    n_gdn: u32 = 0,
+    n_full: u32 = 0,
+    n_qsa: u32 = 0,
+    hidden: u32 = 0,
+    vocab: u32 = 0,
+    hc_count: u32 = 0,
+    hc_lowrank: u32 = 0,
+    n_heads: u32 = 0,
+    n_kv_heads: u32 = 0,
+    head_dim: u32 = 0,
+    rotary_dim: u32 = 0,
+    rope_theta_bits: u32 = 0,
+    rms_eps_bits: u32 = 0,
+    gdn_key_heads: u32 = 0,
+    gdn_value_heads: u32 = 0,
+    gdn_key_dim: u32 = 0,
+    gdn_value_dim: u32 = 0,
+    gdn_conv_kernel: u32 = 0,
+    n_experts: u32 = 0,
+    n_experts_used: u32 = 0,
+    moe_inter: u32 = 0,
+    shexp_inter: u32 = 0,
+    ple_layer_id: i32 = -1,
+    ple_ngram_size: u32 = 0,
+    ple_n_heads: u32 = 0,
+    ple_head_dim: u32 = 0,
+    ple_table_nbytes: i64 = 0,
+    tok_embd_qtype: i32 = 0,
+    lm_head_qtype: i32 = 0,
+    lm_head_nbytes: i64 = 0,
+    has_mtp: bool = false,
+    has_dflash2: bool = false,
+    has_qsa: bool = false,
+    kv_dtype: KvDtype = .fp16,
+    is_neutr: bool = true,
+    moe_mode_tag: u8 = 0, // 0=nvfp4, 1=q3_32, 2=q3_32_pruned, 3=w3_qad
+    model_salt: []const u8 = "",
+
+    pub fn fromConfig(
+        cfg: cabi.Qwen38Config,
+        kv_dtype: KvDtype,
+        has_qsa: bool,
+        has_dflash2: bool,
+        moe_mode_tag: u8,
+        model_salt: []const u8,
+    ) ModelIdentity {
+        const n_full_u: u32 = @intCast(@max(@as(i32, 0), cfg.n_full));
+        return .{
+            .n_layers = @intCast(@max(@as(i32, 0), cfg.n_layers)),
+            .n_gdn = @intCast(@max(@as(i32, 0), cfg.n_linear)),
+            .n_full = n_full_u,
+            .n_qsa = if (has_qsa) n_full_u else 0,
+            .hidden = @intCast(@max(@as(i32, 0), cfg.hidden)),
+            .vocab = @intCast(@max(@as(i32, 0), cfg.vocab)),
+            .hc_count = @intCast(@max(@as(i32, 0), cfg.hc_count)),
+            .hc_lowrank = @intCast(@max(@as(i32, 0), cfg.hc_lowrank)),
+            .n_heads = @intCast(@max(@as(i32, 0), cfg.n_heads)),
+            .n_kv_heads = @intCast(@max(@as(i32, 0), cfg.n_kv_heads)),
+            .head_dim = @intCast(@max(@as(i32, 0), cfg.head_dim)),
+            .rotary_dim = @intCast(@max(@as(i32, 0), cfg.rotary_dim)),
+            .rope_theta_bits = @bitCast(cfg.rope_theta),
+            .rms_eps_bits = @bitCast(cfg.rms_eps),
+            .gdn_key_heads = @intCast(@max(@as(i32, 0), cfg.gdn_key_heads)),
+            .gdn_value_heads = @intCast(@max(@as(i32, 0), cfg.gdn_value_heads)),
+            .gdn_key_dim = @intCast(@max(@as(i32, 0), cfg.gdn_key_dim)),
+            .gdn_value_dim = @intCast(@max(@as(i32, 0), cfg.gdn_value_dim)),
+            .gdn_conv_kernel = @intCast(@max(@as(i32, 0), cfg.gdn_conv_kernel)),
+            .n_experts = @intCast(@max(@as(i32, 0), cfg.n_experts)),
+            .n_experts_used = @intCast(@max(@as(i32, 0), cfg.n_experts_used)),
+            .moe_inter = @intCast(@max(@as(i32, 0), cfg.moe_inter)),
+            .shexp_inter = @intCast(@max(@as(i32, 0), cfg.shexp_inter)),
+            .ple_layer_id = cfg.ple_layer_id,
+            .ple_ngram_size = @intCast(@max(@as(i32, 0), cfg.ple_ngram_size)),
+            .ple_n_heads = @intCast(@max(@as(i32, 0), cfg.ple_n_heads)),
+            .ple_head_dim = @intCast(@max(@as(i32, 0), cfg.ple_head_dim)),
+            .ple_table_nbytes = cfg.ple_table.nbytes,
+            .tok_embd_qtype = cfg.tok_embd.qtype,
+            .lm_head_qtype = cfg.lm_head.qtype,
+            .lm_head_nbytes = cfg.lm_head.nbytes,
+            .has_mtp = cfg.has_mtp != 0,
+            .has_dflash2 = has_dflash2,
+            .has_qsa = has_qsa,
+            .kv_dtype = kv_dtype,
+            .is_neutr = cfg.is_neutr != 0,
+            .moe_mode_tag = moe_mode_tag,
+            .model_salt = model_salt,
+        };
+    }
+
+    pub fn fingerprintHash(self: *const ModelIdentity) [32]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update("NTRPCK01-MODEL-FINGERPRINT-V1");
+        const writeU32 = struct {
+            fn f(hasher: *std.crypto.hash.Blake3, v: u32) void {
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, v, .little);
+                hasher.update(&b);
+            }
+        }.f;
+        const writeI64 = struct {
+            fn f(hasher: *std.crypto.hash.Blake3, v: i64) void {
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(i64, &b, v, .little);
+                hasher.update(&b);
+            }
+        }.f;
+        writeU32(&h, self.n_layers);
+        writeU32(&h, self.n_gdn);
+        writeU32(&h, self.n_full);
+        writeU32(&h, self.n_qsa);
+        writeU32(&h, self.hidden);
+        writeU32(&h, self.vocab);
+        writeU32(&h, self.hc_count);
+        writeU32(&h, self.hc_lowrank);
+        writeU32(&h, self.n_heads);
+        writeU32(&h, self.n_kv_heads);
+        writeU32(&h, self.head_dim);
+        writeU32(&h, self.rotary_dim);
+        writeU32(&h, self.rope_theta_bits);
+        writeU32(&h, self.rms_eps_bits);
+        writeU32(&h, self.gdn_key_heads);
+        writeU32(&h, self.gdn_value_heads);
+        writeU32(&h, self.gdn_key_dim);
+        writeU32(&h, self.gdn_value_dim);
+        writeU32(&h, self.gdn_conv_kernel);
+        writeU32(&h, self.n_experts);
+        writeU32(&h, self.n_experts_used);
+        writeU32(&h, self.moe_inter);
+        writeU32(&h, self.shexp_inter);
+        writeU32(&h, @bitCast(self.ple_layer_id));
+        writeU32(&h, self.ple_ngram_size);
+        writeU32(&h, self.ple_n_heads);
+        writeU32(&h, self.ple_head_dim);
+        writeI64(&h, self.ple_table_nbytes);
+        writeU32(&h, @bitCast(self.tok_embd_qtype));
+        writeU32(&h, @bitCast(self.lm_head_qtype));
+        writeI64(&h, self.lm_head_nbytes);
+        writeU32(&h, @intFromBool(self.has_mtp));
+        writeU32(&h, @intFromBool(self.has_dflash2));
+        writeU32(&h, @intFromBool(self.has_qsa));
+        writeU32(&h, @intFromEnum(self.kv_dtype));
+        writeU32(&h, @intFromBool(self.is_neutr));
+        writeU32(&h, @as(u32, self.moe_mode_tag));
+        writeI64(&h, @intCast(self.model_salt.len));
+        if (self.model_salt.len > 0) h.update(self.model_salt);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn headerFlags(self: *const ModelIdentity, has_vision: bool) u32 {
+        var f: u32 = 0;
+        if (self.has_qsa) f |= HEADER_FLAG_HAS_QSA;
+        if (self.has_mtp) f |= HEADER_FLAG_HAS_MTP;
+        if (self.has_dflash2) f |= HEADER_FLAG_HAS_DFLASH2;
+        if (has_vision) f |= HEADER_FLAG_HAS_VISION;
+        return f;
+    }
+};
+
+// Fixed 4096-byte on-disk header (explicit little-endian serialization for 100% portability).
+pub const CheckpointHeader = struct {
+    magic: [8]u8 = MAGIC,
+    version: u32 = FORMAT_VERSION,
+    flags: u32 = 0,
+    model_fingerprint_hash: [32]u8 = [_]u8{0} ** 32,
+    kv_dtype: u32 = @intFromEnum(KvDtype.fp16),
+    has_qsa: u32 = 0,
+    n_layers: u32 = 0,
+    n_gdn: u32 = 0,
+    n_qsa: u32 = 0,
+    n_full: u32 = 0,
+    yarn_tier: u16 = 1,
+    loop_passes: u8 = 1,
+    reserved0: u8 = 0,
+    loop_cd_key: u16 = 0,
+    reserved1: u16 = 0,
+    n_tokens: u64 = 0,
+    tokens_bytes: u64 = 0,
+    payload_offset: u64 = HEADER_SIZE,
+    payload_bytes: u64 = 0,
+    created_unix_ns: i64 = 0,
+    last_access_unix_ns: i64 = 0,
+    vision_hash: [32]u8 = [_]u8{0} ** 32,
+    tokens_blake3: [32]u8 = [_]u8{0} ** 32,
+    payload_blake3: [32]u8 = [_]u8{0} ** 32,
+    payload_xxh64: u64 = 0,
+    header_crc64: u64 = 0,
+
+    const CRC_FIELD_OFFSET: usize = 232;
+
+    pub fn computeCrc64(raw: *const [HEADER_SIZE]u8) u64 {
+        var crc = std.hash.crc.Crc64Xz.init();
+        crc.update(raw[0..CRC_FIELD_OFFSET]);
+        crc.update(raw[CRC_FIELD_OFFSET + 8 .. HEADER_SIZE]);
+        return crc.final();
+    }
+
+    pub fn serialize(self: *const CheckpointHeader, out: *[HEADER_SIZE]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..8], &self.magic);
+        std.mem.writeInt(u32, out[8..12], self.version, .little);
+        std.mem.writeInt(u32, out[12..16], self.flags, .little);
+        @memcpy(out[16..48], &self.model_fingerprint_hash);
+        std.mem.writeInt(u32, out[48..52], self.kv_dtype, .little);
+        std.mem.writeInt(u32, out[52..56], self.has_qsa, .little);
+        std.mem.writeInt(u32, out[56..60], self.n_layers, .little);
+        std.mem.writeInt(u32, out[60..64], self.n_gdn, .little);
+        std.mem.writeInt(u32, out[64..68], self.n_qsa, .little);
+        std.mem.writeInt(u32, out[68..72], self.n_full, .little);
+        std.mem.writeInt(u16, out[72..74], self.yarn_tier, .little);
+        out[74] = self.loop_passes;
+        out[75] = self.reserved0;
+        std.mem.writeInt(u16, out[76..78], self.loop_cd_key, .little);
+        std.mem.writeInt(u16, out[78..80], self.reserved1, .little);
+        std.mem.writeInt(u64, out[80..88], self.n_tokens, .little);
+        std.mem.writeInt(u64, out[88..96], self.tokens_bytes, .little);
+        std.mem.writeInt(u64, out[96..104], self.payload_offset, .little);
+        std.mem.writeInt(u64, out[104..112], self.payload_bytes, .little);
+        std.mem.writeInt(i64, out[112..120], self.created_unix_ns, .little);
+        std.mem.writeInt(i64, out[120..128], self.last_access_unix_ns, .little);
+        @memcpy(out[128..160], &self.vision_hash);
+        @memcpy(out[160..192], &self.tokens_blake3);
+        @memcpy(out[192..224], &self.payload_blake3);
+        std.mem.writeInt(u64, out[224..232], self.payload_xxh64, .little);
+        const crc = computeCrc64(out);
+        std.mem.writeInt(u64, out[CRC_FIELD_OFFSET .. CRC_FIELD_OFFSET + 8], crc, .little);
+    }
+
+    pub fn deserializeAndVerify(raw: *const [HEADER_SIZE]u8) !CheckpointHeader {
+        if (!std.mem.eql(u8, raw[0..8], &MAGIC)) return error.InvalidMagic;
+        const ver = std.mem.readInt(u32, raw[8..12], .little);
+        if (ver != FORMAT_VERSION) return error.UnsupportedVersion;
+        const stored_crc = std.mem.readInt(u64, raw[CRC_FIELD_OFFSET .. CRC_FIELD_OFFSET + 8], .little);
+        const calc_crc = computeCrc64(raw);
+        if (stored_crc != calc_crc) return error.HeaderCrcMismatch;
+
+        var hdr: CheckpointHeader = .{};
+        @memcpy(&hdr.magic, raw[0..8]);
+        hdr.version = ver;
+        hdr.flags = std.mem.readInt(u32, raw[12..16], .little);
+        @memcpy(&hdr.model_fingerprint_hash, raw[16..48]);
+        hdr.kv_dtype = std.mem.readInt(u32, raw[48..52], .little);
+        hdr.has_qsa = std.mem.readInt(u32, raw[52..56], .little);
+        hdr.n_layers = std.mem.readInt(u32, raw[56..60], .little);
+        hdr.n_gdn = std.mem.readInt(u32, raw[60..64], .little);
+        hdr.n_qsa = std.mem.readInt(u32, raw[64..68], .little);
+        hdr.n_full = std.mem.readInt(u32, raw[68..72], .little);
+        hdr.yarn_tier = std.mem.readInt(u16, raw[72..74], .little);
+        hdr.loop_passes = raw[74];
+        hdr.reserved0 = raw[75];
+        hdr.loop_cd_key = std.mem.readInt(u16, raw[76..78], .little);
+        hdr.reserved1 = std.mem.readInt(u16, raw[78..80], .little);
+        hdr.n_tokens = std.mem.readInt(u64, raw[80..88], .little);
+        hdr.tokens_bytes = std.mem.readInt(u64, raw[88..96], .little);
+        hdr.payload_offset = std.mem.readInt(u64, raw[96..104], .little);
+        hdr.payload_bytes = std.mem.readInt(u64, raw[104..112], .little);
+        hdr.created_unix_ns = std.mem.readInt(i64, raw[112..120], .little);
+        hdr.last_access_unix_ns = std.mem.readInt(i64, raw[120..128], .little);
+        @memcpy(&hdr.vision_hash, raw[128..160]);
+        @memcpy(&hdr.tokens_blake3, raw[160..192]);
+        @memcpy(&hdr.payload_blake3, raw[192..224]);
+        hdr.payload_xxh64 = std.mem.readInt(u64, raw[224..232], .little);
+        hdr.header_crc64 = stored_crc;
+
+        if (hdr.n_tokens == 0 or hdr.tokens_bytes != hdr.n_tokens * 4) return error.InvalidTokenLength;
+        const min_payload_off = alignPage(HEADER_SIZE + hdr.tokens_bytes);
+        if (hdr.payload_offset != min_payload_off or (hdr.payload_offset % PAGE_ALIGN) != 0) return error.InvalidPayloadOffset;
+        if (hdr.payload_bytes == 0) return error.EmptyPayload;
+        return hdr;
+    }
+
+    pub fn matchesIdentity(self: *const CheckpointHeader, id: *const ModelIdentity, expected_fp: *const [32]u8) bool {
+        if (!std.mem.eql(u8, &self.model_fingerprint_hash, expected_fp)) return false;
+        if (self.kv_dtype != @intFromEnum(id.kv_dtype)) return false;
+        if (self.has_qsa != @intFromBool(id.has_qsa)) return false;
+        if (self.n_layers != id.n_layers) return false;
+        if (self.n_gdn != id.n_gdn) return false;
+        if (self.n_qsa != id.n_qsa) return false;
+        if (self.n_full != id.n_full) return false;
+        return true;
+    }
+};
+
+pub fn alignPage(v: u64) u64 {
+    return (v + PAGE_ALIGN - 1) & ~@as(u64, PAGE_ALIGN - 1);
+}
+
+pub fn hashTokensBlake3(tokens: []const i32) [32]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    var le: [4]u8 = undefined;
+    for (tokens) |t| {
+        std.mem.writeInt(i32, &le, t, .little);
+        h.update(&le);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn hashPayloadDigests(payload: []const u8) struct { blake3: [32]u8, xxh64: u64 } {
+    var b3: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(payload, &b3, .{});
+    const xh = std.hash.XxHash64.hash(0x9E3779B97F4A7C15, payload);
+    return .{ .blake3 = b3, .xxh64 = xh };
+}
+
+pub const DiskResidencyPolicy = enum(u8) {
+    pure_lru = 0,
+    freq_value = 1,
+};
+
+pub fn resolveDiskResidencyPolicy(explicit: ?DiskResidencyPolicy) DiskResidencyPolicy {
+    if (explicit) |p| return p;
+    if (std.posix.getenv("NEUTR_VMM_RESIDENCY_POLICY")) |v| {
+        if (std.ascii.eqlIgnoreCase(v, "lru") or
+            std.ascii.eqlIgnoreCase(v, "pure_lru") or
+            std.mem.eql(u8, v, "0"))
+        {
+            return .pure_lru;
+        }
+    }
+    return .freq_value;
+}
+
+pub const DiskCacheStats = struct {
+    enabled: bool = false,
+    dir: []const u8 = "",
+    entries: usize = 0,
+    disk_bytes: u64 = 0,
+    disk_mb: f64 = 0.0,
+    max_gb: f64 = 0.0,
+    hits: u64 = 0,
+    saves: u64 = 0,
+    bytes_saved: u64 = 0,
+    bytes_loaded: u64 = 0,
+    last_restore_ms: f64 = 0.0,
+    pending_writes: usize = 0,
+    corrupt_rejects: u64 = 0,
+    fingerprint_rejects: u64 = 0,
+    score_guided_evictions: u64 = 0,
+};
+
+pub const DiskHit = struct {
+    n_tokens: usize,
+    payload: []align(PAGE_ALIGN) u8,
+    restore_ms: f64,
+
+    pub fn deinit(self: *DiskHit, allocator: std.mem.Allocator) void {
+        allocator.free(self.payload);
+    }
+};
+
+const DiskEntry = struct {
+    file_name: []u8,
+    tokens: []i32,
+    tokens_blake3: [32]u8,
+    vision_hash: [32]u8,
+    yarn_tier: u16,
+    loop_passes: u8,
+    loop_cd_key: u16,
+    file_bytes: u64,
+    payload_offset: u64,
+    payload_bytes: u64,
+    payload_blake3: [32]u8,
+    payload_xxh64: u64,
+    last_access_ns: i64,
+    hit_count: u64 = 0,
+};
+
+const PendingSave = struct {
+    tokens: []i32,
+    payload: []align(PAGE_ALIGN) u8,
+    yarn_tier: u16,
+    loop_passes: u8,
+    loop_cd_key: u16,
+    vision_hash: [32]u8,
+    has_vision: bool,
+    identity: ModelIdentity,
+    fingerprint: [32]u8,
+    salt_copy: []u8,
+};
+
+pub const NvmePrefixCacheConfig = struct {
+    dir_path: []const u8,
+    max_disk_gb: f64 = 24.0,
+    min_tokens: usize = 4096,
+    spawn_writer_thread: bool = true,
+    residency_policy: ?DiskResidencyPolicy = null,
+};
+
+pub const NvmePrefixCache = struct {
+    allocator: std.mem.Allocator,
+    dir_path: []u8,
+    max_bytes: u64,
+    min_tokens: usize,
+    residency_policy: DiskResidencyPolicy = .freq_value,
+
+    mu: std.Thread.Mutex = .{},
+    identity: ModelIdentity,
+    identity_salt_buf: []u8,
+    fingerprint: [32]u8,
+    entries: std.ArrayList(DiskEntry),
+    total_disk_bytes: u64 = 0,
+    access_clock: i64 = 1,
+    tmp_seq: u64 = 1,
+
+    // Metrics
+    hits: u64 = 0,
+    saves: u64 = 0,
+    bytes_saved: u64 = 0,
+    bytes_loaded: u64 = 0,
+    last_restore_ms: f64 = 0.0,
+    corrupt_rejects: u64 = 0,
+    fingerprint_rejects: u64 = 0,
+    score_guided_evictions: u64 = 0,
+
+    // Background Grace CPU writer queue (bounded so decode never stalls or OOMs)
+    q_mu: std.Thread.Mutex = .{},
+    q_cond: std.Thread.Condition = .{},
+    q_done_cond: std.Thread.Condition = .{},
+    q_stop: bool = false,
+    q_in_flight: bool = false,
+    q_items: [MAX_PENDING_WRITES]?PendingSave = [_]?PendingSave{null} ** MAX_PENDING_WRITES,
+    q_head: usize = 0,
+    q_count: usize = 0,
+    writer_thread: ?std.Thread = null,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        cfg: NvmePrefixCacheConfig,
+        identity_in: ModelIdentity,
+    ) !*NvmePrefixCache {
+        if (cfg.dir_path.len == 0) return error.EmptyCacheDir;
+        {
+            const init_dir_fd = try openSecureCacheDir(cfg.dir_path, true);
+            std.posix.close(init_dir_fd);
+        }
+
+        const self = try allocator.create(NvmePrefixCache);
+        errdefer allocator.destroy(self);
+
+        const dir_copy = try allocator.dupe(u8, cfg.dir_path);
+        errdefer allocator.free(dir_copy);
+
+        const salt_copy = try allocator.dupe(u8, identity_in.model_salt);
+        errdefer allocator.free(salt_copy);
+
+        var id = identity_in;
+        id.model_salt = salt_copy;
+        const fp = id.fingerprintHash();
+
+        const max_gb_clamped = @max(0.0, cfg.max_disk_gb);
+        const max_bytes: u64 = @intFromFloat(@round(max_gb_clamped * 1024.0 * 1024.0 * 1024.0));
+
+        self.* = .{
+            .allocator = allocator,
+            .dir_path = dir_copy,
+            .max_bytes = max_bytes,
+            .min_tokens = @max(@as(usize, 1), cfg.min_tokens),
+            .residency_policy = resolveDiskResidencyPolicy(cfg.residency_policy),
+            .identity = id,
+            .identity_salt_buf = salt_copy,
+            .fingerprint = fp,
+            .entries = std.ArrayList(DiskEntry).init(allocator),
+        };
+        errdefer self.entries.deinit();
+
+        try self.scanDirectoryLocked();
+
+        if (cfg.spawn_writer_thread) {
+            self.writer_thread = try std.Thread.spawn(.{}, writerLoop, .{self});
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *NvmePrefixCache) void {
+        if (self.writer_thread) |th| {
+            {
+                self.q_mu.lock();
+                self.q_stop = true;
+                self.q_cond.broadcast();
+                self.q_mu.unlock();
+            }
+            th.join();
+            self.writer_thread = null;
+        }
+        // Drain any remaining items if writer wasn't spawned
+        self.q_mu.lock();
+        while (self.q_count > 0) {
+            if (self.q_items[self.q_head]) |item| {
+                self.freePendingSave(item);
+                self.q_items[self.q_head] = null;
+            }
+            self.q_head = (self.q_head + 1) % MAX_PENDING_WRITES;
+            self.q_count -= 1;
+        }
+        self.q_mu.unlock();
+
+        self.mu.lock();
+        self.clearEntriesLocked();
+        self.entries.deinit();
+        self.mu.unlock();
+
+        self.allocator.free(self.identity_salt_buf);
+        self.allocator.free(self.dir_path);
+        self.allocator.destroy(self);
+    }
+
+    fn freePendingSave(self: *NvmePrefixCache, item: PendingSave) void {
+        self.allocator.free(item.tokens);
+        self.allocator.free(item.payload);
+        self.allocator.free(item.salt_copy);
+    }
+
+    fn clearEntriesLocked(self: *NvmePrefixCache) void {
+        for (self.entries.items) |e| {
+            self.allocator.free(e.file_name);
+            self.allocator.free(e.tokens);
+        }
+        self.entries.clearRetainingCapacity();
+        self.total_disk_bytes = 0;
+    }
+
+    fn nextClockLocked(self: *NvmePrefixCache) i64 {
+        const now_ns: i64 = @truncate(std.time.nanoTimestamp());
+        if (now_ns > self.access_clock) {
+            self.access_clock = now_ns;
+        } else {
+            self.access_clock += 1;
+        }
+        return self.access_clock;
+    }
+
+    /// Update active model identity (e.g. after MoE precision hotswap NVFP4 <-> Q3_32).
+    /// Flushes in-flight writes first, then re-indexes only checkpoints matching the new fingerprint!
+    pub fn updateIdentity(self: *NvmePrefixCache, new_id_in: ModelIdentity) !void {
+        self.flushPending();
+        const salt_copy = try self.allocator.dupe(u8, new_id_in.model_salt);
+        errdefer self.allocator.free(salt_copy);
+
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.allocator.free(self.identity_salt_buf);
+        self.identity_salt_buf = salt_copy;
+        self.identity = new_id_in;
+        self.identity.model_salt = salt_copy;
+        self.fingerprint = self.identity.fingerprintHash();
+        self.clearEntriesLocked();
+        try self.scanDirectoryLocked();
+    }
+
+    /// Wait until all queued async writes have completed and hit disk.
+    pub fn flushPending(self: *NvmePrefixCache) void {
+        self.q_mu.lock();
+        defer self.q_mu.unlock();
+        while (self.q_count > 0 or self.q_in_flight) {
+            self.q_done_cond.wait(&self.q_mu);
+        }
+    }
+
+    fn scanDirectoryLocked(self: *NvmePrefixCache) !void {
+        const dir_fd = try openSecureCacheDir(self.dir_path, false);
+        var dir = std.fs.Dir{ .fd = dir_fd };
+        defer dir.close();
+
+        var it = dir.iterate();
+        while (try it.next()) |entry| {
+            if (entry.kind != .file and entry.kind != .unknown) continue;
+            // Clean up any orphaned `.tmp` files from an earlier hard crash
+            if (std.mem.endsWith(u8, entry.name, ".tmp")) {
+                dir.deleteFile(entry.name) catch {};
+                continue;
+            }
+            if (!std.mem.endsWith(u8, entry.name, FILE_EXT)) continue;
+
+            var file = openRegularFileInDir(dir_fd, entry.name) catch continue;
+            defer file.close();
+            const st = file.stat() catch continue;
+            if (st.size < HEADER_SIZE) {
+                self.corrupt_rejects += 1;
+                continue;
+            }
+
+            var hdr_raw: [HEADER_SIZE]u8 = undefined;
+            const n_hdr = file.readAll(&hdr_raw) catch continue;
+            if (n_hdr != HEADER_SIZE) {
+                self.corrupt_rejects += 1;
+                continue;
+            }
+
+            const hdr = CheckpointHeader.deserializeAndVerify(&hdr_raw) catch {
+                self.corrupt_rejects += 1;
+                continue;
+            };
+            if (!hdr.matchesIdentity(&self.identity, &self.fingerprint)) {
+                self.fingerprint_rejects += 1;
+                continue;
+            }
+            const expected_size = hdr.payload_offset + hdr.payload_bytes;
+            if (st.size < expected_size) {
+                self.corrupt_rejects += 1;
+                continue;
+            }
+            // Cap token array sanity (<= 16M tokens)
+            if (hdr.n_tokens > 16 * 1024 * 1024) {
+                self.corrupt_rejects += 1;
+                continue;
+            }
+
+            const n_tok: usize = @intCast(hdr.n_tokens);
+            const tok_buf = self.allocator.alloc(i32, n_tok) catch continue;
+            var keep_toks = false;
+            defer if (!keep_toks) self.allocator.free(tok_buf);
+
+            const tok_bytes = self.allocator.alloc(u8, n_tok * 4) catch continue;
+            defer self.allocator.free(tok_bytes);
+
+            const n_tb = file.readAll(tok_bytes) catch continue;
+            if (n_tb != tok_bytes.len) {
+                self.corrupt_rejects += 1;
+                continue;
+            }
+            for (0..n_tok) |k| {
+                tok_buf[k] = std.mem.readInt(i32, tok_bytes[k * 4 ..][0..4], .little);
+            }
+            const calc_tb3 = hashTokensBlake3(tok_buf);
+            if (!std.mem.eql(u8, &calc_tb3, &hdr.tokens_blake3)) {
+                self.corrupt_rejects += 1;
+                continue;
+            }
+
+            const name_dup = self.allocator.dupe(u8, entry.name) catch continue;
+            var keep_name = false;
+            defer if (!keep_name) self.allocator.free(name_dup);
+
+            const acc_ts: i64 = if (hdr.last_access_unix_ns > 0) hdr.last_access_unix_ns else @truncate(st.mtime);
+            if (acc_ts > self.access_clock) self.access_clock = acc_ts;
+
+            self.entries.append(.{
+                .file_name = name_dup,
+                .tokens = tok_buf,
+                .tokens_blake3 = hdr.tokens_blake3,
+                .vision_hash = hdr.vision_hash,
+                .yarn_tier = hdr.yarn_tier,
+                .loop_passes = hdr.loop_passes,
+                .loop_cd_key = hdr.loop_cd_key,
+                .file_bytes = st.size,
+                .payload_offset = hdr.payload_offset,
+                .payload_bytes = hdr.payload_bytes,
+                .payload_blake3 = hdr.payload_blake3,
+                .payload_xxh64 = hdr.payload_xxh64,
+                .last_access_ns = acc_ts,
+            }) catch continue;
+            keep_toks = true;
+            keep_name = true;
+            self.total_disk_bytes += st.size;
+        }
+
+        self.evictLruLocked(null);
+    }
+
+    fn diskEntryScore(e: DiskEntry) f64 {
+        if (e.hit_count == 0) return 0.0;
+        const tok_w = std.math.log2(@as(f64, @floatFromInt(1 + e.tokens.len)));
+        return @as(f64, @floatFromInt(e.hit_count)) * tok_w;
+    }
+
+    fn evictLruLocked(self: *NvmePrefixCache, protect_name: ?[]const u8) void {
+        if (self.max_bytes == 0) return;
+        const dir_fd = openSecureCacheDir(self.dir_path, false) catch return;
+        var dir = std.fs.Dir{ .fd = dir_fd };
+        defer dir.close();
+
+        while (self.total_disk_bytes > self.max_bytes and self.entries.items.len > 0) {
+            var lru_idx: ?usize = null;
+            var oldest_ts: i64 = std.math.maxInt(i64);
+            var best_idx: ?usize = null;
+            var best_score: f64 = std.math.inf(f64);
+            var best_ts: i64 = std.math.maxInt(i64);
+
+            for (self.entries.items, 0..) |e, idx| {
+                if (protect_name) |pn| {
+                    if (std.mem.eql(u8, e.file_name, pn)) continue;
+                }
+                if (e.last_access_ns < oldest_ts) {
+                    oldest_ts = e.last_access_ns;
+                    lru_idx = idx;
+                }
+                if (self.residency_policy == .freq_value) {
+                    const sc = diskEntryScore(e);
+                    if (best_idx == null or sc < best_score or (sc == best_score and e.last_access_ns < best_ts)) {
+                        best_score = sc;
+                        best_ts = e.last_access_ns;
+                        best_idx = idx;
+                    }
+                }
+            }
+            const victim_idx = if (self.residency_policy == .freq_value) best_idx else lru_idx;
+            const vi = victim_idx orelse break;
+            if (self.residency_policy == .freq_value and lru_idx != null and vi != lru_idx.?) {
+                self.score_guided_evictions += 1;
+            }
+            const old = self.entries.orderedRemove(vi);
+            dir.deleteFile(old.file_name) catch {};
+            self.total_disk_bytes -|= old.file_bytes;
+            self.allocator.free(old.file_name);
+            self.allocator.free(old.tokens);
+        }
+    }
+
+    pub fn hasKeyVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+    ) bool {
+        const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.entries.items) |e| {
+            if (e.yarn_tier == yarn_tier and
+                e.loop_passes == loop_passes and
+                e.loop_cd_key == loop_cd_key and
+                e.tokens.len == tokens.len and
+                std.mem.eql(u8, &e.vision_hash, &vh) and
+                std.mem.eql(i32, e.tokens, tokens))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn hasStrictPrefixVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+    ) bool {
+        if (tokens.len < 2) return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.entries.items) |e| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            const klen = e.tokens.len;
+            if (klen >= tokens.len) continue;
+            const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (std.mem.eql(i32, tokens[0..klen], e.tokens)) return true;
+        }
+        return false;
+    }
+
+    /// Find & load the longest stored prefix matching `tokens`.
+    /// When `allow_exact == true`, matches `klen <= tokens.len` (exact OR longest prefix).
+    /// When `allow_exact == false`, matches `klen < tokens.len` (leaves >=1 tail token to prefill logits).
+    /// Strictly verifies header CRC64, model fingerprint, KV dtype, QSA, tokens BLAKE3, and payload BLAKE3+XXH64!
+    pub fn findAndLoadLongestPrefixVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        allow_exact: bool,
+        min_len_gt: usize,
+    ) ?DiskHit {
+        if (tokens.len == 0 or (!allow_exact and tokens.len < 2)) return null;
+
+        const t0 = std.time.nanoTimestamp();
+
+        // Loop in case a matched file turns out corrupted on disk (auto-evicts corrupt entry & retries next best!)
+        while (true) {
+            var cand_name: ?[]u8 = null;
+            var cand_n_tok: usize = 0;
+            var cand_expected_tb3: [32]u8 = undefined;
+            var cand_expected_vh: [32]u8 = undefined;
+            var id_snap: ModelIdentity = undefined;
+            var fp_snap: [32]u8 = undefined;
+
+            {
+                self.mu.lock();
+                defer self.mu.unlock();
+
+                var best_idx: ?usize = null;
+                var best_len: usize = min_len_gt;
+                for (self.entries.items, 0..) |e, idx| {
+                    if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+                    const klen = e.tokens.len;
+                    if (allow_exact) {
+                        if (klen > tokens.len) continue;
+                    } else {
+                        if (klen >= tokens.len) continue;
+                    }
+                    if (klen <= best_len) continue;
+                    const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+                    if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+                    if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
+                        best_idx = idx;
+                        best_len = klen;
+                    }
+                }
+                const bi = best_idx orelse return null;
+                self.entries.items[bi].last_access_ns = self.nextClockLocked();
+                self.entries.items[bi].hit_count +%= 1;
+                cand_name = self.allocator.dupe(u8, self.entries.items[bi].file_name) catch return null;
+                cand_n_tok = self.entries.items[bi].tokens.len;
+                cand_expected_tb3 = self.entries.items[bi].tokens_blake3;
+                cand_expected_vh = self.entries.items[bi].vision_hash;
+                id_snap = self.identity;
+                fp_snap = self.fingerprint;
+            }
+
+            const fname = cand_name.?;
+            defer self.allocator.free(fname);
+
+            if (self.readAndVerifyFile(fname, &id_snap, &fp_snap, cand_n_tok, &cand_expected_tb3, &cand_expected_vh, yarn_tier, loop_passes, loop_cd_key)) |payload| {
+                const elapsed_ms = @as(f64, @floatFromInt(std.time.nanoTimestamp() - t0)) / 1_000_000.0;
+                self.mu.lock();
+                self.hits += 1;
+                self.bytes_loaded += payload.len;
+                self.last_restore_ms = elapsed_ms;
+                self.mu.unlock();
+                return .{
+                    .n_tokens = cand_n_tok,
+                    .payload = payload,
+                    .restore_ms = elapsed_ms,
+                };
+            } else |err| {
+                // Corrupt or mismatched file: purge from catalog & retry next-best prefix!
+                self.mu.lock();
+                if (err == error.FingerprintMismatch) {
+                    self.fingerprint_rejects += 1;
+                } else {
+                    self.corrupt_rejects += 1;
+                }
+                for (self.entries.items, 0..) |e, idx| {
+                    if (std.mem.eql(u8, e.file_name, fname)) {
+                        const bad = self.entries.orderedRemove(idx);
+                        self.total_disk_bytes -|= bad.file_bytes;
+                        self.allocator.free(bad.file_name);
+                        self.allocator.free(bad.tokens);
+                        break;
+                    }
+                }
+                self.mu.unlock();
+            }
+        }
+    }
+
+    pub fn findAndLoadLongestPrefix(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        allow_exact: bool,
+    ) ?DiskHit {
+        return self.findAndLoadLongestPrefixVis(tokens, yarn_tier, loop_passes, loop_cd_key, &.{}, allow_exact, 0);
+    }
+
+    fn readAndVerifyFile(
+        self: *NvmePrefixCache,
+        file_name: []const u8,
+        id: *const ModelIdentity,
+        expected_fp: *const [32]u8,
+        expected_n_tokens: usize,
+        expected_tb3: *const [32]u8,
+        expected_vh: *const [32]u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+    ) ![]align(PAGE_ALIGN) u8 {
+        const dir_fd = try openSecureCacheDir(self.dir_path, false);
+        defer std.posix.close(dir_fd);
+        var file = try openRegularFileInDir(dir_fd, file_name);
+        defer file.close();
+
+        var hdr_raw: [HEADER_SIZE]u8 = undefined;
+        if ((try file.readAll(&hdr_raw)) != HEADER_SIZE) return error.TruncatedHeader;
+
+        const hdr = try CheckpointHeader.deserializeAndVerify(&hdr_raw);
+        if (!hdr.matchesIdentity(id, expected_fp)) return error.FingerprintMismatch;
+        if (hdr.n_tokens != expected_n_tokens) return error.TokenCountMismatch;
+        if (hdr.yarn_tier != yarn_tier or hdr.loop_passes != loop_passes or hdr.loop_cd_key != loop_cd_key) return error.MetadataMismatch;
+        if (!std.mem.eql(u8, &hdr.tokens_blake3, expected_tb3)) return error.TokensDigestMismatch;
+        if (!std.mem.eql(u8, &hdr.vision_hash, expected_vh)) return error.VisionHashMismatch;
+
+        const payload_len: usize = @intCast(hdr.payload_bytes);
+        const payload_buf = try self.allocator.alignedAlloc(u8, PAGE_ALIGN, payload_len);
+        errdefer self.allocator.free(payload_buf);
+
+        try file.seekTo(hdr.payload_offset);
+        const n_read = try file.readAll(payload_buf);
+        if (n_read != payload_len) return error.TruncatedPayload;
+
+        const digests = hashPayloadDigests(payload_buf);
+        if (digests.xxh64 != hdr.payload_xxh64 or !std.mem.eql(u8, &digests.blake3, &hdr.payload_blake3)) {
+            return error.PayloadChecksumMismatch;
+        }
+        return payload_buf;
+    }
+
+    fn makeFileName(
+        allocator: std.mem.Allocator,
+        tokens_b3: *const [32]u8,
+        vision_hash: *const [32]u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        n_tokens: usize,
+    ) ![]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(tokens_b3);
+        h.update(vision_hash);
+        var meta: [5]u8 = undefined;
+        std.mem.writeInt(u16, meta[0..2], yarn_tier, .little);
+        meta[2] = loop_passes;
+        std.mem.writeInt(u16, meta[3..5], loop_cd_key, .little);
+        h.update(&meta);
+        var key: [16]u8 = undefined;
+        h.final(&key);
+        const hex = std.fmt.bytesToHex(key[0..8], .lower);
+        return std.fmt.allocPrint(allocator, "pck_{s}_{d}{s}", .{ hex, n_tokens, FILE_EXT });
+    }
+
+    fn writeCheckpointToDisk(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        payload: []const u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vision_hash: [32]u8,
+        has_vision: bool,
+        id: *const ModelIdentity,
+        fp: *const [32]u8,
+    ) !bool {
+        if (tokens.len < self.min_tokens or payload.len == 0) return false;
+
+        const tok_bytes_u64: u64 = @as(u64, tokens.len) * 4;
+        const payload_off: u64 = alignPage(HEADER_SIZE + tok_bytes_u64);
+        const total_file_bytes: u64 = payload_off + @as(u64, payload.len);
+        if (self.max_bytes > 0 and total_file_bytes > self.max_bytes) {
+            return false; // Single checkpoint exceeds total disk quota
+        }
+
+        const tokens_b3 = hashTokensBlake3(tokens);
+        const digests = hashPayloadDigests(payload);
+        const now_ns: i64 = @truncate(std.time.nanoTimestamp());
+
+        const final_name = try makeFileName(self.allocator, &tokens_b3, &vision_hash, yarn_tier, loop_passes, loop_cd_key, tokens.len);
+        errdefer self.allocator.free(final_name);
+
+        const seq = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            const s = self.tmp_seq;
+            self.tmp_seq += 1;
+            break :blk s;
+        };
+        const tmp_name = try std.fmt.allocPrint(self.allocator, "{s}.{d}.tmp", .{ final_name, seq });
+        defer self.allocator.free(tmp_name);
+
+        var hdr = CheckpointHeader{
+            .magic = MAGIC,
+            .version = FORMAT_VERSION,
+            .flags = id.headerFlags(has_vision),
+            .model_fingerprint_hash = fp.*,
+            .kv_dtype = @intFromEnum(id.kv_dtype),
+            .has_qsa = @intFromBool(id.has_qsa),
+            .n_layers = id.n_layers,
+            .n_gdn = id.n_gdn,
+            .n_qsa = id.n_qsa,
+            .n_full = id.n_full,
+            .yarn_tier = yarn_tier,
+            .loop_passes = loop_passes,
+            .loop_cd_key = loop_cd_key,
+            .n_tokens = tokens.len,
+            .tokens_bytes = tok_bytes_u64,
+            .payload_offset = payload_off,
+            .payload_bytes = payload.len,
+            .created_unix_ns = now_ns,
+            .last_access_unix_ns = now_ns,
+            .vision_hash = vision_hash,
+            .tokens_blake3 = tokens_b3,
+            .payload_blake3 = digests.blake3,
+            .payload_xxh64 = digests.xxh64,
+        };
+        var hdr_raw: [HEADER_SIZE]u8 = undefined;
+        hdr.serialize(&hdr_raw);
+
+        // Prepare padded token block
+        const tok_region_len: usize = @intCast(payload_off - HEADER_SIZE);
+        const tok_region = try self.allocator.alignedAlloc(u8, PAGE_ALIGN, tok_region_len);
+        defer self.allocator.free(tok_region);
+        for (tokens, 0..) |t, k| {
+            std.mem.writeInt(i32, tok_region[k * 4 ..][0..4], t, .little);
+        }
+        if (tok_region_len > tokens.len * 4) {
+            @memset(tok_region[tokens.len * 4 ..], 0);
+        }
+
+        // Atomic write: open verified dir (O_NOFOLLOW/uid/mode) -> create .tmp with
+        // O_CREAT|O_EXCL|O_NOFOLLOW 0o600 -> write header + tokens + payload -> fsync -> atomic renameat!
+        const dir_fd = try openSecureCacheDir(self.dir_path, false);
+        defer std.posix.close(dir_fd);
+        {
+            var tmp_flags: std.posix.O = .{
+                .ACCMODE = .RDWR,
+                .CREAT = true,
+                .EXCL = true,
+            };
+            if (@hasField(std.posix.O, "NOFOLLOW")) tmp_flags.NOFOLLOW = true;
+            if (@hasField(std.posix.O, "CLOEXEC")) tmp_flags.CLOEXEC = true;
+
+            const tmp_fd = try std.posix.openat(dir_fd, tmp_name, tmp_flags, 0o600);
+            var tmp_file = std.fs.File{ .handle = tmp_fd };
+            errdefer {
+                tmp_file.close();
+                std.posix.unlinkat(dir_fd, tmp_name, 0) catch {};
+            }
+            try tmp_file.writeAll(&hdr_raw);
+            try tmp_file.writeAll(tok_region);
+            try tmp_file.writeAll(payload);
+            try tmp_file.sync();
+            tmp_file.close();
+        }
+        try std.posix.renameat(dir_fd, tmp_name, dir_fd, final_name);
+
+        const toks_copy = try self.allocator.dupe(i32, tokens);
+        errdefer self.allocator.free(toks_copy);
+
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        // Only register into live catalog if model fingerprint hasn't changed concurrently
+        if (!std.mem.eql(u8, &self.fingerprint, fp)) {
+            self.allocator.free(final_name);
+            self.allocator.free(toks_copy);
+            return false;
+        }
+
+        // Replace existing entry with same filename if overwritten
+        for (self.entries.items, 0..) |e, idx| {
+            if (std.mem.eql(u8, e.file_name, final_name)) {
+                const old = self.entries.orderedRemove(idx);
+                self.total_disk_bytes -|= old.file_bytes;
+                self.allocator.free(old.file_name);
+                self.allocator.free(old.tokens);
+                break;
+            }
+        }
+
+        const acc_ts = self.nextClockLocked();
+        try self.entries.append(.{
+            .file_name = final_name,
+            .tokens = toks_copy,
+            .tokens_blake3 = tokens_b3,
+            .vision_hash = vision_hash,
+            .yarn_tier = yarn_tier,
+            .loop_passes = loop_passes,
+            .loop_cd_key = loop_cd_key,
+            .file_bytes = total_file_bytes,
+            .payload_offset = payload_off,
+            .payload_bytes = payload.len,
+            .payload_blake3 = digests.blake3,
+            .payload_xxh64 = digests.xxh64,
+            .last_access_ns = acc_ts,
+        });
+        self.total_disk_bytes += total_file_bytes;
+        self.saves += 1;
+        self.bytes_saved += total_file_bytes;
+
+        self.evictLruLocked(final_name);
+        return true;
+    }
+
+    /// Synchronous atomic save (ideal for tests and flush paths).
+    pub fn saveSyncVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        payload: []const u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+    ) !bool {
+        if (tokens.len < self.min_tokens or payload.len == 0) return false;
+        const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        self.mu.lock();
+        const id = self.identity;
+        const fp = self.fingerprint;
+        self.mu.unlock();
+        return self.writeCheckpointToDisk(tokens, payload, yarn_tier, loop_passes, loop_cd_key, vh, vis_spans.len > 0, &id, &fp);
+    }
+
+    pub fn saveSync(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        payload: []const u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+    ) !bool {
+        return self.saveSyncVis(tokens, payload, yarn_tier, loop_passes, loop_cd_key, &.{});
+    }
+
+    /// Check if background queue currently has room for another async checkpoint save.
+    pub fn canEnqueueAsync(self: *NvmePrefixCache, n_tokens: usize, payload_bytes: u64) bool {
+        if (n_tokens < self.min_tokens or payload_bytes == 0) return false;
+        const total_est = alignPage(HEADER_SIZE + @as(u64, n_tokens) * 4) + payload_bytes;
+        if (self.max_bytes > 0 and total_est > self.max_bytes) return false;
+        self.q_mu.lock();
+        defer self.q_mu.unlock();
+        return !self.q_stop and self.q_count < MAX_PENDING_WRITES;
+    }
+
+    /// Non-blocking async save: takes ownership of page-aligned `owned_payload` on success (returns true).
+    /// On false return (queue full, below threshold, or OOM), caller retains ownership of `owned_payload`!
+    pub fn enqueueAsyncSaveOwnedVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        owned_payload: []align(PAGE_ALIGN) u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+    ) bool {
+        if (tokens.len < self.min_tokens or owned_payload.len == 0) return false;
+        const total_est = alignPage(HEADER_SIZE + @as(u64, tokens.len) * 4) + @as(u64, owned_payload.len);
+        if (self.max_bytes > 0 and total_est > self.max_bytes) return false;
+        const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+
+        // If background writer wasn't spawned, run inline and free buffer
+        if (self.writer_thread == null) {
+            self.mu.lock();
+            const id = self.identity;
+            const fp = self.fingerprint;
+            self.mu.unlock();
+            const ok = self.writeCheckpointToDisk(tokens, owned_payload, yarn_tier, loop_passes, loop_cd_key, vh, vis_spans.len > 0, &id, &fp) catch false;
+            if (ok) self.allocator.free(owned_payload);
+            return ok;
+        }
+
+        self.q_mu.lock();
+        if (self.q_stop or self.q_count >= MAX_PENDING_WRITES) {
+            self.q_mu.unlock();
+            return false;
+        }
+        self.q_mu.unlock();
+
+        const tok_copy = self.allocator.dupe(i32, tokens) catch return false;
+        self.mu.lock();
+        var id_copy = self.identity;
+        const fp_copy = self.fingerprint;
+        const salt_copy = self.allocator.dupe(u8, self.identity_salt_buf) catch {
+            self.mu.unlock();
+            self.allocator.free(tok_copy);
+            return false;
+        };
+        self.mu.unlock();
+        id_copy.model_salt = salt_copy;
+
+        self.q_mu.lock();
+        defer self.q_mu.unlock();
+        if (self.q_stop or self.q_count >= MAX_PENDING_WRITES) {
+            self.allocator.free(tok_copy);
+            self.allocator.free(salt_copy);
+            return false;
+        }
+        const tail = (self.q_head + self.q_count) % MAX_PENDING_WRITES;
+        self.q_items[tail] = .{
+            .tokens = tok_copy,
+            .payload = owned_payload,
+            .yarn_tier = yarn_tier,
+            .loop_passes = loop_passes,
+            .loop_cd_key = loop_cd_key,
+            .vision_hash = vh,
+            .has_vision = vis_spans.len > 0,
+            .identity = id_copy,
+            .fingerprint = fp_copy,
+            .salt_copy = salt_copy,
+        };
+        self.q_count += 1;
+        self.q_cond.signal();
+        return true;
+    }
+
+    fn writerLoop(self: *NvmePrefixCache) void {
+        while (true) {
+            var job: ?PendingSave = null;
+            {
+                self.q_mu.lock();
+                while (self.q_count == 0 and !self.q_stop) {
+                    self.q_cond.wait(&self.q_mu);
+                }
+                if (self.q_count == 0 and self.q_stop) {
+                    self.q_mu.unlock();
+                    break;
+                }
+                job = self.q_items[self.q_head];
+                self.q_items[self.q_head] = null;
+                self.q_head = (self.q_head + 1) % MAX_PENDING_WRITES;
+                self.q_count -= 1;
+                self.q_in_flight = true;
+                self.q_mu.unlock();
+            }
+
+            if (job) |item| {
+                defer self.freePendingSave(item);
+                _ = self.writeCheckpointToDisk(
+                    item.tokens,
+                    item.payload,
+                    item.yarn_tier,
+                    item.loop_passes,
+                    item.loop_cd_key,
+                    item.vision_hash,
+                    item.has_vision,
+                    &item.identity,
+                    &item.fingerprint,
+                ) catch |err| {
+                    std.log.warn("[NVME-PREFIX-CACHE] Async checkpoint write failed: {s}", .{@errorName(err)});
+                };
+            }
+
+            self.q_mu.lock();
+            self.q_in_flight = false;
+            if (self.q_count == 0) {
+                self.q_done_cond.broadcast();
+            }
+            self.q_mu.unlock();
+        }
+    }
+
+    pub fn stats(self: *NvmePrefixCache) DiskCacheStats {
+        self.q_mu.lock();
+        const pend = self.q_count + @as(usize, if (self.q_in_flight) 1 else 0);
+        self.q_mu.unlock();
+
+        self.mu.lock();
+        defer self.mu.unlock();
+        const mib_div: f64 = 1024.0 * 1024.0;
+        const gib_div: f64 = 1024.0 * 1024.0 * 1024.0;
+        return .{
+            .enabled = true,
+            .dir = self.dir_path,
+            .entries = self.entries.items.len,
+            .disk_bytes = self.total_disk_bytes,
+            .disk_mb = @as(f64, @floatFromInt(self.total_disk_bytes)) / mib_div,
+            .max_gb = @as(f64, @floatFromInt(self.max_bytes)) / gib_div,
+            .hits = self.hits,
+            .saves = self.saves,
+            .bytes_saved = self.bytes_saved,
+            .bytes_loaded = self.bytes_loaded,
+            .last_restore_ms = self.last_restore_ms,
+            .pending_writes = pend,
+            .corrupt_rejects = self.corrupt_rejects,
+            .fingerprint_rejects = self.fingerprint_rejects,
+            .score_guided_evictions = self.score_guided_evictions,
+        };
+    }
+};
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+fn makeTestIdentity(kv_dtype: KvDtype, has_qsa: bool, moe_tag: u8) ModelIdentity {
+    return .{
+        .n_layers = 40,
+        .n_gdn = 30,
+        .n_full = 10,
+        .n_qsa = if (has_qsa) 10 else 0,
+        .hidden = 2048,
+        .vocab = 248000,
+        .hc_count = 4,
+        .hc_lowrank = 128,
+        .n_heads = 16,
+        .n_kv_heads = 2,
+        .head_dim = 256,
+        .rotary_dim = 64,
+        .rope_theta_bits = @bitCast(@as(f32, 10_000_000.0)),
+        .rms_eps_bits = @bitCast(@as(f32, 1e-6)),
+        .gdn_key_heads = 16,
+        .gdn_value_heads = 32,
+        .gdn_key_dim = 128,
+        .gdn_value_dim = 128,
+        .gdn_conv_kernel = 4,
+        .n_experts = 512,
+        .n_experts_used = 10,
+        .moe_inter = 512,
+        .shexp_inter = 1024,
+        .ple_layer_id = 1,
+        .ple_ngram_size = 4,
+        .ple_n_heads = 24,
+        .ple_head_dim = 64,
+        .ple_table_nbytes = 12 * 1024 * 1024 * 1024,
+        .tok_embd_qtype = 8,
+        .lm_head_qtype = 50,
+        .lm_head_nbytes = 512 * 1024 * 1024,
+        .has_mtp = true,
+        .has_dflash2 = true,
+        .has_qsa = has_qsa,
+        .kv_dtype = kv_dtype,
+        .is_neutr = true,
+        .moe_mode_tag = moe_tag,
+        .model_salt = "qwen3.8-flash-next-unit-test",
+    };
+}
+
+test "NTRPCK01 header serialization, CRC64 integrity, and corruption rejection" {
+    const id = makeTestIdentity(.nvfp4, true, 0);
+    const fp = id.fingerprintHash();
+    const toks = [_]i32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    const payload = "bit-exact-nvfp4-kv-gdn-qsa-payload";
+    const digests = hashPayloadDigests(payload);
+
+    const hdr = CheckpointHeader{
+        .flags = id.headerFlags(false),
+        .model_fingerprint_hash = fp,
+        .kv_dtype = @intFromEnum(KvDtype.nvfp4),
+        .has_qsa = 1,
+        .n_layers = 40,
+        .n_gdn = 30,
+        .n_qsa = 10,
+        .n_full = 10,
+        .yarn_tier = 2,
+        .loop_passes = 1,
+        .loop_cd_key = 0,
+        .n_tokens = toks.len,
+        .tokens_bytes = toks.len * 4,
+        .payload_offset = alignPage(HEADER_SIZE + toks.len * 4),
+        .payload_bytes = payload.len,
+        .created_unix_ns = 123456789,
+        .last_access_unix_ns = 123456789,
+        .tokens_blake3 = hashTokensBlake3(&toks),
+        .payload_blake3 = digests.blake3,
+        .payload_xxh64 = digests.xxh64,
+    };
+
+    var raw: [HEADER_SIZE]u8 = undefined;
+    hdr.serialize(&raw);
+
+    // Valid deserialize
+    const parsed = try CheckpointHeader.deserializeAndVerify(&raw);
+    try std.testing.expectEqual(@as(u32, FORMAT_VERSION), parsed.version);
+    try std.testing.expectEqual(@as(u64, toks.len), parsed.n_tokens);
+    try std.testing.expectEqual(@as(u64, payload.len), parsed.payload_bytes);
+    try std.testing.expectEqual(@as(u16, 2), parsed.yarn_tier);
+    try std.testing.expect(parsed.matchesIdentity(&id, &fp));
+
+    // Flip 1 bit in reserved region -> CRC64 must reject!
+    var bad_crc = raw;
+    bad_crc[3000] ^= 0x01;
+    try std.testing.expectError(error.HeaderCrcMismatch, CheckpointHeader.deserializeAndVerify(&bad_crc));
+
+    // Flip 1 bit in magic -> InvalidMagic!
+    var bad_magic = raw;
+    bad_magic[0] ^= 0x01;
+    try std.testing.expectError(error.InvalidMagic, CheckpointHeader.deserializeAndVerify(&bad_magic));
+
+    // Different model fingerprint (QSA off or FP8 KV or Q3_32 quant) -> strictly rejected!
+    const id_no_qsa = makeTestIdentity(.nvfp4, false, 0);
+    const fp_no_qsa = id_no_qsa.fingerprintHash();
+    try std.testing.expect(!parsed.matchesIdentity(&id_no_qsa, &fp_no_qsa));
+
+    const id_fp8 = makeTestIdentity(.fp8, true, 0);
+    const fp_fp8 = id_fp8.fingerprintHash();
+    try std.testing.expect(!parsed.matchesIdentity(&id_fp8, &fp_fp8));
+
+    const id_q3 = makeTestIdentity(.nvfp4, true, 1);
+    const fp_q3 = id_q3.fingerprintHash();
+    try std.testing.expect(!parsed.matchesIdentity(&id_q3, &fp_q3));
+}
+
+test "NvmePrefixCache longest-prefix lookup (10,000 prompt hits 8,192 cached), persistence, and fingerprint isolation" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const id_nvfp4 = makeTestIdentity(.nvfp4, true, 0);
+    var prompt: [10_000]i32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 1315423911 + 17) % 248000);
+
+    var payload_8k: [16384]u8 = undefined;
+    for (&payload_8k, 0..) |*b, i| b.* = @truncate((i *% 37) ^ 0xA5);
+
+    // 1. Save 8,192-token checkpoint atomically
+    {
+        const cache = try NvmePrefixCache.init(alloc, .{
+            .dir_path = dir_path,
+            .max_disk_gb = 1.0,
+            .min_tokens = 4096,
+            .spawn_writer_thread = true,
+        }, id_nvfp4);
+        defer cache.deinit();
+
+        // Below min_tokens threshold must NOT write!
+        try std.testing.expect(!(try cache.saveSync(prompt[0..2048], &payload_8k, 1, 1, 0)));
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
+
+        // Save 8,192-token prefix
+        try std.testing.expect(try cache.saveSync(prompt[0..8192], &payload_8k, 1, 1, 0));
+        try std.testing.expectEqual(@as(usize, 1), cache.stats().entries);
+
+        // Lookup 10,000-token prompt -> exact longest prefix hit of 8,192 tokens!
+        var hit = cache.findAndLoadLongestPrefix(&prompt, 1, 1, 0, false) orelse return error.ExpectedDiskHit;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 8192), hit.n_tokens);
+        try std.testing.expectEqualSlices(u8, &payload_8k, hit.payload);
+
+        // Exact match with allow_exact=true on 8,192 tokens
+        var exact = cache.findAndLoadLongestPrefix(prompt[0..8192], 1, 1, 0, true) orelse return error.ExpectedExactHit;
+        defer exact.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 8192), exact.n_tokens);
+        try std.testing.expectEqualSlices(u8, &payload_8k, exact.payload);
+    }
+
+    // 2. Restart cache on same directory -> survives restart and hits immediately!
+    {
+        const cache2 = try NvmePrefixCache.init(alloc, .{
+            .dir_path = dir_path,
+            .max_disk_gb = 1.0,
+            .min_tokens = 4096,
+            .spawn_writer_thread = false,
+        }, id_nvfp4);
+        defer cache2.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), cache2.stats().entries);
+        var hit = cache2.findAndLoadLongestPrefix(&prompt, 1, 1, 0, false) orelse return error.ExpectedRestartHit;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 8192), hit.n_tokens);
+        try std.testing.expectEqualSlices(u8, &payload_8k, hit.payload);
+    }
+
+    // 3. Reopen same directory with DIFFERENT KV dtype / QSA -> strictly rejects!
+    {
+        const id_fp8 = makeTestIdentity(.fp8, true, 0);
+        const cache_wrong = try NvmePrefixCache.init(alloc, .{
+            .dir_path = dir_path,
+            .max_disk_gb = 1.0,
+            .min_tokens = 4096,
+            .spawn_writer_thread = false,
+        }, id_fp8);
+        defer cache_wrong.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), cache_wrong.stats().entries);
+        try std.testing.expectEqual(@as(u64, 1), cache_wrong.stats().fingerprint_rejects);
+        try std.testing.expect(cache_wrong.findAndLoadLongestPrefix(&prompt, 1, 1, 0, false) == null);
+    }
+}
+
+test "NvmePrefixCache payload corruption rejection and async background writer" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const id = makeTestIdentity(.nvfp4, true, 0);
+    const cache = try NvmePrefixCache.init(alloc, .{
+        .dir_path = dir_path,
+        .max_disk_gb = 1.0,
+        .min_tokens = 64,
+        .spawn_writer_thread = true,
+    }, id);
+    defer cache.deinit();
+
+    var toks: [128]i32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(1000 + i);
+
+    const aligned_payload = try alloc.alignedAlloc(u8, PAGE_ALIGN, 8192);
+    for (aligned_payload, 0..) |*b, i| b.* = @truncate(i ^ 0x5C);
+
+    // Enqueue async write (transfers ownership of aligned_payload to background writer)
+    try std.testing.expect(cache.enqueueAsyncSaveOwnedVis(&toks, aligned_payload, 1, 1, 0, &.{}));
+    cache.flushPending();
+
+    const st0 = cache.stats();
+    try std.testing.expectEqual(@as(usize, 1), st0.entries);
+    try std.testing.expectEqual(@as(u64, 1), st0.saves);
+
+    // Corrupt 1 byte inside the on-disk payload!
+    {
+        var it = tmp_dir.dir.iterate();
+        while (try it.next()) |e| {
+            if (std.mem.endsWith(u8, e.name, FILE_EXT)) {
+                var f = try tmp_dir.dir.openFile(e.name, .{ .mode = .read_write });
+                defer f.close();
+                const sz = (try f.stat()).size;
+                try f.seekTo(sz - 17);
+                var b: [1]u8 = undefined;
+                _ = try f.readAll(&b);
+                b[0] ^= 0x80;
+                try f.seekTo(sz - 17);
+                try f.writeAll(&b);
+            }
+        }
+    }
+
+    // Lookup must detect BLAKE3/XXH64 corruption, reject, and evict corrupt entry!
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&toks, 1, 1, 0, true) == null);
+    const st1 = cache.stats();
+    try std.testing.expectEqual(@as(u64, 1), st1.corrupt_rejects);
+    try std.testing.expectEqual(@as(usize, 0), st1.entries);
+}
+
+test "NvmePrefixCache LRU disk quota eviction keeps MRU and deletes LRU on disk" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const id = makeTestIdentity(.nvfp4, false, 0);
+    // Each checkpoint: 4096 header + 4096 padded tokens + 24576 payload = 32768 B (32 KiB).
+    // Set quota to ~80 KiB (fits 2 entries = 64 KiB, triggers LRU eviction on 3rd entry = 96 KiB).
+    const max_gb: f64 = 80.0 / (1024.0 * 1024.0);
+    const cache = try NvmePrefixCache.init(alloc, .{
+        .dir_path = dir_path,
+        .max_disk_gb = max_gb,
+        .min_tokens = 64,
+        .spawn_writer_thread = false,
+    }, id);
+    defer cache.deinit();
+
+    var t0: [128]i32 = undefined;
+    var t1: [128]i32 = undefined;
+    var t2: [128]i32 = undefined;
+    for (0..128) |i| {
+        t0[i] = @intCast(100 + i);
+        t1[i] = @intCast(2000 + i);
+        t2[i] = @intCast(5000 + i);
+    }
+    var p0: [24576]u8 = [_]u8{0x11} ** 24576;
+    var p1: [24576]u8 = [_]u8{0x22} ** 24576;
+    var p2: [24576]u8 = [_]u8{0x33} ** 24576;
+
+    try std.testing.expect(try cache.saveSync(&t0, &p0, 1, 1, 0));
+    try std.testing.expect(try cache.saveSync(&t1, &p1, 1, 1, 0));
+    try std.testing.expectEqual(@as(usize, 2), cache.stats().entries);
+
+    // Touch t0 so t1 becomes the LRU victim!
+    var hit0 = cache.findAndLoadLongestPrefix(&t0, 1, 1, 0, true) orelse return error.ExpectedHit0;
+    hit0.deinit(alloc);
+
+    // Insert t2 -> must evict t1 (LRU), preserving t0 (MRU) and t2 (newest)!
+    try std.testing.expect(try cache.saveSync(&t2, &p2, 1, 1, 0));
+    const st = cache.stats();
+    try std.testing.expectEqual(@as(usize, 2), st.entries);
+    try std.testing.expect(st.disk_bytes <= cache.max_bytes);
+
+    // Verify t1 was evicted, t0 and t2 survive
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&t1, 1, 1, 0, true) == null);
+    var check0 = cache.findAndLoadLongestPrefix(&t0, 1, 1, 0, true) orelse return error.ExpectedT0Alive;
+    check0.deinit(alloc);
+    var check2 = cache.findAndLoadLongestPrefix(&t2, 1, 1, 0, true) orelse return error.ExpectedT2Alive;
+    check2.deinit(alloc);
+}
+
+test "NvmePrefixCache frequency + token-value residency protects hot reused prefix over newer one-shot cold prefix" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const id = makeTestIdentity(.nvfp4, false, 0);
+    // Each checkpoint: 4096 header + 4096 padded tokens + 24576 payload = 32 KiB.
+    // Quota ~80 KiB holds 2 entries; inserting 3rd evicts 1 entry.
+    const max_gb: f64 = 80.0 / (1024.0 * 1024.0);
+    const cache = try NvmePrefixCache.init(alloc, .{
+        .dir_path = dir_path,
+        .max_disk_gb = max_gb,
+        .min_tokens = 64,
+        .spawn_writer_thread = false,
+        .residency_policy = .freq_value,
+    }, id);
+    defer cache.deinit();
+
+    var t_hot: [256]i32 = undefined;
+    var t_cold_new: [128]i32 = undefined;
+    var t_incoming: [128]i32 = undefined;
+    for (0..256) |i| t_hot[i] = @intCast(1000 + i);
+    for (0..128) |i| {
+        t_cold_new[i] = @intCast(4000 + i);
+        t_incoming[i] = @intCast(7000 + i);
+    }
+    var p_hot: [24576]u8 = [_]u8{0xAA} ** 24576;
+    var p_cold: [24576]u8 = [_]u8{0xBB} ** 24576;
+    var p_in: [24576]u8 = [_]u8{0xCC} ** 24576;
+
+    // 1. Save t_hot first and hit it 4 times (high reuse score, OLDER timestamp than t_cold_new!)
+    try std.testing.expect(try cache.saveSync(&t_hot, &p_hot, 1, 1, 0));
+    for (0..4) |_| {
+        var h = cache.findAndLoadLongestPrefix(&t_hot, 1, 1, 0, true) orelse return error.ExpectedHotHit;
+        h.deinit(alloc);
+    }
+
+    // 2. Save newer one-shot t_cold_new (hit_count = 0, NEWER timestamp than t_hot)
+    try std.testing.expect(try cache.saveSync(&t_cold_new, &p_cold, 1, 1, 0));
+    try std.testing.expectEqual(@as(usize, 2), cache.stats().entries);
+
+    // 3. Save t_incoming -> blind LRU would evict t_hot; freq_value MUST evict t_cold_new and preserve t_hot!
+    try std.testing.expect(try cache.saveSync(&t_incoming, &p_in, 1, 1, 0));
+    const st = cache.stats();
+    try std.testing.expectEqual(@as(usize, 2), st.entries);
+    try std.testing.expect(st.score_guided_evictions >= 1);
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&t_cold_new, 1, 1, 0, true) == null);
+
+    // Bit-exact BLAKE3/XXH64 verification of surviving hot prefix
+    var verify_hot = cache.findAndLoadLongestPrefix(&t_hot, 1, 1, 0, true) orelse return error.ExpectedHotSurvived;
+    defer verify_hot.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &p_hot, verify_hot.payload);
+}
+
+test "NvmePrefixCache enforces secure directory ownership/mode/O_NOFOLLOW and 0o600 temp files" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const base_abs = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base_abs);
+
+    const id = makeTestIdentity(.nvfp4, false, 0);
+
+    // 1. Group/world-writable directory MUST be rejected
+    const loose_dir = try std.fs.path.join(alloc, &.{ base_abs, "loose_cache" });
+    defer alloc.free(loose_dir);
+    try std.posix.mkdir(loose_dir, 0o775);
+    {
+        const fd = try std.posix.open(loose_dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        defer std.posix.close(fd);
+        try std.posix.fchmod(fd, 0o775);
+    }
+    try std.testing.expectError(error.InsecureCacheDirPermissions, NvmePrefixCache.init(alloc, .{
+        .dir_path = loose_dir,
+        .max_disk_gb = 1.0,
+        .min_tokens = 16,
+        .spawn_writer_thread = false,
+    }, id));
+
+    // 2. Symlink directory MUST be rejected via O_NOFOLLOW
+    const target_dir = try std.fs.path.join(alloc, &.{ base_abs, "real_target" });
+    defer alloc.free(target_dir);
+    try std.posix.mkdir(target_dir, 0o700);
+    const link_dir = try std.fs.path.join(alloc, &.{ base_abs, "link_cache" });
+    defer alloc.free(link_dir);
+    try tmp_dir.dir.symLink("real_target", "link_cache", .{});
+    try std.testing.expectError(error.InvalidCacheDir, NvmePrefixCache.init(alloc, .{
+        .dir_path = link_dir,
+        .max_disk_gb = 1.0,
+        .min_tokens = 16,
+        .spawn_writer_thread = false,
+    }, id));
+
+    // 3. New cache dir is created 0o700 and saved checkpoint has 0o600 permissions
+    const sec_dir = try std.fs.path.join(alloc, &.{ base_abs, "sub", "sec_cache" });
+    defer alloc.free(sec_dir);
+    const cache = try NvmePrefixCache.init(alloc, .{
+        .dir_path = sec_dir,
+        .max_disk_gb = 1.0,
+        .min_tokens = 16,
+        .spawn_writer_thread = false,
+    }, id);
+    defer cache.deinit();
+
+    {
+        const dfd = try std.posix.open(sec_dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        defer std.posix.close(dfd);
+        const dst = try std.posix.fstat(dfd);
+        try std.testing.expectEqual(@as(@TypeOf(dst.mode), 0), dst.mode & 0o077);
+    }
+
+    var toks: [32]i32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(500 + i);
+    const pay = [_]u8{0x42} ** 4096;
+    try std.testing.expect(try cache.saveSync(&toks, &pay, 1, 1, 0));
+
+    var sdir = try std.fs.openDirAbsolute(sec_dir, .{ .iterate = true });
+    defer sdir.close();
+    var it = sdir.iterate();
+    var found_pck = false;
+    while (try it.next()) |entry| {
+        if (std.mem.endsWith(u8, entry.name, FILE_EXT)) {
+            const pfd = try std.posix.openat(sdir.fd, entry.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+            defer std.posix.close(pfd);
+            const pst = try std.posix.fstat(pfd);
+            try std.testing.expectEqual(@as(@TypeOf(pst.mode), 0), pst.mode & 0o077);
+            found_pck = true;
+        }
+    }
+    try std.testing.expect(found_pck);
+}

@@ -1,0 +1,377 @@
+# NeuTR Engine
+
+**Source-Available · PolyForm Noncommercial 1.0.0 · DGX Spark · RTX 5090 · RTX 4090 · RTX 3090 · AMD Strix Halo**
+
+NeuTR Engine is a native CUDA, ROCm/HIP, and Zig LLM inference engine built for
+local desktop and workstation AI accelerators — with **zero Python in the serving
+path**, **PTX/SASS register-spill audits** (`0 B` strict on Glimmer; per-arch
+ratchet on Qwen), and **machine-checked Lean 4 formal specification certificates**
+(mathematical model proofs, distinct from empirical GPU kernel parity tests).
+
+Drop-in compatible with OpenAI (`/v1/chat/completions`, `/v1/completions`,
+`/v1/responses`) and Anthropic (`/v1/messages`) clients.
+
+---
+
+## Why NeuTR Engine?
+
+Most inference engines layer a Python scheduler over a general-purpose runtime,
+bouncing back to the CPU on speculative drafting, grammar masking, and loop
+halting. NeuTR moves both the data plane and control loop directly onto the
+accelerator behind a minimal native Zig server.
+
+![Side-by-side architecture comparison: Traditional inference engine vs NeuTR Engine](docs/assets/architecture-compare.svg)
+
+![Side-by-side execution loop comparison: Host-synced decode loop vs NeuTR on-GPU zero-sync loop](docs/assets/execution-loop-compare.svg)
+
+| | Traditional Engine | NeuTR Engine |
+| --- | --- | --- |
+| **Serving runtime** | Python + framework wrapper | Zero-dependency native **Zig 0.14+** |
+| **Loop & draft control** | Host-synced per step | **On-GPU** CUDA Graphs / Conditional-IF |
+| **Kernel & cache discipline** | Generic mixed-precision loads | Native NVFP4 / WMMA, `L2::evict_first`, **PTX/SASS spill audits** |
+| **Speculation & grammar** | Separate draft path / CPU masks | **0.0 KL** DFlash-2 + fused on-GPU **WarpPDA** |
+| **Long-context KV** | Fixed contiguous RAM cache | Hybrid SWA/NoPE, VMM NVFP4 KV, **RadixCoW + NVMe** |
+| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** 5 **Lean 4.35** formal specification certificates |
+
+---
+
+## Performance
+
+**Four engines on one RTX 5090.** Muse Glimmer 1.5 30B, one request at a time,
+prefix and prompt caches off, each engine run in turn on the same machine
+(2026-12-25). Decode speed in tok/s; lower is better for first token.
+
+| Engine | Prose | Code | Math | Tool call | Raw decode | First token, prose | First token, tool call |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **NeuTR Engine v1.3.0** | **249.4** | **291.2** | 384.1 | 861.4 | **94.5** | **55.3 ms** | 161.4 ms |
+| vLLM | 216.7 | 267.2 | **409.8** | **938.5** | 91.1 | 58.2 ms | 150.3 ms |
+| Meta `muse-inference` 0.1.0rc7 | 189.9 | 219.4 | 366.7 | 730.8 | 91.4 | 59.5 ms | **144.3 ms** |
+| SGLang | 188.8 | 214.5 | 351.8 | 819.6 | 81.9 | 107.7 ms | 334.1 ms |
+
+- NeuTR leads on prose, code and raw decode. vLLM leads on math and on this
+  tool call, and both vLLM and Meta return the first token of a tool call sooner.
+- Medians of 10 runs at temperature 0 (raw decode: drafting off, 5 runs). GPU
+  limited to 400 W, driver 610.57.04, CUDA 13.0. NeuTR, vLLM (`5e2296e44`) and
+  SGLang (`cc2621c`) ran the NVFP4 checkpoint, Meta its ExecuTorch NVFP4 text
+  export. `unsafe_excess` read 0.0 before and after every NeuTR run.
+- NeuTR's drafting settings were tuned on these prompts. Results on five more
+  prompts, prefill, and the other supported GPUs are in the
+  [release post](https://steav.io/news/neutr-engine-source-available).
+
+**Public `llm-bench.io` runs (ours, development builds).** The site uses its own
+prompts and also scores output quality (`Q`, out of 100), so these do not
+compare with the table above.
+
+| GPU | Model | Speed | Quality |
+| --- | --- | ---: | ---: |
+| 1x RTX 5090 | Qwen4-35B-A3B | [613.3 tok/s](https://llm-bench.io/benchmarks/cmy2q6kvu01iw01mm7r5o08iz) | 86.3 |
+| 1x RTX 3090 | Qwen4-35B-A3B | [263.6 tok/s](https://llm-bench.io/benchmarks/cmy2ly2rp01fc01mmz1a7wttk) | 87.4 |
+| 1x RTX 5090 | Qwen3.8-Flash-Next (177B, with system memory) | [140.7 tok/s](https://llm-bench.io/benchmarks/cmy0a7qsh006601mm4x5qpxk2) | 73.5 |
+| 1x RTX 4090 | Qwen3.8-Flash-Next (177B, with system memory) | [70.5 tok/s](https://llm-bench.io/benchmarks/cmy0er34k009k01mmfznxt31i) | 78.6 |
+
+The technical report in `docs/papers/` predates this release: its figures come
+from earlier builds and a different harness, so they do not compare with these.
+
+Datacenter GPUs are not supported in this repository. They are covered by a
+separately licensed commercial edition: contact `nicholas@steav.io`.
+
+---
+
+## Server Profiles & Loadout Flags (`:8085` vs. `:8086`)
+
+NeuTR enforces a hard dual-port firewall separating strict `0.000000 KL`
+lossless endpoints (`:8085`, `--hyperdrive lossless`) from experimental
+high-speed or compressed-KV endpoints (`:8086`, `--hyperdrive superluminal`).
+Every `:8086`-only mode or env var fails closed if passed to `:8085`.
+
+### `:8085` Lossless (`--hyperdrive lossless`, `0.000000 KL`, fail-closed)
+
+| Flag / Env Var | Default | Purpose |
+| --- | --- | --- |
+| `--kv-mode full-vmm` | default on `:8085` | Exact NVFP4 VMM KV cache (`3,744 B/tok`, `13` global layers x `288 B/tok/layer`). |
+| `--exec-mode auto\|all_in_vram\|strata_tiered_cache` | `auto` | Qwen MoE expert placement: `all_in_vram` when experts fit, or automatic fallback to lossless `strata_tiered_cache` (W-TinyLFU GPU cache + pinned host-RAM arena, e.g. Qwen 3.8 177B on 24–32 GiB GPUs). |
+| `--vram-budget-gib <GiB>` | `24` (explicit) / auto-sized (fallback) | Target GPU VRAM cap when `--exec-mode strata_tiered_cache` is active (e.g. `28` on a 32 GiB RTX 5090, `21` on a 24 GiB RTX 4090). |
+| `--no-dflash` | off (auto-load drafter) | Disables explicit and sibling DFlash-2 drafter auto-load for raw `M=1` AR baselines. |
+| `--max-context auto --kv-mode auto` | explicit size | Deterministic VRAM auto-sizer: `24 GB` -> `32K` (`max_slots=16` cap), `32 GB` -> `131K`, `<=200 GB` -> `262K`, `>200 GB` -> `1M` (`full-vmm` on `:8085`). |
+| `NEUTR_SM8X_ALLOW_OMNI64=1` | `0` (routes to Tree16) | Opt-in `OmniTrie64` on Ampere/Ada (`sm_86`/`sm_89`); off by default where TMA/PDL are absent. |
+| `NEUTR_BATCH_MAX_M=512` | `512` (`<=64` SMs) / `64` (`>64` SMs or `TP>=2`) | Auto-defaults to `512` on low-BW GPUs (e.g., GB10 `48` SMs) and `64` on high-BW GPUs / multi-GPU; explicit overrides clamp to `[64, 512]`. |
+| `NEUTR_L2_PERSIST_MB=<MB>` | `48` (`>=64 MiB` L2) / `25` (`>=40`) | Overrides L2 persisting cache carveout (`0` disables; caps at device max). |
+| `NEUTR_SM120_WS_MB=<MB>` | `128` | Overrides RTX 5090 cuBLASLt NVFP4 workspace (`0..512 MiB`) when `NEUTR_SM120_CUBLASLT_MLP=1`. |
+| `NEUTR_PREFILL_CHUNK=<N>` | `2048` (`>=28 GiB`) / `4096` (`>=96 GiB` UMA) / `1024` | Overrides prefill chunk cap on `sm_12x` GPUs (rounded to `64`, min `1024`). |
+| `NEUTR_SM120_CUBLASLT_MLP=1` | `0` (off) | Opt-in RTX 5090 (`sm_120a`) cuBLASLt W4A4 MLP (`+10.86 GiB` shadow weights; keep `0` for `1M/64`). |
+| `NEUTR_DF2_DOWN_V8=0` | `1` (on) | Disables DFlash-2 `VAR_A_V8` down-projection kernel on `sm_12x` (`>64` SMs, `M<=16`). |
+| `NEUTR_CASCADE_EMA_THRESH=<F>` | `5.0` | Overrides CascadeDF2 Deep-Spine `acc_ema` threshold (`0.0..20.0`). |
+| `NEUTR_CASCADE_P1_THRESH=<F>` | `0.85` | Overrides CascadeDF2 Deep-Spine root `p1` threshold (`0.0..1.0`). |
+| `NEUTR_TC_PF_BR16=1` | `0` (off) | Opt-in `Br=16` NVFP4 TC prefill attention kernel (default `0` after `32K/128K` A/B evaluation; pair w/ `NEUTR_TC_PF_DBUF=1`, `NEUTR_TC_PF_BR16_MIN_M`). |
+| `NEUTR_TC_PF_DBUF=1` | `0` (off) | Opt-in double-buffered staging for `Br=16` NVFP4 TC prefill attention. |
+| `STRATA_PF_FAST=0` | `1` (on) | Disables the fast FP16-activation prefill path (`M > 64`) when troubleshooting parity. |
+| `STRATA_GB10_UNBLOCK_SK=0` | `1` (on) | Blocks Stream-K QKVGate on GB10 when `PDL_ATTN` is enabled. |
+| `return_token_ids` (JSON) | `false` | `/v1/responses` RLVR flag: returns `prompt_token_ids`, `output_token_ids`, and aligned token-level logprobs. |
+| `raw_token_logprobs` (JSON) | `false` | `/v1/completions` RLVR flag: emits collision-free token IDs and raw per-step packets unaffected by stop trimming. |
+| `skip_special: false` (JSON) | `true` | `/v1/completions` flag (also accepts `skip_special_tokens`): preserves special tokens verbatim during decode. |
+| `continue_final_message` (JSON) | `false` | `/v1/chat/completions` flag: continues the final `assistant` message prefix without closing the turn. |
+| `GET /metrics` | enabled | Prometheus-style telemetry (plus `?format=json`), including `unsafe_excess_total` zero-leak assertions. |
+
+### `:8086` Superluminal (`--hyperdrive superluminal`, rejected on `:8085`)
+
+| Flag / Env Var | Optimizes | Measured Benefit | Trade-off / Caveat |
+| --- | --- | --- | --- |
+| `--kv-mode keepkv20` | More KV/context + spec stability | `2,371 B/tok` config ref (`2.85 bpe`, `-36.7%` raw global KV vs. `3,744 B/tok`); `1,322 MiB` VMM @ `524K` on GB10 (`-39.1%` vs. `2,172 MiB` est.); `auto` selects `64K` on `24 GB`; preserves DFlash-2 acceptance (`1.88` avg accepted / `2.88 tok/rd`, `30.71 tok/s` @ `262K`, `27.61 tok/s` @ `524K`). | Lossy `:8086`-only. On `Qwen2.5-7B-Instruct-1M` coupling probe, `keepkv20_int4` holds `kl=0.0006` (`hcos=0.9997`) at `32K`; Glimmer 128-token chain-of-thought probe `KL=0.0204`. |
+| `--kv-mode kivi2` | Minimum in-VRAM KV bytes | `2,080 B/tok` (`13 x 160 B/tok/layer`, `-44.4%` raw global KV vs. `3,744 B/tok`); `1,134 MiB` VMM @ `524K` on GB10 (`-47.8%` vs. `2,172 MiB` est.). | Lossy `:8086`-only. `Qwen2.5-7B-Instruct-1M` coupling probe shows `kivi2` target KL degrades `7.7x` from `8K->32K` (`0.0426->0.3288`, `hcos=0.9386`); live GB10 `262K` DFlash-2 dropped to `0.25` accepted (`13.57 tok/s`, `0.89x` vs. AR). |
+| `--kv-mode narmer-orbital` | Cold recall at extreme context | Fixed `7.72 MiB` hot GPU frame (`8,093,696 B` slab) + up to `100M`-token (`3,125,000` L1 block) cold NVMe recall via `O_DIRECT` + Castagnoli CRC32C (`STRATA_GLIMMER_NVME_DIR`, `STRATA_GLIMMER_NVME_MAX_GB`). | `:8086`-only; latency depends on NVMe bandwidth and cold-hit rate. |
+| `--kv-mode narmer-nope` | Fixed O(1) GPU KV memory | Fixed `7.72 MiB` O(1) GPU frame for Glimmer 1.5 (`7.67 MB` KV + `0.43 MB` meta = `8.09 MB`). | `:8086`-only; evicts older non-sink context without NVMe recall. |
+| `--kv-mode qsa` / `orbital-qsa` | Sparse long-context recall | Exact `32`-token block query-aware recall past `--qsa-threshold` (default `65536`; `orbital-qsa` spills cold blocks to NVMe up to `4M` tokens). | `:8086`-only; recall quality depends on `--qsa-threshold` and block scoring. |
+| `--mflash-kv` | Flash-paged KV / EXL3 (`:8086`) | Optional `--mflash-kv-pages` (default `4096`), `--mflash-lookahead-weights`, `--mflash-exl3-dir`, `--mflash-tq2`. | Default OFF; strictly isolated to `:8086`. |
+| `--wave8-turboquant` / `--wave8-lexhash` / `--wave8-thought-gate` | Experimental Wave 8 speed/memory | Opt-in bitflags for TurboQuant KV, LexHash QSA indexing, and dynamic ThoughtGate control. | Default OFF; strictly rejected on `:8085`. |
+| `STRATA_SPERLING_RING=1` | Retroactive KV rescue | Opt-in Sperling ring buffer (`STRATA_SPERLING_RING_TOK`, `STRATA_SPERLING_TTL`, `STRATA_SPERLING_KEEP_PCT`). | Default OFF; hard-rejected (`-8085`) on lossless port. |
+| `STRATA_PROV_BIAS_PATH=<file>` | Provenance attention bias | Loads `"NEUTRPRV"` binary table (`v1`: `n_tags=5`, `33,280 B`; `v2`: `n_tags=6`, `39,936 B`, tag `5 = PROV_RECALLED_STALE_KV`). | Default OFF; hard-rejected (`-8085`) on lossless port; strict CRC32 check. |
+| `--enable-somatic-telemetry` | Per-step confidence telemetry | Emits opt-in `choices[0].message.somatic_signals` (also request-level `include_somatic_signals: true`). | Default OFF; adds response payload metadata only when enabled. |
+| `STRATA_SHEXP_PARITY_UNFUSED=1` | Shared-expert numeric parity (`Qwen`) | Forces unfused shared-expert dispatch for `M < 256` to remove the fused-vs-unfused cliff (`engines/qwen/qwen_moe.cu`). | Default OFF; slower than fused Qwen dispatch. |
+
+### Launch Examples
+
+```bash
+# 1. :8085 Lossless auto-sized (any supported NVIDIA GPU)
+./zig/zig-out/bin/strata-openai-server \
+  --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --lib-path ./engines/glimmer/libstrata_glimmer_cuda.so \
+  --splines-dir ./splines \
+  --hyperdrive lossless --max-context auto --kv-mode auto --host 0.0.0.0 --port 8085
+
+# 2. :8085 Lossless Qwen 3.8 (177B MoE) on a 32 GiB RTX 5090 via tiered expert cache
+#    (--exec-mode auto also auto-selects strata_tiered_cache when experts exceed free VRAM)
+./zig/zig-out/bin/strata-openai-server \
+  --arch qwen --model-dir /models/Qwen3.8-Flash-Next-NVFP4 \
+  --lib-path ./engines/qwen/libstrata_qwen38_cuda.so \
+  --splines-dir ./splines \
+  --exec-mode strata_tiered_cache --vram-budget-gib 28 \
+  --hyperdrive lossless --host 0.0.0.0 --port 8085
+
+# 3. :8086 Superluminal long-context keepkv20 (or swap in narmer-orbital for 100M NVMe recall)
+# Build Glimmer with superluminal headers enabled first:
+#   make glimmer-superluminal CUDA_ARCH=sm_120a
+./zig/zig-out/bin/strata-openai-server \
+  --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --lib-path ./engines/glimmer/libstrata_glimmer_cuda.so \
+  --splines-dir ./splines \
+  --hyperdrive superluminal --max-context 524288 --kv-mode keepkv20 --host 0.0.0.0 --port 8086
+
+STRATA_GLIMMER_NVME_DIR=/path/to/nvme_spill STRATA_GLIMMER_NVME_MAX_GB=64 \
+  ./zig/zig-out/bin/strata-openai-server \
+  --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --lib-path ./engines/glimmer/libstrata_glimmer_cuda.so \
+  --splines-dir ./splines \
+  --hyperdrive superluminal --max-context 100000000 --kv-mode narmer-orbital --host 0.0.0.0 --port 8086
+```
+
+---
+
+## Highlights
+
+- **Zero-Python Control Plane:** Single native Zig binary serving OpenAI and
+  Anthropic APIs, streaming SSE, tool calling, legacy `/v1/completions`
+  `logprobs`, and SIMD tokenization with direct `dlopen` into GPU libraries.
+- **Multi-Arch Desktop Kernels:** Native Blackwell `m16n8k64` NVFP4 Tensor
+  Cores (`sm_121a`, `sm_120a`), Ada/Ampere W4A16 peak kernels (`sm_89`,
+  `sm_86`), plus wave32 WMMA and hipBLASLt on AMD Strix Halo (`gfx1151`).
+- **Exact `0.0 KL` Speculation & Constrained Decoding:** DFlash-2, tree-based
+  verification (`OmniTrie64`), and fused on-GPU `WarpPDA` tool/JSON grammar
+  enforcement inside the speculative verify loop.
+- **Memory & Prefix Efficiency:** Tier-isolated `RadixCoW` GPU + NVMe prefix
+  caching, hybrid SWA/NoPE VMM KV paging, and sink-protected eviction for long
+  conversations and multi-agent workloads.
+- **Strict Dual-Port Isolation:** Hard firewall separating lossless (`:8085`)
+  from experimental high-speed tiers (`:8086`) — experimental features fail
+  closed on lossless endpoints.
+- **Machine-Checked Formal Specification Certificates:** Five pure Lean 4.35
+  formal specification proofs (`Init` only, zero `sorry`, standard axioms only)
+  certifying mathematical models of spline bounds, speculative parity,
+  deterministic TP reductions, grammar soundness, and tier isolation alongside
+  empirical GPU kernel parity tests.
+
+---
+
+## Supported Hardware
+
+| Accelerator | Arch | Models |
+| --- | --- | --- |
+| **NVIDIA DGX Spark (GB10)** | `sm_121a` | Muse Glimmer 1.5, Qwen 3.8 / Qwen 4 |
+| **NVIDIA GeForce RTX 5090** | `sm_120a` | Muse Glimmer 1.5, Qwen 3.8 / Qwen 4 |
+| **NVIDIA GeForce RTX 4090** | `sm_89` | Muse Glimmer 1.5, Qwen 3.8 / Qwen 4 |
+| **NVIDIA GeForce RTX 3090** | `sm_86` | Muse Glimmer 1.5, Qwen 3.8 / Qwen 4 |
+| **AMD Ryzen AI Max+ (Strix Halo)** | `gfx1151` | Qwen 3.8 / Qwen 4 |
+
+---
+
+## Quick Start
+
+### Download Model Weights
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir /models/Muse-Glimmer-1.5-30B-NVFP4
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir /models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+```
+
+### Prebuilt Binary (Linux)
+
+Prebuilt release bundles cover `x86_64/sm_120a` (with an `aarch64` Zig-only
+fallback until native `sm_121a` runners publish). For `sm_86`, `sm_89`, native
+`sm_121a`, or AMD `gfx1151`, build from source below.
+
+```bash
+# Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local
+sh install.sh --version v1.3.0
+```
+
+### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
+
+```bash
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.0 .
+docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
+  neutr-engine:1.3.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
+  --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
+```
+
+### Build from Source
+
+**Prerequisites:** CUDA 13.0+ (NVIDIA) or ROCm 6.4+ (Strix Halo), Zig 0.14.1+,
+Python 3.10+ (audits/tools), Lean 4.35.0 (optional specification certificates).
+
+```bash
+# Build native Zig server (outputs to zig/zig-out/bin/)
+make zig-build && make zig-test
+
+# Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
+# Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
+make glimmer-cuda         CUDA_ARCH=sm_120a  # :8085 lossless default
+make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal headers
+
+# Build Qwen 3.8 / Qwen 4 backends (strict C ABI + per-arch spill ratchet)
+make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
+make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
+
+# Run full local preflight (hygiene, env-var/split-plan audits, 15 host C++20 tests, Zig, Lean 4)
+make preflight
+```
+
+Run `make help` for all targets. Compiled binaries in `zig/zig-out/bin/`:
+`strata-openai-server`, `strata-tok-check`, and `strata-bench`.
+
+---
+
+## Milestone Timeline
+
+| Stage | Milestone | Highlights |
+| --- | --- | --- |
+| **Foundation** | Core Engine & Proof Gate | Native Zig server, CUDA/HIP backends, ZE/MZE verification, spline certification |
+| **Wave 5** | Context & Prefix Scaling | Cascaded DFlash-2, tier-isolated `RadixCoW`, `OrbitalQSA` 4M context, `NoPeGist` |
+| **Wave 8** | Exact Coupling & Multi-GPU | `0.0 KL` `SpecTr` coupling, deterministic `TP=1/2/4` reductions, Wave 8 ABI |
+| **Wave 9** | High-Throughput Speculation | `OmniTrie64`, graphed `WarpPDA` fusion, 22-bit E8P codec, fair scheduler |
+| **Wave 11** | Tier Isolation & Paging | `:8086` `MFlashKV` / `EXL3`, sink-protected VMM eviction, `:8085`/`:8086` firewall |
+| **Current** | Desktop-Only Split & Hardening | `DGX Spark`/`5090`/`4090`/`3090`/`Strix Halo` scope, `100M` `narmer-orbital`, `NEUTRPRV` v2, RLVR API flags, clean CI |
+
+---
+
+## Documentation & Layout
+
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the full module-by-module
+implementation breakdown across `engines/`, `zig/`, `formal/lean/`, `tests/`,
+and `tools/`. The technical report on the engine—with proofs, measurements,
+and limitations—is in **[docs/papers/neutr-engine/](docs/papers/neutr-engine/)**.
+
+```text
+engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
+zig/       Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
+formal/    5 Lean 4.35 formal specification certificates
+tests/     CUDA, ROCm/HIP, and host C++20 test suites
+tools/     Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
+docs/      Architecture reference, comparison diagrams, and technical report
+```
+
+---
+
+## Acknowledgments & Inspiration
+
+NeuTR Engine is original clean-room software, and we owe a huge debt of
+gratitude to the open research, libraries, and engineers whose work inspired
+specific components:
+
+### Speculative Decoding, Kernels & Serving
+- **[z-lab/dflash](https://github.com/z-lab/dflash)** (Jian Chen, Yesheng Liang,
+  Zhijian Liu — UC San Diego / Z Lab) — block-diffusion speculative drafting
+  (`DFlash-2`).
+- **[ZE / MZE](https://arxiv.org/abs/2612.25280)** (Morris Yau, Chris Ré, Percy
+  Liang) — Zero Entropy and Monotone Zero Entropy speculative verification
+  formulations.
+- **SpecTr** (Sun et al., NeurIPS 2023) — optimal-transport multi-draft lossless
+  speculative coupling.
+- **[TokTier](https://arxiv.org/abs/2607.29678)** (Zhenyu Zhang & Zhichao Cao,
+  Arizona State University) and **SieveTok** (*Stateless, Exact GPU Tokenization
+  for Batch and Online Workloads*) — exact tokenization and offline-verified L2
+  vocabulary sieve concepts for exact BPE tokenization.
+- **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)** (Georgi
+  Gerganov & contributors) — `engines/common/ggml_iq_tables.h` (MIT) and
+  GGUF/GGML block quantization formats.
+- **QuIP#** (Tseng et al.) and **ExLlamaV3** (turboderp) — 8D Gosset `E8P`
+  lattice quantization formulations.
+- **FlashAttention / FlashDecoding** (Tri Dao & collaborators) and **Stream-K**
+  (Osama et al.) — fused attention and load-balanced persistent GEMM scheduling.
+- **[SGLang](https://github.com/sgl-project/sglang)** (`RadixAttention` and
+  overlap scheduling), **[vLLM](https://github.com/vllm-project/vllm)**
+  (`PagedAttention`, Kwon et al.), and
+  **[Niko1221/Strata](https://github.com/Niko1221/Strata)** — serving runtime
+  patterns and reference baselines.
+- **XGrammar / Outlines** — structured pushdown-automaton decoding inspiring
+  on-GPU `WarpPDA`.
+- **andginja (`spark.cu`)** — `sm_121a` DGX Spark cache-hint and bandwidth
+  investigations.
+- **`shardiolabs/recipes`** (`muse-glimmer-1.5-30b-tool-calling-rtx5090`) —
+  surfacing Muse Glimmer tool-calling and tokenizer sanitizer edge cases.
+
+### KV Cache Compression & Long-Context Memory
+- **KIVI** (Liu et al., ICML 2024) — asymmetric per-channel K / per-token V
+  low-bit KV quantization (`KIVI-INT2-g64` / `KIVI-INT4-g64`).
+- **H2O** (Zhang et al., NeurIPS 2023) — Heavy-Hitter Oracle attention-based
+  block importance scoring (`keepkv20`).
+- **SnapKV** (Li et al.) and **Quest** (Tang et al.) — observation-window and
+  block-level query-aware KV selection baselines.
+- **Semantic Gravity Fields** (Curtis Siemens, 2026,
+  [arXiv:2612.17084](https://arxiv.org/abs/2612.17084)) — introduced orbital
+  memory and orbital recall: exact statements kept outside the model with
+  their source and recalled into context when a turn needs them. Our Orbital
+  Memory work (the ORB1 session log, and ORB2, a multimodal version in
+  progress) uses the term and builds on the idea.
+
+### Cognitive Science, Neuroscience & Economics Inspirations
+- **George Sperling (1960)** — iconic-memory partial-report paradigm inspiring
+  the opt-in Sperling retroactive KV ring buffer
+  (`strata_glimmer_sperling_ring.cuh`).
+- **Erich von Holst & Horst Mittelstaedt (1950)** and **Roger W. Sperry (1950)**
+  — efference copy / corollary discharge inspiring the opt-in 5- and 6-tag
+  provenance bias (`strata_glimmer_prov_bias.cuh`).
+- **William James (1890)** — *The Principles of Psychology* inspiring the
+  opt-in somatic confidence telemetry (`--enable-somatic-telemetry`).
+- **Martin L. Weitzman (1979)** — optimal search stopping inspiring dynamic
+  loop early-exit halting (`engines/qwen/strata_weitzman_halt_eps.h`).
+- **Frank P. Ramsey & Marcel Boiteux** — elasticity-weighted allocation
+  inspiring diagonal-Fisher shared-basis MoE rank allocation
+  (`tools/factorize_shared_basis_moe.py`).
+
+### Ecosystems & Models
+- **Meta (`muse-inference` / Muse Glimmer 1.5)**, **Alibaba Qwen (`Qwen 3.8` /
+  `Qwen 4`)**, **HuggingFace (`SafeTensors`, `tokenizers`)**, **Zig**, and
+  **Lean 4** (Leonardo de Moura & the Lean FRO).
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license terms and
+vendored/external provenance.
+
+---
+
+## License
+
+NeuTR Engine is **Source-Available** under the **PolyForm Noncommercial
+License 1.0.0** — free for personal, academic, hobby, and noncommercial use.
+See [LICENSE](LICENSE) for full terms, [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)
+for commercial licensing (**Nicholas <nicholas@steav.io>**), and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attributions.

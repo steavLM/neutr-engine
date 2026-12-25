@@ -1,0 +1,78 @@
+# Self-hosted GPU hardware verification (DGX Spark GB10 sm_121a & RTX 5090 sm_120a).
+# Security boundary: NEVER triggers on pull_request from forks. Only runs on push
+# to main or manual workflow_dispatch when repository variable ENABLE_SELF_HOSTED_GPU_CI=true.
+name: gpu-silicon
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target GPU runner"
+        type: choice
+        default: "all"
+        options:
+          - "all"
+          - "sm_121a"
+          - "sm_120a"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neutr-engine-gpu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gb10-sm121a:
+    name: DGX Spark GB10 Live Silicon Tests (sm_121a)
+    if: >-
+      vars.ENABLE_SELF_HOSTED_GPU_CI == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.arch == 'all' || inputs.arch == 'sm_121a')
+    runs-on: [self-hosted, linux, arm64, gb10]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and run live sm_121a GPU unit tests
+        run: |
+          set -euo pipefail
+          nvidia-smi
+          NVCC_FLAGS=(-O3 -std=c++17 -gencode=arch=compute_121a,code=sm_121a -DSTRATA_HAS_BLACKWELL_FP4=1 -Iengines/common -Iengines/qwen -Iengines/glimmer)
+          nvcc "${NVCC_FLAGS[@]}" tests/qwen/test_weitzman_halt_eps.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_weitzman_halt_eps"
+          "$RUNNER_TEMP/test_weitzman_halt_eps"
+          nvcc "${NVCC_FLAGS[@]}" tests/qwen/test_sbm1_v2_diag_fisher.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_sbm1_v2_diag_fisher"
+          "$RUNNER_TEMP/test_sbm1_v2_diag_fisher"
+          nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_mflash_kv_8086.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_mflash_kv_8086"
+          "$RUNNER_TEMP/test_mflash_kv_8086"
+          nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_vmm_page_residency.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_vmm_page_residency"
+          "$RUNNER_TEMP/test_vmm_page_residency"
+
+  rtx5090-sm120a:
+    name: GeForce RTX 5090 Live Silicon Tests (sm_120a)
+    if: >-
+      vars.ENABLE_SELF_HOSTED_GPU_CI == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.arch == 'all' || inputs.arch == 'sm_120a')
+    runs-on: [self-hosted, linux, x64, rtx5090]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and run live sm_120a GPU unit tests
+        run: |
+          set -euo pipefail
+          nvidia-smi
+          NVCC_FLAGS=(-O3 -std=c++17 -gencode=arch=compute_120a,code=sm_120a -DSTRATA_HAS_BLACKWELL_FP4=1 -Iengines/common -Iengines/qwen -Iengines/glimmer)
+          nvcc "${NVCC_FLAGS[@]}" tests/qwen/test_weitzman_halt_eps.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_weitzman_halt_eps"
+          "$RUNNER_TEMP/test_weitzman_halt_eps"
+          nvcc "${NVCC_FLAGS[@]}" tests/qwen/test_sbm1_v2_diag_fisher.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_sbm1_v2_diag_fisher"
+          "$RUNNER_TEMP/test_sbm1_v2_diag_fisher"
+          nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_mflash_kv_8086.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_mflash_kv_8086"
+          "$RUNNER_TEMP/test_mflash_kv_8086"
+          nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_vmm_page_residency.cu -lcublas -lcuda -o "$RUNNER_TEMP/test_vmm_page_residency"
+          "$RUNNER_TEMP/test_vmm_page_residency"

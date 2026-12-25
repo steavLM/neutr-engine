@@ -1,0 +1,47 @@
+# Build outputs and shared libraries
+*.so
+*.so.*
+*.o
+*.a
+*.ptx
+*.cubin
+*.fatbin
+
+# Compiled test binaries
+tests/glimmer/test_glimmer_*
+!tests/glimmer/test_glimmer_*.cu
+tests/qwen/test_*
+!tests/qwen/test_*.cu
+!tests/qwen/test_*.cpp
+engines/glimmer/test_*
+engines/qwen/test_*
+
+# Zig build cache and artifacts
+zig/zig-out/
+zig/.zig-cache/
+.zig-cache/
+zig-out/
+zig/libvision.a
+zig/libvision.a.o
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Lean build artifacts
+.lake/
+*.olean
+*.ilean
+*.c
+
+# Model weights, caches, and secrets
+*.safetensors
+*.gguf
+*.bin
+*.pem
+*.key
+.env
+.env.*
+.DS_Store

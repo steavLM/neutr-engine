@@ -1,0 +1,487 @@
+# Continuous Integration for NeuTR Engine (Source-Available, PolyForm-Noncommercial-1.0.0)
+# Fork pull requests always run exclusively on ephemeral GitHub-hosted ubuntu-24.04
+# runners (per SECURITY.md) with read-only permissions and zero secrets.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      write_spill_baselines:
+        description: "Write and upload refreshed Qwen PTX spill baseline JSONs instead of failing ratchet"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neutr-engine-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-tools:
+    name: Hygiene, SPDX, Python & Host C++20
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Repo hygiene, SPDX, license, and secret scan
+        run: python3 tools/check_repo_hygiene.py .
+
+      - name: Shell script syntax check
+        run: |
+          sh -n install.sh
+          bash -n benchmarks/run_suite.sh engines/qwen/build_cuda.sh engines/qwen/build_hip.sh engines/glimmer/build_glimmer_cuda.sh
+
+      - name: Byte-compile Python tooling and test suites
+        run: python3 -m py_compile tools/*.py tools/moe_convert/*.py tests/common/*.py tests/qwen/*.py
+
+      - name: Env-var, doc-sync, arch-macro, and split-plan audits
+        run: |
+          python3 tools/audit_env_vars.py --format json --strict-macros --check-docs docs/ENV_VARS.md > "$RUNNER_TEMP/env_audit.json"
+          python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["summary"], indent=2))' "$RUNNER_TEMP/env_audit.json"
+          python3 tools/check_flash_split_plan.py
+
+      - name: Common architecture Python unit tests
+        run: |
+          python3 -m unittest \
+            tests/common/test_audit_env_vars.py \
+            tests/common/test_check_cabi_exports.py \
+            tests/common/test_verify_parity_and_determinism.py -v
+          python3 tools/verify_parity_and_determinism.py --self-test
+
+      - name: Shared-basis MoE factorization and NVFP4 packer tests
+        run: |
+          python3 -m pip install --no-cache-dir numpy
+          python3 tools/factorize_shared_basis_moe.py --self-test
+          python3 tools/build_glimmer_photon_ghf1.py --self-test
+          python3 tests/qwen/test_pack_qwen38_nvfp4.py
+
+      - name: Host C++20 conditional loop graph unit tests
+        run: |
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen \
+            tests/qwen/test_loop_cond_graph.cpp -o "$RUNNER_TEMP/test_loop_cond_graph"
+          "$RUNNER_TEMP/test_loop_cond_graph"
+
+      - name: Host C++20 common contract unit tests
+        run: |
+          g++ -O2 -std=c++20 -Wall -Wextra -Werror -Iengines/common \
+            tests/common/test_p6_format.cpp -o "$RUNNER_TEMP/test_p6_format"
+          "$RUNNER_TEMP/test_p6_format"
+          g++ -O2 -std=c++20 -Wall -Wextra -Werror -Iengines/common \
+            tests/common/test_manifest_contract.cpp -o "$RUNNER_TEMP/test_manifest_contract"
+          "$RUNNER_TEMP/test_manifest_contract"
+          g++ -O2 -std=c++20 -Wall -Wextra -Werror -DSTRATA_HAS_BLACKWELL_FP4=1 -DTEST_EXPECT_BLACKWELL_FP4=1 \
+            -Iengines/common tests/common/test_manifest_contract.cpp -o "$RUNNER_TEMP/test_manifest_contract_fp4"
+          "$RUNNER_TEMP/test_manifest_contract_fp4"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_strata_env.cpp -o "$RUNNER_TEMP/test_strata_env"
+          "$RUNNER_TEMP/test_strata_env"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_fp_host_math.cpp -o "$RUNNER_TEMP/test_fp_host_math"
+          "$RUNNER_TEMP/test_fp_host_math"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_safetensors_json.cpp -o "$RUNNER_TEMP/test_safetensors_json"
+          "$RUNNER_TEMP/test_safetensors_json"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_mix1_e8p_primitives.cpp -o "$RUNNER_TEMP/test_mix1_e8p_primitives"
+          "$RUNNER_TEMP/test_mix1_e8p_primitives"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/qwen \
+            tests/qwen/test_photon_stub.cpp -o "$RUNNER_TEMP/test_photon_stub"
+          "$RUNNER_TEMP/test_photon_stub"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_lm_cert_core.cpp -o "$RUNNER_TEMP/test_lm_cert_core"
+          "$RUNNER_TEMP/test_lm_cert_core"
+          g++ -O2 -std=c++20 -Wall -Wextra -Iengines/common -Iengines/qwen \
+            tests/qwen/test_q38_cpu_moe.cpp -o "$RUNNER_TEMP/test_q38_cpu_moe"
+          "$RUNNER_TEMP/test_q38_cpu_moe"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_dflash2_core.cpp -o "$RUNNER_TEMP/test_dflash2_core"
+          "$RUNNER_TEMP/test_dflash2_core"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/glimmer \
+            tests/glimmer/test_prov_bias_host.cpp -o "$RUNNER_TEMP/test_prov_bias_host"
+          "$RUNNER_TEMP/test_prov_bias_host"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/glimmer \
+            tests/glimmer/test_orb2_splice_host.cpp -o "$RUNNER_TEMP/test_orb2_splice_host"
+          "$RUNNER_TEMP/test_orb2_splice_host"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread -Iengines/common \
+            tests/common/test_dist_group_orbital_tp.cpp -o "$RUNNER_TEMP/test_dist_group_orbital_tp"
+          "$RUNNER_TEMP/test_dist_group_orbital_tp"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen \
+            tests/common/test_orbital_tp_sync.cpp -o "$RUNNER_TEMP/test_orbital_tp_sync"
+          "$RUNNER_TEMP/test_orbital_tp_sync"
+
+  zig-server-and-tests:
+    name: Zig 0.14.1 Server Build, Cross-Compile & Unit Tests
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    env:
+      ZIG_VERSION: "0.14.1"
+      ZIG_TARBALL: "zig-x86_64-linux-0.14.1.tar.xz"
+      ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned Zig toolchain
+        id: cache-zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/zig-0.14.1
+          key: zig-x86_64-linux-0.14.1-${{ env.ZIG_SHA256 }}
+
+      - name: Install SHA-256 verified Zig 0.14.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.local/zig-0.14.1"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            mkdir -p "$ZIG_DIR"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "$RUNNER_TEMP/${ZIG_TARBALL}"
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/${ZIG_TARBALL}" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/${ZIG_TARBALL}" --strip-components=1 -C "$ZIG_DIR"
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+
+      - name: Run Zig unit test suite
+        working-directory: zig
+        run: zig build test --summary all
+
+      - name: ReleaseFast build (x86_64 Linux)
+        working-directory: zig
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: ReleaseFast cross-compile check (aarch64 Linux / DGX Spark)
+        working-directory: zig
+        run: zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast
+
+  lean4-formal-certs:
+    name: Lean 4.35.0 Formal Certificates (Zero Sorry / Standard Axioms)
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || vars.LEAN_CI_RUNNER || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    env:
+      LEAN_TOOLCHAIN: "leanprover/lean4:v4.35.0"
+      ELAN_VERSION: "v4.1.2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache elan Lean 4.35.0 toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: elan-linux-${{ runner.arch }}-v4.1.2-lean-v4.35.0
+
+      - name: Install pinned Lean 4.35.0 via pinned elan release
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64|amd64) ELAN_TARGET="x86_64-unknown-linux-gnu" ;;
+            aarch64|arm64) ELAN_TARGET="aarch64-unknown-linux-gnu" ;;
+            *)
+              echo "Unsupported runner arch for elan: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -x "$HOME/.elan/bin/lean" ]; then
+            ELAN_TAR="$RUNNER_TEMP/elan-${ELAN_TARGET}.tar.gz"
+            curl -fsSL "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-${ELAN_TARGET}.tar.gz" -o "$ELAN_TAR"
+            tar -xzf "$ELAN_TAR" -C "$RUNNER_TEMP"
+            chmod +x "$RUNNER_TEMP/elan-init"
+            "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain "$LEAN_TOOLCHAIN"
+            rm -f "$ELAN_TAR" "$RUNNER_TEMP/elan-init"
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          if ! elan toolchain list | grep -Fq "$LEAN_TOOLCHAIN"; then
+            elan toolchain install "$LEAN_TOOLCHAIN"
+          fi
+          elan default "$LEAN_TOOLCHAIN"
+          lean --version
+
+      - name: Verify all 5 Glimmer Lean 4 certificates (warning-as-error, zero sorry, standard axioms)
+        shell: bash
+        run: |
+          set -euo pipefail
+          certs=(formal/lean/NeuTRGlimmer*Cert.lean)
+          if [ "${#certs[@]}" -ne 5 ]; then
+            echo "Expected 5 Lean certificates, found ${#certs[@]}" >&2
+            exit 1
+          fi
+          for cert in "${certs[@]}"; do
+            echo "=== Verifying $cert ==="
+            python3 - "$cert" <<'PY'
+          import re, sys
+
+          path = sys.argv[1]
+          src = open(path, "r", encoding="utf-8").read()
+
+          out = []
+          i = 0
+          n = len(src)
+          block_depth = 0
+          in_str = False
+          in_chr = False
+          while i < n:
+              ch = src[i]
+              nxt = src[i + 1] if i + 1 < n else ""
+              if block_depth > 0:
+                  if ch == "/" and nxt == "-":
+                      block_depth += 1
+                      out.append("  ")
+                      i += 2
+                  elif ch == "-" and nxt == "/":
+                      block_depth -= 1
+                      out.append("  ")
+                      i += 2
+                  elif ch == "\n":
+                      out.append("\n")
+                      i += 1
+                  else:
+                      out.append(" ")
+                      i += 1
+              elif in_str:
+                  out.append(ch)
+                  if ch == "\\" and i + 1 < n:
+                      out.append(nxt)
+                      i += 2
+                  else:
+                      if ch == '"':
+                          in_str = False
+                      i += 1
+              elif in_chr:
+                  out.append(ch)
+                  if ch == "\\" and i + 1 < n:
+                      out.append(nxt)
+                      i += 2
+                  else:
+                      if ch == "'":
+                          in_chr = False
+                      i += 1
+              elif ch == "-" and nxt == "-":
+                  while i < n and src[i] != "\n":
+                      out.append(" ")
+                      i += 1
+              elif ch == "/" and nxt == "-":
+                  block_depth = 1
+                  out.append("  ")
+                  i += 2
+              elif ch == '"':
+                  in_str = True
+                  out.append(ch)
+                  i += 1
+              elif ch == "'" and i + 2 < n and (src[i + 1] == "\\" or src[i + 2] == "'"):
+                  in_chr = True
+                  out.append(ch)
+                  i += 1
+              else:
+                  out.append(ch)
+                  i += 1
+
+          stripped = "".join(out)
+          pat = re.compile(r"\b(sorry|admit|unsafe|implemented_by|extern|native_decide)\b|^\s*axiom\s+")
+          hits = []
+          for lineno, line in enumerate(stripped.splitlines(), 1):
+              if pat.search(line):
+                  hits.append((lineno, line))
+          if hits:
+              for lineno, line in hits:
+                  print(f"{path}:{lineno}: {line}", file=sys.stderr)
+              print(f"FAIL: forbidden proof-escape/custom-axiom construct found in {path}", file=sys.stderr)
+              sys.exit(1)
+          PY
+            out="$(lean -DwarningAsError=true "$cert" 2>&1)"
+            echo "$out"
+            LEAN_OUT="$out" python3 - "$cert" <<'PY'
+          import os, re, sys
+
+          cert = sys.argv[1]
+          text = os.environ.get("LEAN_OUT", "")
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          forbidden_re = re.compile(r"\b(?:sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler)\b")
+          dep_re = re.compile(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", re.S)
+          none_re = re.compile(r"'([^']+)'\s+does not depend on any axioms")
+
+          if forbidden_re.search(text):
+              print(f"FAIL: forbidden axiom token detected in {cert}", file=sys.stderr)
+              sys.exit(1)
+
+          checked = 0
+          for m in dep_re.finditer(text):
+              checked += 1
+              thm = m.group(1)
+              axioms = [a.strip() for a in m.group(2).split(",") if a.strip()]
+              bad = [a for a in axioms if a not in allowed]
+              if bad:
+                  print(f"FAIL: {cert} theorem '{thm}' uses non-standard axioms: {bad}", file=sys.stderr)
+                  sys.exit(1)
+          for _ in none_re.finditer(text):
+              checked += 1
+
+          if checked == 0:
+              print(f"FAIL: {cert} emitted 0 `#print axioms` audit lines", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {cert} verified {checked} theorem axiom audit line(s) (standard axioms only)")
+          PY
+          done
+
+  cuda-compile-and-spill-audit:
+    name: CUDA 13.0 Compile & PTX Spill Audit (${{ matrix.arch }})
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || vars.CUDA_CI_RUNNER || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [sm_86, sm_89, sm_120a, sm_121a]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run CUDA 13 Glimmer, Qwen4 & unit-test compile checks (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          WRITE_SPILL_BASELINES: ${{ github.event_name == 'workflow_dispatch' && inputs.write_spill_baselines == true && '1' || '0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -d '' CUDA_SCRIPT <<'EOS' || true
+          set -euo pipefail
+          nvcc --version
+          OUT_TMP="$(mktemp -d)"
+          trap 'rm -rf "$OUT_TMP"' EXIT
+
+          # Run Qwen build concurrently with Glimmer (default + superluminal) and the
+          # 4 standalone .cu unit tests so single-TU qwen_device_tu.cu dominates wall time.
+          (
+            if [ "${WRITE_SPILL_BASELINES:-0}" = "1" ]; then
+              STRATA_CUDA_ARCH="$TARGET_ARCH" \
+                STRATA_CABI_CHECK=strict \
+                STRATA_SPILL_AUDIT=report \
+                ./engines/qwen/build_cuda.sh
+              python3 tools/audit_ptx_spills.py \
+                engines/qwen/libstrata_qwen38_cuda.so \
+                --cuobjdump "$(command -v cuobjdump)" \
+                --write-baseline "qwen_${TARGET_ARCH}.json"
+              chmod 0644 "qwen_${TARGET_ARCH}.json"
+            else
+              STRATA_CUDA_ARCH="$TARGET_ARCH" \
+                STRATA_CABI_CHECK=strict \
+                STRATA_SPILL_AUDIT=ratchet \
+                STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${TARGET_ARCH}.json" \
+                ./engines/qwen/build_cuda.sh
+            fi
+          ) >"$OUT_TMP/qwen.log" 2>&1 &
+          PID_QWEN=$!
+
+          # Glimmer default + superluminal: strict 0B spills & header-driven exact C ABI check
+          STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh \
+            --arch "$TARGET_ARCH" --out "$OUT_TMP/libstrata_glimmer_def.so" \
+            >"$OUT_TMP/glimmer_def.log" 2>&1 &
+          PID_GLIM_DEF=$!
+
+          STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh \
+            --arch "$TARGET_ARCH" --superluminal --out "$OUT_TMP/libstrata_glimmer_sup.so" \
+            >"$OUT_TMP/glimmer_sup.log" 2>&1 &
+          PID_GLIM_SUP=$!
+
+          RC_GLIM_DEF=0; RC_GLIM_SUP=0
+          wait "$PID_GLIM_DEF" || RC_GLIM_DEF=$?
+          wait "$PID_GLIM_SUP" || RC_GLIM_SUP=$?
+          echo "=== Glimmer default ($TARGET_ARCH) ==="
+          cat "$OUT_TMP/glimmer_def.log"
+          echo "=== Glimmer superluminal ($TARGET_ARCH) ==="
+          cat "$OUT_TMP/glimmer_sup.log"
+
+          # Standalone CUDA unit-test compiles (run in two parallel pairs while Qwen compiles)
+          SUFFIX="${TARGET_ARCH#sm_}"
+          NVCC_FLAGS=(-O3 -std=c++17 "-gencode=arch=compute_${SUFFIX},code=${TARGET_ARCH}" -Iengines/common -Iengines/qwen -Iengines/glimmer)
+          if [[ "$TARGET_ARCH" == "sm_120a" || "$TARGET_ARCH" == "sm_121a" ]]; then
+            NVCC_FLAGS+=(-DSTRATA_HAS_BLACKWELL_FP4=1)
+          fi
+
+          nvcc "${NVCC_FLAGS[@]}" tests/qwen/test_weitzman_halt_eps.cu -lcublas -lcuda -o "$OUT_TMP/test_weitzman_halt_eps" \
+            >"$OUT_TMP/test1.log" 2>&1 &
+          P_T1=$!
+          nvcc "${NVCC_FLAGS[@]}" tests/qwen/test_sbm1_v2_diag_fisher.cu -lcublas -lcuda -o "$OUT_TMP/test_sbm1_v2_diag_fisher" \
+            >"$OUT_TMP/test2.log" 2>&1 &
+          P_T2=$!
+          RC_T1=0; RC_T2=0
+          wait "$P_T1" || RC_T1=$?
+          wait "$P_T2" || RC_T2=$?
+
+          nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_mflash_kv_8086.cu -lcublas -lcuda -o "$OUT_TMP/test_mflash_kv_8086" \
+            >"$OUT_TMP/test3.log" 2>&1 &
+          P_T3=$!
+          nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_vmm_page_residency.cu -lcublas -lcuda -o "$OUT_TMP/test_vmm_page_residency" \
+            >"$OUT_TMP/test4.log" 2>&1 &
+          P_T4=$!
+          RC_T3=0; RC_T4=0
+          wait "$P_T3" || RC_T3=$?
+          wait "$P_T4" || RC_T4=$?
+
+          echo "=== CUDA unit-test compiles ($TARGET_ARCH) ==="
+          cat "$OUT_TMP/test1.log" "$OUT_TMP/test2.log" "$OUT_TMP/test3.log" "$OUT_TMP/test4.log"
+
+          RC_QWEN=0
+          wait "$PID_QWEN" || RC_QWEN=$?
+          echo "=== Qwen4 ($TARGET_ARCH) ==="
+          cat "$OUT_TMP/qwen.log"
+
+          if (( RC_GLIM_DEF != 0 || RC_GLIM_SUP != 0 || RC_T1 != 0 || RC_T2 != 0 || RC_T3 != 0 || RC_T4 != 0 || RC_QWEN != 0 )); then
+            echo "FAIL: glimmer_def=${RC_GLIM_DEF} glimmer_sup=${RC_GLIM_SUP} tests=(${RC_T1},${RC_T2},${RC_T3},${RC_T4}) qwen=${RC_QWEN}" >&2
+            exit 1
+          fi
+
+          if [[ "$TARGET_ARCH" == "sm_120a" || "$TARGET_ARCH" == "sm_121a" ]]; then
+            res="$(cuobjdump --dump-resource-usage engines/qwen/libstrata_qwen38_cuda.so | grep -A 3 'k_gemm_nvfp4_cp2_6kILi1ELb0ELb0E' | awk 'NR<=6')"
+            echo "$res"
+            echo "$res" | grep -q 'STACK:0'
+          fi
+          EOS
+          NVCC_BIN="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
+          if [ -x "$NVCC_BIN" ] && "$NVCC_BIN" --version | grep -qE 'release 13\.'; then
+            export PATH="$(dirname "$NVCC_BIN"):$PATH"
+            bash -c "$CUDA_SCRIPT"
+          elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/work" \
+              -e "TARGET_ARCH=$TARGET_ARCH" \
+              -e "WRITE_SPILL_BASELINES=$WRITE_SPILL_BASELINES" \
+              -e "CUDA_SCRIPT=$CUDA_SCRIPT" \
+              nvidia/cuda:13.0.3-devel-ubuntu24.04 \
+              bash -euo pipefail -c '
+                apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 binutils >/dev/null
+                cd /work
+                bash -c "$CUDA_SCRIPT"
+              '
+          else
+            echo "::error::Neither CUDA 13 nvcc nor Docker is available on this runner." >&2
+            exit 1
+          fi
+
+      - name: Upload refreshed Qwen spill baseline (${{ matrix.arch }})
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.write_spill_baselines == true }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qwen-spill-baseline-${{ matrix.arch }}
+          path: qwen_${{ matrix.arch }}.json
+          if-no-files-found: error
+          retention-days: 7

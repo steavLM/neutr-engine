@@ -1,0 +1,7 @@
+md_title: "NeuTR Engine: Device-Resident Speculative Decoding for Mixture-of-Experts Serving"
+md_lines:
+  - "**Nicholas Tran**, STEAV"
+  - "Source: <https://github.com/steavLM/neutr-engine> (PolyForm Noncommercial 1.0.0)"
+  - "Revision of the NeuTR technical report of 6 December 2026, rewritten to describe the released engine"
+md_appendix_start: "app:builds"
+md_pdf: "NeuTR-Engine-report.pdf"

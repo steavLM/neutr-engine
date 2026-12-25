@@ -1,0 +1,70 @@
+\begin{thebibliography}{9}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Chen et~al.(2023)Chen, Borgeaud, Irving, Lespiau, Sifre, and
+  Jumper]{chen2023speculative}
+C.~Chen, S.~Borgeaud, G.~Irving, J.-B. Lespiau, L.~Sifre, and J.~Jumper.
+\newblock Accelerating large language model decoding with speculative sampling,
+  2023.
+
+\bibitem[Gerganov and Contributors(2024)]{gerganov2024llamacpp}
+G.~Gerganov and Contributors.
+\newblock \texttt{llama.cpp}: {LLM} inference in {C/C++}.
+\newblock \url{https://github.com/ggml-org/llama.cpp}, 2024.
+
+\bibitem[Kwon et~al.(2023)Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang,
+  and Stoica]{kwon2023vllm}
+W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H. Yu, J.~E. Gonzalez,
+  H.~Zhang, and I.~Stoica.
+\newblock Efficient memory management for large language model serving with
+  {PagedAttention}.
+\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems
+  Principles (SOSP)}, pages 611--626, 2023.
+
+\bibitem[Leviathan et~al.(2023)Leviathan, Kalman, and
+  Matias]{leviathan2023speculative}
+Y.~Leviathan, M.~Kalman, and Y.~Matias.
+\newblock Fast inference from transformers via speculative decoding.
+\newblock In \emph{Proceedings of the 40th International Conference on Machine
+  Learning (ICML)}, 2023.
+
+\bibitem[Liu et~al.(2024)Liu, Yuan, Jin, Zhong, Xu, Braverman, Chen, and
+  Hu]{liu2024kivi}
+Z.~Liu, J.~Yuan, H.~Jin, S.~Zhong, Z.~Xu, V.~Braverman, B.~Chen, and X.~Hu.
+\newblock {KIVI}: A tuning-free asymmetric 2bit quantization for {KV} cache.
+\newblock In \emph{Proceedings of the 41st International Conference on Machine
+  Learning (ICML)}, 2024.
+
+\bibitem[{NVIDIA}(2024)]{tensorrtllm2024}
+{NVIDIA}.
+\newblock {TensorRT-LLM}: A {TensorRT} toolbox for optimized large language
+  model inference.
+\newblock \url{https://github.com/NVIDIA/TensorRT-LLM}, 2024.
+
+\bibitem[Sun et~al.(2023)Sun, Suresh, Ro, Beirami, Jain, and Yu]{sun2023spectr}
+Z.~Sun, A.~T. Suresh, J.~H. Ro, A.~Beirami, H.~Jain, and F.~Yu.
+\newblock {SpecTr}: Fast speculative decoding via optimal transport.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2023.
+
+\bibitem[Tran(2026)]{tran2026neutr}
+N.~Tran.
+\newblock {NeuTR}: Single-graph neural execution from formally verified integer
+  circuits to a {27B} {LLM} application on the {GPU}.
+\newblock Technical report, STEAV, Dec. 2026.
+\newblock Technical report, 6 December 2026. Included in this repository under
+  \texttt{docs/papers/neutr-single-graph}.
+
+\bibitem[Zheng et~al.(2024)Zheng, Yin, Xie, Sun, Huang, Yu, Cao, Kozyrakis,
+  Stoica, Gonzalez, Barrett, and Sheng]{zheng2024sglang}
+L.~Zheng, L.~Yin, Z.~Xie, C.~Sun, J.~Huang, C.~H. Yu, S.~Cao, C.~Kozyrakis,
+  I.~Stoica, J.~E. Gonzalez, C.~Barrett, and Y.~Sheng.
+\newblock {SGLang}: Efficient execution of structured language model programs.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2024.
+
+\end{thebibliography}

@@ -1,0 +1,43 @@
+# Lightweight Contributor License Agreement (CLA) check for external pull requests.
+# Runs with read-only permissions and zero external SaaS dependencies.
+name: cla-check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-cla-acknowledgment:
+    name: Verify CLA Acknowledgment
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - name: Check PR author association or CLA checkbox
+        env:
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          PR_LOGIN: ${{ github.event.pull_request.user.login }}
+          PR_USER_TYPE: ${{ github.event.pull_request.user.type }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          if [ "$PR_USER_TYPE" = "Bot" ] && [ "$PR_LOGIN" = "dependabot[bot]" ]; then
+            echo "Dependabot dependency bump: CLA exempted."
+            exit 0
+          fi
+          case "$AUTHOR_ASSOC" in
+            OWNER|MEMBER|COLLABORATOR)
+              echo "Maintainer PR ($AUTHOR_ASSOC): CLA pre-approved."
+              exit 0
+              ;;
+          esac
+          if printf '%s\n' "$PR_BODY" | grep -qiE '^[[:space:]]*-[[:space:]]*\[x\][[:space:]]+I have (followed \[AGENTS\.md\]\([^)]+\) and )?read \[CONTRIBUTING\.md\]\([^)]+\),? and agree to the dual-licensing Contributor License Agreement'; then
+            echo "External contributor CLA checkbox verified."
+            exit 0
+          fi
+          echo "ERROR: External contributions require accepting the CLA in CONTRIBUTING.md." >&2
+          echo "Please check the CLA box in the pull request description:" >&2
+          echo "  - [x] I have followed [AGENTS.md](https://github.com/steavLM/neutr-engine/blob/main/AGENTS.md) and read [CONTRIBUTING.md](https://github.com/steavLM/neutr-engine/blob/main/CONTRIBUTING.md), and agree to the dual-licensing Contributor License Agreement (PolyForm Noncommercial License 1.0.0 and commercial licensing)." >&2
+          exit 1

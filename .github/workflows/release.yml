@@ -1,0 +1,247 @@
+# Build and attach prebuilt NeuTR Engine release tarballs + SHA256SUMS.txt
+# Triggers automatically on v* tag pushes or manually via workflow_dispatch.
+# Hardware bundles:
+#   - linux-x86_64-sm_120a  (always built on x86_64 CUDA 13 / Docker runner)
+#   - linux-aarch64-sm_121a (built when vars.ARM64_CUDA_CI_RUNNER is set)
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach artifacts to (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neutr-engine-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: "0.14.1"
+  ZIG_TARBALL: "zig-x86_64-linux-0.14.1.tar.xz"
+  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+  ZIG_AARCH64_TARBALL: "zig-aarch64-linux-0.14.1.tar.xz"
+  ZIG_AARCH64_SHA256: "f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b"
+
+jobs:
+  hygiene-gate:
+    name: Hygiene Gate
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Run hygiene, shell, and Python syntax checks
+        run: |
+          python3 tools/check_repo_hygiene.py .
+          sh -n install.sh
+          bash -n benchmarks/run_suite.sh engines/qwen/build_cuda.sh engines/qwen/build_hip.sh engines/glimmer/build_glimmer_cuda.sh
+          python3 -m py_compile tools/*.py tools/moe_convert/*.py
+
+  build-x86_64-sm120a:
+    name: Build & Publish linux-x86_64-sm_120a
+    needs: hygiene-gate
+    runs-on: ${{ vars.CUDA_CI_RUNNER || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Cache pinned Zig 0.14.1 toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/zig-0.14.1
+          key: zig-x86_64-linux-0.14.1-${{ env.ZIG_SHA256 }}
+
+      - name: Install SHA-256 verified Zig 0.14.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.local/zig-0.14.1"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            mkdir -p "$ZIG_DIR"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "$RUNNER_TEMP/${ZIG_TARBALL}"
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/${ZIG_TARBALL}" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/${ZIG_TARBALL}" --strip-components=1 -C "$ZIG_DIR"
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+
+      - name: Build Zig ReleaseFast binaries (x86_64 Linux + aarch64 cross-compile)
+        working-directory: zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=ReleaseFast
+          zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/zig-out-aarch64"
+
+      - name: Build CUDA 13.0 sm_120a libraries (Glimmer strict 0 B spill + Qwen ratchet & C ABI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -d '' CUDA_SCRIPT <<'EOS' || true
+          set -euo pipefail
+          CUDA_ARCH="sm_120a"
+          nvcc --version
+          STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh --arch "$CUDA_ARCH"
+          python3 tools/check_cabi_exports.py \
+            --header engines/glimmer/glimmer_cabi.h \
+            --header engines/glimmer/glimmer_wave8_cabi.h \
+            --so engines/glimmer/libstrata_glimmer_cuda.so \
+            --prefix glimmer_ \
+            --strict
+          STRATA_CUDA_ARCH="$CUDA_ARCH" \
+            STRATA_CABI_CHECK=strict \
+            STRATA_SPILL_AUDIT=ratchet \
+            STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${CUDA_ARCH}.json" \
+            ./engines/qwen/build_cuda.sh
+          nm -D --defined-only engines/qwen/libstrata_qwen38_cuda.so | grep -q ' T strata_get_loop_cond_graph_info$'
+          EOS
+          NVCC_BIN="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
+          if [ -x "$NVCC_BIN" ] && "$NVCC_BIN" --version | grep -qE 'release 13\.'; then
+            export PATH="$(dirname "$NVCC_BIN"):$PATH"
+            bash -c "$CUDA_SCRIPT"
+          elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/work" \
+              -e "CUDA_SCRIPT=$CUDA_SCRIPT" \
+              nvidia/cuda:13.0.3-devel-ubuntu24.04 \
+              bash -euo pipefail -c '
+                apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 binutils >/dev/null
+                cd /work
+                bash -c "$CUDA_SCRIPT"
+              '
+          else
+            echo "::error::Neither CUDA 13 nvcc nor Docker is available on this runner." >&2
+            exit 1
+          fi
+
+      - name: Package tarballs, generate SHA256SUMS.txt, and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release-assets"
+          rm -rf "$OUT" && mkdir -p "$OUT"
+
+          # 1. Full x86_64 sm_120a bundle (server + tools + CUDA 13 shared libs)
+          PKG_X86="neutr-${RELEASE_TAG}-linux-x86_64-sm_120a"
+          STAGE_X86="$RUNNER_TEMP/$PKG_X86"
+          rm -rf "$STAGE_X86" && mkdir -p "$STAGE_X86/bin" "$STAGE_X86/lib" "$STAGE_X86/splines"
+          cp zig/zig-out/bin/* "$STAGE_X86/bin/"
+          cp engines/glimmer/libstrata_glimmer_cuda.so "$STAGE_X86/lib/"
+          cp engines/qwen/libstrata_qwen38_cuda.so "$STAGE_X86/lib/"
+          cp splines/*.npz "$STAGE_X86/splines/"
+          cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE_X86/"
+          printf '%s\n' "$RELEASE_TAG" > "$STAGE_X86/VERSION"
+          tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG_X86}.tar.gz" "$PKG_X86"
+
+          # 2. Cross-compiled aarch64 Zig server bundle (for DGX Spark paired with local CUDA build)
+          PKG_ARM_ZIG="neutr-${RELEASE_TAG}-linux-aarch64-zig"
+          STAGE_ARM="$RUNNER_TEMP/$PKG_ARM_ZIG"
+          rm -rf "$STAGE_ARM" && mkdir -p "$STAGE_ARM/bin" "$STAGE_ARM/splines"
+          cp "$RUNNER_TEMP/zig-out-aarch64/bin/"* "$STAGE_ARM/bin/"
+          cp splines/*.npz "$STAGE_ARM/splines/"
+          cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE_ARM/"
+          printf '%s\n' "$RELEASE_TAG" > "$STAGE_ARM/VERSION"
+          tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG_ARM_ZIG}.tar.gz" "$PKG_ARM_ZIG"
+
+          ( cd "$OUT" && sha256sum -- *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ -f CHANGELOG.md ]; then
+              gh release create "$RELEASE_TAG" --title "NeuTR Engine ${RELEASE_TAG}" --notes-file CHANGELOG.md --latest
+            else
+              gh release create "$RELEASE_TAG" --title "NeuTR Engine ${RELEASE_TAG}" --generate-notes --latest
+            fi
+          fi
+          gh release upload "$RELEASE_TAG" "$OUT/${PKG_X86}.tar.gz" "$OUT/${PKG_ARM_ZIG}.tar.gz" "$OUT/SHA256SUMS.txt" --clobber
+
+  build-aarch64-sm121a:
+    name: Build & Publish linux-aarch64-sm_121a (Optional ARM64 CUDA Runner)
+    needs: [hygiene-gate, build-x86_64-sm120a]
+    if: ${{ vars.ARM64_CUDA_CI_RUNNER != '' }}
+    runs-on: ${{ vars.ARM64_CUDA_CI_RUNNER }}
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Install SHA-256 verified Zig 0.14.1 (aarch64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.local/zig-0.14.1-aarch64"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            mkdir -p "$ZIG_DIR"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_AARCH64_TARBALL}" -o "$RUNNER_TEMP/${ZIG_AARCH64_TARBALL}"
+            echo "${ZIG_AARCH64_SHA256}  $RUNNER_TEMP/${ZIG_AARCH64_TARBALL}" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/${ZIG_AARCH64_TARBALL}" --strip-components=1 -C "$ZIG_DIR"
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+
+      - name: Build Zig + CUDA 13 sm_121a bundle and append SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CUDA_ARCH="sm_121a"
+          NVCC_BIN="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
+          if [ ! -x "$NVCC_BIN" ]; then
+            echo "::error::nvcc not found on PATH or at /usr/local/cuda/bin/nvcc" >&2
+            exit 1
+          fi
+          export PATH="$(dirname "$NVCC_BIN"):$PATH"
+          nvcc --version
+          ( cd zig && zig build -Doptimize=ReleaseFast )
+          STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh --arch "$CUDA_ARCH"
+          python3 tools/check_cabi_exports.py \
+            --header engines/glimmer/glimmer_cabi.h \
+            --header engines/glimmer/glimmer_wave8_cabi.h \
+            --so engines/glimmer/libstrata_glimmer_cuda.so \
+            --prefix glimmer_ \
+            --strict
+          STRATA_CUDA_ARCH="$CUDA_ARCH" \
+            STRATA_CABI_CHECK=strict \
+            STRATA_SPILL_AUDIT=ratchet \
+            STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${CUDA_ARCH}.json" \
+            ./engines/qwen/build_cuda.sh
+          OUT="$RUNNER_TEMP/release-assets-arm64"
+          PKG="neutr-${RELEASE_TAG}-linux-aarch64-sm_121a"
+          STAGE="$RUNNER_TEMP/$PKG"
+          rm -rf "$OUT" "$STAGE" && mkdir -p "$OUT" "$STAGE/bin" "$STAGE/lib" "$STAGE/splines"
+          cp zig/zig-out/bin/* "$STAGE/bin/"
+          cp engines/glimmer/libstrata_glimmer_cuda.so "$STAGE/lib/"
+          cp engines/qwen/libstrata_qwen38_cuda.so "$STAGE/lib/"
+          cp splines/*.npz "$STAGE/splines/"
+          cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE/"
+          printf '%s\n' "$RELEASE_TAG" > "$STAGE/VERSION"
+          tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG}.tar.gz" "$PKG"
+          gh release download "$RELEASE_TAG" -p SHA256SUMS.txt -D "$OUT"
+          grep -v " ${PKG}.tar.gz$" "$OUT/SHA256SUMS.txt" > "$OUT/SHA256SUMS.new" || true
+          ( cd "$OUT" && sha256sum "${PKG}.tar.gz" >> SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS.txt )
+          gh release upload "$RELEASE_TAG" "$OUT/${PKG}.tar.gz" "$OUT/SHA256SUMS.txt" --clobber

@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to **NeuTR Engine** are documented in this file.
+This project uses [Semantic Versioning](https://semver.org/).
+
+## [1.3.0] - 2026-12-25
+
+First public release.
+
+Desktop release integrating the `v17.5` Glimmer WarpPDA Tree-16 & Qwen 4 `K=15`
+devloop stack, `ORB2` multimodal chat recall and live BF16 GPU splice (`:8086`),
+`KIVI-2` PHOTON Stage-2/3b integration, `strata-orbital-router` binary, Qwen
+tiered-cache VRAM auto-fallback, and comprehensive security, concurrency, POSIX
+I/O, and PTX register-spill hardening.
+
+### Added
+
+- **Glimmer & Qwen 4 `v17.5`–`v17.7` serving optimizations:** WarpPDA Tree-16
+  tool-call decode, full-vocabulary `W2-202K+P6R64` DFlash-2 draft LM head and
+  calibrated `CascadeDF2 M=32` high-acceptance promotion on >26 GiB high-SM GPUs
+  (eliminating FRSpec-32K subword OOV drops on agentic tool calls and code while
+  preserving `FRSpec-32K` VRAM headroom on 24 GiB RTX 3090/4090 and GB10),
+  Qwen 4 `K=15` speculative devloop, PLE/PDL improvements, and defense-in-depth
+  `:8085` lossless firewall enforcement across OpenAI, Anthropic, admin, and
+  scheduler paths.
+- **ORB2 media recall into Orbital chat turns (`:8086` opt-in, default off):**
+  - Multimodal `POST /v1/orbital/sessions/{id}/append`: text parts go to `ORB1`;
+    inline `data:` images are stored in `ORB2` as `media_compressed`
+    (`prov_tag=untrusted_external`), linked to the turn's first `ORB1` record.
+    Remote URLs, video and audio parts are counted as skipped and never fetched;
+    a bad image fails the whole batch before anything is written.
+  - Chat requests with `orbital_media_recall: true` (and optional
+    `orbital_max_media`, 1-8, default 4) re-inject the stored images of the
+    recalled turns into the memory message, labelled with their turn text and
+    marked untrusted. Capping keeps the most relevant turns. Stale or cached
+    tensors encountered during automatic `orbital_media_recall` fall back to the
+    stored image or become a text stub rather than being spliced (explicit BF16
+    GPU splicing remains separate via `orb2_splice_blob_id` on `:8086`).
+  - Glimmer, Qwen `/v1/chat/completions` and Qwen `/v1/messages` share the path.
+    Glimmer `/metrics` adds `strata_orbital_media_*` counters and a split of the
+    last multimodal prefill into ViT encode and decoder prefill.
+  - Video and audio blobs stay in `ORB2` but are not recalled into the model.
+- **Live ORB2 BF16 GPU splice, KIVI-2 PHOTON, TP ORBS & `strata-orbital-router` (`:8086`):**
+  - Wired `glimmer_wave12_prefill_orb2_bf16` with host SHA-256 + BF16 `NaN`/`Inf`
+    validation, server-derived `system_prefix_end`, active ViT hash checks,
+    multi-tenant `owner_hash` isolation, and splice-aware `NEUTRPRV` spans.
+  - Wired PHOTON Stage-2 Skip-KV and Stage-3b exact refresh into INT2-g64
+    `KIVI-2` / `orbital-kivi2` with strict causal sealed bounds and QSA-4M L2/L3
+    preservation.
+  - Added the standalone `strata-orbital-router` binary (`orbital_router_main.zig`)
+    with `--api-key`/`--admin-key`/`STRATA_API_KEYS`/`STRATA_ADMIN_KEYS` auth,
+    order-independent CLI parsing, bounded per-connection concurrency, and
+    `SIGPIPE`/`SIGINT`/`SIGTERM` handling.
+- **Qwen tiered-cache CLI & VRAM auto-fallback:** Documented `--exec-mode` and
+  `--vram-budget-gib` (`0.25..65536.0` GiB validated) in `README.md` and added
+  pre-allocation Mode 0 -> `strata_tiered_cache` VRAM auto-fallback with
+  overflow-safe budget checks and clean OOM diagnostics.
+
+### Fixed & Hardened
+
+- **Orbital retrieval & segmentation:** Anchored lowercase `snake_case` keys,
+  stopped 2-hop clique echo and bridge-hop BM25 self-inflation, raised
+  `MAX_QUERY_TERMS` (`192`), `MAX_QUERY_ENTITIES` (`64`), and session
+  `max_records` (`12M`), bounded `segmentText` code fences / JSON object depth,
+  and excluded exact-tail self-echoes aligned to the 2,048-token local window.
+- **Multimodal & provenance correctness:** Extracted Glimmer Orbital chat media
+  from rendered (rewritten) messages, applied `NEUTRPRV` provenance spans on
+  Glimmer multimodal & ORB2-splice prefills using renderer-reported byte ranges,
+  synchronized the resident ViT stream before starting the decoder prefill clock,
+  blocked video-flagged blobs from stale-tensor image fallback, rejected
+  `blob_id == u64::MAX`, counted raw-base64 hot-tail images toward the media
+  byte budget, and added upfront `:8085` rejection for `orb2_splice_blob_id`.
+- **PTX register-spill & POSIX I/O hardening:** Eliminated `v17.5` Qwen PTX
+  register spills across `k_sdl_ovl_gate`, `k_sdl_commit_and_decide`,
+  `k_lm_cert_refine_*`, `k_svd_wt_mul_y`, `k_attn_gqa8_*`,
+  `k_gdn_conv_silu_l2_batch_seqs_k4_v17_1w`, `k_gemm_multi_nvfp4_dr_p6_r32_ks1_ef`,
+  `k_gemm_nvfp4_f32`, and `k_hd_dyn_ctx_split_score`; hardened
+  `LmHeadCertSketch::save()`/`load()` with `O_DIRECTORY | O_NOFOLLOW`, `0o600`
+  atomic temp + `fsync` + `renameat`, bounds checks, and finite-value checks;
+  hardened `AGENTS.md` and `tools/check_repo_hygiene.py`.

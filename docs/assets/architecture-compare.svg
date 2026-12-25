@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 490" width="980" height="490" role="img" aria-label="Architecture comparison: Traditional inference stack vs NeuTR Engine">
+  <defs>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <style>
+      .t-font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .title { font-size: 19px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #64748B; }
+      .col-title-trad { font-size: 15px; font-weight: 700; fill: #334155; }
+      .col-title-neutr { font-size: 15px; font-weight: 700; fill: #1E3A8A; }
+      .col-sub { font-size: 11.5px; font-weight: 500; fill: #64748B; }
+      .box-title { font-size: 12.5px; font-weight: 600; fill: #1E293B; }
+      .box-sub { font-size: 11px; font-weight: 400; fill: #64748B; }
+      .box-title-neutr { font-size: 12.5px; font-weight: 600; fill: #0F172A; }
+      .box-sub-neutr { font-size: 11px; font-weight: 400; fill: #475569; }
+      .pill { font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="980" height="490" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="490" y="34" text-anchor="middle" class="t-font title">Architecture Stack: Traditional Engines vs NeuTR Engine</text>
+  <text x="490" y="54" text-anchor="middle" class="t-font subtitle">Removing Python, framework dispatch, and per-step host round-trips from the serving path</text>
+
+  <!-- Left Column Panel: Traditional -->
+  <rect x="28" y="74" width="430" height="390" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="52" y="102" class="t-font col-title-trad">Traditional Inference Engine</text>
+  <text x="52" y="119" class="t-font col-sub">Python-orchestrated, general-purpose runtime</text>
+
+  <!-- Traditional Boxes -->
+  <rect x="52" y="136" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="68" y="158" class="t-font box-title">Python HTTP Server &amp; Scheduler</text>
+  <text x="68" y="175" class="t-font box-sub">Async event loop, GIL contention, GC pauses</text>
+  <line x1="243" y1="186" x2="243" y2="201" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+
+  <rect x="52" y="203" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="68" y="225" class="t-font box-title">PyTorch / Framework Runtime</text>
+  <text x="68" y="242" class="t-font box-sub">Multi-layer tensor wrapper &amp; dispatcher overhead</text>
+  <line x1="243" y1="253" x2="243" y2="268" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+
+  <rect x="52" y="270" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="68" y="292" class="t-font box-title">Host-Synced Spec, Grammar &amp; Loop Control</text>
+  <text x="68" y="309" class="t-font box-sub">CPU-GPU synchronization between draft, mask, and halt</text>
+  <line x1="243" y1="320" x2="243" y2="335" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+
+  <rect x="52" y="337" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="68" y="359" class="t-font box-title">Generic Kernel Libraries</text>
+  <text x="68" y="376" class="t-font box-sub">Mixed precision; smaller workstation L2 caches thrash</text>
+  <line x1="243" y1="387" x2="243" y2="402" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+
+  <rect x="52" y="404" width="382" height="42" rx="8" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="68" y="429" class="t-font box-sub">Verification: empirical tests only (no formal proofs)</text>
+
+  <!-- Center VS divider -->
+  <line x1="490" y1="88" x2="490" y2="452" stroke="#E2E8F0" stroke-width="1.5"/>
+  <circle cx="490" cy="270" r="18" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="490" y="274" text-anchor="middle" class="t-font pill" fill="#475569">VS</text>
+
+  <!-- Right Column Panel: NeuTR Engine -->
+  <rect x="522" y="74" width="430" height="390" rx="12" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+  <text x="546" y="102" class="t-font col-title-neutr">NeuTR Engine</text>
+  <text x="546" y="119" class="t-font col-sub">Zero-Python native serving, silicon-native execution</text>
+
+  <!-- NeuTR Boxes -->
+  <rect x="546" y="136" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="562" y="158" class="t-font box-title-neutr">Zero-Dep Zig 0.14+ Server &amp; Scheduler</text>
+  <text x="562" y="175" class="t-font box-sub-neutr">OpenAI &amp; Anthropic APIs, SieveTok SIMD, RadixCoW + NVMe</text>
+  <line x1="737" y1="186" x2="737" y2="201" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <rect x="546" y="203" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="562" y="225" class="t-font box-title-neutr">Direct dlopen C ABI Boundary</text>
+  <text x="562" y="242" class="t-font box-sub-neutr">Minimal flat ABI into CUDA / ROCm-HIP shared libraries</text>
+  <line x1="737" y1="253" x2="737" y2="268" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <rect x="546" y="270" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <text x="562" y="292" class="t-font box-title-neutr">On-GPU SpecDevLoop &amp; Conditional-IF Graphs</text>
+  <text x="562" y="309" class="t-font box-sub-neutr">0.0 KL DFlash-2, fused WarpPDA grammar, zero-sync halt</text>
+  <line x1="737" y1="320" x2="737" y2="335" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <rect x="546" y="337" width="382" height="50" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <text x="562" y="359" class="t-font box-title-neutr">Blackwell NVFP4 &amp; RDNA 3.5 WMMA Kernels</text>
+  <text x="562" y="376" class="t-font box-sub-neutr">L2::evict_first cache policies, 0 B strict (Glimmer) / ratchet (Qwen)</text>
+  <line x1="737" y1="387" x2="737" y2="402" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <rect x="546" y="404" width="382" height="42" rx="8" fill="#DBEAFE" stroke="#3B82F6" stroke-width="1.2"/>
+  <text x="562" y="429" class="t-font box-title-neutr" font-size="11.5">5 Lean 4.35 Formal Safety Certificates + Tier Firewall</text>
+</svg>
