@@ -497,3 +497,41 @@ jobs:
           path: qwen_${{ matrix.arch }}.json
           if-no-files-found: error
           retention-days: 7
+
+  rocm-hip-compile:
+    name: ROCm/HIP 7.1.1 Compile & C-ABI Check (gfx1151)
+    runs-on: ${{ vars.ROCM_CI_RUNNER || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Qwen ROCm/HIP library for Strix Halo (gfx1151)
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -d '' HIP_SCRIPT <<'EOS' || true
+          set -euo pipefail
+          hipcc --version
+          STRATA_HIP_ARCH=gfx1151 \
+            STRATA_REQUIRE_CABI_EXPORTS=1 \
+            STRATA_SPILL_AUDIT=report \
+            ./engines/qwen/build_hip.sh --arch gfx1151
+          EOS
+          if command -v hipcc >/dev/null 2>&1; then
+            bash -c "$HIP_SCRIPT"
+          elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/work" \
+              -e "HIP_SCRIPT=$HIP_SCRIPT" \
+              rocm/dev-ubuntu-24.04:7.1.1-complete \
+              bash -euo pipefail -c '
+                export PATH="/opt/rocm/bin:$PATH"
+                cd /work
+                bash -c "$HIP_SCRIPT"
+              '
+          else
+            echo "::error::Neither hipcc nor Docker is available on this runner." >&2
+            exit 1
+          fi

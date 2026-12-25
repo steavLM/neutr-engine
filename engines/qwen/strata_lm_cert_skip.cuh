@@ -172,13 +172,26 @@ STRATA_CERT_HD float cert_pos_inf() {
 #endif
 }
 
+// Trivial POD so clang-hip accepts `__shared__ Top2Bound s_top2[M_CAP][WARPS];`
+// without non-trivial default-initialization errors. Always initialize locals
+// via `top2_empty()` and shared arrays explicitly before use.
 struct Top2Bound {
-  float   u1  = -1e37f;
-  int32_t id1 = -1;
-  float   u2  = -1e37f;
-  int32_t id2 = -1;
-  float   u3  = -1e37f;
+  float   u1;
+  int32_t id1;
+  float   u2;
+  int32_t id2;
+  float   u3;
 };
+
+STRATA_CERT_HD Top2Bound top2_empty() {
+  Top2Bound t;
+  t.u1  = -1e37f;
+  t.id1 = -1;
+  t.u2  = -1e37f;
+  t.id2 = -1;
+  t.u3  = -1e37f;
+  return t;
+}
 
 STRATA_CERT_HD void top2_push(Top2Bound& t, float u, int32_t id) {
   if (id < 0) return;
@@ -2398,7 +2411,7 @@ void k_lm_cert_scan_ub_m1_selfseed(
   const float xperp = s_xperp;
   const bool inputs_ok = cert_is_finite(xnorm) && cert_is_finite(xperp);
 
-  Top2Bound local{};
+  Top2Bound local = top2_empty();
   if (!inputs_ok) local.u3 = cert_pos_inf();
 
   const int n_steps = (vocab + ROWS_PER_CTA - 1) / ROWS_PER_CTA;
@@ -2451,7 +2464,7 @@ void k_lm_cert_scan_ub_m1_selfseed(
 
   #pragma unroll
   for (int off = 16; off >= 4; off >>= 1) {
-    Top2Bound other{};
+    Top2Bound other = top2_empty();
     other.u1  = __shfl_down_sync(0xFFFFFFFFu, local.u1,  off);
     other.id1 = __shfl_down_sync(0xFFFFFFFFu, local.id1, off);
     other.u2  = __shfl_down_sync(0xFFFFFFFFu, local.u2,  off);
@@ -2471,7 +2484,7 @@ void k_lm_cert_scan_ub_m1_selfseed(
   __syncthreads();
 
   if (tid == 0) {
-    Top2Bound cta{};
+    Top2Bound cta = top2_empty();
     cta.u1  = s_wu1[0];
     cta.id1 = s_wi1[0];
     cta.u2  = s_wu2[0];
@@ -2479,7 +2492,7 @@ void k_lm_cert_scan_ub_m1_selfseed(
     cta.u3  = s_wu3[0];
     #pragma unroll
     for (int w = 1; w < WARPS; ++w) {
-      Top2Bound b{};
+      Top2Bound b = top2_empty();
       b.u1  = s_wu1[w];
       b.id1 = s_wi1[w];
       b.u2  = s_wu2[w];

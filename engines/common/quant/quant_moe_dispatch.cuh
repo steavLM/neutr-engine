@@ -62,6 +62,7 @@ static inline void strata_launch_b32_moe_down_p6_tc(
 namespace strata {
 #else
 #define STRATA_HAS_B32_MOE_TC 0
+static inline bool strata_b32_raw_gu_mixed_p6_enabled() { return false; }
 #endif
 
 static inline bool strata_force_hybrid_f16_m8() {

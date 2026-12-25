@@ -3087,12 +3087,14 @@ void k_ple_conv_state_save(
     int32_t bp_min_len = 0, bp_max_len = 0;
 #ifdef STRATA_HIP_AMD
     bool bp_all_sp0 = false;
+    bool bp_all_64_aligned = false;
 #endif
     if (is_batch_prefill) {
       bp_min_len = h_bp_tok_off[1] - h_bp_tok_off[0];
       bp_max_len = bp_min_len;
 #ifdef STRATA_HIP_AMD
       bp_all_sp0 = (h_bp_start_pos == nullptr || h_bp_start_pos[0] == 0);
+      bp_all_64_aligned = ((bp_min_len & 63) == 0);
 #endif
       for (int32_t bi = 1; bi < ragged_B; ++bi) {
         const int32_t lb = h_bp_tok_off[bi + 1] - h_bp_tok_off[bi];
@@ -3100,6 +3102,7 @@ void k_ple_conv_state_save(
         if (lb > bp_max_len) bp_max_len = lb;
 #ifdef STRATA_HIP_AMD
         if (h_bp_start_pos != nullptr && h_bp_start_pos[bi] != 0) bp_all_sp0 = false;
+        if ((lb & 63) != 0) bp_all_64_aligned = false;
 #endif
       }
     }
@@ -4121,8 +4124,8 @@ void k_ple_conv_state_save(
       const bool hip_use_v16_q8_moe_comb = false;
 #endif
       static const bool use_wide_hc_comb_m = strata_wide_hc_combine_enabled();
-      static const bool use_fused_comb = strata_fused_combine_enabled();
 #ifndef STRATA_HIP_AMD
+      static const bool use_fused_comb = strata_fused_combine_enabled();
       const bool next_is_fp8_hc_m8 =
 #if (defined(STRATA_HAS_BLACKWELL_FP4) && (STRATA_HAS_BLACKWELL_FP4 != 0))
           (can_fuse_next_rms &&
@@ -4148,7 +4151,6 @@ void k_ple_conv_state_save(
             (H & 3) == 0 && (H >> 2) <= 640 && K_exp <= 16 &&
             !next_is_fp8_hc_m8 && d_coop_cnt != nullptr && d_hc_comb_sq != nullptr));
 #else
-      (void)use_fused_comb;
       const bool can_fused_comb_m1_8 = false;
       const bool skip_pre_reduce_for_wide_hc = false;
 #endif
