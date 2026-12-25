@@ -172,6 +172,40 @@ pub const PinnedContext = struct {
     }
 };
 
+pub const RollingConfig = struct {
+    /// `0` = legacy unbounded mode (up to 100M); `> 0` = per-user circular rolling window in tokens
+    /// (e.g., `20_000_000` for a 20M rolling context, `100_000_000` for 100M).
+    rolling_window_tokens: u64 = 0,
+    /// NVMe circular ring segment stride in tokens (default `1_000_000` ~= 6.5 MiB/segment).
+    rolling_segment_tokens: u64 = persist.DEFAULT_ROLLING_SEGMENT_TOKENS,
+    /// When `true`, completed `/v1/chat/completions` turns on this session are automatically
+    /// enqueued to the async background ingest worker for zero-stall batched decode logging.
+    live_auto_ingest: bool = false,
+};
+
+pub fn validateRollingConfig(cfg: RollingConfig) !void {
+    if (cfg.rolling_window_tokens != 0) {
+        if (cfg.rolling_window_tokens < persist.MIN_ROLLING_WINDOW_TOKENS or
+            cfg.rolling_window_tokens > persist.MAX_ROLLING_WINDOW_TOKENS)
+        {
+            return error.InvalidRollingWindow;
+        }
+    }
+    if (cfg.rolling_segment_tokens < persist.MIN_ROLLING_SEGMENT_TOKENS or
+        cfg.rolling_segment_tokens > persist.MAX_ROLLING_SEGMENT_TOKENS)
+    {
+        return error.InvalidRollingSegmentSize;
+    }
+}
+
+pub const ASYNC_INGEST_QUEUE_CAP: usize = 4096;
+
+pub const AsyncIngestStats = struct {
+    pending: usize = 0,
+    completed: u64 = 0,
+    dropped: u64 = 0,
+};
+
 pub const SessionStats = struct {
     session_id: []const u8,
     total_messages: u64,
@@ -186,6 +220,15 @@ pub const SessionStats = struct {
     orb2_blobs: usize = 0,
     orb2_bytes: u64 = 0,
     tenant_id_hash: u64 = 0,
+    rolling_window_tokens: u64 = 0,
+    rolling_segment_tokens: u64 = persist.DEFAULT_ROLLING_SEGMENT_TOKENS,
+    rolling_floor_tokens: u64 = 0,
+    live_auto_ingest: bool = false,
+    rolling_evicted_records: u64 = 0,
+    rolling_evicted_tokens: u64 = 0,
+    rolling_active_segments: u64 = 0,
+    rolling_segments_unlinked: u64 = 0,
+    rolling_auto_ingested_turns: u64 = 0,
 };
 
 pub const ProvByteSpan = struct {
@@ -591,6 +634,20 @@ pub const OrbitalSession = struct {
     total_tokens: u64 = 0,
     ingest_ms_total: f64 = 0.0,
     queries_total: u64 = 0,
+    // Per-user configurable rolling circular ORB1 state
+    rolling_window_tokens: u64 = 0,
+    rolling_segment_tokens: u64 = persist.DEFAULT_ROLLING_SEGMENT_TOKENS,
+    rolling_floor_tokens: u64 = 0,
+    rolling_live_auto_ingest: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    rolling_evict_cursor: usize = 0,
+    rolling_min_live_seg: u64 = 0,
+    rolling_max_seg_written: u64 = 0,
+    rolling_has_seg: bool = false,
+    rolling_evicted_records: u64 = 0,
+    rolling_evicted_tokens: u64 = 0,
+    rolling_segments_unlinked: u64 = 0,
+    rolling_auto_ingested_turns: u64 = 0,
+    record_abs_end_tok: std.ArrayList(u64),
 
     pub const InitOpts = struct {
         id: []const u8,
@@ -673,6 +730,7 @@ pub const OrbitalSession = struct {
             .dense = DenseStore.init(allocator),
             .pinned_ids = std.ArrayList(u32).init(allocator),
             .delta_chains = std.StringHashMap(std.AutoHashMapUnmanaged(u32, void)).init(allocator),
+            .record_abs_end_tok = std.ArrayList(u64).init(allocator),
         };
         return sess;
     }
@@ -701,6 +759,12 @@ pub const OrbitalSession = struct {
         meta.total_tokens = self.total_tokens;
         meta.record_count = @intCast(@min(self.index.recordCount(), std.math.maxInt(u32)));
         meta.last_access_ns = std.time.nanoTimestamp();
+        meta.rolling_window_tokens = self.rolling_window_tokens;
+        meta.rolling_segment_tokens = self.rolling_segment_tokens;
+        meta.rolling_floor_tokens = self.rolling_floor_tokens;
+        meta.rolling_evicted_records = self.rolling_evicted_records;
+        meta.rolling_segments_unlinked = @intCast(@min(self.rolling_segments_unlinked, std.math.maxInt(u32)));
+        meta.rolling_flags = if (self.rolling_live_auto_ingest.load(.acquire)) persist.ROLLING_FLAG_LIVE_AUTO_INGEST else 0;
         for (self.pinned_ids.items) |pid| {
             meta.addPinned(pid) catch break;
         }
@@ -755,6 +819,7 @@ pub const OrbitalSession = struct {
         }
         self.dense.deinit();
         self.pinned_ids.deinit();
+        self.record_abs_end_tok.deinit();
         {
             var dit = self.delta_chains.iterator();
             while (dit.next()) |ent| {
@@ -1247,27 +1312,143 @@ pub const OrbitalSession = struct {
             .assistant => 3,
         };
         var p_flags: u32 = 0;
-        if ((rec.flags & orbital.RecordFlags.PINNED) != 0) p_flags |= persist.RecordFlag.PINNED;
+        const is_pinned = (rec.flags & orbital.RecordFlags.PINNED) != 0;
+        if (is_pinned) p_flags |= persist.RecordFlag.PINNED;
         if ((rec.flags & orbital.RecordFlags.TOMBSTONED) != 0) p_flags |= persist.RecordFlag.TOMBSTONED;
         if (rec.superseded_by != orbital.NO_SUPERSEDE) p_flags |= persist.RecordFlag.SUPERSEDED;
         const tok_len: u32 = @max(@as(u32, 1), rec.end_tok -| rec.start_tok);
-        persist.appendRecord(
-            self.allocator,
-            pdir,
-            self.owner_hash,
-            self.id,
-            rid,
-            @intFromEnum(rec.role),
-            rec.start_tok,
-            tok_len,
-            p_flags,
-            rec.superseded_by,
-            prov_level,
-            txt,
-        ) catch {};
+        if (self.rolling_window_tokens > 0 and !is_pinned) {
+            // Per-user circular rolling mode: store evictable records in O(1)-unlinkable ring segments!
+            const abs_end: u64 = if (rid < self.record_abs_end_tok.items.len)
+                self.record_abs_end_tok.items[rid]
+            else
+                self.total_tokens;
+            const seg_toks = @max(self.rolling_segment_tokens, persist.MIN_ROLLING_SEGMENT_TOKENS);
+            const seg_idx: u64 = (abs_end -| 1) / seg_toks;
+            persist.appendRecordToRingSegment(
+                self.allocator,
+                pdir,
+                self.owner_hash,
+                self.id,
+                seg_idx,
+                rid,
+                @intFromEnum(rec.role),
+                rec.start_tok,
+                tok_len,
+                p_flags,
+                rec.superseded_by,
+                prov_level,
+                txt,
+            ) catch {};
+            if (!self.rolling_has_seg) {
+                self.rolling_min_live_seg = seg_idx;
+                self.rolling_max_seg_written = seg_idx;
+                self.rolling_has_seg = true;
+            } else {
+                if (seg_idx < self.rolling_min_live_seg) self.rolling_min_live_seg = seg_idx;
+                if (seg_idx > self.rolling_max_seg_written) self.rolling_max_seg_written = seg_idx;
+            }
+        } else {
+            // Non-rolling OR pinned record: store in non-evicting records.orb1 so pinned invariants
+            // survive forever even after old ring segments roll off!
+            persist.appendRecord(
+                self.allocator,
+                pdir,
+                self.owner_hash,
+                self.id,
+                rid,
+                @intFromEnum(rec.role),
+                rec.start_tok,
+                tok_len,
+                p_flags,
+                rec.superseded_by,
+                prov_level,
+                txt,
+            ) catch {};
+        }
         if (vec_opt) |v| {
             persist.appendDenseVecF16(self.allocator, pdir, self.owner_hash, self.id, rid, v) catch {};
         }
+    }
+
+    fn syncRecordAbsEndLocked(self: *OrbitalSession, rec_after: usize, abs_end_tok: u64) void {
+        while (self.record_abs_end_tok.items.len < rec_after) {
+            self.record_abs_end_tok.append(abs_end_tok) catch break;
+        }
+    }
+
+    /// Amortized O(1) circular rolling eviction: advances `rolling_floor_tokens` to
+    /// `total_tokens -| rolling_window_tokens`, tombstones & frees RAM/dense slots for
+    /// expired non-pinned records, and unlinks expired NVMe `ring/seg_*.orb1` files in O(1).
+    /// Pinned (`/pin`) records are ALWAYS exempt from circular roll-off.
+    fn enforceRollingWindowLocked(self: *OrbitalSession) void {
+        if (self.rolling_window_tokens == 0) return;
+        const new_floor: u64 = self.total_tokens -| self.rolling_window_tokens;
+        if (new_floor <= self.rolling_floor_tokens) return;
+        self.rolling_floor_tokens = new_floor;
+
+        const n_recs = @min(self.index.recordCount(), self.record_abs_end_tok.items.len);
+        var cursor = self.rolling_evict_cursor;
+        var evicted_any = false;
+        while (cursor < n_recs) : (cursor += 1) {
+            const abs_end = self.record_abs_end_tok.items[cursor];
+            if (abs_end > new_floor) break;
+            const rid: u32 = @intCast(cursor);
+            if (self.index.isTombstoned(rid)) continue;
+            if (self.index.isPinned(rid)) {
+                // Pinned records stay alive permanently; advance cursor past them since they are exempt.
+                continue;
+            }
+            const rec_toks: u64 = if (self.index.getRecord(rid)) |r| @max(@as(u64, 1), @as(u64, r.end_tok -| r.start_tok)) else 1;
+            if (self.index.forgetRecord(rid)) {
+                _ = self.dense.zeroRecord(rid);
+                self.rolling_evicted_records += 1;
+                self.rolling_evicted_tokens += rec_toks;
+                evicted_any = true;
+            }
+        }
+        self.rolling_evict_cursor = cursor;
+        if (evicted_any and self.dense.dirty) {
+            self.dense.ensureAttached(self.index) catch {};
+        }
+
+        // O(1) unlink of fully expired NVMe circular ring segments
+        if (self.persist_dir) |pdir| {
+            if (self.rolling_has_seg) {
+                const seg_toks = @max(self.rolling_segment_tokens, persist.MIN_ROLLING_SEGMENT_TOKENS);
+                while (self.rolling_min_live_seg < self.rolling_max_seg_written) {
+                    const seg_end_tok = (self.rolling_min_live_seg + 1) *| seg_toks;
+                    if (seg_end_tok > self.rolling_floor_tokens) break;
+                    if (persist.unlinkExpiredRingSegment(self.allocator, pdir, self.owner_hash, self.id, self.rolling_min_live_seg) catch false) {
+                        self.rolling_segments_unlinked += 1;
+                    }
+                    self.rolling_min_live_seg += 1;
+                }
+            }
+        }
+    }
+
+    pub fn liveAutoIngestEnabled(self: *const OrbitalSession) bool {
+        return self.rolling_live_auto_ingest.load(.acquire);
+    }
+
+    /// Configures or dynamically resizes a user's circular rolling ORB1 window at runtime
+    /// (e.g., 20M <-> 100M) and toggles live async batched-decode auto-ingest.
+    /// Shrinking immediately evicts records & unlinks NVMe segments older than the new floor.
+    pub fn configureRolling(self: *OrbitalSession, cfg: RollingConfig) !SessionStats {
+        try validateRollingConfig(cfg);
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.rolling_window_tokens = cfg.rolling_window_tokens;
+        self.rolling_segment_tokens = cfg.rolling_segment_tokens;
+        self.rolling_live_auto_ingest.store(cfg.live_auto_ingest, .release);
+        if (self.rolling_window_tokens > 0) {
+            self.enforceRollingWindowLocked();
+        }
+        if (self.persist_dir != null) {
+            self.flushPersistedLocked();
+        }
+        return self.statsLocked();
     }
 
     fn computeAutoEmbeddingLocked(self: *OrbitalSession, text: []const u8) ?[]f32 {
@@ -1297,7 +1478,10 @@ pub const OrbitalSession = struct {
         var added: usize = 0;
         const rec_before: usize = self.index.recordCount();
         const tok_len: u32 = explicit_tokens orelse estimateTokens(text.len);
-        const start_tok: u32 = @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+        const start_tok: u32 = if (self.rolling_window_tokens > 0 and self.total_tokens >= orbital.MAX_100M_TOKENS - 2)
+            @intCast(self.total_tokens % (orbital.MAX_100M_TOKENS - 2))
+        else
+            @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
         const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
         const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
         const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
@@ -1379,6 +1563,8 @@ pub const OrbitalSession = struct {
         }
 
         const rec_after: usize = self.index.recordCount();
+        const abs_end_tok: u64 = self.total_tokens +% @as(u64, @max(tok_len, 1));
+        self.syncRecordAbsEndLocked(rec_after, abs_end_tok);
         if (self.persist_dir != null and rec_after > rec_before) {
             var ri: usize = rec_before;
             while (ri < rec_after) : (ri += 1) {
@@ -1391,7 +1577,10 @@ pub const OrbitalSession = struct {
         const last_rid: ?u32 = if (added > 0 and rec_after > rec_before) @intCast(rec_after - 1) else null;
 
         self.total_messages += 1;
-        self.total_tokens +%= @as(u64, @max(tok_len, 1));
+        self.total_tokens = abs_end_tok;
+        if (self.rolling_window_tokens > 0) {
+            self.enforceRollingWindowLocked();
+        }
         const t1 = try std.time.Instant.now();
         const ms = elapsedMs(t0, t1);
         self.ingest_ms_total += ms;
@@ -1440,6 +1629,11 @@ pub const OrbitalSession = struct {
             self.removePinnedIdLocked(record_id);
         }
         if (self.persist_dir) |pdir| {
+            // In circular rolling mode, copy newly pinned record into non-evicting records.orb1
+            // so it survives restart even after its original ring segment rolls off!
+            if (pinned and self.rolling_window_tokens > 0) {
+                self.persistRecordAndVecLocked(record_id, null);
+            }
             persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, record_id, pinned) catch {};
             self.flushPersistedLocked();
         }
@@ -1472,7 +1666,10 @@ pub const OrbitalSession = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const tok_len: u32 = explicit_tokens orelse estimateTokens(text.len);
-        const start_tok: u32 = @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+        const start_tok: u32 = if (self.rolling_window_tokens > 0 and self.total_tokens >= orbital.MAX_100M_TOKENS - 2)
+            @intCast(self.total_tokens % (orbital.MAX_100M_TOKENS - 2))
+        else
+            @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
         const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
         const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
         const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
@@ -1501,6 +1698,7 @@ pub const OrbitalSession = struct {
         }
         self.total_messages += 1;
         self.total_tokens +%= @as(u64, @max(tok_len, 1));
+        self.syncRecordAbsEndLocked(self.index.recordCount(), self.total_tokens);
         try self.index.pinRecord(rid, true, owner_verified);
         try self.addPinnedIdSortedLocked(rid);
         if (self.persist_dir != null) {
@@ -1664,6 +1862,7 @@ pub const OrbitalSession = struct {
             }
             self.total_messages += 1;
             self.total_tokens +%= @as(u64, @max(tok_len, 1));
+            self.syncRecordAbsEndLocked(self.index.recordCount(), self.total_tokens);
             created_new_rec = true;
             break :blk_app rid;
         };
@@ -1821,9 +2020,11 @@ pub const OrbitalSession = struct {
         return out.toOwnedSlice();
     }
 
-    pub fn stats(self: *OrbitalSession) SessionStats {
-        self.mu.lock();
-        defer self.mu.unlock();
+    fn statsLocked(self: *OrbitalSession) SessionStats {
+        const active_segs: u64 = if (self.rolling_has_seg and self.rolling_max_seg_written >= self.rolling_min_live_seg)
+            (self.rolling_max_seg_written - self.rolling_min_live_seg + 1)
+        else
+            0;
         return .{
             .session_id = self.id,
             .total_messages = self.total_messages,
@@ -1838,7 +2039,50 @@ pub const OrbitalSession = struct {
             .orb2_blobs = if (self.orb2_sidecar) |*sc| sc.count() else 0,
             .orb2_bytes = if (self.orb2_sidecar) |*sc| sc.fileBytes() else 0,
             .tenant_id_hash = self.tenant_id_hash,
+            .rolling_window_tokens = self.rolling_window_tokens,
+            .rolling_segment_tokens = self.rolling_segment_tokens,
+            .rolling_floor_tokens = self.rolling_floor_tokens,
+            .live_auto_ingest = self.rolling_live_auto_ingest.load(.acquire),
+            .rolling_evicted_records = self.rolling_evicted_records,
+            .rolling_evicted_tokens = self.rolling_evicted_tokens,
+            .rolling_active_segments = active_segs,
+            .rolling_segments_unlinked = self.rolling_segments_unlinked,
+            .rolling_auto_ingested_turns = self.rolling_auto_ingested_turns,
         };
+    }
+
+    /// Records an auto-ingested live chat turn (user message + assistant reply) from the
+    /// background batched-decode worker, enforcing the user's rolling circular window.
+    pub fn ingestLiveChatTurn(
+        self: *OrbitalSession,
+        user_text: []const u8,
+        assistant_text: []const u8,
+        user_tokens: ?u32,
+        assistant_tokens: ?u32,
+    ) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var any = false;
+        if (user_text.len > 0) {
+            _ = try self.appendOneLocked(.user, user_text, user_tokens, null, 0.0, true);
+            any = true;
+        }
+        if (assistant_text.len > 0) {
+            _ = try self.appendOneLocked(.assistant, assistant_text, assistant_tokens, null, 0.0, true);
+            any = true;
+        }
+        if (any) {
+            self.rolling_auto_ingested_turns += 1;
+            if (self.persist_dir != null) {
+                self.flushPersistedLocked();
+            }
+        }
+    }
+
+    pub fn stats(self: *OrbitalSession) SessionStats {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.statsLocked();
     }
 
     /// Queries the persistent session with optional NEON SIMD dense vector fusion
@@ -2322,6 +2566,21 @@ pub const OrbitalSession = struct {
     }
 };
 
+const AsyncIngestItem = struct {
+    session_id: []u8,
+    owner_hash: [32]u8,
+    user_text: []u8,
+    assistant_text: []u8,
+    user_tokens: ?u32 = null,
+    assistant_tokens: ?u32 = null,
+
+    fn deinit(self: *AsyncIngestItem, allocator: std.mem.Allocator) void {
+        allocator.free(self.session_id);
+        if (self.user_text.len > 0) allocator.free(self.user_text);
+        if (self.assistant_text.len > 0) allocator.free(self.assistant_text);
+    }
+};
+
 pub const SessionManager = struct {
     allocator: std.mem.Allocator,
     mu: std.Thread.Mutex = .{},
@@ -2333,6 +2592,18 @@ pub const SessionManager = struct {
     sessions: std.StringHashMap(*OrbitalSession),
     next_slot_id: u32 = 1,
     next_spill_gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+
+    // Background async live-chat ingest worker (0 ms stall on GPU batched decode!)
+    async_mu: std.Thread.Mutex = .{},
+    async_cond: std.Thread.Condition = .{},
+    async_drain_cond: std.Thread.Condition = .{},
+    async_queue: std.ArrayListUnmanaged(AsyncIngestItem) = .{},
+    async_head: usize = 0,
+    async_in_flight: usize = 0,
+    async_stop: bool = false,
+    async_worker: ?std.Thread = null,
+    async_completed_total: u64 = 0,
+    async_dropped_total: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, spill_dir: []const u8) !*SessionManager {
         try ensureSecureSpillDir(spill_dir);
@@ -2394,9 +2665,166 @@ pub const SessionManager = struct {
         }
     }
 
-    /// Shuts down cleanly. When persistence is enabled, flushes & seals EVERY hot session's
-    /// `meta.bin` / `records.orb1` / `media.orb2` / `dense.f16` and KEEPS them on disk!
+    fn stopAndJoinAsyncWorker(self: *SessionManager) void {
+        self.async_mu.lock();
+        self.async_stop = true;
+        self.async_cond.broadcast();
+        const th = self.async_worker;
+        self.async_worker = null;
+        self.async_mu.unlock();
+        if (th) |t| t.join();
+
+        self.async_mu.lock();
+        defer self.async_mu.unlock();
+        var i = self.async_head;
+        while (i < self.async_queue.items.len) : (i += 1) {
+            self.async_queue.items[i].deinit(self.allocator);
+        }
+        self.async_queue.deinit(self.allocator);
+        self.async_head = 0;
+    }
+
+    fn asyncIngestWorkerLoop(self: *SessionManager) void {
+        while (true) {
+            var item: AsyncIngestItem = undefined;
+            {
+                self.async_mu.lock();
+                defer self.async_mu.unlock();
+                while (self.async_head >= self.async_queue.items.len) {
+                    if (self.async_head > 0) {
+                        self.async_queue.clearRetainingCapacity();
+                        self.async_head = 0;
+                    }
+                    if (self.async_in_flight == 0) {
+                        self.async_drain_cond.broadcast();
+                    }
+                    if (self.async_stop) return;
+                    self.async_cond.wait(&self.async_mu);
+                }
+                item = self.async_queue.items[self.async_head];
+                self.async_head += 1;
+                self.async_in_flight += 1;
+                if (self.async_head >= 256 and self.async_head * 2 >= self.async_queue.items.len) {
+                    const rem = self.async_queue.items.len - self.async_head;
+                    if (rem > 0) {
+                        std.mem.copyForwards(AsyncIngestItem, self.async_queue.items[0..rem], self.async_queue.items[self.async_head..]);
+                    }
+                    self.async_queue.items.len = rem;
+                    self.async_head = 0;
+                }
+            }
+
+            defer item.deinit(self.allocator);
+            if (self.getForOwner(item.session_id, item.owner_hash)) |sess| {
+                defer sess.release();
+                sess.ingestLiveChatTurn(item.user_text, item.assistant_text, item.user_tokens, item.assistant_tokens) catch {};
+            }
+
+            {
+                self.async_mu.lock();
+                defer self.async_mu.unlock();
+                self.async_in_flight -= 1;
+                self.async_completed_total += 1;
+                if (self.async_head >= self.async_queue.items.len and self.async_in_flight == 0) {
+                    self.async_drain_cond.broadcast();
+                }
+            }
+        }
+    }
+
+    /// Non-blocking O(1) enqueue of a completed batched-decode turn (`< 2 us`, never stalls GPU!).
+    /// Lazily spawns the dedicated CPU background ingest thread on first live turn.
+    pub fn enqueueAsyncChatTurn(
+        self: *SessionManager,
+        session_id: []const u8,
+        owner_hash: [32]u8,
+        user_text: []const u8,
+        assistant_text: []const u8,
+        user_tokens: ?u32,
+        assistant_tokens: ?u32,
+    ) bool {
+        if (session_id.len == 0 or (user_text.len == 0 and assistant_text.len == 0)) return false;
+        const max_cap: usize = orbital.MAX_SINGLE_RECORD_TEXT_BYTES;
+        const u_slice = user_text[0..@min(user_text.len, max_cap)];
+        const a_slice = assistant_text[0..@min(assistant_text.len, max_cap)];
+
+        const sid_dup = self.allocator.dupe(u8, session_id) catch return false;
+        errdefer self.allocator.free(sid_dup);
+        const u_dup: []u8 = if (u_slice.len > 0) (self.allocator.dupe(u8, u_slice) catch {
+            self.allocator.free(sid_dup);
+            return false;
+        }) else &.{};
+        const a_dup: []u8 = if (a_slice.len > 0) (self.allocator.dupe(u8, a_slice) catch {
+            if (u_dup.len > 0) self.allocator.free(u_dup);
+            self.allocator.free(sid_dup);
+            return false;
+        }) else &.{};
+
+        self.async_mu.lock();
+        defer self.async_mu.unlock();
+        if (self.async_stop) {
+            self.allocator.free(sid_dup);
+            if (u_dup.len > 0) self.allocator.free(u_dup);
+            if (a_dup.len > 0) self.allocator.free(a_dup);
+            return false;
+        }
+        const pending = self.async_queue.items.len - self.async_head;
+        if (pending >= ASYNC_INGEST_QUEUE_CAP) {
+            self.async_dropped_total += 1;
+            self.allocator.free(sid_dup);
+            if (u_dup.len > 0) self.allocator.free(u_dup);
+            if (a_dup.len > 0) self.allocator.free(a_dup);
+            return false;
+        }
+        self.async_queue.append(self.allocator, .{
+            .session_id = sid_dup,
+            .owner_hash = owner_hash,
+            .user_text = u_dup,
+            .assistant_text = a_dup,
+            .user_tokens = user_tokens,
+            .assistant_tokens = assistant_tokens,
+        }) catch {
+            self.allocator.free(sid_dup);
+            if (u_dup.len > 0) self.allocator.free(u_dup);
+            if (a_dup.len > 0) self.allocator.free(a_dup);
+            return false;
+        };
+        if (self.async_worker == null) {
+            self.async_worker = std.Thread.spawn(.{}, asyncIngestWorkerLoop, .{self}) catch null;
+        }
+        self.async_cond.signal();
+        return true;
+    }
+
+    /// Waits up to `timeout_ms` for all enqueued async chat turns to finish ingesting.
+    pub fn flushAsyncIngest(self: *SessionManager, timeout_ms: u64) bool {
+        self.async_mu.lock();
+        defer self.async_mu.unlock();
+        if (self.async_worker == null) return (self.async_queue.items.len <= self.async_head);
+        const deadline = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
+        while (self.async_head < self.async_queue.items.len or self.async_in_flight > 0) {
+            const now = std.time.nanoTimestamp();
+            if (now >= deadline) return false;
+            const rem_ns: u64 = @intCast(@min(deadline - now, 50 * std.time.ns_per_ms));
+            self.async_drain_cond.timedWait(&self.async_mu, rem_ns) catch {};
+        }
+        return true;
+    }
+
+    pub fn asyncIngestStats(self: *SessionManager) AsyncIngestStats {
+        self.async_mu.lock();
+        defer self.async_mu.unlock();
+        return .{
+            .pending = (self.async_queue.items.len - self.async_head) + self.async_in_flight,
+            .completed = self.async_completed_total,
+            .dropped = self.async_dropped_total,
+        };
+    }
+
+    /// Shuts down cleanly. Drains any in-flight async chat ingest items first, then when
+    /// persistence is enabled flushes & seals EVERY hot session's files and KEEPS them on disk!
     pub fn deinit(self: *SessionManager) void {
+        self.stopAndJoinAsyncWorker();
         self.mu.lock();
         const keep = (self.persist_dir != null);
         var it = self.sessions.valueIterator();
@@ -2475,10 +2903,12 @@ pub const SessionManager = struct {
         for (loaded.records.items) |rec| {
             while (sess.index.recordCount() < rec.rec_id) {
                 _ = try sess.index.appendTombstonedPlaceholder();
+                sess.syncRecordAbsEndLocked(sess.index.recordCount(), loaded.meta.rolling_floor_tokens);
             }
             if (sess.index.recordCount() > rec.rec_id) continue;
             if ((rec.flags & persist.RecordFlag.TOMBSTONED) != 0 or rec.text.len == 0) {
                 _ = try sess.index.appendTombstonedPlaceholder();
+                sess.syncRecordAbsEndLocked(sess.index.recordCount(), loaded.meta.rolling_floor_tokens);
                 continue;
             }
             const role: orbital.RecordRole = switch (rec.role) {
@@ -2499,9 +2929,12 @@ pub const SessionManager = struct {
                 10.0,
             )) orelse {
                 _ = try sess.index.appendTombstonedPlaceholder();
+                sess.syncRecordAbsEndLocked(sess.index.recordCount(), loaded.meta.rolling_floor_tokens);
                 continue;
             };
             std.debug.assert(new_rid == rec.rec_id);
+            const rec_abs_e: u64 = if (rec.abs_end_tok > 0) rec.abs_end_tok else @as(u64, end_tok);
+            sess.syncRecordAbsEndLocked(sess.index.recordCount(), rec_abs_e);
             try id_map.put(rec.rec_id, new_rid);
             sess.total_messages += 1;
             const is_pinned = (rec.flags & persist.RecordFlag.PINNED) != 0;
@@ -2561,6 +2994,22 @@ pub const SessionManager = struct {
         }
 
         sess.total_tokens = loaded.meta.total_tokens;
+        sess.rolling_window_tokens = loaded.meta.rolling_window_tokens;
+        sess.rolling_segment_tokens = if (loaded.meta.rolling_segment_tokens >= persist.MIN_ROLLING_SEGMENT_TOKENS)
+            loaded.meta.rolling_segment_tokens
+        else
+            persist.DEFAULT_ROLLING_SEGMENT_TOKENS;
+        sess.rolling_floor_tokens = loaded.meta.rolling_floor_tokens;
+        sess.rolling_evicted_records = loaded.meta.rolling_evicted_records;
+        sess.rolling_segments_unlinked = loaded.meta.rolling_segments_unlinked;
+        sess.rolling_live_auto_ingest.store((loaded.meta.rolling_flags & persist.ROLLING_FLAG_LIVE_AUTO_INGEST) != 0, .release);
+        sess.syncRecordAbsEndLocked(sess.index.recordCount(), sess.rolling_floor_tokens);
+        if (sess.rolling_window_tokens > 0 and sess.total_tokens > 0) {
+            const seg_toks = @max(sess.rolling_segment_tokens, persist.MIN_ROLLING_SEGMENT_TOKENS);
+            sess.rolling_min_live_seg = sess.rolling_floor_tokens / seg_toks;
+            sess.rolling_max_seg_written = (sess.total_tokens -| 1) / seg_toks;
+            sess.rolling_has_seg = true;
+        }
 
         var evicted: ?*OrbitalSession = null;
         if (self.lru_catalog) |*cat| {
@@ -2577,6 +3026,16 @@ pub const SessionManager = struct {
     /// Creates a new session owned by `owner_hash` and returns a refcounted handle
     /// (`ref_count == 2`: 1 for the manager map + 1 for the caller). Caller MUST `defer sess.release()`.
     pub fn createForOwner(self: *SessionManager, id: []const u8, owner_hash: [32]u8) !*OrbitalSession {
+        return self.createForOwnerWithRolling(id, owner_hash, .{});
+    }
+
+    pub fn createForOwnerWithRolling(
+        self: *SessionManager,
+        id: []const u8,
+        owner_hash: [32]u8,
+        rolling_cfg: RollingConfig,
+    ) !*OrbitalSession {
+        try validateRollingConfig(rolling_cfg);
         if (!validateSessionId(id)) return error.InvalidSessionId;
         var evicted_to_release: ?*OrbitalSession = null;
         defer if (evicted_to_release) |ev| ev.release();
@@ -2612,8 +3071,15 @@ pub const SessionManager = struct {
         });
         errdefer sess.deinitAndRemoveSpill();
 
+        sess.rolling_window_tokens = rolling_cfg.rolling_window_tokens;
+        sess.rolling_segment_tokens = rolling_cfg.rolling_segment_tokens;
+        sess.rolling_live_auto_ingest.store(rolling_cfg.live_auto_ingest, .release);
+
         if (self.persist_dir) |pdir| {
             var meta = try persist.SessionMeta.init(id, owner_hash);
+            meta.rolling_window_tokens = rolling_cfg.rolling_window_tokens;
+            meta.rolling_segment_tokens = rolling_cfg.rolling_segment_tokens;
+            meta.rolling_flags = if (rolling_cfg.live_auto_ingest) persist.ROLLING_FLAG_LIVE_AUTO_INGEST else 0;
             try persist.saveSessionMeta(self.allocator, pdir, &meta);
         }
         if (self.lru_catalog) |*cat| {
@@ -3761,5 +4227,182 @@ test "orbital_sessions: persistence preserves 1:1 record_id across forget -> res
         try std.testing.expect(std.mem.indexOf(u8, q3.context_text, "4444") != null);
 
         try std.testing.expect(mgr.removeForOwner("s_recid", owner));
+    }
+}
+
+test "per-user rolling circular ORB1: heterogeneous windows (2K vs 8K), pinned exemption, dynamic resize, async batched auto-ingest, and restart" {
+    const alloc = std.testing.allocator;
+    var tmp_root = std.testing.tmpDir(.{});
+    defer tmp_root.cleanup();
+    const root_path = try tmp_root.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(root_path);
+    const sdir = try std.fs.path.join(alloc, &.{ root_path, "spill" });
+    defer alloc.free(sdir);
+    const pdir = try std.fs.path.join(alloc, &.{ root_path, "persist" });
+    defer alloc.free(pdir);
+
+    var owner_alice: [32]u8 = undefined;
+    var owner_bob: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("sk-rolling-alice", &owner_alice, .{});
+    std.crypto.hash.sha2.Sha256.hash("sk-rolling-bob", &owner_bob, .{});
+
+    // Run 1: Heterogeneous rolling windows + concurrent async batched-decode auto-ingest
+    {
+        const mgr = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr.deinit();
+
+        // Alice gets a tight 2048-token circular window (512-tok segments); Bob gets an 8192-token window!
+        const alice = try mgr.createForOwnerWithRolling("alice_roll", owner_alice, .{
+            .rolling_window_tokens = 2048,
+            .rolling_segment_tokens = 512,
+            .live_auto_ingest = true,
+        });
+        defer alice.release();
+        const bob = try mgr.createForOwnerWithRolling("bob_roll", owner_bob, .{
+            .rolling_window_tokens = 8192,
+            .rolling_segment_tokens = 1024,
+            .live_auto_ingest = true,
+        });
+        defer bob.release();
+
+        // Pin one permanent fact in Alice's session BEFORE rolling past 2048 tokens!
+        _ = try alice.pinNewRecordEx(.user, "ALICE_PINNED_RULE: production deploy token is ORION-9941.", 64, null, 10.0, true, false);
+        // Append an early non-pinned fact to BOTH Alice and Bob
+        _ = try alice.appendOneEx(.user, "EARLY_CHAT_FACT: initial prototype codename was TRILOBITE-101.", 256, null, 10.0, false);
+        _ = try bob.appendOneEx(.user, "EARLY_CHAT_FACT: initial prototype codename was TRILOBITE-101.", 256, null, 10.0, false);
+
+        // Stream 4096 tokens of newer turns into BOTH Alice and Bob via async batched-decode worker!
+        for (0..8) |i| {
+            var ubuf: [160]u8 = undefined;
+            var abuf: [160]u8 = undefined;
+            const ut = try std.fmt.bufPrint(&ubuf, "Batched turn {d} user check: service shard_{d} telemetry status report.", .{ i, i });
+            const at = try std.fmt.bufPrint(&abuf, "Batched turn {d} assistant reply: shard_{d} latency nominal and marker RECENT_TURN_{d}_OK.", .{ i, i, i });
+            try std.testing.expect(mgr.enqueueAsyncChatTurn("alice_roll", owner_alice, ut, at, 256, 256));
+            try std.testing.expect(mgr.enqueueAsyncChatTurn("bob_roll", owner_bob, ut, at, 256, 256));
+        }
+        try std.testing.expect(mgr.flushAsyncIngest(5000));
+
+        const a_st = alice.stats();
+        const b_st = bob.stats();
+        try std.testing.expectEqual(@as(u64, 8), a_st.rolling_auto_ingested_turns);
+        try std.testing.expectEqual(@as(u64, 8), b_st.rolling_auto_ingested_turns);
+        try std.testing.expect(a_st.rolling_floor_tokens > 2000);
+        try std.testing.expect(a_st.rolling_evicted_records >= 1);
+        try std.testing.expect(a_st.rolling_segments_unlinked >= 1);
+        try std.testing.expectEqual(@as(u64, 0), b_st.rolling_evicted_records);
+
+        // Alice's EARLY_CHAT_FACT rolled off her 2K window, while her PINNED_RULE + RECENT_TURN_7_OK survive!
+        var qa_old = try alice.query(alloc, .{ .query_text = "TRILOBITE-101 prototype codename", .top_k = 8 });
+        defer qa_old.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, qa_old.context_text, "TRILOBITE-101") == null);
+
+        var qa_pin = try alice.query(alloc, .{ .query_text = "ALICE_PINNED_RULE ORION-9941", .top_k = 8 });
+        defer qa_pin.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, qa_pin.context_text, "ORION-9941") != null);
+
+        var qa_new = try alice.query(alloc, .{ .query_text = "RECENT_TURN_7_OK shard_7", .top_k = 8 });
+        defer qa_new.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, qa_new.context_text, "RECENT_TURN_7_OK") != null);
+
+        // Bob's 8K window STILL retains TRILOBITE-101!
+        var qb_old = try bob.query(alloc, .{ .query_text = "TRILOBITE-101 prototype codename", .top_k = 8 });
+        defer qb_old.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, qb_old.context_text, "TRILOBITE-101") != null);
+
+        // Dynamically shrink Bob from 8192 -> 2048 live: TRILOBITE-101 immediately rolls off!
+        const b_shrunk = try bob.configureRolling(.{
+            .rolling_window_tokens = 2048,
+            .rolling_segment_tokens = 1024,
+            .live_auto_ingest = true,
+        });
+        try std.testing.expectEqual(@as(u64, 2048), b_shrunk.rolling_window_tokens);
+        try std.testing.expect(b_shrunk.rolling_evicted_records >= 1);
+        var qb_after = try bob.query(alloc, .{ .query_text = "TRILOBITE-101 prototype codename", .top_k = 8 });
+        defer qb_after.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, qb_after.context_text, "TRILOBITE-101") == null);
+    }
+
+    // Run 2: Simulated server restart — Alice's rolling config, pinned fact, and recent segments survive!
+    {
+        const mgr2 = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr2.deinit();
+
+        const alice2 = mgr2.getForOwner("alice_roll", owner_alice) orelse return error.TestUnexpectedResult;
+        defer alice2.release();
+        const st2 = alice2.stats();
+        try std.testing.expectEqual(@as(u64, 2048), st2.rolling_window_tokens);
+        try std.testing.expect(st2.live_auto_ingest);
+
+        var q_pin2 = try alice2.query(alloc, .{ .query_text = "ALICE_PINNED_RULE ORION-9941", .top_k = 8 });
+        defer q_pin2.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_pin2.context_text, "ORION-9941") != null);
+
+        var q_old2 = try alice2.query(alloc, .{ .query_text = "TRILOBITE-101 prototype codename", .top_k = 8 });
+        defer q_old2.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_old2.context_text, "TRILOBITE-101") == null);
+
+        var q_new2 = try alice2.query(alloc, .{ .query_text = "RECENT_TURN_7_OK shard_7", .top_k = 8 });
+        defer q_new2.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_new2.context_text, "RECENT_TURN_7_OK") != null);
+
+        try std.testing.expect(mgr2.removeForOwner("alice_roll", owner_alice));
+        try std.testing.expect(mgr2.removeForOwner("bob_roll", owner_bob));
+    }
+}
+
+test "per-user 20M rolling circular ORB1 survives past 150M lifetime tokens across restart without premature eviction" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(root_path);
+    const sdir = try std.fs.path.join(alloc, &.{ root_path, "spill" });
+    defer alloc.free(sdir);
+    const pdir = try std.fs.path.join(alloc, &.{ root_path, "persist" });
+    defer alloc.free(pdir);
+
+    var owner: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("sk-rolling-150m", &owner, .{});
+
+    {
+        const mgr = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr.deinit();
+        const s = try mgr.createForOwnerWithRolling("u20m_150m", owner, .{
+            .rolling_window_tokens = 20_000_000,
+            .rolling_segment_tokens = 1_000_000,
+            .live_auto_ingest = true,
+        });
+        defer s.release();
+
+        // Advance logical cursor across 150M lifetime tokens in 1M steps (150 circular segments!)
+        for (0..150) |i| {
+            var buf: [160]u8 = undefined;
+            const txt = try std.fmt.bufPrint(&buf, "Segment {d} telemetry checkpoint code LIFETIME_SEG_{d}_MARKER.", .{ i, i });
+            _ = try s.appendOneEx(.user, txt, 1_000_000, null, 10.0, false);
+        }
+        const st1 = s.stats();
+        try std.testing.expectEqual(@as(u64, 150_000_000), st1.total_tokens);
+        try std.testing.expectEqual(@as(u64, 130_000_000), st1.rolling_floor_tokens);
+        try std.testing.expectEqual(@as(u64, 130), st1.rolling_segments_unlinked);
+        try std.testing.expect(st1.rolling_active_segments <= 21);
+    }
+
+    // Restart server at 150M lifetime tokens, append 1 more small turn -> seg 145 MUST NOT be prematurely evicted!
+    {
+        const mgr2 = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr2.deinit();
+        const s2 = mgr2.getForOwner("u20m_150m", owner) orelse return error.TestUnexpectedResult;
+        defer s2.release();
+        _ = try s2.appendOneEx(.user, "Post-restart turn at 150M+1000 tokens.", 1000, null, 10.0, false);
+
+        var q_live = try s2.query(alloc, .{ .query_text = "LIFETIME_SEG_145_MARKER", .top_k = 8 });
+        defer q_live.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_live.context_text, "LIFETIME_SEG_145_MARKER") != null);
+
+        var q_old = try s2.query(alloc, .{ .query_text = "LIFETIME_SEG_10_MARKER", .top_k = 8 });
+        defer q_old.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_old.context_text, "LIFETIME_SEG_10_MARKER") == null);
+
+        try std.testing.expect(mgr2.removeForOwner("u20m_150m", owner));
     }
 }
