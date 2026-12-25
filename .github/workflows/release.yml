@@ -1,8 +1,12 @@
 # Build and attach prebuilt NeuTR Engine release tarballs + SHA256SUMS.txt
 # Triggers automatically on v* tag pushes or manually via workflow_dispatch.
 # Hardware bundles:
-#   - linux-x86_64-sm_120a  (built on x86_64 CUDA 13 / Docker runner)
-#   - linux-aarch64-sm_121a (built on ubuntu-24.04-arm CUDA 13 / Docker runner, or vars.ARM64_CUDA_CI_RUNNER)
+#   - linux-x86_64-sm_120a  (NVIDIA RTX 5090 / Blackwell desktop, CUDA 13)
+#   - linux-x86_64-sm_89    (NVIDIA RTX 4090 / Ada, CUDA 13)
+#   - linux-x86_64-sm_86    (NVIDIA RTX 3090 / Ampere, CUDA 13)
+#   - linux-aarch64-sm_121a (NVIDIA DGX Spark GB10 ARM64, CUDA 13)
+#   - linux-aarch64-zig     (ARM64 Zig-only fallback)
+#   - linux-x86_64-gfx1151  (AMD Strix Halo RDNA 3.5 ROCm/HIP, Qwen engine)
 name: release
 
 on:
@@ -22,15 +26,14 @@ on:
         type: choice
         options:
           - all
+          - x86_64-cuda-all
+          - x86_64-sm86-sm89
           - x86_64-sm120a
           - aarch64-sm121a
+          - x86_64-gfx1151
 
 permissions:
   contents: read
-
-concurrency:
-  group: neutr-engine-release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
 
 env:
   ZIG_VERSION: "0.14.1"
@@ -38,6 +41,7 @@ env:
   ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
   ZIG_AARCH64_TARBALL: "zig-aarch64-linux-0.14.1.tar.xz"
   ZIG_AARCH64_SHA256: "f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b"
+  ROCM_DOCKER_IMAGE: "rocm/dev-ubuntu-24.04:7.1.1-complete"
 
 jobs:
   hygiene-gate:
@@ -59,27 +63,56 @@ jobs:
           bash -n benchmarks/run_suite.sh engines/qwen/build_cuda.sh engines/qwen/build_hip.sh engines/glimmer/build_glimmer_cuda.sh
           python3 -m py_compile tools/*.py tools/moe_convert/*.py
 
-  build-x86_64-sm120a:
-    name: Build & Publish linux-x86_64-sm_120a
+  build-x86_64-cuda:
+    name: Build linux-x86_64-${{ matrix.cuda_arch }}
     needs: hygiene-gate
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle == 'all' || inputs.bundle == 'x86_64-sm120a' }}
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.bundle == 'all' ||
+      inputs.bundle == 'x86_64-cuda-all' ||
+      inputs.bundle == 'x86_64-sm86-sm89' ||
+      inputs.bundle == 'x86_64-sm120a'
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda_arch: [sm_120a, sm_89, sm_86]
     runs-on: ${{ vars.CUDA_CI_RUNNER || vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
-    permissions:
-      contents: write
     steps:
+      - name: Check matrix filter
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUNDLE: ${{ github.event.inputs.bundle || 'all' }}
+          CUDA_ARCH: ${{ matrix.cuda_arch }}
+        run: |
+          run_leg=true
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$BUNDLE:$CUDA_ARCH" in
+              all:*|x86_64-cuda-all:*) run_leg=true ;;
+              x86_64-sm86-sm89:sm_86|x86_64-sm86-sm89:sm_89) run_leg=true ;;
+              x86_64-sm120a:sm_120a) run_leg=true ;;
+              *) run_leg=false ;;
+            esac
+          fi
+          echo "run=$run_leg" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.filter.outputs.run == 'true'
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           persist-credentials: false
 
       - name: Cache pinned Zig 0.14.1 toolchain
+        if: steps.filter.outputs.run == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/zig-0.14.1
           key: zig-x86_64-linux-0.14.1-${{ env.ZIG_SHA256 }}
 
       - name: Install SHA-256 verified Zig 0.14.1
+        if: steps.filter.outputs.run == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -93,9 +126,12 @@ jobs:
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
           "$ZIG_DIR/zig" version
 
-      - name: Build Zig ReleaseFast binaries (x86_64 AVX2 x86_64_v3 + aarch64 baseline)
+      - name: Build Zig ReleaseFast binaries (x86_64 AVX2 x86_64_v3)
+        if: steps.filter.outputs.run == 'true'
         working-directory: zig
         shell: bash
+        env:
+          CUDA_ARCH: ${{ matrix.cuda_arch }}
         run: |
           set -euo pipefail
           # Without -Dcpu, Zig defaults to -Dcpu=native (the build runner's CPU),
@@ -103,9 +139,12 @@ jobs:
           # Default published x86_64 binaries to x86_64_v3 (AVX2, zero AVX-512)
           # and aarch64 binaries to baseline.
           zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
-          zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/zig-out-aarch64"
+          if [ "$CUDA_ARCH" = "sm_120a" ]; then
+            zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/zig-out-aarch64"
+          fi
 
       - name: Verify x86_64 binaries use AVX2 without AVX-512
+        if: steps.filter.outputs.run == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -121,13 +160,15 @@ jobs:
             [ "$count" -eq 0 ] || { echo "::error::$bin requires AVX-512." >&2; exit 1; }
           done
 
-      - name: Build CUDA 13.0 sm_120a libraries (Glimmer strict 0 B spill + Qwen ratchet & C ABI)
+      - name: Build CUDA 13.0 ${{ matrix.cuda_arch }} libraries (Glimmer strict 0 B spill + Qwen ratchet & C ABI)
+        if: steps.filter.outputs.run == 'true'
         shell: bash
+        env:
+          CUDA_ARCH: ${{ matrix.cuda_arch }}
         run: |
           set -euo pipefail
           read -r -d '' CUDA_SCRIPT <<'EOS' || true
           set -euo pipefail
-          CUDA_ARCH="sm_120a"
           nvcc --version
           STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh --arch "$CUDA_ARCH"
           python3 tools/check_cabi_exports.py \
@@ -150,6 +191,7 @@ jobs:
           elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
             docker run --rm \
               -v "$GITHUB_WORKSPACE:/work" \
+              -e "CUDA_ARCH=$CUDA_ARCH" \
               -e "CUDA_SCRIPT=$CUDA_SCRIPT" \
               nvidia/cuda:13.0.3-devel-ubuntu24.04 \
               bash -euo pipefail -c '
@@ -162,18 +204,18 @@ jobs:
             exit 1
           fi
 
-      - name: Package tarballs, generate SHA256SUMS.txt, and upload to release
+      - name: Package ${{ matrix.cuda_arch }} tarball(s)
+        if: steps.filter.outputs.run == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          CUDA_ARCH: ${{ matrix.cuda_arch }}
         shell: bash
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/release-assets"
           rm -rf "$OUT" && mkdir -p "$OUT"
 
-          # 1. Full x86_64 sm_120a bundle (server + tools + CUDA 13 shared libs)
-          PKG_X86="neutr-${RELEASE_TAG}-linux-x86_64-sm_120a"
+          PKG_X86="neutr-${RELEASE_TAG}-linux-x86_64-${CUDA_ARCH}"
           STAGE_X86="$RUNNER_TEMP/$PKG_X86"
           rm -rf "$STAGE_X86" && mkdir -p "$STAGE_X86/bin" "$STAGE_X86/lib" "$STAGE_X86/splines"
           cp zig/zig-out/bin/* "$STAGE_X86/bin/"
@@ -184,35 +226,36 @@ jobs:
           printf '%s\n' "$RELEASE_TAG" > "$STAGE_X86/VERSION"
           tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG_X86}.tar.gz" "$PKG_X86"
 
-          # 2. Cross-compiled aarch64 Zig server bundle (for DGX Spark paired with local CUDA build)
-          PKG_ARM_ZIG="neutr-${RELEASE_TAG}-linux-aarch64-zig"
-          STAGE_ARM="$RUNNER_TEMP/$PKG_ARM_ZIG"
-          rm -rf "$STAGE_ARM" && mkdir -p "$STAGE_ARM/bin" "$STAGE_ARM/splines"
-          cp "$RUNNER_TEMP/zig-out-aarch64/bin/"* "$STAGE_ARM/bin/"
-          cp splines/*.npz "$STAGE_ARM/splines/"
-          cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE_ARM/"
-          printf '%s\n' "$RELEASE_TAG" > "$STAGE_ARM/VERSION"
-          tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG_ARM_ZIG}.tar.gz" "$PKG_ARM_ZIG"
-
-          ( cd "$OUT" && sha256sum -- *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )
-
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            if [ -f CHANGELOG.md ]; then
-              gh release create "$RELEASE_TAG" --title "NeuTR Engine ${RELEASE_TAG}" --notes-file CHANGELOG.md --latest
-            else
-              gh release create "$RELEASE_TAG" --title "NeuTR Engine ${RELEASE_TAG}" --generate-notes --latest
-            fi
+          if [ "$CUDA_ARCH" = "sm_120a" ]; then
+            PKG_ARM_ZIG="neutr-${RELEASE_TAG}-linux-aarch64-zig"
+            STAGE_ARM="$RUNNER_TEMP/$PKG_ARM_ZIG"
+            rm -rf "$STAGE_ARM" && mkdir -p "$STAGE_ARM/bin" "$STAGE_ARM/splines"
+            cp "$RUNNER_TEMP/zig-out-aarch64/bin/"* "$STAGE_ARM/bin/"
+            cp splines/*.npz "$STAGE_ARM/splines/"
+            cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE_ARM/"
+            printf '%s\n' "$RELEASE_TAG" > "$STAGE_ARM/VERSION"
+            tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG_ARM_ZIG}.tar.gz" "$PKG_ARM_ZIG"
           fi
-          gh release upload "$RELEASE_TAG" "$OUT/${PKG_X86}.tar.gz" "$OUT/${PKG_ARM_ZIG}.tar.gz" "$OUT/SHA256SUMS.txt" --clobber
+          ls -lh "$OUT"
+
+      - name: Upload ${{ matrix.cuda_arch }} bundle artifact
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-x86_64-${{ matrix.cuda_arch }}
+          path: ${{ runner.temp }}/release-assets/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
 
   build-aarch64-sm121a:
-    name: Build & Publish linux-aarch64-sm_121a (DGX Spark ARM64)
-    needs: [hygiene-gate, build-x86_64-sm120a]
-    if: ${{ always() && needs.hygiene-gate.result == 'success' && (needs.build-x86_64-sm120a.result == 'success' || needs.build-x86_64-sm120a.result == 'skipped') && (github.event_name != 'workflow_dispatch' || inputs.bundle == 'all' || inputs.bundle == 'aarch64-sm121a') }}
+    name: Build linux-aarch64-sm_121a (DGX Spark ARM64)
+    needs: hygiene-gate
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.bundle == 'all' ||
+      inputs.bundle == 'aarch64-sm121a'
     runs-on: ${{ vars.ARM64_CUDA_CI_RUNNER || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -287,9 +330,8 @@ jobs:
             exit 1
           fi
 
-      - name: Verify ARM64 ELF binaries, package tarball, and upload to release
+      - name: Verify ARM64 ELF binaries and package sm_121a tarball
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         shell: bash
         run: |
@@ -300,7 +342,7 @@ jobs:
             echo "$info"
             echo "$info" | grep -q "ARM aarch64" || { echo "::error::$f is not ARM aarch64 ELF." >&2; exit 1; }
           done
-          OUT="$RUNNER_TEMP/release-assets-arm64"
+          OUT="$RUNNER_TEMP/release-assets"
           PKG="neutr-${RELEASE_TAG}-linux-aarch64-sm_121a"
           STAGE="$RUNNER_TEMP/$PKG"
           rm -rf "$OUT" "$STAGE" && mkdir -p "$OUT" "$STAGE/bin" "$STAGE/lib" "$STAGE/splines"
@@ -311,6 +353,168 @@ jobs:
           cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE/"
           printf '%s\n' "$RELEASE_TAG" > "$STAGE/VERSION"
           tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG}.tar.gz" "$PKG"
+          ls -lh "$OUT"
+
+      - name: Upload aarch64 sm_121a bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-aarch64-sm_121a
+          path: ${{ runner.temp }}/release-assets/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  build-x86_64-gfx1151:
+    name: Build linux-x86_64-gfx1151 (AMD Strix Halo ROCm/HIP)
+    needs: hygiene-gate
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.bundle == 'all' ||
+      inputs.bundle == 'x86_64-gfx1151'
+    runs-on: ${{ vars.ROCM_CI_RUNNER || vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Cache pinned Zig 0.14.1 toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/zig-0.14.1
+          key: zig-x86_64-linux-0.14.1-${{ env.ZIG_SHA256 }}
+
+      - name: Install SHA-256 verified Zig 0.14.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.local/zig-0.14.1"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            mkdir -p "$ZIG_DIR"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "$RUNNER_TEMP/${ZIG_TARBALL}"
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/${ZIG_TARBALL}" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/${ZIG_TARBALL}" --strip-components=1 -C "$ZIG_DIR"
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+
+      - name: Build Zig ReleaseFast binaries (x86_64 AVX2 x86_64_v3)
+        working-directory: zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
+
+      - name: Verify x86_64 binaries use AVX2 without AVX-512
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v objdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq binutils >/dev/null; }
+          for bin in zig/zig-out/bin/*; do
+            objdump -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
+            awk '/^[[:space:]]+[0-9a-f]+:/ { print }' "$RUNNER_TEMP/disasm.txt" > "$RUNNER_TEMP/insns.txt"
+            [ -s "$RUNNER_TEMP/insns.txt" ] || { echo "::error::$bin disassembly is empty." >&2; exit 1; }
+            grep -q '%ymm' "$RUNNER_TEMP/insns.txt" || { echo "::error::$bin has no AVX2 code; disassembly looks wrong." >&2; exit 1; }
+            count="$(grep -cE '%zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' "$RUNNER_TEMP/insns.txt" || true)"
+            echo "$bin: $count AVX-512 instructions"
+            [ "$count" -eq 0 ] || { echo "::error::$bin requires AVX-512." >&2; exit 1; }
+          done
+
+      - name: Build ROCm/HIP gfx1151 Qwen library (Strix Halo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -d '' HIP_SCRIPT <<'EOS' || true
+          set -euo pipefail
+          hipcc --version
+          STRATA_HIP_ARCH=gfx1151 \
+            STRATA_REQUIRE_CABI_EXPORTS=1 \
+            STRATA_SPILL_AUDIT=report \
+            ./engines/qwen/build_hip.sh --arch gfx1151
+          EOS
+          if command -v hipcc >/dev/null 2>&1; then
+            bash -c "$HIP_SCRIPT"
+          elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/work" \
+              -e "HIP_SCRIPT=$HIP_SCRIPT" \
+              "${ROCM_DOCKER_IMAGE}" \
+              bash -euo pipefail -c '
+                export PATH="/opt/rocm/bin:$PATH"
+                cd /work
+                bash -c "$HIP_SCRIPT"
+              '
+          else
+            echo "::error::Neither hipcc nor Docker is available on this runner." >&2
+            exit 1
+          fi
+
+      - name: Package gfx1151 tarball
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release-assets"
+          PKG="neutr-${RELEASE_TAG}-linux-x86_64-gfx1151"
+          STAGE="$RUNNER_TEMP/$PKG"
+          rm -rf "$OUT" "$STAGE" && mkdir -p "$OUT" "$STAGE/bin" "$STAGE/lib" "$STAGE/splines"
+          cp zig/zig-out/bin/* "$STAGE/bin/"
+          cp engines/qwen/libstrata_qwen38_hip.so "$STAGE/lib/"
+          cp splines/*.npz "$STAGE/splines/"
+          cp LICENSE COMMERCIAL_LICENSE.md THIRD_PARTY_NOTICES.md README.md "$STAGE/"
+          printf '%s\n' "$RELEASE_TAG" > "$STAGE/VERSION"
+          tar -C "$RUNNER_TEMP" -czf "$OUT/${PKG}.tar.gz" "$PKG"
+          ls -lh "$OUT"
+
+      - name: Upload x86_64 gfx1151 bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-x86_64-gfx1151
+          path: ${{ runner.temp }}/release-assets/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-release:
+    name: Publish Release Assets & SHA256SUMS.txt
+    needs: [hygiene-gate, build-x86_64-cuda, build-aarch64-sm121a, build-x86_64-gfx1151]
+    if: >-
+      always() &&
+      needs.hygiene-gate.result == 'success' &&
+      (needs.build-x86_64-cuda.result == 'success' || needs.build-x86_64-cuda.result == 'skipped') &&
+      (needs.build-aarch64-sm121a.result == 'success' || needs.build-aarch64-sm121a.result == 'skipped') &&
+      (needs.build-x86_64-gfx1151.result == 'success' || needs.build-x86_64-gfx1151.result == 'skipped')
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    concurrency:
+      group: neutr-engine-release-publish-${{ github.event.inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Download built bundle artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Update SHA256SUMS.txt and upload bundles to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release-assets"
+          shopt -s nullglob
+          TARBALLS=("$OUT"/*.tar.gz)
+          [ "${#TARBALLS[@]}" -gt 0 ] || { echo "::error::No release tarballs downloaded." >&2; exit 1; }
+
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             if [ -f CHANGELOG.md ]; then
               gh release create "$RELEASE_TAG" --title "NeuTR Engine ${RELEASE_TAG}" --notes-file CHANGELOG.md --latest
@@ -318,8 +522,17 @@ jobs:
               gh release create "$RELEASE_TAG" --title "NeuTR Engine ${RELEASE_TAG}" --generate-notes --latest
             fi
           fi
+
           gh release download "$RELEASE_TAG" -p SHA256SUMS.txt -D "$OUT" || touch "$OUT/SHA256SUMS.txt"
-          grep -v " ${PKG}.tar.gz$" "$OUT/SHA256SUMS.txt" > "$OUT/SHA256SUMS.new" || true
-          ( cd "$OUT" && sha256sum "${PKG}.tar.gz" >> SHA256SUMS.new && sort -k2 SHA256SUMS.new > SHA256SUMS.txt )
+          cp "$OUT/SHA256SUMS.txt" "$OUT/SHA256SUMS.new"
+          for tb in "${TARBALLS[@]}"; do
+            bn="$(basename "$tb")"
+            grep -v " ${bn}$" "$OUT/SHA256SUMS.new" > "$OUT/SHA256SUMS.tmp" || true
+            mv "$OUT/SHA256SUMS.tmp" "$OUT/SHA256SUMS.new"
+            ( cd "$OUT" && sha256sum "$bn" >> SHA256SUMS.new )
+          done
+          sort -k2 "$OUT/SHA256SUMS.new" > "$OUT/SHA256SUMS.txt"
+          rm -f "$OUT/SHA256SUMS.new"
           cat "$OUT/SHA256SUMS.txt"
-          gh release upload "$RELEASE_TAG" "$OUT/${PKG}.tar.gz" "$OUT/SHA256SUMS.txt" --clobber
+
+          gh release upload "$RELEASE_TAG" "${TARBALLS[@]}" "$OUT/SHA256SUMS.txt" --clobber
