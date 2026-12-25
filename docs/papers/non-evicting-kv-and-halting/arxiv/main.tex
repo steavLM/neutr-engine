@@ -1,0 +1,175 @@
+\pdfoutput=1
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage{iftex}
+\ifXeTeX
+  \pdfoutput=0
+\fi
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+\fi
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.68in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage[numbers,sort&compress]{natbib}
+\ifXeTeX
+  \usepackage[xetex]{hyperref}
+\else
+  \usepackage{hyperref}
+\fi
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\definecolor{steavnavy}{HTML}{1B365D}
+\definecolor{steavteal}{HTML}{0F766E}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=steavnavy,
+  citecolor=steavteal,
+  urlcolor=steavnavy,
+  pdftitle={Non-Evicting KV Rescue, Adaptive-Depth Halting, and Inference Calibration for MoE Serving},
+  pdfauthor={Nicholas Tran}
+}
+
+\newcommand{\KL}{\mathrm{KL}}
+\DeclareRobustCommand{\code}[1]{{\begingroup\def\_{\textunderscore\discretionary{}{}{}}\ttfamily\small #1\endgroup}}
+\emergencystretch=2em
+\setlist{itemsep=1.5pt,topsep=3pt,parsep=0pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+\setlength{\bibsep}{1.5pt}
+\renewcommand{\bibfont}{\footnotesize}
+
+\title{\textbf{Non-Evicting KV Rescue, Adaptive-Depth Halting, and Inference Calibration for MoE Serving}}
+\author{Nicholas Tran\\STEAV}
+\date{December 23, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We evaluate a portfolio of inference-efficiency mechanisms motivated by William James's psychology~\cite{james1890principles}, mechanism design, optimal search, and phylogenetic statistics, backed by constructive zero-Mathlib Lean~\code{v4.36.0} proofs and controlled GPU experiments across \code{Muse-Glimmer-1.5-30B}, \code{Qwen4-35B-A3B-NVFP4}, and \code{Qwen3-VL-4B}. Several initial negative results reversed once a single structural constraint was changed: (1)~\textbf{stopping KV deletion} turned a failed velocity-eviction heuristic into two strong compression schemes on \code{Glimmer-30B}---non-evicting dual-precision \code{MXFP4+KIVI2} ($2.85$\,bpe $=5.61\times$, $100.0\%$ multi-needle recall, $-22.9\%$ $\KL$ vs.\ uniform \code{KIVI-2}, $12.6\times$ lower than byte-matched H2O) and two-tier \code{MXFP4} backing with 2-bit key-sketch rescue ($2.12$\,bpe read $=7.53\times$, $99.0\%$ recall, $32.3\times$ lower $\KL$ than H2O); (2)~\textbf{replacing pure-$\KL$ adaptive halting}~\cite{weitzman1979optimal} with a hybrid $\Delta\KL+0.5\cdot\mathbf{1}[\text{top-1 flip}]$ unbiased Bellman schedule separated genuine adaptive lift from a fixed-depth cliff, cutting looped-\code{Qwen4} passes by $24.9\%$ ($\KL$-matched) and $16.9\%$ (top-1-matched) vs.\ scalar halting while matching $87.5\%$ of full-depth sequences on live GPU; (3)~\textbf{single-layer live $\KL(T=3)$ diagonal Fisher rank allocation} cut looped-\code{Qwen4} divergence by $-22.06\%$ ($32/32$) at identical $2.12$\,GB sidecar bytes (while naive $T=1$ Hessian hurt $+15.40\%$); and (4)~\textbf{token-0 CoT-decoding~\cite{wang2024cotdecoding} and a frozen non-HLE calibration head} delivered $+19.79$\,pp branching lift ($30.4\%$--$48.4\%$ $0/8$ rescues) and $-68.2\%$ ECE on blind $n=1{,}000$ tasks. We retain every pre-registered negative, tied, and inconclusive inference result in full alongside open compositions.
+\end{abstract}
+
+\section{Introduction and Formal Skeleton}\label{sec:intro}
+This report consolidates our inference-efficiency evaluations spanning KV-cache compression, identical-byte sidecar rank allocation, adaptive-depth halting for looped Mixture-of-Experts (MoE) decoding, test-time branching, and post-hoc uncertainty calibration. Across two pre-registered experimental suites---one drawn from William James's psychology~\cite{james1890principles} (fringe-of-thought uncertainty, velocity-based KV tiering, somatic calibration, orthogonal restarts, and trajectory-tortuosity fatigue) and one drawn from optimal search, mechanism design, and comparative statistics (Myerson virtual valuation~\cite{myerson1981optimal}, phylogenetic independent contrasts~\cite{felsenstein1985pic}, Weitzman optimal search~\cite{weitzman1979optimal}, heavy-tail survival KV, and Ramsey--Boiteux cross-layer rank allocation~\cite{ramsey1927taxation,boiteux1956peak})---we report both the verified wins and every negative or tied control.
+
+Constructive zero-Mathlib Lean~\code{v4.36.0} proofs verify the underlying algebraic bounds with zero \code{sorryAx}, zero warnings, and constructive axioms only: general-$d$ trajectory tortuosity bounds and period-2 collapse, strict propriety of Brier calibration (including an explicit $+25$\,pp overconfidence penalty), energy reduction under orthogonal restarts, and fringe-margin top-1 stability. The stochastic and GPU-measured heuristics themselves are evaluated empirically on real weights.
+
+\section{Non-Evicting Dual-Precision KV and Two-Tier Sketch Rescue}\label{sec:kv}
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\linewidth]{figures/fig1_kv_and_halting.png}
+  \caption{(A)~Multi-needle recall ($4\mathrm{K}$--$32\mathrm{K}$, $n=100$) versus teacher-forced $\KL$ on \code{Muse-Glimmer-1.5-30B} (39 sliding-window layers stay BF16; compression applies to the 13 context-scaling global NoPE layers). (B)~Looped-\code{Qwen4} adaptive-depth halting Pareto frontier at minimum $T=3$, separating genuine adaptive lift from the $T=3\to 4$ cliff.}
+  \label{fig:p4-kv-halt}
+\end{figure}
+
+In initial experiments on \code{Muse-Glimmer-1.5-30B} BF16 (and \code{Qwen3-VL-4B}), using token-state velocity $v_t$ to \emph{hard-evict} KV entries failed catastrophically: at $4.50$\,bpe, multi-needle recall dropped from $99.0\%$ (uniform INT4-g32) to $72.0\%$ ($-27.0$\,pp, $0/27/73$), with $63.7\times$ worse teacher-forced $\KL$ ($0.41592$ vs.\ $0.00653$) and reversed anchor correlation ($\mathrm{AUROC}(-v_t)=0.3941$).
+
+Eliminating token deletion reversed the outcome (\cref{fig:p4-kv-halt}A and \cref{tab:p4-kv}; $n=100$ multi-needle recall items across $4\mathrm{K}$--$32\mathrm{K}$, $n=70$ outside the 2048-token sliding window, and $n=48$ teacher-forced reasoning prompts). Glimmer's 39 sliding-window layers remain BF16 ($81.79$\,MB); compression applies to the 13 context-scaling global NoPE layers:
+\begin{itemize}
+  \item \textbf{Two-tier \code{MXFP4} backing + 2-bit key-sketch rescue ($2.12$\,bpe read $=7.53\times$ vs.\ BF16):} Retaining \code{MXFP4-g32} backing KV, scanning a $1.25$\,bpe \code{KIVI-2b} key sketch~\cite{liu2024kivi}, and fetching the top-$10\%$ exact entries achieves \textbf{$99.0\%$ recall ($100.0\%$ out-of-window)} and $\KL=0.01067$ (\textbf{$32.3\times$ lower} than byte-matched H2O-INT4~\cite{zhang2023h2o} at $0.34504$, $1.85\times$ of full \code{MXFP4}). Adding top-$5\%$ rescue alone jumps recall from $6.0\%$ to $99.0\%$ ($+93.0$\,pp, $93/0/7$, CI $[+88.0,+98.0]$). \emph{Honest attribution:} at $20\%$ hot / $5\%$ rescue, a random hot-tier ($\KL=0.01584$) slightly beat velocity ($\KL=0.01896$), proving that the query-time 2-bit sketch rescue drives the gain rather than velocity ranking.
+  \item \textbf{Non-evicting dual precision ($2.85$\,bpe $=5.61\times$, zero attention peeking):} Promoting the top-$20\%$ write-time positive-velocity tokens to \code{MXFP4-g32} while holding the remaining $80\%$ in \code{KIVI-INT2-g64} hits \textbf{$100.0\%$ recall} and $\KL=0.02044$ (\textbf{$-22.9\%$} vs.\ uniform \code{KIVI-2} at $0.02650$, \textbf{$12.6\times$ lower} than byte-matched H2O-INT4 at $0.25757$, and ahead of H2O $0.02191$, hybrid $0.02115$, and key-norm $0.02301$ promotion). When zero tokens are deleted, velocity-anchored precision cleanly helps.
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{Non-evicting dual-precision and two-tier KV compression on \code{Muse-Glimmer-1.5-30B} ($n=100$ needles, $n=70$ out-of-SWA, $n=48$ teacher-forced CoT-128 prompts).}
+  \label{tab:p4-kv}
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \begin{tabular}{@{}lrrrrrl@{}}
+    \toprule
+    Arm & bpe & Density & NIAH & Out-SWA & CoT-128 $\KL$ & Note \\
+    \midrule
+    \code{bf16\_full} & $16.00$ & $1.00\times$ & $99.0\%$ & $100.0\%$ & $0.00000$ & Teacher \\
+    \code{unif\_mxfp4\_full} & $4.25$ & $3.76\times$ & $99.0\%$ & $100.0\%$ & $0.00576$ & Full 4-bit \\
+    \code{unif\_kivi2\_full} & $2.50$ & $6.40\times$ & $\mathbf{100.0\%}$ & $\mathbf{100.0\%}$ & $0.02650$ & Uniform 2-bit \\
+    \textbf{\code{keepkv\_mx4\_kivi2\_q20\_l51posv}} & $\mathbf{2.85}$ & $\mathbf{5.61\times}$ & $\mathbf{100.0\%}$ & $\mathbf{100.0\%}$ & $\mathbf{0.02044}$ & $-22.9\%$ vs.\ KIVI-2, $12.6\times$ $<$ H2O \\
+    \textbf{\code{tt\_sp\_h15\_r10\_hyb}} & $\mathbf{2.12}$ & $\mathbf{7.53\times}$ & $\mathbf{99.0\%}$ & $\mathbf{100.0\%}$ & $\mathbf{0.01067}$ & $32.3\times$ $<$ H2O-INT4 \\
+    \code{tt\_sp\_h20\_r5\_rand} & $2.06$ & $7.76\times$ & $99.0\%$ & $100.0\%$ & $0.01584$ & Beats \code{l51posv} ($0.01896$) \\
+    \code{tt\_sp\_h20\_r0\_l51posv} (no rescue) & $0.85$ & $18.82\times$ & $6.0\%$ & $2.9\%$ & $0.61425$ & Rescue adds $+93.0$\,pp \\
+    \code{h2o\_int4\_R63\_match285} & $2.85$ & $5.61\times$ & $99.0\%$ & $100.0\%$ & $0.25757$ & Byte-matched eviction \\
+    \code{h2o\_int4\_R50} & $2.25$ & $7.11\times$ & $98.0\%$ & $98.6\%$ & $0.34504$ & Byte-matched eviction \\
+    \code{hyb\_h2o\_l51posv\_R50} & $2.25$ & $7.11\times$ & $81.0\%$ & $91.4\%$ & $0.38453$ & Eviction collapses anchors \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Identical-Byte Sidecar Rank Allocation}\label{sec:fisher}
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\linewidth]{figures/fig2_fisher_and_calibration.png}
+  \caption{(A)~Held-out $\KL(T=3)$ at identical $2.12$\,GB sidecar payload on looped \code{Qwen4-35B-A3B-NVFP4} ($n=32$). (B)~Frozen non-HLE strict-shared logistic regression calibration head transferred onto a blind $n=1{,}000$ evaluation suite.}
+  \label{fig:p4-cal-f}
+\end{figure}
+
+At strictly identical $2{,}119{,}045{,}120$\,B sidecar payload on looped \code{Qwen4-35B-A3B-NVFP4} (\cref{fig:p4-cal-f}A and \cref{tab:p4-fisher}), cross-layer pairwise Ramsey--Boiteux substitution~\cite{ramsey1927taxation,boiteux1956peak} beat uniform $r=64$ ($3.238$ vs.\ $4.088$, $-20.79\%$) yet \emph{failed} its incremental gate by losing directly to single-layer live $\KL(T=3)$ diagonal Fisher ($3.186$, \textbf{$-22.06\%$, $32/32$ wins, $p=4.66\times 10^{-10}$}; pairwise lost $7/25$, $p=0.00179$). Naive single-pass ($T=1$) Hessian allocation \emph{regressed} $+15.40\%$ ($4.718$, $3/29$, $p=6.91\times 10^{-7}$) by placing $50\%$ of rank into layers 28--39, where activation trace $\mathrm{Tr}(E[xx^\top])$ grows sharply with depth.
+
+\begin{table}[t]
+  \centering
+  \caption{Cross-layer rank allocation on looped \code{Qwen4-35B-A3B-NVFP4} at exact $2{,}119{,}045{,}120$\,B sidecar parity ($n=32$).}
+  \label{tab:p4-fisher}
+  \scriptsize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    Allocator ($2.12$\,GB exact parity) & \code{eval\_32} $\KL(T{=}3)$ & $\Delta$ vs.\ Unif. & Paired W/L & Raw $p$ \\
+    \midrule
+    Uniform $r=64$ & $4.088 \pm 2.116$ & --- & --- & --- \\
+    Naive $T=1$ Hessian (\code{diag\_hessian\_t1}) & $4.718 \pm 2.115$ & $+15.40\%$ & $3/29$ & $6.91\times 10^{-7}$ \\
+    Pairwise Ramsey substitution & $3.238 \pm 1.924$ & $-20.79\%$ & $7/25$ (vs.\ diag.) & $0.00179$ \\
+    \textbf{Single-layer live $\KL(T{=}3)$ diag.\ Fisher} & $\mathbf{3.186 \pm 1.989}$ & $\mathbf{-22.06\%}$ & $\mathbf{32/0}$ & $\mathbf{4.66\times 10^{-10}}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Adaptive-Depth Halting: Separating Cliffs from Lift}\label{sec:halting}
+Motivated by Weitzman's optimal-search index~\cite{weitzman1979optimal}, we learn per-pass halting thresholds via backward dynamic programming on frozen calibration traces of looped \code{Qwen4-35B-A3B} (zero-spill CUDA conditional-graph kernels, $+0.03\%$ overhead). Under Holm--Bonferroni correction across seven pre-registered economic/comparative hypotheses ($m=7$), Weitzman halting cut mean passes by \textbf{$-35.37\%$} ($6.468\to 4.180$, prompt $p=9.54\times 10^{-6}$, token $p=2.38\times 10^{-64}$, $p_{\mathrm{adj}}=4.77\times 10^{-5}$) and raised live DGX Spark GB10 throughput by \textbf{$+18.5\%$--$+21.4\%$} ($32.4\to 39.8$--$41.2$\,tok/s).
+
+A strict cliff-separation follow-up (\cref{fig:p4-kv-halt}B) uncovered that fast pure-$\KL$ halting collapsed $100\%$ into fixed truncation at $T=4$ ($16/16$ identical live outputs, $\KL=0.1522$) because both $\Delta\KL$ ($0.184$) and $P(\text{top-1 flip})$ ($0.072$) peak at $T=3\to 4$, while $T=4\to 5$ retains $2.5\times$ higher flip density ($0.048$). Replacing pure $\Delta\KL$ with a \textbf{hybrid $\Delta\KL + 0.5\cdot\mathbf{1}[\text{top-1 flip}]$ unbiased conditional Bellman DP} at $\min T=3$ protects $T=4\to 5$ while pruning $T=6\dots 8$: on disjoint held-out tokens ($n=500$), it achieves $\bar{T}=5.392$, saving \textbf{$+24.90\%$ vs.\ scalar ($\KL$-matched, $p=9.5\times 10^{-5}$)}, \textbf{$+16.89\%$ vs.\ scalar (top-1-matched, $p=7.3\times 10^{-4}$)}, and \textbf{$+7.38\%$ genuine adaptive lift over fixed-$T$} ($+16.67\%$ at $97.0\%$ top-1 agreement). On live GB10 (16 exact-match tasks + 32 teacher-forced prompts), it achieved $11/16$ ($68.8\%$, $+6.3$\,pp vs.\ $T=8$), \textbf{$14/16$ ($87.5\%$) exact $T=8$ sequence fidelity}, $+2.1$\,pp higher top-1 agreement ($0.958$ vs.\ $0.938$), and \textbf{$2.60\times$ lower live $\KL$} ($0.0415$ vs.\ $0.1079$ scalar) at $\bar{T}=5.47$.
+
+\section{Token-0 Branching and Post-Hoc Inference Calibration}\label{sec:branch-cal}
+\begin{itemize}
+  \item \textbf{Token-0 CoT-decoding~\cite{wang2024cotdecoding}:} On \code{Muse-Glimmer-1.5-30B} BF16 ($n=96$ hard tasks), branching over top-$k$ first tokens beat majority-vote@8 by \textbf{$+19.79$\,pp} ($45.83\%$ vs.\ $26.04\%$, $23/4/69$, $p=0.000311$) and rescued \textbf{$17/56$ ($30.36\%$)} of $0/8$ failures ($\mathrm{AUROC}=0.8816$), matching direct-mode server evaluation ($15/31=48.39\%$ rescues; $\mathrm{AUROC}=0.8783$). Conversely, branching inside full thinking mode failed ($-8.0$\,pp, $\mathrm{AUROC}=0.517$).
+  \item \textbf{Post-hoc calibration heads (\cref{fig:p4-cal-f}B):} On non-HLE 5-fold CV ($n=1{,}034$), a 2-layer MLP reduced Brier $0.1374\to 0.0932$ and lifted AUROC $0.8778\to 0.9349$ (vs.\ logistic regression $0.1432$ / $0.8508$). Under strict frozen transfer onto a blind $n=1{,}000$ reasoning benchmark (trained only on $n=240$ disjoint non-HLE traces over six shared telemetry features), \emph{logistic regression} generalized best---reducing Brier $0.2811\to 0.2151$ (\textbf{$-23.5\%$}, $-11.7\%$ vs.\ temperature scaling), ECE-10 $0.2645\to 0.0841$ (\textbf{$-68.2\%$}, $-16.5\%$ vs.\ temperature scaling), and raising AUROC $0.7074\to 0.7324$ ($+0.0249$, CI $[+0.0062,+0.0446]$), ahead of the transferred MLP ($0.2259 / 0.1087 / 0.7298$).
+\end{itemize}
+
+\section{Complete Ledger of Negative, Tied, and Inconclusive Results}\label{sec:kills}
+\Cref{tab:p4-kills} consolidates all pre-registered inference hypotheses across both suites that failed, tied, or proved inconclusive, retained in full alongside our positive findings.
+
+\begin{table}[!h]
+  \centering
+  \caption{Pre-registered negative, tied, and inconclusive inference outcomes retained in full (Holm--Bonferroni $m=7$ where applicable).}
+  \label{tab:p4-kills}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    Mechanism & Model & Verdict & Headline Reason \\
+    \midrule
+    Myerson virtual valuation~\cite{myerson1981optimal} & \code{Qwen4} & Negative & $\lambda=0$: $+0.14\%$ ($p_{\mathrm{adj}}=1.0$); positive rent $-1.8\%$..$-5.0\%$ \\
+    Phylogenetic contrasts~\cite{felsenstein1985pic} (SR-TTRL) & \code{Qwen4} & Negative & $32.5\%\to 32.5\%$ ($1/1/38$, $p_{\mathrm{adj}}=1.0$); worse FCR \\
+    Phylogenetic contrasts (draft tree) & \code{Qwen4} & Negative & $-0.05\%$ ($p_{\mathrm{adj}}=1.0$), $+266\%$ tree-build overhead \\
+    Heavy-tail survival KV ($224+32$) & \code{Qwen4} & Tie & $-24.4\%$ $\KL_{\det}$ at $T=8$ ($p_{\mathrm{adj}}=0.636$), $n=16$, prefix lockout \\
+    Pairwise Ramsey rank substitution & \code{Qwen4} & Negative & Loses $7/25$ ($p=0.00179$) to single-layer live $\KL(T=3)$ Fisher \\
+    Fringe-of-thought steering & \code{Glimmer} / \code{4B} & Negative & $+0.00$/$-0.91$\,pp; loses to constant mean vector on $5/5$ suites \\
+    Hard-evicting velocity KV & \code{Glimmer} / \code{4B} & Negative & $-27.0$\,pp recall, $63.7\times$ worse $\KL$ vs.\ uniform INT4 \\
+    Literal orthogonal-$h_0$ restart & \code{Glimmer} / \code{4B} & Negative & $0/39$ rescues past A+B; energy collapses to $2.4$--$3.8\times 10^{-8}$ \\
+    Tortuosity fatigue monitor & \code{Glimmer} & Inconclusive & $E[D(W)]\sim 1/W^2$ null; run-level AUROC $0.758$; live $n=24$ ns \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Open Inference Compositions and Reproducibility}\label{sec:open}
+Nearly every mechanism above was validated individually. Two inference compositions represent high-value untested follow-ups across our companion papers: (1)~\emph{provenance-weighted KV precision} (storing verified tool tokens at \code{MXFP4} and untrusted or recalled tokens in 2-bit or cold storage, combining \cref{sec:kv} with out-of-band provenance attention biases); and (2)~combining two-tier 2-bit key-sketch rescue with streamed cold NVMe slabs tagged as recalled cold KV (\code{prov=5}). Raw evaluation receipts are archived internally. In NeuTR Engine, the corresponding implementations reside in \code{engines/glimmer/strata\_glimmer\_kivi2\_kv.cuh}, \code{engines/glimmer/strata\_glimmer\_kivi2\_runtime.cuh}, \code{engines/qwen/strata\_weitzman\_halt\_eps.h}, \code{engines/qwen/strata\_loop\_cond\_graph.cuh}, and \code{tools/calibrate\_weitzman\_halt\_eps.py}.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}

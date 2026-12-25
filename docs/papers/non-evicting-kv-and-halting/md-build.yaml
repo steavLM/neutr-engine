@@ -1,0 +1,5 @@
+md_title: "Non-Evicting KV Rescue, Adaptive-Depth Halting, and Inference Calibration for MoE Serving"
+md_lines:
+  - "**Nicholas Tran**, STEAV (23 December 2026)"
+  - "Source: <https://github.com/steavLM/neutr-engine> (PolyForm Noncommercial 1.0.0)"
+md_pdf: "non-evicting-kv-and-halting.pdf"

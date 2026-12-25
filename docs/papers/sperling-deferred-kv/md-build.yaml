@@ -1,0 +1,5 @@
+md_title: "Deferred Partial-Report KV Eviction and Cold-Tier Re-Cueing for Long-Context Agentic Inference"
+md_lines:
+  - "**Nicholas Tran**, STEAV (23 December 2026)"
+  - "Source: <https://github.com/steavLM/neutr-engine> (PolyForm Noncommercial 1.0.0)"
+md_pdf: "sperling-deferred-kv.pdf"

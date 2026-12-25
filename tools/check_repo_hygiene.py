@@ -112,6 +112,28 @@ CERTIFIED_SPLINE_SHA256 = {
 # strictly SHA-256 pinned like splines (new or rebuilt PDFs fail until pinned).
 CERTIFIED_PAPER_MEDIA_SHA256 = {
     "docs/papers/neutr-engine/NeuTR-Engine-report.pdf": "123234fb6133bb2b7077b7c0cc9d279f6792316af0cbebc5aa8a1b3407046f27",
+    "docs/papers/neutr-single-graph/NeuTR-arxiv.pdf": "b91ed015525ba27592cc027b3b850804db98adfe8b496af6e34ffd7752ed4357",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig1_architecture.pdf": "ccaa1978390d6a385c495adf6652e8030a8672661be6ea22f40c14dfd35d503e",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig2_census_and_fp16.pdf": "e3a4529ccbfc95ba006cbfef9d998454da0bef0ad3af882c8e2ff380b50b167c",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig3_fastpath_prefill.pdf": "5243b25414849d8b58c124dc00f157ab7c86e5ab153dbe60eed855c06e7fcd06",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig4_27b_ondevice.pdf": "1edc5326e33e300d768b354c6615467a0516ad94538cf1396f062e3d25eb65da",
+    "docs/papers/neutr-single-graph/arxiv/figures/fig5_verification_stack.pdf": "a750404f4ddc02b2561bfa7c0b1aa7230afaa78eb4c9bf0d2250206d9e926cbf",
+    "docs/papers/neutr-single-graph/figures/fig1_architecture.png": "4949e95aba393bdb9cb766cee0871f1c135a6c01e30f3b0093c4db4b05d94dbd",
+    "docs/papers/neutr-single-graph/figures/fig2_census_and_fp16.png": "67896d47ead144136c782a34fa882aa730b1b6bbf6c4a101115eb18d6403895a",
+    "docs/papers/neutr-single-graph/figures/fig3_fastpath_prefill.png": "d458dae36d4b9a2392b5bc7b005e33acc823544ccb1c309547c407524fc68fb6",
+    "docs/papers/neutr-single-graph/figures/fig4_27b_ondevice.png": "2b14027581109e125ce9d171a853e365dbd47ffa8b06340caeb1ae8a05fcf484",
+    "docs/papers/neutr-single-graph/figures/fig5_verification_stack.png": "59924162de2362183463f8caeb7a1b7bbfe61c982e014917b58e2478341ce318",
+    "docs/papers/non-evicting-kv-and-halting/arxiv/figures/fig1_kv_and_halting.png": "b901b6c9088aa2c90e55a8d32c7ad0e0483b474e206d55fce8cf5be76e20d871",
+    "docs/papers/non-evicting-kv-and-halting/arxiv/figures/fig2_fisher_and_calibration.png": "4de08b4c113bd49d5a6faf189497667899b54348c57c2a24409122fba4be5ec2",
+    "docs/papers/non-evicting-kv-and-halting/figures/fig1_kv_and_halting.png": "b901b6c9088aa2c90e55a8d32c7ad0e0483b474e206d55fce8cf5be76e20d871",
+    "docs/papers/non-evicting-kv-and-halting/figures/fig2_fisher_and_calibration.png": "4de08b4c113bd49d5a6faf189497667899b54348c57c2a24409122fba4be5ec2",
+    "docs/papers/non-evicting-kv-and-halting/non-evicting-kv-and-halting.pdf": "e4f220db527a89342a4152c849fce77226e02e7ee756cf2328470cab9a416c89",
+    "docs/papers/provenance-attention/arxiv/figures/fig1_provenance.png": "072bd3ec4e5ba97f9fa74b8100820f1d665258bee7792714db62999ad6ad42fd",
+    "docs/papers/provenance-attention/figures/fig1_provenance.png": "072bd3ec4e5ba97f9fa74b8100820f1d665258bee7792714db62999ad6ad42fd",
+    "docs/papers/provenance-attention/provenance-attention.pdf": "d913a4cf81da8bddf438ea80ab587e307de1a480d14f9c7a928cdd3841e913e6",
+    "docs/papers/sperling-deferred-kv/arxiv/figures/fig1_sperling.png": "2060ac8273ff6960634d6180ffe9f3d9fff94a83bbed91e53e74c26119e31577",
+    "docs/papers/sperling-deferred-kv/figures/fig1_sperling.png": "2060ac8273ff6960634d6180ffe9f3d9fff94a83bbed91e53e74c26119e31577",
+    "docs/papers/sperling-deferred-kv/sperling-deferred-kv.pdf": "2c48be9587d76167e033c658e26a6ce29ac752ab45c67e4de7921438d6819cad",
 }
 
 

@@ -3,6 +3,7 @@
 
 CUDA_ARCH ?= sm_121a
 HIP_ARCH  ?= gfx1151
+ZIG_CPU   ?=
 CXX       ?= g++
 
 help:
@@ -11,7 +12,7 @@ help:
 	@echo "  make hygiene              Run SPDX, license, path, slang, link, secret, and syntax checks"
 	@echo "  make audit                Run env-var doc sync, arch-macro, and split-plan structural audits"
 	@echo "  make test-host            Build and run all 15 host C++20 unit tests + Python tooling/packer tests"
-	@echo "  make zig-build            Build native Zig server (ReleaseFast)"
+	@echo "  make zig-build            Build native Zig server (ReleaseFast; override ISA with ZIG_CPU=x86_64_v3|baseline)"
 	@echo "  make zig-test             Run native Zig unit tests"
 	@echo "  make verify-lean          Verify all 5 Lean 4 formal certificates (-DwarningAsError=true)"
 	@echo "  make glimmer-cuda         Build Muse Glimmer 1.5 CUDA engine (0 B strict spill + C ABI check)"
@@ -40,7 +41,7 @@ audit:
 	python3 tools/check_flash_split_plan.py
 
 zig-build:
-	cd zig && zig build -Doptimize=ReleaseFast
+	cd zig && zig build -Doptimize=ReleaseFast $(if $(ZIG_CPU),-Dcpu=$(ZIG_CPU))
 
 zig-test:
 	cd zig && zig build test --summary all

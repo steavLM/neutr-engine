@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Multi-stage CUDA 13.0 image for NeuTR Engine (amd64 sm_120a / arm64 sm_121a).
 # Build:
-#   docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.0 .
-#   docker build --platform linux/arm64 --build-arg CUDA_ARCH=sm_121a -t neutr-engine:1.3.0-arm64 .
+#   docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.1 .
+#   docker build --platform linux/arm64 --build-arg CUDA_ARCH=sm_121a -t neutr-engine:1.3.1-arm64 .
 # Run:
 #   docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-#     neutr-engine:1.3.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 ...
+#     neutr-engine:1.3.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 ...
 
 ARG CUDA_ARCH=sm_120a
+ARG ZIG_CPU=
 ARG ZIG_VERSION=0.14.1
 ARG ZIG_SHA256_AMD64=24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
 ARG ZIG_SHA256_ARM64=f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b
@@ -15,6 +16,7 @@ ARG ZIG_SHA256_ARM64=f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS builder
 ARG TARGETARCH
 ARG CUDA_ARCH
+ARG ZIG_CPU
 ARG ZIG_VERSION
 ARG ZIG_SHA256_AMD64
 ARG ZIG_SHA256_ARM64
@@ -41,7 +43,17 @@ ENV PATH="/opt/zig:${PATH}"
 WORKDIR /src
 COPY . .
 
-RUN cd zig && zig build -Doptimize=ReleaseFast
+RUN set -eu; \
+    arch="${TARGETARCH:-$(uname -m)}"; \
+    cpu="${ZIG_CPU}"; \
+    if [ -z "$cpu" ]; then \
+      case "$arch" in \
+        amd64|x86_64) cpu="x86_64_v3" ;; \
+        arm64|aarch64) cpu="baseline" ;; \
+        *) echo "Unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
+      esac; \
+    fi; \
+    cd zig && zig build -Dcpu="${cpu}" -Doptimize=ReleaseFast
 RUN STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh --arch "${CUDA_ARCH}"
 RUN STRATA_CUDA_ARCH="${CUDA_ARCH}" STRATA_CABI_CHECK=strict \
     STRATA_SPILL_AUDIT=ratchet STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${CUDA_ARCH}.json" \

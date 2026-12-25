@@ -3,6 +3,36 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-25
+
+### Fixed
+
+- **Portable `x86_64` AVX2 (`x86_64_v3`) release & Docker binaries (zero AVX-512):**
+  The `v1.3.0` Zig release binaries were built without `-Dcpu`, causing Zig to
+  target the build runner's native AVX-512 CPU and crash with
+  `Illegal instruction` on CPUs without AVX-512. Prebuilt `x86_64` releases and
+  `amd64` Docker builds now default to `-Dcpu=x86_64_v3` (AVX2, zero AVX-512),
+  and `aarch64` builds target `-Dcpu=baseline`. Users on pre-AVX2 CPUs can build
+  pure SSE2 binaries with `make zig-build ZIG_CPU=baseline` (or
+  `docker build --build-arg ZIG_CPU=baseline ...`). If `v1.3.0` failed with
+  `Illegal instruction`, install `v1.3.1`. Engine CUDA code is unchanged.
+- Both CI and the release workflow now disassemble every `x86_64` Zig binary
+  and fail closed if any AVX-512 instruction is emitted.
+
+### Documentation
+
+- Added research whitepapers under [`docs/papers/`](docs/papers/README.md) with
+  reference PDFs, self-contained arXiv LaTeX sources, GitHub Markdown, and
+  SHA-256 media pins: the original NeuTR single-graph paper (6 December 2026),
+  deferred partial-report KV eviction and cold-tier NVMe re-cueing,
+  out-of-band `NEUTRPRV` provenance attention logit biases, and non-evicting
+  `MXFP4+KIVI2` KV rescue with Weitzman hybrid Bellman adaptive-depth halting.
+- README: added Qwen download and packing steps, a Qwen 4 launch example
+  (covered by `zig/src/cli_config.zig` README CLI tests), and `ZIG_CPU` /
+  `-Dcpu` build override instructions for pre-AVX2 or native CPUs.
+- README: updated the RTX 5090 Qwen 3.8 tiered-cache example from
+  `--vram-budget-gib 28` to `26` (28 GiB could OOM on 32 GiB cards).
+
 ## [1.3.0] - 2026-12-25
 
 First public release.

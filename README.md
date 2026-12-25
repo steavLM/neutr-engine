@@ -144,10 +144,19 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
   --arch qwen --model-dir /models/Qwen3.8-Flash-Next-NVFP4 \
   --lib-path ./engines/qwen/libstrata_qwen38_cuda.so \
   --splines-dir ./splines \
-  --exec-mode strata_tiered_cache --vram-budget-gib 28 \
+  --exec-mode strata_tiered_cache --vram-budget-gib 26 \
   --hyperdrive lossless --host 0.0.0.0 --port 8085
 
-# 3. :8086 Superluminal long-context keepkv20 (or swap in narmer-orbital for 100M NVMe recall)
+# 3. :8085 Lossless Qwen 4 with its draft model on an RTX 5090 (pack the weights first, see Quick Start)
+./zig/zig-out/bin/strata-openai-server \
+  --arch qwen --model-dir /models/Qwen4-35B-A3B-NVFP4 \
+  --dflash2-dir /models/Qwen4-35B-A3B-Dflash2 \
+  --lib-path ./engines/qwen/libstrata_qwen38_cuda.so \
+  --splines-dir ./splines \
+  --max-slots 1 --max-context 16384 \
+  --hyperdrive lossless --host 0.0.0.0 --port 8085
+
+# 4. :8086 Superluminal long-context keepkv20 (or swap in narmer-orbital for 100M NVMe recall)
 # Build Glimmer with superluminal headers enabled first:
 #   make glimmer-superluminal CUDA_ARCH=sm_120a
 ./zig/zig-out/bin/strata-openai-server \
@@ -212,23 +221,40 @@ hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir /models/Muse-Glim
 hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir /models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ```
 
+Qwen models need one extra step after the download. The packer needs Python 3 with
+`numpy`, and writes a `.neutr_nvfp4_cache` folder inside the model folder. The
+server stops with `FileNotFound` if that folder is missing. The folder takes about
+35 GB for Qwen 4 and 104 GB for Qwen 3.8.
+
+```bash
+# Qwen 4
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir /models/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /models/Qwen4-35B-A3B-Dflash2
+python3 tools/pack_qwen38_nvfp4.py /models/Qwen4-35B-A3B-NVFP4 --no-mtp
+
+# Qwen 3.8 (133 GB download)
+hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --local-dir /models/Qwen3.8-Flash-Next-NVFP4
+python3 tools/pack_qwen38_nvfp4.py /models/Qwen3.8-Flash-Next-NVFP4
+```
+
 ### Prebuilt Binary (Linux)
 
-Prebuilt release bundles cover `x86_64/sm_120a` (with an `aarch64` Zig-only
-fallback until native `sm_121a` runners publish). For `sm_86`, `sm_89`, native
-`sm_121a`, or AMD `gfx1151`, build from source below.
+Prebuilt release bundles cover `x86_64/sm_120a` built for **`x86_64_v3` (AVX2,
+no AVX-512)**, plus an `aarch64` Zig-only fallback until native `sm_121a`
+runners publish. For `sm_86`, `sm_89`, native `sm_121a`, AMD `gfx1151`, or
+pre-AVX2 CPUs (`ZIG_CPU=baseline`), build from source below.
 
 ```bash
 # Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.3.0
+sh install.sh --version v1.3.1
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.0 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.1 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.3.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.3.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -241,6 +267,11 @@ Python 3.10+ (audits/tools), Lean 4.35.0 (optional specification certificates).
 ```bash
 # Build native Zig server (outputs to zig/zig-out/bin/)
 make zig-build && make zig-test
+
+# Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
+#   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
+#   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.3.1 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
@@ -277,8 +308,15 @@ Run `make help` for all targets. Compiled binaries in `zig/zig-out/bin/`:
 
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the full module-by-module
 implementation breakdown across `engines/`, `zig/`, `formal/lean/`, `tests/`,
-and `tools/`. The technical report on the engine—with proofs, measurements,
-and limitations—is in **[docs/papers/neutr-engine/](docs/papers/neutr-engine/)**.
+and `tools/`. Technical reports and inference research papers—each with reference
+PDF, arXiv LaTeX sources, and GitHub Markdown—are indexed in
+**[docs/papers/](docs/papers/README.md)**:
+
+- **[docs/papers/neutr-engine/](docs/papers/neutr-engine/)** — NeuTR Engine technical report (proofs, measurements, and limitations).
+- **[docs/papers/neutr-single-graph/](docs/papers/neutr-single-graph/)** — Original NeuTR research paper of 6 December 2026 (single-graph research predecessor).
+- **[docs/papers/sperling-deferred-kv/](docs/papers/sperling-deferred-kv/)** — Deferred partial-report KV eviction, centered-NVFP4 cold NVMe re-cueing, and KV x speculative draft coupling.
+- **[docs/papers/provenance-attention/](docs/papers/provenance-attention/)** — Out-of-band 3-bit token provenance attention logit biases (`NEUTRPRV` v1/v2) over frozen weights.
+- **[docs/papers/non-evicting-kv-and-halting/](docs/papers/non-evicting-kv-and-halting/)** — Non-evicting `MXFP4+KIVI2` KV rescue, diagonal Fisher rank allocation, Weitzman hybrid Bellman adaptive-depth halting, token-0 branching, and calibration.
 
 ```text
 engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)

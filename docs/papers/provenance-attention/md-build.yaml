@@ -1,0 +1,5 @@
+md_title: "Breaking the Text-Only Provenance Ceiling with 22.5-39.0 KiB of Frozen-Base Attention Logit Biases"
+md_lines:
+  - "**Nicholas Tran**, STEAV (23 December 2026)"
+  - "Source: <https://github.com/steavLM/neutr-engine> (PolyForm Noncommercial 1.0.0)"
+md_pdf: "provenance-attention.pdf"
