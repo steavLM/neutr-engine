@@ -88,8 +88,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zig build -Doptimize=ReleaseFast
+          # Without -Dcpu, Zig targets the build runner's own CPU, and the published
+          # binaries stop with an illegal instruction on CPUs that lack AVX-512.
+          zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3
           zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/zig-out-aarch64"
+
+      - name: Check that the x86_64 binaries run without AVX-512
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v objdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq binutils >/dev/null; }
+          for bin in zig/zig-out/bin/*; do
+            objdump -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
+            grep -q '%ymm' "$RUNNER_TEMP/disasm.txt" || { echo "::error::$bin has no AVX2 code; the disassembly looks wrong." >&2; exit 1; }
+            # zmm, mask, and high-numbered registers exist only in AVX-512.
+            count="$(grep -cE '%zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' "$RUNNER_TEMP/disasm.txt" || true)"
+            echo "$bin: $count AVX-512 instructions"
+            [ "$count" -eq 0 ] || { echo "::error::$bin needs AVX-512." >&2; exit 1; }
+          done
 
       - name: Build CUDA 13.0 sm_120a libraries (Glimmer strict 0 B spill + Qwen ratchet & C ABI)
         shell: bash

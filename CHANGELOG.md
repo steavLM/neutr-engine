@@ -3,6 +3,21 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-25
+
+### Fixed
+
+- **The `x86_64` download now runs on CPUs without AVX-512.** The v1.3.0 programs
+  stopped with `Illegal instruction` on those CPUs. They now need only AVX2. If the
+  v1.3.0 download failed this way, install v1.3.1. The engine code is unchanged.
+- The release build now fails if an `x86_64` program contains AVX-512 instructions.
+
+### Documentation
+
+- README: added the Qwen download and packing steps, and a Qwen 4 launch example.
+- README: the Qwen 3.8 example for the RTX 5090 now uses `--vram-budget-gib 26`. The
+  previous value, 28, ran out of GPU memory.
+
 ## [1.3.0] - 2026-12-25
 
 First public release.

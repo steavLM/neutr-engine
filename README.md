@@ -144,10 +144,19 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
   --arch qwen --model-dir /models/Qwen3.8-Flash-Next-NVFP4 \
   --lib-path ./engines/qwen/libstrata_qwen38_cuda.so \
   --splines-dir ./splines \
-  --exec-mode strata_tiered_cache --vram-budget-gib 28 \
+  --exec-mode strata_tiered_cache --vram-budget-gib 26 \
   --hyperdrive lossless --host 0.0.0.0 --port 8085
 
-# 3. :8086 Superluminal long-context keepkv20 (or swap in narmer-orbital for 100M NVMe recall)
+# 3. :8085 Lossless Qwen 4 with its draft model on an RTX 5090 (pack the weights first, see Quick Start)
+./zig/zig-out/bin/strata-openai-server \
+  --arch qwen --model-dir /models/Qwen4-35B-A3B-NVFP4 \
+  --dflash2-dir /models/Qwen4-35B-A3B-Dflash2 \
+  --lib-path ./engines/qwen/libstrata_qwen38_cuda.so \
+  --splines-dir ./splines \
+  --max-slots 1 --max-context 16384 \
+  --hyperdrive lossless --host 0.0.0.0 --port 8085
+
+# 4. :8086 Superluminal long-context keepkv20 (or swap in narmer-orbital for 100M NVMe recall)
 # Build Glimmer with superluminal headers enabled first:
 #   make glimmer-superluminal CUDA_ARCH=sm_120a
 ./zig/zig-out/bin/strata-openai-server \
@@ -212,23 +221,40 @@ hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir /models/Muse-Glim
 hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir /models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ```
 
+Qwen models need one extra step after the download. The packer needs Python 3 with
+`numpy`, and writes a `.neutr_nvfp4_cache` folder inside the model folder. The
+server stops with `FileNotFound` if that folder is missing. The folder takes about
+35 GB for Qwen 4 and 104 GB for Qwen 3.8.
+
+```bash
+# Qwen 4
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir /models/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /models/Qwen4-35B-A3B-Dflash2
+python3 tools/pack_qwen38_nvfp4.py /models/Qwen4-35B-A3B-NVFP4 --no-mtp
+
+# Qwen 3.8 (133 GB download)
+hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --local-dir /models/Qwen3.8-Flash-Next-NVFP4
+python3 tools/pack_qwen38_nvfp4.py /models/Qwen3.8-Flash-Next-NVFP4
+```
+
 ### Prebuilt Binary (Linux)
 
 Prebuilt release bundles cover `x86_64/sm_120a` (with an `aarch64` Zig-only
 fallback until native `sm_121a` runners publish). For `sm_86`, `sm_89`, native
-`sm_121a`, or AMD `gfx1151`, build from source below.
+`sm_121a`, or AMD `gfx1151`, build from source below. The `x86_64` programs need a
+CPU with AVX2.
 
 ```bash
 # Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.3.0
+sh install.sh --version v1.3.1
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.0 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.1 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.3.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.3.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
