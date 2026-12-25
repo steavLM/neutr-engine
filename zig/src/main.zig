@@ -84,6 +84,8 @@ comptime {
     _ = orbital_sessions;
     _ = orbital_routes;
     _ = @import("glimmer_orbital_orb2.zig");
+    _ = @import("glimmer_orbital_embedder.zig");
+    _ = @import("glimmer_orbital_persist.zig");
     _ = @import("orbital_router.zig");
     _ = @import("orbital_router_http.zig");
     _ = @import("qwen_orbital_live.zig");
@@ -770,9 +772,9 @@ pub fn main() !void {
         std.process.exit(2);
     };
 
-    if (!opts.hyperdrive_tier.isLossy() and (opts.orbital_lazy_prefill or opts.orbital_session_dir.len > 0)) {
+    if (!opts.hyperdrive_tier.isLossy() and (opts.orbital_lazy_prefill or opts.orbital_session_dir.len > 0 or opts.orbital_embed_model.len > 0 or opts.orbital_persist_dir.len > 0)) {
         std.log.err(
-            "FAIL-CLOSED LOSSLESS VIOLATION: --orbital-lazy-prefill / --orbital-session-dir is forbidden with --hyperdrive {s} (:8085 lossless tier; use --hyperdrive superluminal on :8086)",
+            "FAIL-CLOSED LOSSLESS VIOLATION: --orbital-lazy-prefill / --orbital-session-dir / --orbital-embed-model / --orbital-persist-dir is forbidden with --hyperdrive {s} (:8085 lossless tier; use --hyperdrive superluminal on :8086)",
             .{opts.hyperdrive_tier.asStr()},
         );
         std.process.exit(2);
@@ -1098,6 +1100,8 @@ fn runGlimmerBackend(
         .orbital_lazy_tail = opts.orbital_lazy_tail,
         .orbital_lazy_budget = opts.orbital_lazy_budget,
         .orbital_session_dir = opts.orbital_session_dir,
+        .orbital_embed_model = opts.orbital_embed_model,
+        .orbital_persist_dir = opts.orbital_persist_dir,
         .cascade_df2 = opts.wave5_cli.cascade_df2,
         .qsa_threshold = if (opts.hyperdrive_tier.isLossy()) opts.wave5_cli.qsa_threshold else std.math.maxInt(i32),
         .wave8_cfg = opts.wave8_cli,
@@ -1474,14 +1478,29 @@ fn runQwenBackend(
     defer board.deinit();
 
     const orb_mgr: ?*orbital_sessions.SessionManager = if (opts.hyperdrive_tier.isLossy() and opts.orbital_lazy_prefill) blk_orb: {
-        if (opts.orbital_session_dir.len > 0) {
-            break :blk_orb try orbital_sessions.SessionManager.init(allocator, opts.orbital_session_dir);
+        const sdir_owned: ?[]u8 = if (opts.orbital_session_dir.len > 0) null else try orbital_sessions.resolveDefaultSpillDir(allocator);
+        defer if (sdir_owned) |d| allocator.free(d);
+        const eff_sdir: []const u8 = if (sdir_owned) |d| d else opts.orbital_session_dir;
+        if (opts.orbital_persist_dir.len > 0) {
+            break :blk_orb try orbital_sessions.SessionManager.initWithPersistence(allocator, eff_sdir, opts.orbital_persist_dir, 0);
         }
-        const default_dir = try orbital_sessions.resolveDefaultSpillDir(allocator);
-        defer allocator.free(default_dir);
-        break :blk_orb try orbital_sessions.SessionManager.init(allocator, default_dir);
+        break :blk_orb try orbital_sessions.SessionManager.init(allocator, eff_sdir);
     } else null;
     defer if (orb_mgr) |sm| sm.deinit();
+    var qwen_orb_embedder = @import("glimmer_orbital_embedder.zig").OrbitalEmbedder.initEmpty();
+    defer qwen_orb_embedder.deinit();
+    if (orb_mgr) |sm| {
+        const emb_arg = std.mem.trim(u8, opts.orbital_embed_model, " \t\r\n");
+        const emb_disabled = std.ascii.eqlIgnoreCase(emb_arg, "off") or std.ascii.eqlIgnoreCase(emb_arg, "none") or std.ascii.eqlIgnoreCase(emb_arg, "disabled");
+        if (emb_arg.len > 0 and !emb_disabled) {
+            if (try @import("glimmer_orbital_embedder.zig").autoDiscoverModelDir(allocator, emb_arg)) |edir| {
+                defer allocator.free(edir);
+                qwen_orb_embedder = try @import("glimmer_orbital_embedder.zig").OrbitalEmbedder.initFromDir(allocator, edir);
+                sm.setEmbedder(&qwen_orb_embedder);
+                std.log.info("[ZIG-STRATA] Orbital in-process BGE auto-embedder loaded (dim={d}, dir={s})", .{ qwen_orb_embedder.dim(), edir });
+            }
+        }
+    }
     if (orb_mgr != null) {
         std.log.info("[ZIG-STRATA] Tier 1 ORB1 100M persistent sessions enabled on Qwen (:8086 {s}, tail={d}, budget={d})", .{
             opts.hyperdrive_tier.asStr(),

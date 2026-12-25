@@ -1368,6 +1368,8 @@ static int32_t glimmer_slot_prefill_chunk_impl(
       : 0;
   const bool photon_stats_on = h->w12_photon.loaded && slot_id >= 0 &&
                                slot_id < glimmer_photon::GlimmerPhotonRuntime::kStatSlots;
+  const bool photon_salience_on =
+      photon_inf_ok && glimmer_photon::intrinsic_salience_enabled(h->is_superluminal_tier(), h->is_tp());
 
   // Stage-3b Orbital-guided exact refresh: snapshot host-published C2C forced L1 block IDs
   // (32-tok blocks) once per chunk call (validated via seqlock + ORBS magic + hash + checksum),
@@ -1448,6 +1450,16 @@ static int32_t glimmer_slot_prefill_chunk_impl(
             nullptr, pos + off, false, false, 0, h->stream,
             false, nullptr, nullptr, false, false, 0, &pctx1);
       }
+      // Phase 1 (:8086 ONLY, opt-in STRATA_PHOTON_INTRINSIC_SALIENCE=1):
+      // Score each 32-tok block in d_hbar[0..cur_photon_win) with forward-only residual innovation
+      // + sub-block variance + Regime-3 band-pass ceiling, selecting <= 2 peak salient spans
+      // per 8K window to union with ORBS query-matched spans before Stage-3b exact refresh!
+      int32_t sal_rel_blks[glimmer_photon::kPhotonMaxSaliencePerWin]{};
+      int32_t sal_n_picked = 0;
+      if (photon_salience_on) {
+        sal_n_picked = h->w12_photon.select_stage1_salient_blocks(cur_photon_win, sal_rel_blks, h->stream);
+      }
+
       // Pool Stage 1 -> Stage 2 (`d_hbar` [cur_photon_win, 6656] -> `d_coarse` [M_c, 6656])
       if (!h->w12_photon.launch_pool_stage1_to_stage2(M_c, 0, h->stream)) {
         return GLIMMER_ERR_CUDA;
@@ -1490,93 +1502,188 @@ static int32_t glimmer_slot_prefill_chunk_impl(
         h->w12_photon.total_comp_toks += static_cast<uint64_t>(cur_photon_win);
       }
 
-      // Stage-3b Orbital-guided exact refresh: immediately after this compressed PHOTON window
-      // writes Skip-KV Global NoPE slots [win_beg, pos), overwrite any Orbital-recalled spans
-      // overlapping this window using an exact 52L forward pass with `commit_swa_after=false`
-      // (zero SWA-2048 ring corruption; overwrites kv.global + updates QSA-4M L1/L2/L3 exact!).
-      if (otp_snap.snapshot_status == ::neutr::orbital_tp::STATUS_OK && otp_snap.span_count > 0u) {
+      // Stage-3b Orbital + Intrinsic Salience exact refresh: immediately after this compressed
+      // PHOTON window writes Skip-KV Global NoPE slots [win_beg, pos), union ORBS query-matched
+      // spans with <= 2 Stage-1 intrinsic-salience spans (deduplicated & coalesced, still bounded
+      // globally inside kStage3bMaxRefresh = 8192).
+      // CRITICAL PRIORITY RESERVATION: Explicit ORBS spans across ALL remaining windows
+      // [win_beg, min(photon_comp_end, photon_chunk_end)) ALWAYS have first claim on
+      // kStage3bMaxRefresh; unsolicited salience spans ONLY use remaining slack (and are
+      // additionally capped at kStage3bMaxSalienceRefresh = 2048) so they NEVER starve ORBS!
+      const bool has_orbs_spans =
+          (otp_snap.snapshot_status == ::neutr::orbital_tp::STATUS_OK && otp_snap.span_count > 0u);
+      if (has_orbs_spans || sal_n_picked > 0) {
         const int32_t win_beg   = pos - cur_photon_win;
         const int32_t win_end   = pos;
         const int32_t max_r_end = std::min<int32_t>(win_end, photon_chunk_end);
+        const int32_t rem_limit = std::min<int32_t>(photon_comp_end, photon_chunk_end);
         const int32_t cap       = h->prefill_chunk_cap;
-        for (uint32_t sp_i = 0u; sp_i < otp_snap.span_count; ++sp_i) {
-          const auto& sp = otp_snap.spans[sp_i];
-          if (cap < 2) break;
-          if (sp.end <= win_beg || sp.beg >= win_end) continue;
-          // Run each coalesced span once: on the window containing its target core (or clipped to
-          // tokens already present in this call's buffer & <= win_end so global KV history [0, sp.end) exists!).
-          int32_t r_beg = std::max<int32_t>(sp.beg, photon_chunk_base);
-          int32_t r_end = std::min<int32_t>(sp.end, max_r_end);
-          // Deduplicate across consecutive windows inside the same call: if sp.end > win_end and
-          // this isn't the last window overlapping sp inside [photon_chunk_base, photon_chunk_end),
-          // only refresh the portion ending in this window if sp continues into a later window that
-          // will cover it, or clip cleanly to [max(win_beg - pad_left, chunk_base), min(sp.end, win_end)).
-          if (sp.beg < win_beg) {
-            r_beg = std::max<int32_t>(r_beg, win_beg - glimmer_photon::GlimmerPhotonRuntime::kStage3bPadLeft);
-          }
-          if (photon_kivi2_ok) {
-            // KIVI-2 INT2-g64 packs 64-tok blocks; align Stage-3b overwrites to full 64-tok block bounds.
-            r_beg = std::max<int32_t>(std::max<int32_t>(win_beg, photon_chunk_base), (r_beg / 64) * 64);
-            r_end = std::min<int32_t>(std::min<int32_t>(win_end, photon_chunk_end), ((r_end + 63) / 64) * 64);
-          }
-          if (r_beg >= r_end) continue;
-          const int64_t already_refreshed = photon_stats_on ? h->w12_photon.slot_refresh_toks[slot_id] : 0;
-          const int64_t budget_left =
-              static_cast<int64_t>(glimmer_photon::GlimmerPhotonRuntime::kStage3bMaxRefresh) - already_refreshed;
-          // Never launch M == 1 against swa_stage: launch_glimmer_attention_gated ignores
-          // swa_stage_opt when M == 1 and would read stale swa_ring[0].
-          if (budget_left < 2) break;
-          if (r_end - r_beg == 1) {
-            if (r_beg > photon_chunk_base) {
-              --r_beg;
-            } else if (r_end < max_r_end) {
-              ++r_end;
-            } else {
-              continue;
+        if (cap >= 2) {
+          // Compute exact explicit ORBS tokens still pending AFTER this window (win_end..rem_limit).
+          int64_t future_orbs_toks = 0;
+          if (has_orbs_spans) {
+            for (uint32_t sp_i = 0u; sp_i < otp_snap.span_count; ++sp_i) {
+              const auto& sp = otp_snap.spans[sp_i];
+              if (sp.end <= win_end || sp.beg >= rem_limit) continue;
+              int32_t fb = std::max<int32_t>(sp.beg, win_end);
+              int32_t fe = std::min<int32_t>(sp.end, rem_limit);
+              if (photon_kivi2_ok) {
+                fb = std::max<int32_t>(win_end, (fb / 64) * 64);
+                fe = std::min<int32_t>(rem_limit, ((fe + 63) / 64) * 64);
+              }
+              if (fe > fb) future_orbs_toks += static_cast<int64_t>(fe - fb);
             }
           }
-          if (static_cast<int64_t>(r_end - r_beg) > budget_left) {
-            r_end = r_beg + static_cast<int32_t>(budget_left);
+
+          struct WinRefreshSpan { int32_t beg; int32_t end; bool from_orbs; bool from_salience; };
+          std::vector<WinRefreshSpan> win_spans;
+          win_spans.reserve(static_cast<size_t>(has_orbs_spans ? otp_snap.span_count : 0u) +
+                            static_cast<size_t>(sal_n_picked));
+
+          if (has_orbs_spans) {
+            for (uint32_t sp_i = 0u; sp_i < otp_snap.span_count; ++sp_i) {
+              const auto& sp = otp_snap.spans[sp_i];
+              if (sp.end <= win_beg || sp.beg >= win_end) continue;
+              int32_t r_beg = std::max<int32_t>(sp.beg, photon_chunk_base);
+              int32_t r_end = std::min<int32_t>(sp.end, max_r_end);
+              if (sp.beg < win_beg) {
+                r_beg = std::max<int32_t>(r_beg, win_beg - glimmer_photon::GlimmerPhotonRuntime::kStage3bPadLeft);
+              }
+              if (photon_kivi2_ok) {
+                // KIVI-2 INT2-g64 packs 64-tok blocks; align Stage-3b overwrites to full 64-tok block bounds.
+                r_beg = std::max<int32_t>(std::max<int32_t>(win_beg, photon_chunk_base), (r_beg / 64) * 64);
+                r_end = std::min<int32_t>(max_r_end, ((r_end + 63) / 64) * 64);
+              }
+              if (r_beg < r_end) {
+                win_spans.push_back(WinRefreshSpan{r_beg, r_end, true, false});
+              }
+            }
+          }
+
+          for (int32_t si = 0; si < sal_n_picked; ++si) {
+            const int32_t blk_tok0 = win_beg + sal_rel_blks[si] * glimmer_photon::kPhotonSalienceBlkTok;
+            int32_t r_beg = std::max<int32_t>(
+                std::max<int32_t>(win_beg, photon_chunk_base),
+                blk_tok0 - glimmer_photon::GlimmerPhotonRuntime::kStage3bPadLeft);
+            int32_t r_end = std::min<int32_t>(
+                max_r_end,
+                blk_tok0 + glimmer_photon::kPhotonSalienceBlkTok +
+                    glimmer_photon::GlimmerPhotonRuntime::kStage3bPadRight);
             if (photon_kivi2_ok) {
-              r_end = r_beg + ((r_end - r_beg) / glimmer_kivi2::kBlkTok) * glimmer_kivi2::kBlkTok;
+              r_beg = std::max<int32_t>(std::max<int32_t>(win_beg, photon_chunk_base), (r_beg / 64) * 64);
+              r_end = std::min<int32_t>(max_r_end, ((r_end + 63) / 64) * 64);
+            }
+            if (r_beg < r_end) {
+              win_spans.push_back(WinRefreshSpan{r_beg, r_end, false, true});
             }
           }
-          if (r_end - r_beg < 2) continue;
-          for (int32_t sub_beg = r_beg; sub_beg < r_end; ) {
-            const int32_t rem = r_end - sub_beg;
-            int32_t sub_len = std::min<int32_t>(cap, rem);
-            // Split (cap + 1) tail into (cap - 1) + 2 so sub_len is always >= 2.
-            if (rem > cap && (rem - sub_len) == 1 && cap >= 3) {
-              sub_len = cap - 1;
+
+          // Sort & coalesce overlapping spans inside this window so no token is refreshed twice.
+          std::sort(win_spans.begin(), win_spans.end(),
+                    [](const WinRefreshSpan& a, const WinRefreshSpan& b) {
+                      return (a.beg != b.beg) ? (a.beg < b.beg) : (a.end < b.end);
+                    });
+          std::vector<WinRefreshSpan> merged_spans;
+          merged_spans.reserve(win_spans.size());
+          for (const auto& sp : win_spans) {
+            if (!merged_spans.empty() && sp.beg <= merged_spans.back().end) {
+              merged_spans.back().end = std::max<int32_t>(merged_spans.back().end, sp.end);
+              merged_spans.back().from_orbs     = merged_spans.back().from_orbs || sp.from_orbs;
+              merged_spans.back().from_salience = merged_spans.back().from_salience || sp.from_salience;
+            } else {
+              merged_spans.push_back(sp);
             }
-            if (sub_len < 2) break;
-            cudaMemcpyAsync(h->d_tok_ids, tokens + (sub_beg - photon_chunk_base),
-                            static_cast<size_t>(sub_len) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, h->stream);
-            glimmer_photon::GlimmerPhotonPassCtx pctx3{};
-            pctx3.mode              = 3;
-            pctx3.win_base_pos      = sub_beg;
-            pctx3.win_tokens        = sub_len;
-            pctx3.compress_factor   = photon_C;
-            pctx3.k_early_layers    = k_early;
-            pctx3.swa_pos0          = sub_beg;
-            pctx3.glob_pos0         = sub_beg;
-            pctx3.use_skip_kv_write = false;
-            if (photon_kivi2_ok) h->kivi2_rt.last_commit_ok = true;
-            h->enqueue_base_layers(
-                slot_id, h->d_tok_ids, /*embeds_already_in_dh=*/false, sub_len,
-                nullptr, sub_beg, false, false, 0, h->stream,
-                false, nullptr, nullptr, false, false, 0, &pctx3);
-            if (photon_kivi2_ok && !h->kivi2_rt.last_commit_ok) {
-              return GLIMMER_ERR_OOM;
+          }
+
+          // Count explicit ORBS tokens inside THIS window so unsolicited salience spans earlier
+          // in the same window cannot starve an ORBS span later in the same window either.
+          int64_t this_win_orbs_rem = 0;
+          for (const auto& sp : merged_spans) {
+            if (sp.from_orbs) this_win_orbs_rem += static_cast<int64_t>(sp.end - sp.beg);
+          }
+
+          for (const auto& sp : merged_spans) {
+            int32_t r_beg = sp.beg;
+            int32_t r_end = sp.end;
+            const int64_t already_refreshed = photon_stats_on ? h->w12_photon.slot_refresh_toks[slot_id] : 0;
+            const int64_t total_budget_left =
+                static_cast<int64_t>(glimmer_photon::GlimmerPhotonRuntime::kStage3bMaxRefresh) - already_refreshed;
+            // Never launch M == 1 against swa_stage: launch_glimmer_attention_gated ignores
+            // swa_stage_opt when M == 1 and would read stale swa_ring[0].
+            if (total_budget_left < 2) break;
+
+            int64_t span_budget = total_budget_left;
+            if (sp.from_orbs) {
+              this_win_orbs_rem = std::max<int64_t>(0, this_win_orbs_rem - static_cast<int64_t>(r_end - r_beg));
+            } else {
+              const int64_t already_sal_toks = photon_stats_on ? h->w12_photon.slot_salience_toks[slot_id] : 0;
+              const int64_t sal_cap_left =
+                  static_cast<int64_t>(glimmer_photon::GlimmerPhotonRuntime::kStage3bMaxSalienceRefresh) -
+                  already_sal_toks;
+              const int64_t slack_left = total_budget_left - (future_orbs_toks + this_win_orbs_rem);
+              span_budget = std::min<int64_t>(sal_cap_left, slack_left);
+              if (span_budget < 2) continue;
             }
-            if (photon_stats_on) {
-              h->w12_photon.slot_refresh_spans[slot_id] += 1;
-              h->w12_photon.slot_refresh_toks[slot_id]  += sub_len;
-              h->w12_photon.total_refresh_spans += 1;
-              h->w12_photon.total_refresh_toks  += static_cast<uint64_t>(sub_len);
+
+            if (r_end - r_beg == 1) {
+              if (r_beg > photon_chunk_base) {
+                --r_beg;
+              } else if (r_end < max_r_end) {
+                ++r_end;
+              } else {
+                continue;
+              }
             }
-            sub_beg += sub_len;
+            if (static_cast<int64_t>(r_end - r_beg) > span_budget) {
+              r_end = r_beg + static_cast<int32_t>(span_budget);
+              if (photon_kivi2_ok) {
+                r_end = r_beg + ((r_end - r_beg) / glimmer_kivi2::kBlkTok) * glimmer_kivi2::kBlkTok;
+              }
+            }
+            if (r_end - r_beg < 2) continue;
+            if (sp.from_salience && photon_stats_on) {
+              h->w12_photon.slot_salience_spans[slot_id] += 1;
+              h->w12_photon.total_salience_spans += 1;
+              if (!sp.from_orbs) {
+                h->w12_photon.slot_salience_toks[slot_id] += static_cast<int64_t>(r_end - r_beg);
+              }
+            }
+            for (int32_t sub_beg = r_beg; sub_beg < r_end; ) {
+              const int32_t rem = r_end - sub_beg;
+              int32_t sub_len = std::min<int32_t>(cap, rem);
+              // Split (cap + 1) tail into (cap - 1) + 2 so sub_len is always >= 2.
+              if (rem > cap && (rem - sub_len) == 1 && cap >= 3) {
+                sub_len = cap - 1;
+              }
+              if (sub_len < 2) break;
+              cudaMemcpyAsync(h->d_tok_ids, tokens + (sub_beg - photon_chunk_base),
+                              static_cast<size_t>(sub_len) * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, h->stream);
+              glimmer_photon::GlimmerPhotonPassCtx pctx3{};
+              pctx3.mode              = 3;
+              pctx3.win_base_pos      = sub_beg;
+              pctx3.win_tokens        = sub_len;
+              pctx3.compress_factor   = photon_C;
+              pctx3.k_early_layers    = k_early;
+              pctx3.swa_pos0          = sub_beg;
+              pctx3.glob_pos0         = sub_beg;
+              pctx3.use_skip_kv_write = false;
+              if (photon_kivi2_ok) h->kivi2_rt.last_commit_ok = true;
+              h->enqueue_base_layers(
+                  slot_id, h->d_tok_ids, /*embeds_already_in_dh=*/false, sub_len,
+                  nullptr, sub_beg, false, false, 0, h->stream,
+                  false, nullptr, nullptr, false, false, 0, &pctx3);
+              if (photon_kivi2_ok && !h->kivi2_rt.last_commit_ok) {
+                return GLIMMER_ERR_OOM;
+              }
+              if (photon_stats_on) {
+                h->w12_photon.slot_refresh_spans[slot_id] += 1;
+                h->w12_photon.slot_refresh_toks[slot_id]  += sub_len;
+                h->w12_photon.total_refresh_spans += 1;
+                h->w12_photon.total_refresh_toks  += static_cast<uint64_t>(sub_len);
+              }
+              sub_beg += sub_len;
+            }
           }
         }
       }
@@ -1795,19 +1902,21 @@ static int32_t glimmer_slot_prefill_chunk_impl(
     auto& ph = h->w12_photon;
     std::fprintf(stderr,
         "[glimmer:8086] PHOTON stats: slot=%d windows=%lld compressed_toks=%lld exact_toks=%lld "
-        "refresh_spans=%lld refresh_toks=%lld prompt_end=%d tail_exact=%d C=%u "
-        "(cumulative windows=%llu compressed_toks=%llu refresh_spans=%llu refresh_toks=%llu)%s\n",
+        "refresh_spans=%lld refresh_toks=%lld salience_spans=%lld prompt_end=%d tail_exact=%d C=%u "
+        "(cumulative windows=%llu compressed_toks=%llu refresh_spans=%llu refresh_toks=%llu salience_spans=%llu)%s\n",
         slot_id,
         static_cast<long long>(ph.slot_windows[slot_id]),
         static_cast<long long>(ph.slot_comp_toks[slot_id]),
         static_cast<long long>(ph.slot_exact_toks[slot_id]),
         static_cast<long long>(ph.slot_refresh_spans[slot_id]),
         static_cast<long long>(ph.slot_refresh_toks[slot_id]),
+        static_cast<long long>(ph.slot_salience_spans[slot_id]),
         pos, ph.tail_exact, ph.hdr.compress_factor,
         static_cast<unsigned long long>(ph.total_windows),
         static_cast<unsigned long long>(ph.total_comp_toks),
         static_cast<unsigned long long>(ph.total_refresh_spans),
         static_cast<unsigned long long>(ph.total_refresh_toks),
+        static_cast<unsigned long long>(ph.total_salience_spans),
         photon_inf_ok ? "" : " [Glimmer-PHOTON inactive: mode/tier unsupported]");
     ph.reset_slot_stats(slot_id);
   }

@@ -332,7 +332,7 @@ inline void GlimmerHandle::enqueue_base_layers(
     return (ev == nullptr || std::atoi(ev) != 0);
   }();
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
-  const bool  full_prov_on  = (kv_mode == GLIMMER_KV_FULL_VMM) && full_prov_bias.enabled;
+  const bool  full_prov_on  = superluminal && !is_tp() && !is_nope_kv_mode() && full_prov_bias.enabled;
 #else
   const bool  full_prov_on  = false;
 #endif
@@ -641,7 +641,11 @@ inline void GlimmerHandle::enqueue_base_layers(
             qsa4m_cfg, orbital_ring.d_ring, orbital_ring.n_slots, qsa_ws, s);
         if (is_nvfp4_kv) {
           dispatch_qsa4m_sparse_attn_layer(
-              il, slot_id, d_pos0, pos0_host, M, d_tree_mask, eff_splits, attn_pre_f16, attn_wrote_pre_f16, s);
+              il, slot_id, d_pos0, pos0_host, M, d_tree_mask, eff_splits, attn_pre_f16, attn_wrote_pre_f16, s,
+              full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+              full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+              full_prov_on ? full_prov_bias.n_tags : 0,
+              full_prov_on ? full_prov_bias.max_ctx : 0);
         } else {
           glimmer_mixed::launch_mixed_attention_gated(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
@@ -653,7 +657,11 @@ inline void GlimmerHandle::enqueue_base_layers(
         glimmer_qsa::launch_glimmer_global_attn_qsa_gated(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
             d_attn_out, kv, qsa_cache, qsa_ws, il, slot_id, d_pos0, pos0_host, M,
-            qsa_pol, d_tree_mask, cfg.attn_scale, eff_splits, s);
+            qsa_pol, d_tree_mask, cfg.attn_scale, eff_splits, s,
+            full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+            full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+            full_prov_on ? full_prov_bias.n_tags : 0,
+            full_prov_on ? full_prov_bias.max_ctx : 0);
       } else {
         glimmer_mixed::launch_mixed_attention_gated(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
@@ -706,7 +714,11 @@ inline void GlimmerHandle::enqueue_base_layers(
             M, cfg.attn_scale, glimmer_hw::glimmer_device_profile().num_sms, s,
             defer_kivi2_commit,
             use_orbital_kivi2_qsa ? &ok_sel_hook : nullptr,
-            kivi2_sealed_limit);
+            kivi2_sealed_limit,
+            full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+            full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+            full_prov_on ? full_prov_bias.n_tags : 0,
+            full_prov_on ? full_prov_bias.max_ctx : 0);
         attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
         if (photon_skip_kv) {
           if (!kivi2_rt.last_commit_ok || !photon_kv_extracted ||
@@ -830,7 +842,11 @@ inline void GlimmerHandle::enqueue_base_layers(
           glimmer_attn::launch_glimmer_attention_gated(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
               d_attn_out, kv, attn_ws, il, slot_id, eff_d_pos0, eff_pos0_h, M,
-              swa_stage, commit_swa_after, cfg.attn_scale, eff_splits, s, pre_f16);
+              swa_stage, commit_swa_after, cfg.attn_scale, eff_splits, s, pre_f16,
+              full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+              full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+              full_prov_on ? full_prov_bias.n_tags : 0,
+              full_prov_on ? full_prov_bias.max_ctx : 0);
           attn_wrote_pre_f16 = (pre_f16 != nullptr);
         } else {
         qsa4m.select_and_expand_layer(
@@ -841,12 +857,20 @@ inline void GlimmerHandle::enqueue_base_layers(
         if (is_nvfp4_kv) {
           dispatch_qsa4m_sparse_attn_layer(
               il, slot_id, photon_refresh3b ? nullptr : d_pos0, eff_pos0_h, M,
-              nullptr, eff_splits, pre_f16, attn_wrote_pre_f16, s);
+              nullptr, eff_splits, pre_f16, attn_wrote_pre_f16, s,
+              full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+              full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+              full_prov_on ? full_prov_bias.n_tags : 0,
+              full_prov_on ? full_prov_bias.max_ctx : 0);
         } else {
           glimmer_attn::launch_glimmer_attention_gated(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
               d_attn_out, kv, attn_ws, il, slot_id, photon_refresh3b ? nullptr : d_pos0, eff_pos0_h, M,
-              swa_stage, commit_swa_after, cfg.attn_scale, eff_splits, s, pre_f16);
+              swa_stage, commit_swa_after, cfg.attn_scale, eff_splits, s, pre_f16,
+              full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+              full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+              full_prov_on ? full_prov_bias.n_tags : 0,
+              full_prov_on ? full_prov_bias.max_ctx : 0);
           attn_wrote_pre_f16 = (pre_f16 != nullptr);
         }
         }
@@ -854,7 +878,11 @@ inline void GlimmerHandle::enqueue_base_layers(
         glimmer_qsa::launch_glimmer_global_attn_qsa_gated(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
             d_attn_out, kv, qsa_cache, qsa_ws, il, slot_id, d_pos0, pos0_host, M,
-            qsa_pol, nullptr, cfg.attn_scale, eff_splits, s);
+            qsa_pol, nullptr, cfg.attn_scale, eff_splits, s,
+            full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+            full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+            full_prov_on ? full_prov_bias.n_tags : 0,
+            full_prov_on ? full_prov_bias.max_ctx : 0);
       } else if (is_glob && is_nvfp4_kv && use_qsa4m_8086 && M > 64 && use_tc_flash_prefill &&
                  eff_pos0_h >= qsa4m_threshold && qsa4m.ready && qsa_ws.d_sel_blks != nullptr &&
                  ([]() { const char* e = std::getenv("STRATA_QSA4M_SPARSE_PREFILL"); return e == nullptr || std::atoi(e) != 0; }())) {
@@ -876,7 +904,11 @@ inline void GlimmerHandle::enqueue_base_layers(
             qsa4m.d_sel_blks_32, qsa4m.d_sel_count_32,
             glimmer_engine::GlimmerQsa4MRuntime::kSel32Cap,
             cfg.attn_scale, s, attn_pre_f16,
-            w8_hw_prof.l2_cache_bytes >= (64ULL << 20));
+            w8_hw_prof.l2_cache_bytes >= (64ULL << 20),
+            full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+            full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+            full_prov_on ? full_prov_bias.n_tags : 0,
+            full_prov_on ? full_prov_bias.max_ctx : 0);
         attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
       } else if (M >= 32 && use_tc_flash_prefill && !full_prov_on) {
         // Wave 6-TcFlashPrefill: 87.6 TF Blackwell TC FlashAttention-2 (0B spills, strict 0.000000 KL!)
@@ -2635,7 +2667,7 @@ inline void GlimmerHandle::run_profile_m16_breakdown(int32_t anchor_tok, int32_t
       glimmer_attn::launch_fused_qknorm_rope_kvstore_packed(
           d_qkvg, d_q_rot, kv, il, 0, d_df2_pos0_dev, pos0, M, swa_stage, stream);
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
-      const bool df_prov_on = (kv_mode == GLIMMER_KV_FULL_VMM) && full_prov_bias.enabled;
+      const bool df_prov_on = is_superluminal_tier() && !is_tp() && !is_nope_kv_mode() && full_prov_bias.enabled;
       glimmer_attn::launch_glimmer_attention_gated(
           d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
           d_attn_out, kv, attn_ws, il, 0, d_df2_pos0_dev, pos0, M,

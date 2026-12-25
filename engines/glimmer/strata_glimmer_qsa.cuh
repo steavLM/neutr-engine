@@ -2078,7 +2078,11 @@ void k_glimmer_global_attn_qsa_nvfp4_m1(
     float* __restrict__ part_o,
     int32_t B,
     int32_t n_splits,
-    float attn_scale) {
+    float attn_scale,
+    const float* __restrict__ d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__ d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   const int32_t sp   = static_cast<int32_t>(blockIdx.x);
   const int32_t h_kv = static_cast<int32_t>(blockIdx.y);
   const int32_t b    = static_cast<int32_t>(blockIdx.z);
@@ -2216,6 +2220,44 @@ void k_glimmer_global_attn_qsa_nvfp4_m1(
     s6 = v4 ? (s6 * scale_log2e) : -1.0e30f;
     s7 = v5 ? (s7 * scale_log2e) : -1.0e30f;
 
+    if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+        (prov_n_tags == 5 || prov_n_tags == 6)) {
+      const int32_t h0_p = h_kv * kGqaRatio + groupID;
+      const float* b0_p = d_prov_layer_bias + static_cast<int64_t>(h0_p) * prov_n_tags;
+      const float* b1_p = d_prov_layer_bias + static_cast<int64_t>(h0_p + 8) * prov_n_tags;
+      const uint8_t* prov_row = (d_slot_ids != nullptr)
+          ? (d_kv_prov + static_cast<size_t>(slot) * static_cast<size_t>(prov_max_ctx))
+          : d_kv_prov;
+      if (v0 && kp0 >= 0 && kp0 < prov_max_ctx) {
+        const uint8_t tg = __ldg(prov_row + kp0);
+        if (tg < static_cast<uint8_t>(prov_n_tags)) {
+          s0 += __ldg(b0_p + tg) * kLog2E;
+          s2 += __ldg(b1_p + tg) * kLog2E;
+        }
+      }
+      if (v1 && kp1 >= 0 && kp1 < prov_max_ctx) {
+        const uint8_t tg = __ldg(prov_row + kp1);
+        if (tg < static_cast<uint8_t>(prov_n_tags)) {
+          s1 += __ldg(b0_p + tg) * kLog2E;
+          s3 += __ldg(b1_p + tg) * kLog2E;
+        }
+      }
+      if (v4 && kp4 >= 0 && kp4 < prov_max_ctx) {
+        const uint8_t tg = __ldg(prov_row + kp4);
+        if (tg < static_cast<uint8_t>(prov_n_tags)) {
+          s4 += __ldg(b0_p + tg) * kLog2E;
+          s6 += __ldg(b1_p + tg) * kLog2E;
+        }
+      }
+      if (v5 && kp5 >= 0 && kp5 < prov_max_ctx) {
+        const uint8_t tg = __ldg(prov_row + kp5);
+        if (tg < static_cast<uint8_t>(prov_n_tags)) {
+          s5 += __ldg(b0_p + tg) * kLog2E;
+          s7 += __ldg(b1_p + tg) * kLog2E;
+        }
+      }
+    }
+
     float mt0 = fmaxf(fmaxf(s0, s1), fmaxf(s4, s5));
     mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 1));
     mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 2));
@@ -2348,7 +2390,11 @@ void k_glimmer_global_attn_qsa_nvfp4(
     float* __restrict__ part_l,
     float* __restrict__ part_o,
     int32_t n_splits,
-    float attn_scale) {
+    float attn_scale,
+    const float* __restrict__ d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__ d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   static_assert(WARPS == 4 || WARPS == 8, "WARPS must be 4 or 8");
   const int32_t sp        = SPLIT_K ? static_cast<int32_t>(blockIdx.x) : 0;
   const int32_t h_kv      = static_cast<int32_t>(blockIdx.y);
@@ -2590,6 +2636,44 @@ void k_glimmer_global_attn_qsa_nvfp4(
       s5 = v5 ? (s5 * scale_log2e) : -1.0e30f;
       s6 = v4 ? (s6 * scale_log2e) : -1.0e30f;
       s7 = v5 ? (s7 * scale_log2e) : -1.0e30f;
+
+      if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+          (prov_n_tags == 5 || prov_n_tags == 6)) {
+        const int32_t h0_p = h_kv * kGqaRatio + groupID;
+        const float* b0_p = d_prov_layer_bias + static_cast<int64_t>(h0_p) * prov_n_tags;
+        const float* b1_p = d_prov_layer_bias + static_cast<int64_t>(h0_p + 8) * prov_n_tags;
+        const uint8_t* prov_row = (d_seqs != nullptr)
+            ? (d_kv_prov + static_cast<size_t>(slot) * static_cast<size_t>(prov_max_ctx))
+            : d_kv_prov;
+        if (v0 && kp0 >= 0 && kp0 < prov_max_ctx) {
+          const uint8_t tg = __ldg(prov_row + kp0);
+          if (tg < static_cast<uint8_t>(prov_n_tags)) {
+            s0 += __ldg(b0_p + tg) * kLog2E;
+            s2 += __ldg(b1_p + tg) * kLog2E;
+          }
+        }
+        if (v1 && kp1 >= 0 && kp1 < prov_max_ctx) {
+          const uint8_t tg = __ldg(prov_row + kp1);
+          if (tg < static_cast<uint8_t>(prov_n_tags)) {
+            s1 += __ldg(b0_p + tg) * kLog2E;
+            s3 += __ldg(b1_p + tg) * kLog2E;
+          }
+        }
+        if (v4 && kp4 >= 0 && kp4 < prov_max_ctx) {
+          const uint8_t tg = __ldg(prov_row + kp4);
+          if (tg < static_cast<uint8_t>(prov_n_tags)) {
+            s4 += __ldg(b0_p + tg) * kLog2E;
+            s6 += __ldg(b1_p + tg) * kLog2E;
+          }
+        }
+        if (v5 && kp5 >= 0 && kp5 < prov_max_ctx) {
+          const uint8_t tg = __ldg(prov_row + kp5);
+          if (tg < static_cast<uint8_t>(prov_n_tags)) {
+            s5 += __ldg(b0_p + tg) * kLog2E;
+            s7 += __ldg(b1_p + tg) * kLog2E;
+          }
+        }
+      }
 
       float mt0 = fmaxf(fmaxf(s0, s1), fmaxf(s4, s5));
       mt0 = fmaxf(mt0, __shfl_xor_sync(0xFFFFFFFFu, mt0, 1));
@@ -2956,7 +3040,11 @@ static inline void launch_glimmer_global_attn_qsa_gated_impl(
     const uint64_t* d_tree_mask_u64,
     float attn_scale,
     int32_t n_splits_override,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const float* d_prov_layer_bias = nullptr,
+    const uint8_t* d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   if (M <= 0 || !glimmer_attn::is_global_layer(layer_id)) return;
   // P0 #3: Hard-reject legacy uint16_t tree masks with M > 16 (callers must pass uint64_t* for Tree-32/64!)
   if (d_tree_mask_u16 != nullptr && d_tree_mask_u64 == nullptr && M > 16) {
@@ -2982,7 +3070,8 @@ static inline void launch_glimmer_global_attn_qsa_gated_impl(
         q, kv_ptr, size_t(0),
         static_cast<const int32_t*>(nullptr), d_pos0, pos0_host,
         ws.d_sel_blks, ws.d_n_sel,
-        ws.d_part_m, ws.d_part_l, ws.d_part_o, 1, ns, attn_scale);
+        ws.d_part_m, ws.d_part_l, ws.d_part_o, 1, ns, attn_scale,
+        d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     glimmer_attn::launch_kernel_pdl(
         glimmer_attn::k_glimmer_attn_reduce_gate,
         dim3(1, kHq), dim3(kHd), 0, stream,
@@ -3004,7 +3093,8 @@ static inline void launch_glimmer_global_attn_qsa_gated_impl(
           static_cast<const GlimmerQsaSeqDesc*>(nullptr), 1,
           d_pos0, pos0_host, 0, M, d_tree_mask_u16, d_tree_mask_u64,
           ws.d_sel_blks, ws.d_n_sel,
-          ws.d_part_m, ws.d_part_l, ws.d_part_o, ns, attn_scale);
+          ws.d_part_m, ws.d_part_l, ws.d_part_o, ns, attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       glimmer_attn::launch_kernel_pdl(
           glimmer_attn::k_glimmer_attn_reduce_gate,
           dim3(M, kHq), dim3(kHd), 0, stream,
@@ -3023,7 +3113,8 @@ static inline void launch_glimmer_global_attn_qsa_gated_impl(
           d_pos0, pos0_host, 0, M, d_tree_mask_u16, d_tree_mask_u64,
           ws.d_sel_blks, ws.d_n_sel,
           static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
-          1, attn_scale);
+          1, attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
   } else {
     const int32_t q_tiles = (M + 3) >> 2;
@@ -3037,7 +3128,8 @@ static inline void launch_glimmer_global_attn_qsa_gated_impl(
           static_cast<const GlimmerQsaSeqDesc*>(nullptr), 1,
           d_pos0, pos0_host, 0, M, d_tree_mask_u16, d_tree_mask_u64,
           ws.d_sel_blks, ws.d_n_sel,
-          ws.d_part_m, ws.d_part_l, ws.d_part_o, ns, attn_scale);
+          ws.d_part_m, ws.d_part_l, ws.d_part_o, ns, attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
       glimmer_attn::launch_kernel_pdl(
           glimmer_attn::k_glimmer_attn_reduce_gate,
           dim3(M, kHq), dim3(kHd), 0, stream,
@@ -3056,7 +3148,8 @@ static inline void launch_glimmer_global_attn_qsa_gated_impl(
           d_pos0, pos0_host, 0, M, d_tree_mask_u16, d_tree_mask_u64,
           ws.d_sel_blks, ws.d_n_sel,
           static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
-          1, attn_scale);
+          1, attn_scale,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
     }
   }
 }
@@ -3078,10 +3171,15 @@ static inline void launch_glimmer_global_attn_qsa_gated(
     const uint16_t* d_tree_mask_opt = nullptr,
     float attn_scale = kAttnScale,
     int32_t n_splits_override = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    const float* d_prov_layer_bias = nullptr,
+    const uint8_t* d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   launch_glimmer_global_attn_qsa_gated_impl(
       q, gate, gate_stride, attn_out, kv, qsa, ws, layer_id, slot_id,
-      d_pos0, pos0_host, M, pol, d_tree_mask_opt, nullptr, attn_scale, n_splits_override, stream);
+      d_pos0, pos0_host, M, pol, d_tree_mask_opt, nullptr, attn_scale, n_splits_override, stream,
+      d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
 }
 
 static inline void launch_glimmer_global_attn_qsa_gated(
@@ -3101,10 +3199,15 @@ static inline void launch_glimmer_global_attn_qsa_gated(
     const uint64_t* d_tree_mask_u64,
     float attn_scale = kAttnScale,
     int32_t n_splits_override = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    const float* d_prov_layer_bias = nullptr,
+    const uint8_t* d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   launch_glimmer_global_attn_qsa_gated_impl(
       q, gate, gate_stride, attn_out, kv, qsa, ws, layer_id, slot_id,
-      d_pos0, pos0_host, M, pol, nullptr, d_tree_mask_u64, attn_scale, n_splits_override, stream);
+      d_pos0, pos0_host, M, pol, nullptr, d_tree_mask_u64, attn_scale, n_splits_override, stream,
+      d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
 }
 
 static inline void launch_glimmer_global_attn_qsa_gated(
@@ -3124,10 +3227,15 @@ static inline void launch_glimmer_global_attn_qsa_gated(
     std::nullptr_t,
     float attn_scale = kAttnScale,
     int32_t n_splits_override = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    const float* d_prov_layer_bias = nullptr,
+    const uint8_t* d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   launch_glimmer_global_attn_qsa_gated_impl(
       q, gate, gate_stride, attn_out, kv, qsa, ws, layer_id, slot_id,
-      d_pos0, pos0_host, M, pol, nullptr, nullptr, attn_scale, n_splits_override, stream);
+      d_pos0, pos0_host, M, pol, nullptr, nullptr, attn_scale, n_splits_override, stream,
+      d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
 }
 
 // 8.7 Batched Decode Drop-In Dispatcher (B = 1..32 slots, 1 token/slot, per-slot dense/sparse!)
@@ -3165,7 +3273,8 @@ static inline void launch_glimmer_global_attn_qsa_batched(
       q, kv_slot0, kv.global_slot_stride_bytes(),
       d_slot_ids, d_pos_ids, 0,
       ws.d_sel_blks, ws.d_n_sel,
-      ws.d_part_m, ws.d_part_l, ws.d_part_o, B, ns, attn_scale);
+      ws.d_part_m, ws.d_part_l, ws.d_part_o, B, ns, attn_scale,
+      static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), 0, 0);
 
   glimmer_attn::launch_kernel_pdl(
       glimmer_attn::k_glimmer_attn_reduce_gate,
@@ -3232,7 +3341,8 @@ static inline void launch_glimmer_global_attn_qsa_ragged(
         d_seqs_use, num_seqs, d_pos0_dyn_opt, 0, 0, 0,
         static_cast<const uint16_t*>(nullptr), static_cast<const uint64_t*>(nullptr),
         ws.d_sel_blks, ws.d_n_sel,
-        ws.d_part_m, ws.d_part_l, ws.d_part_o, ns, attn_scale);
+        ws.d_part_m, ws.d_part_l, ws.d_part_o, ns, attn_scale,
+        static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), 0, 0);
     glimmer_attn::launch_kernel_pdl(
         glimmer_attn::k_glimmer_attn_reduce_gate,
         dim3(total_M, kHq), dim3(kHd), 0, stream,
@@ -3251,7 +3361,8 @@ static inline void launch_glimmer_global_attn_qsa_ragged(
         static_cast<const uint16_t*>(nullptr), static_cast<const uint64_t*>(nullptr),
         ws.d_sel_blks, ws.d_n_sel,
         static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
-        1, attn_scale);
+        1, attn_scale,
+        static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), 0, 0);
   }
 }
 

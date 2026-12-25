@@ -5,8 +5,8 @@ Runtime `STRATA_*`, `NEUTR_*`, and `GLIMMER_*` environment variable inventory (e
 
 ## Summary
 
-- **Total documented runtime variables:** **759** (`621` `STRATA_*`, `129` `NEUTR_*`, `9` `GLIMMER_*`)
-- **Directly scanned by `tools/audit_env_vars.py`:** **743** unique variables (**1205** references across **257** source files)
+- **Total documented runtime variables:** **760** (`622` `STRATA_*`, `129` `NEUTR_*`, `9` `GLIMMER_*`)
+- **Directly scanned by `tools/audit_env_vars.py`:** **744** unique variables (**1212** references across **260** source files)
 - **Wrapper-only & indirect/table-driven keys:** **16** (11 local typed wrappers + 5 indirect/table-driven keys)
 - **Safety classes:** each entry is classified into one of four tiers:
   - `lossless`: preserves strict `0.000000 KL` / exact parity or configures server/path plumbing.
@@ -31,7 +31,7 @@ Per `AGENTS.md` Section 4, runtime configuration should be parsed **once** at en
 | [Loader/Quant](#loaderquant) | 21 | 19 | 2 | 0 |
 | [Dense/HC](#densehc) | 61 | 31 | 30 | 0 |
 | [MoE](#moe) | 68 | 61 | 7 | 0 |
-| [Attention/GDN/QSA](#attentiongdnqsa) | 89 | 60 | 29 | 0 |
+| [Attention/GDN/QSA](#attentiongdnqsa) | 90 | 61 | 29 | 0 |
 | [LM-Head/CertSkip](#lm-headcertskip) | 31 | 22 | 9 | 0 |
 | [DFlash-2/DevLoop](#dflash-2devloop) | 167 | 144 | 23 | 0 |
 | [Zig Server](#zig-server) | 39 | 28 | 11 | 0 |
@@ -41,7 +41,7 @@ Per `AGENTS.md` Section 4, runtime configuration should be parsed **once** at en
 | [V16 Runtime Tuning Keys](#v16-runtime-tuning-keys-lossless-0000000-kl) | 22 | 22 | 0 | 0 |
 | [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 28 | 26 | 2 | 0 |
 | [Indirect / Table-Driven Keys](#indirect-table-driven-keys-not-literal-in-getenv) | 5 | 5 | 0 | 0 |
-| **Total** | **759** | **621** | **129** | **9** |
+| **Total** | **760** | **622** | **129** | **9** |
 
 ## Loader/Quant
 
@@ -216,7 +216,7 @@ Total: **68** variable(s).
 
 ## Attention/GDN/QSA
 
-Total: **89** variable(s).
+Total: **90** variable(s).
 
 | Env Var | Default | Safety Class | Refs | First Definition Site |
 |---|---|---|---:|---|
@@ -285,6 +285,7 @@ Total: **89** variable(s).
 | `STRATA_NO_W8_GDN_FUSE` | `0 (enabled; 1 disables)` | `perf-tuning` | 2 | `engines/common/quant/quant_nvfp4_p6.cuh:2811` |
 | `STRATA_ORIG_MAX_POS` | `unset (auto)` | `perf-tuning` | 1 | `engines/qwen/qwen_loader.cu:2045` |
 | `STRATA_PDL` | `0 (off)` | `perf-tuning` | 1 | `engines/common/quant/quant_ptx_helpers.cuh:1103` |
+| `STRATA_PHOTON_INTRINSIC_SALIENCE` | `0 (off; 1/true/on enables Stage-1 band-pass salience pinning on :8086 only)` | `experimental` | 1 | `engines/glimmer/strata_glimmer_photon.cuh:85` |
 | `STRATA_PHOTON_PROF` | `0.0` | `experimental` | 3 | `engines/qwen/qwen_devloop.cu:7138` |
 | `STRATA_PREFILL_CHUNK` | `0` | `perf-tuning` | 2 | `engines/qwen/qwen_config.h:240` |
 | `STRATA_QSA` | `0 (off)` | `perf-tuning` | 2 | `engines/qwen/qwen_loader.cu:5080` |
@@ -556,6 +557,8 @@ Total: **39** variable(s).
 | `STRATA_NO_GRACE_CORPUS` | `0 (enabled; 1 disables)` | `perf-tuning` | 1 | `zig/src/engine.zig:2315` |
 | `STRATA_NO_GRACE_PLE_PREFETCH` | `0 (enabled; 1 disables)` | `perf-tuning` | 1 | `zig/src/engine.zig:2274` |
 | `STRATA_NO_GRACE_SUFFIX` | `0 (enabled; 1 disables)` | `perf-tuning` | 1 | `zig/src/engine.zig:2258` |
+| `STRATA_ORBITAL_EMBED_MODEL` | `unset (off; set 'auto' or <dir> on :8086)` | `experimental` | 2 | `zig/src/cli_config.zig:769` |
+| `STRATA_ORBITAL_PERSIST_DIR` | `unset (path; :8086 only)` | `experimental` | 1 | `zig/src/cli_config.zig:770` |
 | `STRATA_OUT_DK_DL` *(helper)* | `15` | `perf-tuning` | 1 | `zig/src/engine.zig:2424` |
 | `STRATA_OUT_MAX_RDS` *(helper)* | `8` | `perf-tuning` | 1 | `zig/src/engine.zig:2420` |
 | `STRATA_SAM_SEED_FILE` | `unset` | `lossless` | 1 | `zig/src/engine.zig:2629` |
@@ -895,6 +898,6 @@ These 5 variables appear as string constants/tables passed indirectly to `getenv
 
 ## Build-Script & Non-Prefixed Env Vars (Out of Primary Count)
 
-For reference, the following build-time and toolchain variables are excluded from the 759-variable runtime count above:
+For reference, the following build-time and toolchain variables are excluded from the 760-variable runtime count above:
 
 - **Build scripts (`build_cuda.sh`, `build_glimmer_cuda.sh`, `build_hip.sh`):** `STRATA_CUDA_ARCH`, `STRATA_HIP_ARCH`, `STRATA_SPILL_AUDIT`, `STRATA_SPILL_AUDIT_MAX_SPILLS`, `STRATA_SPILL_BASELINE`, `STRATA_REQUIRE_CABI_EXPORTS`, `NVCC`, `HIPCC`, `ROCM_PATH`, `ROCM_LIB`, `CLANG_OFFLOAD_BUNDLER`, `LLVM_READOBJ`, `LLVM_OBJDUMP`.

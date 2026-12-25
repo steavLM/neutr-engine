@@ -1724,8 +1724,8 @@ void k_glimmer_tc_flash_prefill_nvfp4_br8(
 // Exact 48 KiB static SMEM, 0B stack/spills, identical MMA & softmax math.
 // =============================================================================
 
-template <bool EVICT_L2_FIRST = true>
-__global__ __launch_bounds__(256, 2)
+template <bool EVICT_L2_FIRST = true, bool PROV_ON = false>
+__global__ __launch_bounds__(256, PROV_ON ? 1 : 2)
 void k_glimmer_tc_flash_prefill_nvfp4_br8_sparse(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ gate,
@@ -1740,7 +1740,11 @@ void k_glimmer_tc_flash_prefill_nvfp4_br8_sparse(
     __half* __restrict__ pre_f16_out,
     const uint32_t* __restrict__ d_sel_32,
     const int32_t* __restrict__ d_cnt_32,
-    int32_t cap32) {
+    int32_t cap32,
+    const float* __restrict__ d_prov_layer_bias = nullptr,
+    const uint8_t* __restrict__ d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   static constexpr int32_t WARPS = 8;
   static constexpr int32_t BC    = 32;
 
@@ -1852,6 +1856,34 @@ void k_glimmer_tc_flash_prefill_nvfp4_br8_sparse(
           glimmer_attn::mma_m16n8k16<true>(
               s[np * 2 + 1][0], s[np * 2 + 1][1], s[np * 2 + 1][2], s[np * 2 + 1][3],
               a0, a1, a2, a3, b0_hi, b1_hi);
+        }
+      }
+
+      if constexpr (PROV_ON) {
+        if (d_prov_layer_bias != nullptr && d_kv_prov != nullptr &&
+            (prov_n_tags == 5 || prov_n_tags == 6)) {
+          const int32_t h0_off = (h_kv * kGqaRatio + (l_id >> 2)) * prov_n_tags;
+          const int32_t h1_off = h0_off + 8 * prov_n_tags;
+          const float   inv_sc = 1.0f / attn_scale;
+#pragma unroll
+          for (int32_t n = 0; n < 4; ++n) {
+            const int32_t kp0 = k0 + n * 8 + t4 * 2;
+            if ((full_tile || kp0 < k_lim) && kp0 >= 0 && kp0 < prov_max_ctx) {
+              const uint8_t tg = __ldg(d_kv_prov + kp0);
+              if (tg < static_cast<uint8_t>(prov_n_tags)) {
+                s[n][0] = fmaf(__ldg(d_prov_layer_bias + h0_off + tg), inv_sc, s[n][0]);
+                s[n][2] = fmaf(__ldg(d_prov_layer_bias + h1_off + tg), inv_sc, s[n][2]);
+              }
+            }
+            const int32_t kp1 = kp0 + 1;
+            if ((full_tile || kp1 < k_lim) && kp1 >= 0 && kp1 < prov_max_ctx) {
+              const uint8_t tg = __ldg(d_kv_prov + kp1);
+              if (tg < static_cast<uint8_t>(prov_n_tags)) {
+                s[n][1] = fmaf(__ldg(d_prov_layer_bias + h0_off + tg), inv_sc, s[n][1]);
+                s[n][3] = fmaf(__ldg(d_prov_layer_bias + h1_off + tg), inv_sc, s[n][3]);
+              }
+            }
+          }
         }
       }
 
@@ -2677,21 +2709,45 @@ static inline void launch_glimmer_tc_flash_prefill_nvfp4_sparse(
     float attn_scale = kAttnScale,
     cudaStream_t stream = nullptr,
     __half* pre_f16_out = nullptr,
-    bool keep_kv_in_l2 = false) {
+    bool keep_kv_in_l2 = false,
+    const float* d_prov_layer_bias = nullptr,
+    const uint8_t* d_kv_prov = nullptr,
+    int32_t prov_n_tags = 0,
+    int32_t prov_max_ctx = 0) {
   if (M <= 0) return;
   const void* kv_ptr = static_cast<const void*>(kv.global_nvfp4_ptr(slot_id, layer_id));
   const dim3 grid((M + 7) / 8, kHkv, 1);
   const dim3 block(256);
+  const bool prov_on = (d_prov_layer_bias != nullptr) && (d_kv_prov != nullptr) &&
+                       (prov_n_tags == 5 || prov_n_tags == 6);
   if (!keep_kv_in_l2) {
-    glimmer_attn::launch_kernel_pdl(
-        k_glimmer_tc_flash_prefill_nvfp4_br8_sparse<true>, grid, block, 0, stream,
-        q, gate, gate_stride, attn_out, kv_ptr, static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
-        d_pos0, pos0_host, M, attn_scale, pre_f16_out, d_sel_32, d_cnt_32, cap32);
+    if (prov_on) {
+      glimmer_attn::launch_kernel_pdl(
+          k_glimmer_tc_flash_prefill_nvfp4_br8_sparse<true, true>, grid, block, 0, stream,
+          q, gate, gate_stride, attn_out, kv_ptr, static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
+          d_pos0, pos0_host, M, attn_scale, pre_f16_out, d_sel_32, d_cnt_32, cap32,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
+    } else {
+      glimmer_attn::launch_kernel_pdl(
+          k_glimmer_tc_flash_prefill_nvfp4_br8_sparse<true, false>, grid, block, 0, stream,
+          q, gate, gate_stride, attn_out, kv_ptr, static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
+          d_pos0, pos0_host, M, attn_scale, pre_f16_out, d_sel_32, d_cnt_32, cap32,
+          static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), 0, 0);
+    }
   } else {
-    glimmer_attn::launch_kernel_pdl(
-        k_glimmer_tc_flash_prefill_nvfp4_br8_sparse<false>, grid, block, 0, stream,
-        q, gate, gate_stride, attn_out, kv_ptr, static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
-        d_pos0, pos0_host, M, attn_scale, pre_f16_out, d_sel_32, d_cnt_32, cap32);
+    if (prov_on) {
+      glimmer_attn::launch_kernel_pdl(
+          k_glimmer_tc_flash_prefill_nvfp4_br8_sparse<false, true>, grid, block, 0, stream,
+          q, gate, gate_stride, attn_out, kv_ptr, static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
+          d_pos0, pos0_host, M, attn_scale, pre_f16_out, d_sel_32, d_cnt_32, cap32,
+          d_prov_layer_bias, d_kv_prov, prov_n_tags, prov_max_ctx);
+    } else {
+      glimmer_attn::launch_kernel_pdl(
+          k_glimmer_tc_flash_prefill_nvfp4_br8_sparse<false, false>, grid, block, 0, stream,
+          q, gate, gate_stride, attn_out, kv_ptr, static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
+          d_pos0, pos0_host, M, attn_scale, pre_f16_out, d_sel_32, d_cnt_32, cap32,
+          static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), 0, 0);
+    }
   }
 }
 #endif  // STRATA_ENABLE_SUPERLUMINAL_ENABLED

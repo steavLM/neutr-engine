@@ -661,6 +661,9 @@ pub const RecordFlags = struct {
     pub const HAS_UPDATE_CUE: u8 = 1 << 2;
     pub const SPILLED_TO_DISK: u8 = 1 << 3;
     pub const HAS_FACT_KEY: u8 = 1 << 4;
+    pub const PINNED: u8 = 1 << 5;
+    pub const TOMBSTONED: u8 = 1 << 6;
+    pub const OWNER_VERIFIED: u8 = 1 << 7;
 };
 
 pub const OrbitalRecord = struct {
@@ -1209,6 +1212,15 @@ pub const WriteGateConfig = struct {
     min_char_len: usize = 8,
     always_admit_tool: bool = true,
     bypass_gate: bool = false,
+    /// Clean-room intrinsic byte-entropy & bigram-innovation band-pass write gate.
+    /// Regime 1 (< min_salience_bpb): low-entropy repetitive filler -> reject.
+    /// Regime 2 ([min_salience_bpb, max_salience_bpb] + innovation): structured text in ANY language -> admit.
+    /// Regime 3 (> max_salience_bpb or random base64/hex flood): anti-DoS shed -> reject.
+    enable_intrinsic_salience: bool = true,
+    min_salience_bpb: f32 = 3.1,
+    max_salience_bpb: f32 = 5.5,
+    min_salience_bigram_innovation: f32 = 0.30,
+    min_salience_bytes: usize = 20,
 };
 
 pub const ExtractedFacts = struct {
@@ -1285,11 +1297,15 @@ fn isTitleLower(low: []const u8) bool {
 }
 
 fn containsUpdateCueLower(text: []const u8) bool {
-    // Fast case-insensitive scan for update/correction keywords
+    // Fast case-insensitive scan for update/correction/refactor keywords
     const cues = [_][]const u8{
-        "updated",    "changed",     "moved",      "relocated",    "replaced", "actually",
-        "correction", "deprecated",  "superseded", "instead of",   "migrated", "is now",
-        "set to",     "switched to", "reassigned", "final notice",
+        "updated",      "changed",      "moved",       "relocated",    "replaced",     "actually",
+        "correction",   "deprecated",   "superseded",  "instead of",   "migrated",     "is now",
+        "set to",       "switched to",  "reassigned",  "final notice", "revised",      "override",
+        "overrides",    "overridden",   "now leads",   "now uses",     "now set",      "now runs",
+        "now active",   "effective ",   "refactored",  "patched",      "bumped",       "rotated",
+        "amended",      "no longer",    "replaced by", "new value",    "latest value", "cutover",
+        "change order", "reconfigured",
     };
     var low_buf: [512]u8 = undefined;
     const n = @min(text.len, low_buf.len);
@@ -2024,14 +2040,169 @@ fn extractJsonFactKeys(body: []const u8, out: *ExtractedFacts) void {
     }
 }
 
+pub const IntrinsicSalienceRegime = enum(u8) {
+    low_entropy_filler = 1,
+    structured_salient = 2,
+    random_noise_flood = 3,
+};
+
+pub const IntrinsicSalienceScore = struct {
+    entropy_bpb: f32 = 0.0,
+    bigram_innovation: f32 = 0.0,
+    max_b64_run: usize = 0,
+    max_hex_run: usize = 0,
+    b64_char_ratio: f32 = 0.0,
+    hex_char_ratio: f32 = 0.0,
+    whitespace_ratio: f32 = 0.0,
+    regime: IntrinsicSalienceRegime = .low_entropy_filler,
+};
+
+inline fn isBase64AlphabetByte(b: u8) bool {
+    return (b >= 'A' and b <= 'Z') or
+        (b >= 'a' and b <= 'z') or
+        (b >= '0' and b <= '9') or
+        b == '+' or b == '/' or b == '=' or b == '-' or b == '_';
+}
+
+inline fn isHexAlphabetByte(b: u8) bool {
+    return (b >= '0' and b <= '9') or
+        (b >= 'a' and b <= 'f') or
+        (b >= 'A' and b <= 'F');
+}
+
+/// Clean-room, zero-regex, zero-allocation intrinsic salience scorer.
+/// Computes exact Shannon byte entropy H1 (bits/byte), scale-invariant 256-byte
+/// windowed byte-bigram innovation, and opaque base64/hex run structure to
+/// classify inputs into Regime 1 (filler), Regime 2 (structured surprising text
+/// in any language/SQL/code/prose), or Regime 3 (random noise / DoS flood).
+pub fn computeIntrinsicSalienceBpb(text: []const u8) IntrinsicSalienceScore {
+    return computeIntrinsicSalienceBpbWithConfig(text, .{});
+}
+
+pub fn computeIntrinsicSalienceBpbWithConfig(text: []const u8, cfg: WriteGateConfig) IntrinsicSalienceScore {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return .{};
+
+    var counts: [256]u32 = [_]u32{0} ** 256;
+    var cur_b64: usize = 0;
+    var max_b64: usize = 0;
+    var cur_hex: usize = 0;
+    var max_hex: usize = 0;
+    var b64_chars: usize = 0;
+    var hex_chars: usize = 0;
+    var ws_chars: usize = 0;
+    var non_ws_chars: usize = 0;
+
+    for (trimmed) |b| {
+        counts[b] += 1;
+        if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+            ws_chars += 1;
+            cur_b64 = 0;
+            cur_hex = 0;
+        } else {
+            non_ws_chars += 1;
+            if (isBase64AlphabetByte(b)) {
+                b64_chars += 1;
+                cur_b64 += 1;
+                if (cur_b64 > max_b64) max_b64 = cur_b64;
+            } else {
+                cur_b64 = 0;
+            }
+            if (isHexAlphabetByte(b)) {
+                hex_chars += 1;
+                cur_hex += 1;
+                if (cur_hex > max_hex) max_hex = cur_hex;
+            } else {
+                cur_hex = 0;
+            }
+        }
+    }
+
+    const n_f: f64 = @floatFromInt(trimmed.len);
+    var h1: f64 = 0.0;
+    for (counts) |c| {
+        if (c > 0) {
+            const p: f64 = @as(f64, @floatFromInt(c)) / n_f;
+            h1 -= p * @log2(p);
+        }
+    }
+
+    // Scale-invariant windowed bigram innovation (256-byte windows, 8192-bit stack bitset)
+    // so long 1 KiB..1 MiB base64/noise floods maintain ~0.95+ innovation without saturation.
+    var bigram_innov: f64 = 0.0;
+    if (trimmed.len >= 2) {
+        const WIN_BYTES: usize = 256;
+        var seen_bits: [1024]u8 = undefined;
+        var total_distinct: usize = 0;
+        var total_pairs: usize = 0;
+        var off: usize = 0;
+        while (off + 1 < trimmed.len) : (off += WIN_BYTES) {
+            const end = @min(trimmed.len, off + WIN_BYTES);
+            const win = trimmed[off..end];
+            if (win.len < 2) break;
+            @memset(&seen_bits, 0);
+            var i: usize = 1;
+            while (i < win.len) : (i += 1) {
+                const mix: u32 = ((@as(u32, win[i - 1]) *% 2654435761) ^ (@as(u32, win[i]) *% 40503)) >> 19;
+                const bit_idx: usize = @intCast(mix & 8191);
+                const byte_idx = bit_idx >> 3;
+                const mask: u8 = @as(u8, 1) << @as(u3, @intCast(bit_idx & 7));
+                if ((seen_bits[byte_idx] & mask) == 0) {
+                    seen_bits[byte_idx] |= mask;
+                    total_distinct += 1;
+                }
+                total_pairs += 1;
+            }
+        }
+        if (total_pairs > 0) {
+            bigram_innov = @as(f64, @floatFromInt(total_distinct)) / @as(f64, @floatFromInt(total_pairs));
+        }
+    }
+
+    const non_ws_f: f64 = if (non_ws_chars > 0) @floatFromInt(non_ws_chars) else 1.0;
+    const b64_ratio: f32 = @floatCast(@as(f64, @floatFromInt(b64_chars)) / non_ws_f);
+    const hex_ratio: f32 = @floatCast(@as(f64, @floatFromInt(hex_chars)) / non_ws_f);
+    const ws_ratio: f32 = @floatCast(@as(f64, @floatFromInt(ws_chars)) / n_f);
+    const h1_f32: f32 = @floatCast(@max(0.0, h1));
+    const innov_f32: f32 = @floatCast(bigram_innov);
+
+    const is_high_entropy_flood = (h1_f32 > cfg.max_salience_bpb);
+    const is_short_b64_flood = (trimmed.len >= 60 and max_b64 >= 60 and b64_ratio >= 0.95 and ws_ratio <= 0.05 and h1_f32 >= 5.0 and innov_f32 >= 0.85);
+    const is_hex_flood = (trimmed.len >= 128 and max_hex >= 128 and hex_ratio >= 0.92 and h1_f32 >= 3.5);
+    const is_long_opaque_b64_flood = (trimmed.len >= 128 and max_b64 >= 128 and b64_ratio >= 0.92 and ws_ratio <= 0.05 and h1_f32 >= 5.15 and innov_f32 >= 0.82);
+
+    const regime: IntrinsicSalienceRegime = if (is_high_entropy_flood or is_short_b64_flood or is_hex_flood or is_long_opaque_b64_flood)
+        .random_noise_flood
+    else if (trimmed.len >= cfg.min_salience_bytes and
+        h1_f32 >= cfg.min_salience_bpb and
+        h1_f32 <= cfg.max_salience_bpb and
+        innov_f32 >= cfg.min_salience_bigram_innovation)
+        .structured_salient
+    else
+        .low_entropy_filler;
+
+    return .{
+        .entropy_bpb = h1_f32,
+        .bigram_innovation = innov_f32,
+        .max_b64_run = max_b64,
+        .max_hex_run = max_hex,
+        .b64_char_ratio = b64_ratio,
+        .hex_char_ratio = hex_ratio,
+        .whitespace_ratio = ws_ratio,
+        .regime = regime,
+    };
+}
+
 pub const WriteGateDecision = struct {
     admit: bool,
     reason_flags: u8,
 };
 
-/// NLL surprisal & factual write gate: admits high-signal factual statements
-/// (high NLL surprisal, numeric/code identifiers, entity definitions, assignments,
-/// or explicit updates/corrections) while skipping low-information filler.
+/// NLL surprisal, intrinsic band-pass salience & factual write gate:
+/// - Sheds Regime-3 random noise floods (high entropy > 5.5 bpb, random base64/hex runs) anti-DoS.
+/// - Preserves explicit `.tool` structured needles with valid key=val assignments.
+/// - Admits Regime-2 structured surprising statements in ANY language (French/German/SQL/code/prose)
+///   as well as high GPU surprisal_nll and explicit factual/entity statements.
 pub fn evaluateWriteGate(
     role: RecordRole,
     text: []const u8,
@@ -2050,11 +2221,29 @@ pub fn evaluateWriteGate(
         }
     }
 
+    const sal = if (cfg.enable_intrinsic_salience)
+        computeIntrinsicSalienceBpbWithConfig(trimmed, cfg)
+    else
+        IntrinsicSalienceScore{};
+
+    // Regime-3 anti-DoS band-pass ceiling: shed random base64/hex/high-entropy floods!
+    // Explicit short structured `.tool` key=val needles (e.g. SHA-256 or short API tokens <128 chars) stay safe.
+    if (cfg.enable_intrinsic_salience and sal.regime == .random_noise_flood) {
+        const safe_structured_tool_kv = (role == .tool and
+            (facts.flags & RecordFlags.HAS_ASSIGNMENT) != 0 and
+            trimmed.len <= 256 and
+            sal.max_b64_run < 128 and
+            sal.max_hex_run < 128);
+        if (!safe_structured_tool_kv) {
+            return .{ .admit = false, .reason_flags = 0 };
+        }
+    }
+
     if (cfg.always_admit_tool and role == .tool and trimmed.len > 0) {
         return .{ .admit = true, .reason_flags = facts.flags };
     }
 
-    // High surprisal NLL overrides filler filter
+    // High surprisal NLL overrides filler filter (for non-Regime-3 inputs)
     if (high_surprisal) {
         return .{ .admit = true, .reason_flags = facts.flags };
     }
@@ -2066,6 +2255,12 @@ pub fn evaluateWriteGate(
 
     // Admit if factual signal present: numeric/code, assignment, update cue, or named entities
     if (facts.flags != 0 or facts.n_entities > 0 or facts.n_fact_keys > 0) {
+        return .{ .admit = true, .reason_flags = facts.flags };
+    }
+
+    // Regime-2 clean-room intrinsic salience band-pass: admit structured statements in ANY language
+    // (French, German, CJK, SQL, code, prose) without English keywords or snake_case heuristics!
+    if (cfg.enable_intrinsic_salience and sal.regime == .structured_salient) {
         return .{ .admit = true, .reason_flags = facts.flags };
     }
 
@@ -2739,6 +2934,25 @@ pub const Orb1SpillLog = struct {
         return offset;
     }
 
+    /// Overwrites on-disk payload text bytes for a forgotten record with zeroes immediately
+    /// (GDPR hard-redaction; bounds-checked strictly inside `[ORB1_FILE_HEADER_SIZE, write_pos)`).
+    pub fn redactPayloadAt(self: *Orb1SpillLog, offset: u64, text_len: u32) void {
+        if (text_len == 0) return;
+        if (offset < ORB1_FILE_HEADER_SIZE or offset > self.write_pos) return;
+        const payload_off = offset + ORB1_FRAME_HEADER_SIZE;
+        if (payload_off >= self.write_pos) return;
+        const avail: u64 = self.write_pos - payload_off;
+        var rem: usize = @intCast(@min(@as(u64, text_len), avail));
+        var pos: u64 = payload_off;
+        const zeros = [_]u8{0} ** 4096;
+        while (rem > 0) {
+            const chunk = @min(rem, zeros.len);
+            self.file.pwriteAll(zeros[0..chunk], pos) catch break;
+            pos += chunk;
+            rem -= chunk;
+        }
+    }
+
     pub fn readRecordAt(self: *Orb1SpillLog, offset: u64, allocator: std.mem.Allocator) !Orb1DecodedRecord {
         return self.readRecordAtExpected(offset, null, allocator);
     }
@@ -2986,6 +3200,18 @@ pub const TextArena = struct {
     pub fn ramBytesUsed(self: *const TextArena) usize {
         return self.buf.items.len;
     }
+
+    /// Zero-overwrites resident RAM bytes for a hard-forgotten record.
+    pub fn redactRange(self: *TextArena, logical_offset: u64, text_len: u32) void {
+        if (text_len == 0) return;
+        if (logical_offset < self.base_offset) return;
+        const rel = logical_offset - self.base_offset;
+        const buf_len: u64 = @intCast(self.buf.items.len);
+        if (rel >= buf_len) return;
+        const s: usize = @intCast(rel);
+        const n: usize = @intCast(@min(@as(u64, text_len), buf_len - rel));
+        @memset(self.buf.items[s .. s + n], 0);
+    }
 };
 
 // =============================================================================
@@ -3217,6 +3443,113 @@ pub const DenseSlab = struct {
 
         return heap_len;
     }
+
+    /// Temporally & tombstone-filtered 4-row unrolled `@Vector(8, f32)` dot-product top-K retrieval.
+    /// Excludes tombstoned records AND any record with `records[rid].start_tok >= lim` strictly
+    /// BEFORE heap selection so forgotten or future records can never displace valid vectors.
+    pub fn scoreTopKAsOf(
+        self: *const DenseSlab,
+        query_vec: []const f32,
+        records: []const OrbitalRecord,
+        as_of_tokens: ?u32,
+        out_hits: []DenseHit,
+    ) usize {
+        if (as_of_tokens == null and records.len == 0) return self.scoreTopK(query_vec, out_hits);
+        if (self.count == 0 or self.dim == 0 or query_vec.len < self.dim or out_hits.len == 0) {
+            return 0;
+        }
+
+        const Vec8 = @Vector(8, f32);
+        const dim = self.dim;
+        const dim8 = dim & ~@as(usize, 7);
+        const cap = out_hits.len;
+        var heap_len: usize = 0;
+
+        var r: usize = 0;
+        while (r + 4 <= self.count) : (r += 4) {
+            const base0 = r * dim;
+            const base1 = base0 + dim;
+            const base2 = base1 + dim;
+            const base3 = base2 + dim;
+            const row0 = self.data[base0 .. base0 + dim];
+            const row1 = self.data[base1 .. base1 + dim];
+            const row2 = self.data[base2 .. base2 + dim];
+            const row3 = self.data[base3 .. base3 + dim];
+
+            var acc0: Vec8 = @splat(0.0);
+            var acc1: Vec8 = @splat(0.0);
+            var acc2: Vec8 = @splat(0.0);
+            var acc3: Vec8 = @splat(0.0);
+
+            var d: usize = 0;
+            while (d < dim8) : (d += 8) {
+                const qv: Vec8 = query_vec[d..][0..8].*;
+                acc0 = @mulAdd(Vec8, row0[d..][0..8].*, qv, acc0);
+                acc1 = @mulAdd(Vec8, row1[d..][0..8].*, qv, acc1);
+                acc2 = @mulAdd(Vec8, row2[d..][0..8].*, qv, acc2);
+                acc3 = @mulAdd(Vec8, row3[d..][0..8].*, qv, acc3);
+            }
+
+            var s0: f32 = @reduce(.Add, acc0);
+            var s1: f32 = @reduce(.Add, acc1);
+            var s2: f32 = @reduce(.Add, acc2);
+            var s3: f32 = @reduce(.Add, acc3);
+
+            while (d < dim) : (d += 1) {
+                const q = query_vec[d];
+                s0 += row0[d] * q;
+                s1 += row1[d] * q;
+                s2 += row2[d] * q;
+                s3 += row3[d] * q;
+            }
+
+            const scores = [4]f32{ s0, s1, s2, s3 };
+            inline for (0..4) |k| {
+                const sc = scores[k];
+                const rid = self.recordIdForRow(r + k);
+                if (rid < records.len and
+                    (records[rid].flags & RecordFlags.TOMBSTONED) == 0 and
+                    (as_of_tokens == null or records[rid].start_tok < as_of_tokens.?) and
+                    std.math.isFinite(sc) and (heap_len < cap or sc > out_hits[0].score))
+                {
+                    heapPushTopK(out_hits, &heap_len, cap, .{
+                        .record_id = rid,
+                        .row_idx = @intCast(r + k),
+                        .score = sc,
+                    });
+                }
+            }
+        }
+
+        while (r < self.count) : (r += 1) {
+            const rid = self.recordIdForRow(r);
+            if (rid >= records.len) continue;
+            if ((records[rid].flags & RecordFlags.TOMBSTONED) != 0) continue;
+            if (as_of_tokens) |lim| {
+                if (records[rid].start_tok >= lim) continue;
+            }
+            const s = dotProductSimd(self.rowSlice(r), query_vec[0..dim]);
+            if (std.math.isFinite(s) and (heap_len < cap or s > out_hits[0].score)) {
+                heapPushTopK(out_hits, &heap_len, cap, .{
+                    .record_id = rid,
+                    .row_idx = @intCast(r),
+                    .score = s,
+                });
+            }
+        }
+
+        std.sort.pdq(DenseHit, out_hits[0..heap_len], {}, struct {
+            fn desc(_: void, a: DenseHit, b: DenseHit) bool {
+                const a_nan = std.math.isNan(a.score);
+                const b_nan = std.math.isNan(b.score);
+                if (a_nan != b_nan) return !a_nan;
+                if (!a_nan and a.score != b.score) return a.score > b.score;
+                return a.record_id > b.record_id;
+            }
+        }.desc);
+
+        return heap_len;
+    }
 };
 
 // =============================================================================
@@ -3322,6 +3655,10 @@ pub const RetrieveConfig = struct {
     enable_mmr: bool = true,
     mmr_lambda: f32 = 0.72,
     recall_mmr_min_gain: f32 = 0.0,
+    // Optional strict temporal cutoff applied BEFORE scoring, RRF, and MMR
+    as_of_tokens: ?u32 = null,
+    // Optional record IDs to exclude before final candidate pool & MMR (for delta recall)
+    exclude_record_ids: ?[]const u32 = null,
 };
 
 pub const RetrievalHit = struct {
@@ -3994,6 +4331,7 @@ pub const OrbitalIndex = struct {
         allocated_out.* = false;
         if (record_id >= self.records.items.len) return null;
         const rec = &self.records.items[record_id];
+        if ((rec.flags & RecordFlags.TOMBSTONED) != 0) return null;
         if (self.text_arena.getRamSlice(rec.text_offset, rec.text_len)) |ram| {
             return ram;
         }
@@ -4005,6 +4343,122 @@ pub const OrbitalIndex = struct {
             }
         }
         return null;
+    }
+
+    pub inline fn isTombstoned(self: *const OrbitalIndex, record_id: u32) bool {
+        if (record_id >= self.records.items.len) return true;
+        return (self.records.items[record_id].flags & RecordFlags.TOMBSTONED) != 0;
+    }
+
+    pub inline fn isPinned(self: *const OrbitalIndex, record_id: u32) bool {
+        if (record_id >= self.records.items.len) return false;
+        const f = self.records.items[record_id].flags;
+        return (f & RecordFlags.TOMBSTONED) == 0 and (f & RecordFlags.PINNED) != 0;
+    }
+
+    pub inline fn isOwnerVerified(self: *const OrbitalIndex, record_id: u32) bool {
+        if (record_id >= self.records.items.len) return false;
+        const f = self.records.items[record_id].flags;
+        return (f & RecordFlags.TOMBSTONED) == 0 and (f & RecordFlags.OWNER_VERIFIED) != 0;
+    }
+
+    /// Sets or clears `PINNED` (and optionally `OWNER_VERIFIED` for PROV==0 consolidation) on a live record.
+    pub fn pinRecord(self: *OrbitalIndex, record_id: u32, pinned: bool, owner_verified: bool) !void {
+        if (record_id >= self.records.items.len) return error.RecordNotFound;
+        const rec = &self.records.items[record_id];
+        if ((rec.flags & RecordFlags.TOMBSTONED) != 0) return error.RecordTombstoned;
+        if (pinned) {
+            rec.flags |= RecordFlags.PINNED;
+            if (owner_verified) rec.flags |= RecordFlags.OWNER_VERIFIED;
+        } else {
+            rec.flags &= ~RecordFlags.PINNED;
+            if (!owner_verified) rec.flags &= ~RecordFlags.OWNER_VERIFIED;
+        }
+    }
+
+    /// Hard-forgets a record (GDPR delete): marks TOMBSTONED, zeros RAM text arena bytes and
+    /// on-disk ORB1 spill payload bytes, detaches from `fact_latest`, and renders the record
+    /// completely invisible to lexical, graph, supersede, and dense retrieval.
+    pub fn forgetRecord(self: *OrbitalIndex, record_id: u32) bool {
+        if (record_id >= self.records.items.len) return false;
+        const rec = &self.records.items[record_id];
+        if ((rec.flags & RecordFlags.TOMBSTONED) != 0) return false;
+
+        // Scrub `fact_latest` entries pointing to this forgotten record
+        if ((rec.flags & RecordFlags.HAS_FACT_KEY) != 0 and rec.entity_hash_hi != 0) {
+            if (self.fact_latest.get(rec.entity_hash_hi)) |cur_latest| {
+                if (cur_latest == record_id) _ = self.fact_latest.remove(rec.entity_hash_hi);
+            }
+        }
+        const fks = self.recordFactKeysSlice(rec);
+        for (fks) |fk| {
+            if (self.fact_latest.get(fk)) |cur_latest| {
+                if (cur_latest == record_id) _ = self.fact_latest.remove(fk);
+            }
+        }
+
+        // Zero RAM bytes & on-disk spill payload bytes immediately
+        self.text_arena.redactRange(rec.text_offset, rec.text_len);
+        if ((rec.flags & RecordFlags.SPILLED_TO_DISK) != 0 and rec.spill_file_offset > 0 and rec.text_len > 0) {
+            if (self.spill_log) |*log| {
+                log.redactPayloadAt(rec.spill_file_offset, rec.text_len);
+            }
+        }
+
+        rec.flags |= RecordFlags.TOMBSTONED;
+        rec.flags &= ~(RecordFlags.PINNED | RecordFlags.OWNER_VERIFIED | RecordFlags.SPILLED_TO_DISK);
+        rec.text_len = 0;
+        rec.spill_file_offset = 0;
+        rec.term_count = 0;
+        rec.ent_len = 0;
+        rec.fact_key_len = 0;
+        rec.superseded_by = NO_SUPERSEDE;
+        return true;
+    }
+
+    /// Appends a zeroed `TOMBSTONED` slot preserving 1:1 `record_id == records.items.len`
+    /// alignment across cold disk reload (never indexes text, postings, entities, or spill).
+    pub fn appendTombstonedPlaceholder(self: *OrbitalIndex) !u32 {
+        if (self.records.items.len >= self.cfg.max_records) return error.OutOfMemory;
+        const rid: u32 = @intCast(self.records.items.len);
+        try self.records.append(.{
+            .record_id = rid,
+            .role = .document,
+            .flags = RecordFlags.TOMBSTONED,
+            .doc_id = 0,
+            .turn_id = 0,
+            .start_tok = 0,
+            .end_tok = 0,
+            .blk_lo = 0,
+            .blk_hi = 0,
+            .prev_ctx_blk_lo = 0,
+            .surprisal_nll = 0.0,
+            .superseded_by = NO_SUPERSEDE,
+        });
+        return rid;
+    }
+
+    /// Explicitly marks `old_record_id` as superseded by `new_record_id` (`new_record_id > old_record_id`).
+    /// Preserves temporal `as_of_tokens` semantics: queries strictly before `new_record.start_tok`
+    /// still resolve `old_record_id`, while current queries forward-propagate to `new_record_id`.
+    pub fn supersedeRecord(self: *OrbitalIndex, old_record_id: u32, new_record_id: u32) !void {
+        if (old_record_id >= self.records.items.len or new_record_id >= self.records.items.len) {
+            return error.RecordNotFound;
+        }
+        if (new_record_id <= old_record_id) return error.InvalidSupersedeOrder;
+        if (self.isTombstoned(old_record_id) or self.isTombstoned(new_record_id)) {
+            return error.RecordTombstoned;
+        }
+        const old_rec = &self.records.items[old_record_id];
+        old_rec.superseded_by = new_record_id;
+        // Propagate fact_latest mapping so O(1) supersede resolution tracks explicit edges too
+        if ((old_rec.flags & RecordFlags.HAS_FACT_KEY) != 0 and old_rec.entity_hash_hi != 0) {
+            try self.fact_latest.put(old_rec.entity_hash_hi, new_record_id);
+        }
+        const fks = self.recordFactKeysSlice(old_rec);
+        for (fks) |fk| {
+            try self.fact_latest.put(fk, new_record_id);
+        }
     }
 
     fn appendTermPosting(self: *OrbitalIndex, term_hash: u64, record_id: u32, tf: u16) !void {
@@ -4298,6 +4752,7 @@ pub const OrbitalIndex = struct {
         if ((first.flags & RecordFlags.HAS_FACT_KEY) != 0 and first.entity_hash_hi != 0) {
             if (self.fact_latest.get(first.entity_hash_hi)) |latest_id| {
                 if (latest_id > record_id and latest_id < self.records.items.len and
+                    (self.records.items[latest_id].flags & RecordFlags.TOMBSTONED) == 0 and
                     self.records.items[latest_id].superseded_by == NO_SUPERSEDE)
                 {
                     return latest_id;
@@ -4306,14 +4761,44 @@ pub const OrbitalIndex = struct {
         }
 
         var cur = record_id;
+        var last_live = record_id;
         var hops: usize = 0;
         while (hops < MAX_SUPERSEDE_HOPS and cur < self.records.items.len) : (hops += 1) {
             const nxt = self.records.items[cur].superseded_by;
             // Strict forward monotonicity (`nxt > cur`) guarantees cycle immunity
             if (nxt == NO_SUPERSEDE or nxt >= self.records.items.len or nxt <= cur) break;
             cur = nxt;
+            if ((self.records.items[cur].flags & RecordFlags.TOMBSTONED) == 0) last_live = cur;
         }
-        return cur;
+        return last_live;
+    }
+
+    /// Follows a record's `superseded_by` chain forward WITHOUT crossing `as_of_tokens`.
+    pub fn followSupersedeUpTo(self: *const OrbitalIndex, record_id: u32, as_of_tokens: ?u32) u32 {
+        const lim = as_of_tokens orelse return self.followSupersedeToLatest(record_id);
+        if (record_id >= self.records.items.len) return record_id;
+        var cur = record_id;
+        var last_live = record_id;
+        var hops: usize = 0;
+        while (hops < MAX_SUPERSEDE_HOPS and cur < self.records.items.len) : (hops += 1) {
+            const nxt = self.records.items[cur].superseded_by;
+            if (nxt == NO_SUPERSEDE or nxt >= self.records.items.len or nxt <= cur) break;
+            if (self.records.items[nxt].start_tok >= lim) break;
+            cur = nxt;
+            if ((self.records.items[cur].flags & RecordFlags.TOMBSTONED) == 0) last_live = cur;
+        }
+        return last_live;
+    }
+
+    /// Returns true iff `record_id` has been superseded by a live revision strictly before
+    /// `as_of_tokens` (or by any live revision when `as_of_tokens == null`).
+    pub fn isSupersededAsOf(self: *const OrbitalIndex, record_id: u32, as_of_tokens: ?u32) bool {
+        if (record_id >= self.records.items.len) return false;
+        const nxt = self.records.items[record_id].superseded_by;
+        if (nxt == NO_SUPERSEDE or nxt >= self.records.items.len) return false;
+        if ((self.records.items[nxt].flags & RecordFlags.TOMBSTONED) != 0) return false;
+        if (as_of_tokens) |lim| return self.records.items[nxt].start_tok < lim;
+        return true;
     }
 
     pub fn recordFactKeysSlice(self: *const OrbitalIndex, rec: *const OrbitalRecord) []const u64 {
@@ -4393,6 +4878,7 @@ pub const OrbitalIndex = struct {
         const k1 = cfg.bm25_k1;
         const b = cfg.bm25_b;
         const have_selective = (min_df <= cfg.max_postings_per_term);
+        const as_of_lim = cfg.as_of_tokens;
 
         for (qterms[0..n_qt]) |qt| {
             // Skip ultra-common boilerplate terms when selective terms exist (u64 avoids u32*4 overflow!)
@@ -4405,7 +4891,12 @@ pub const OrbitalIndex = struct {
                 while (cidx != INVALID_CHUNK) {
                     const ch = &self.posting_chunks.items[cidx];
                     for (ch.entries[0..ch.len]) |pe| {
-                        const dl: f32 = @floatFromInt(self.records.items[pe.record_id].term_count);
+                        const rec = &self.records.items[pe.record_id];
+                        if ((rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
+                        if (as_of_lim) |lim| {
+                            if (rec.start_tok >= lim) continue;
+                        }
+                        const dl: f32 = @floatFromInt(rec.term_count);
                         const tf_f: f32 = @floatFromInt(pe.tf);
                         const denom = tf_f + k1 * (1.0 - b + b * (dl / avgdl));
                         const score = qt.idf * (tf_f * (k1 + 1.0)) / denom;
@@ -4423,7 +4914,12 @@ pub const OrbitalIndex = struct {
                     while (ei > 0 and scanned < cfg.max_postings_per_term) {
                         ei -= 1;
                         const pe = ch.entries[ei];
-                        const dl: f32 = @floatFromInt(self.records.items[pe.record_id].term_count);
+                        const rec = &self.records.items[pe.record_id];
+                        if ((rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
+                        if (as_of_lim) |lim| {
+                            if (rec.start_tok >= lim) continue;
+                        }
+                        const dl: f32 = @floatFromInt(rec.term_count);
                         const tf_f: f32 = @floatFromInt(pe.tf);
                         const denom = tf_f + k1 * (1.0 - b + b * (dl / avgdl));
                         const score = qt.idf * (tf_f * (k1 + 1.0)) / denom;
@@ -4448,6 +4944,11 @@ pub const OrbitalIndex = struct {
                     while (cidx != INVALID_CHUNK) {
                         const ch = &self.entity_chunks.items[cidx];
                         for (ch.record_ids[0..ch.len]) |rid| {
+                            const rrec = &self.records.items[rid];
+                            if ((rrec.flags & RecordFlags.TOMBSTONED) != 0) continue;
+                            if (as_of_lim) |lim| {
+                                if (rrec.start_tok >= lim) continue;
+                            }
                             try scratch.addLexicalScore(rid, boost, 0);
                         }
                         cidx = ch.next;
@@ -4474,9 +4975,13 @@ pub const OrbitalIndex = struct {
             const max_hop1 = @min(cfg.graph_hop1_k, hop1_frontier.len);
 
             for (hop0_seeds[0..n_seeds]) |seed| {
-                // Follow supersede chain so we expand from latest active truth too
-                const active_seed = self.followSupersedeToLatest(seed.record_id);
+                // Follow supersede chain up to `as_of_tokens` so we expand from active truth only
+                const active_seed = self.followSupersedeUpTo(seed.record_id, as_of_lim);
                 const seed_rec = &self.records.items[active_seed];
+                if ((seed_rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
+                if (as_of_lim) |lim| {
+                    if (seed_rec.start_tok >= lim) continue;
+                }
                 const ents = self.recordEntitiesSlice(seed_rec);
                 for (ents) |eh| {
                     const ehdr = self.entity_map.get(eh) orelse continue;
@@ -4488,7 +4993,15 @@ pub const OrbitalIndex = struct {
                     while (cidx != INVALID_CHUNK) {
                         const ch = &self.entity_chunks.items[cidx];
                         for (ch.record_ids[0..ch.len]) |nb_raw| {
-                            const nb = self.followSupersedeToLatest(nb_raw);
+                            if ((self.records.items[nb_raw].flags & RecordFlags.TOMBSTONED) != 0) continue;
+                            if (as_of_lim) |lim| {
+                                if (self.records.items[nb_raw].start_tok >= lim) continue;
+                            }
+                            const nb = self.followSupersedeUpTo(nb_raw, as_of_lim);
+                            if ((self.records.items[nb].flags & RecordFlags.TOMBSTONED) != 0) continue;
+                            if (as_of_lim) |lim| {
+                                if (self.records.items[nb].start_tok >= lim) continue;
+                            }
                             if (nb == seed.record_id or nb == active_seed) continue;
                             try scratch.maxLexicalScore(nb, hop1_boost, 1);
                             // Insert or update accumulated frontier entry (max prevents K× clique echo!)
@@ -4541,7 +5054,15 @@ pub const OrbitalIndex = struct {
                     while (cidx != INVALID_CHUNK) {
                         const ch = &self.entity_chunks.items[cidx];
                         for (ch.record_ids[0..ch.len]) |nb_raw| {
-                            const nb = self.followSupersedeToLatest(nb_raw);
+                            if ((self.records.items[nb_raw].flags & RecordFlags.TOMBSTONED) != 0) continue;
+                            if (as_of_lim) |lim| {
+                                if (self.records.items[nb_raw].start_tok >= lim) continue;
+                            }
+                            const nb = self.followSupersedeUpTo(nb_raw, as_of_lim);
+                            if ((self.records.items[nb].flags & RecordFlags.TOMBSTONED) != 0) continue;
+                            if (as_of_lim) |lim| {
+                                if (self.records.items[nb].start_tok >= lim) continue;
+                            }
                             if (nb == h1.rec.record_id) continue;
                             // Skip already-scored Hop-0 anchors so Hop-2 mass flows forward
                             if (scratch.score_gen.items[nb] == scratch.cur_gen and scratch.score_hop.items[nb] == 0) {
@@ -4555,15 +5076,14 @@ pub const OrbitalIndex = struct {
             }
         }
 
-        // 4. Supersede chain forward propagation & stale demotion
+        // 4. Supersede chain forward propagation & stale demotion (respects `as_of_tokens`!)
         // Snapshot current touched length since forward-propagating may append active records
         const initial_touched = scratch.touched.items.len;
         for (0..initial_touched) |ti| {
             const rid = scratch.touched.items[ti];
-            const rec = &self.records.items[rid];
-            if (rec.superseded_by != NO_SUPERSEDE) {
+            if (self.isSupersededAsOf(rid, as_of_lim)) {
                 const stale_score = scratch.score_val.items[rid];
-                const latest_id = self.followSupersedeToLatest(rid);
+                const latest_id = self.followSupersedeUpTo(rid, as_of_lim);
                 if (latest_id != rid) {
                     // Use max (not +=) so long supersede chains never inflate latest_id by N×.
                     try scratch.maxLexicalScore(latest_id, stale_score * cfg.supersede_forward_boost, scratch.score_hop.items[rid]);
@@ -4721,6 +5241,113 @@ pub const OrbitalIndex = struct {
         return @max(0.0, @min(1.0, sim));
     }
 
+    fn recordsShareFactKey(self: *const OrbitalIndex, a_id: u32, b_id: u32) bool {
+        const ra = &self.records.items[a_id];
+        const rb = &self.records.items[b_id];
+        if ((ra.flags & RecordFlags.HAS_FACT_KEY) != 0 and
+            (rb.flags & RecordFlags.HAS_FACT_KEY) != 0 and
+            ra.entity_hash_hi != 0 and ra.entity_hash_hi == rb.entity_hash_hi)
+        {
+            return true;
+        }
+        const fa = self.recordFactKeysSlice(ra);
+        const fb = self.recordFactKeysSlice(rb);
+        if (fa.len == 0 or fb.len == 0) return false;
+        for (fa) |ka| {
+            if (ka == 0) continue;
+            for (fb) |kb| {
+                if (ka == kb) return true;
+            }
+        }
+        return false;
+    }
+
+    /// True iff `a_id` and `b_id` share at least one selective entity (`df <= max_df`).
+    fn sharesSelectiveEntity(self: *const OrbitalIndex, a_id: u32, b_id: u32, max_df: u32) bool {
+        const ea = self.recordEntitiesSlice(&self.records.items[a_id]);
+        const eb = self.recordEntitiesSlice(&self.records.items[b_id]);
+        if (ea.len == 0 or eb.len == 0) return false;
+        for (ea) |ha| {
+            for (eb) |hb| {
+                if (ha == hb) {
+                    if (self.entity_map.get(ha)) |ehdr| {
+                        if (ehdr.df <= max_df) return true;
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// True iff `cand_id` and `sel_id` represent near-duplicate / updated versions of the same
+    /// fact (shared explicit fact key, high cosine/block similarity >= 0.78, strong cross-turn
+    /// entity overlap >= 2 shared entities with Jaccard >= 0.67, OR `cand_id` carries an explicit
+    /// update cue and shares a selective subject entity `df <= 16` with `sel_id`).
+    fn isNearDuplicateUpdate(self: *const OrbitalIndex, cand_id: u32, sel_id: u32) bool {
+        if (self.recordsShareFactKey(cand_id, sel_id)) return true;
+        if (self.pairSimilarity(cand_id, sel_id) >= 0.78) return true;
+        const cand_rec = &self.records.items[cand_id];
+        if ((cand_rec.flags & RecordFlags.HAS_UPDATE_CUE) != 0 and self.sharesSelectiveEntity(cand_id, sel_id, 16)) {
+            return true;
+        }
+        const ea = self.recordEntitiesSlice(cand_rec);
+        const eb = self.recordEntitiesSlice(&self.records.items[sel_id]);
+        if (ea.len >= 2 and eb.len >= 2) {
+            var inter: usize = 0;
+            for (ea) |ha| {
+                for (eb) |hb| {
+                    if (ha == hb) {
+                        inter += 1;
+                        break;
+                    }
+                }
+            }
+            if (inter >= 2) {
+                const uni = ea.len + eb.len - inter;
+                const jacc = @as(f32, @floatFromInt(inter)) / @as(f32, @floatFromInt(uni));
+                if (jacc >= 0.67) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Ensures MMR / top-K truncation NEVER retains an older near-duplicate while dropping a
+    /// strictly newer competitive update from `pool`. Every entry in `pool` already passed
+    /// `cfg.as_of_tokens`, so upgrading in-place preserves temporal integrity AND MMR diversity.
+    fn upgradeSelectedToNewestNearDuplicates(
+        self: *const OrbitalIndex,
+        pool: []const RetrievalHit,
+        used: []bool,
+        out_hits: []RetrievalHit,
+    ) void {
+        for (out_hits) |*sel| {
+            const sel_rec = &self.records.items[sel.record_id];
+            var best_ci: ?usize = null;
+            var best_tok: u32 = sel_rec.start_tok;
+            var best_rid: u32 = sel.record_id;
+            for (pool, 0..) |cand, ci| {
+                if (used[ci]) continue;
+                const cand_rec = &self.records.items[cand.record_id];
+                if (cand_rec.start_tok <= sel_rec.start_tok) continue;
+                if (cand.score < sel.score * 0.45) continue;
+                if (!self.isNearDuplicateUpdate(cand.record_id, sel.record_id)) continue;
+                if (best_ci == null or cand_rec.start_tok > best_tok or
+                    (cand_rec.start_tok == best_tok and cand.record_id > best_rid))
+                {
+                    best_ci = ci;
+                    best_tok = cand_rec.start_tok;
+                    best_rid = cand.record_id;
+                }
+            }
+            if (best_ci) |bi| {
+                used[bi] = true;
+                sel.* = pool[bi];
+            }
+        }
+    }
+
     /// Multi-query hybrid retrieval (BM25 + 2-Hop Graph + SIMD Dense RRF + Document-Centered MMR).
     /// Supports both single query (len=1) and multi-query fusion.
     pub fn retrieveMultiWithScratch(
@@ -4762,21 +5389,20 @@ pub const OrbitalIndex = struct {
                 }
             }
 
-            // SIMD Dense leg
+            // SIMD Dense leg (strictly filtered by `cfg.as_of_tokens` before top-K!)
             if (self.dense_slab) |slab| {
                 if (query_vecs) |qvs| {
                     if (qi < qvs.len and qvs[qi].len >= slab.dim) {
-                        const n_d = slab.scoreTopK(qvs[qi], dense_buf[0..dense_cap]);
+                        const n_d = slab.scoreTopKAsOf(qvs[qi], self.records.items, cfg.as_of_tokens, dense_buf[0..dense_cap]);
                         for (dense_buf[0..n_d], 0..) |dh, rank0| {
                             if (dh.score < cfg.dense_min_score) break;
                             if (dh.record_id >= n_recs) continue;
                             const contrib = cfg.rrf_dense_weight / (cfg.rrf_k + @as(f32, @floatFromInt(rank0 + 1)));
-                            // Forward-propagate superseded dense hits to active revision too!
+                            // Forward-propagate superseded dense hits up to `as_of_tokens`!
                             // Do NOT pre-multiply `dh.record_id` by `superseded_penalty` here because
                             // the unified post-RRF penalty pass below applies it exactly once!
-                            const rec = &self.records.items[dh.record_id];
-                            if (rec.superseded_by != NO_SUPERSEDE) {
-                                const latest_id = self.followSupersedeToLatest(dh.record_id);
+                            if (self.isSupersededAsOf(dh.record_id, cfg.as_of_tokens)) {
+                                const latest_id = self.followSupersedeUpTo(dh.record_id, cfg.as_of_tokens);
                                 try scratch.addRrf(latest_id, contrib * cfg.supersede_forward_boost, 0.0, dh.score, 0);
                                 try scratch.addRrf(dh.record_id, contrib, 0.0, dh.score, 0);
                             } else {
@@ -4790,15 +5416,29 @@ pub const OrbitalIndex = struct {
 
         if (scratch.rrf_touched.items.len == 0) return 0;
 
-        // Gather top candidate pool (up to 64) for final ranking & MMR diversity
-        var pool: [64]RetrievalHit = undefined;
+        // Gather top candidate pool (up to 96) for final ranking & MMR diversity
+        var pool: [96]RetrievalHit = undefined;
         var pool_len: usize = 0;
 
         for (scratch.rrf_touched.items) |rid| {
-            var score = scratch.rrf_val.items[rid];
             const rec = &self.records.items[rid];
-            // Apply superseded penalty exactly ONCE after RRF fusion
-            if (rec.superseded_by != NO_SUPERSEDE and (have_dense or n_q > 1)) {
+            if ((rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
+            if (cfg.as_of_tokens) |lim| {
+                if (rec.start_tok >= lim) continue;
+            }
+            if (cfg.exclude_record_ids) |excl| {
+                var skip_ex = false;
+                for (excl) |ex_id| {
+                    if (ex_id == rid) {
+                        skip_ex = true;
+                        break;
+                    }
+                }
+                if (skip_ex) continue;
+            }
+            var score = scratch.rrf_val.items[rid];
+            // Apply superseded penalty exactly ONCE after RRF fusion (respecting `as_of_tokens`)
+            if (self.isSupersededAsOf(rid, cfg.as_of_tokens) and (have_dense or n_q > 1)) {
                 score *= cfg.superseded_penalty;
             }
             if (!std.math.isFinite(score) or score <= 0.0) continue;
@@ -4828,6 +5468,29 @@ pub const OrbitalIndex = struct {
 
         if (pool_len == 0) return 0;
 
+        // Recency-update promotion pass over `pool`: when a strictly newer candidate carries an
+        // update/correction cue and shares a selective entity (`df <= 16`) or fact key with an
+        // older candidate in `pool`, lift the newer update's score to >= 1.15x the older record
+        // so varied-phrasing natural-language updates (e.g. v1 -> v2 -> v3) NEVER rank behind stale v1!
+        for (0..pool_len) |i| {
+            const ri = &self.records.items[pool[i].record_id];
+            if ((ri.flags & RecordFlags.HAS_UPDATE_CUE) == 0) continue;
+            var best_old_score: f32 = 0.0;
+            for (0..pool_len) |j| {
+                if (i == j) continue;
+                const rj = &self.records.items[pool[j].record_id];
+                if (ri.start_tok <= rj.start_tok) continue;
+                if (self.recordsShareFactKey(pool[i].record_id, pool[j].record_id) or
+                    self.sharesSelectiveEntity(pool[i].record_id, pool[j].record_id, 16))
+                {
+                    if (pool[j].score > best_old_score) best_old_score = pool[j].score;
+                }
+            }
+            if (best_old_score > 0.0) {
+                pool[i].score = @max(pool[i].score, best_old_score * 1.15);
+            }
+        }
+
         std.sort.pdq(RetrievalHit, pool[0..pool_len], {}, struct {
             fn desc(_: void, a: RetrievalHit, b: RetrievalHit) bool {
                 const a_nan = std.math.isNan(a.score);
@@ -4839,13 +5502,15 @@ pub const OrbitalIndex = struct {
         }.desc);
 
         const target_k = @min(@min(cfg.top_k, out_hits.len), pool_len);
+        var used = [_]bool{false} ** 96;
         if (!cfg.enable_mmr or target_k <= 1) {
             @memcpy(out_hits[0..target_k], pool[0..target_k]);
+            for (0..target_k) |i| used[i] = true;
+            self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..target_k]);
             return target_k;
         }
 
         // Document-Centered MMR selection with `recall_mmr_min_gain`
-        var used = [_]bool{false} ** 64;
         const max_rel = @max(pool[0].score, 1e-6);
         out_hits[0] = pool[0];
         used[0] = true;
@@ -4883,6 +5548,8 @@ pub const OrbitalIndex = struct {
             }
         }
 
+        // Upgrade any selected older near-duplicate to its strictly newer unselected revision.
+        self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..selected]);
         return selected;
     }
 
@@ -7483,4 +8150,327 @@ test "extractQueryEntities: 20+ snake_case keys + tail supersede key past word 9
         try std.testing.expect(sup_new_rank.? < old_r);
     }
     try std.testing.expect(para_hit);
+}
+
+test "glimmer_orbital_qsa: intrinsic band-pass salience admits French/German/SQL/prose and sheds 100% random base64/hex noise floods" {
+    const alloc = std.testing.allocator;
+
+    // 1. Regime 2: Multilingual & structured statements with ZERO English keywords, ZERO capitalization, ZERO snake_case!
+    const regime2_samples = [_][]const u8{
+        "le réacteur nord utilise un refroidissement par eau lourde depuis mardi soir.",
+        "die neue sicherheitsrichtlinie verlangt eine doppelte prüfung aller überweisungen.",
+        "select balance from treasury where region = 'eu' and frozen = true;",
+        "backup generator started after the main breaker tripped due to flooding in bay four.",
+        "東京データセンターの非常用電源は午前三時に自動で切り替わりました。",
+    };
+    for (regime2_samples) |sample| {
+        const sal = computeIntrinsicSalienceBpb(sample);
+        try std.testing.expectEqual(IntrinsicSalienceRegime.structured_salient, sal.regime);
+        try std.testing.expect(sal.entropy_bpb >= 3.1 and sal.entropy_bpb <= 5.5);
+        const empty_facts = ExtractedFacts{};
+        const dec = evaluateWriteGate(.user, sample, 0.0, &empty_facts, .{});
+        try std.testing.expect(dec.admit);
+    }
+
+    // 2. Regime 1: Low-entropy repetitive spam & conversational filler remain rejected
+    const empty_facts = ExtractedFacts{};
+    try std.testing.expect(!evaluateWriteGate(.user, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0.0, &empty_facts, .{}).admit);
+    try std.testing.expect(!evaluateWriteGate(.user, "ha ha ha ha ha ha ha ha ha ha ha ha ha ha ha", 0.0, &empty_facts, .{}).admit);
+    try std.testing.expect(!evaluateWriteGate(.user, "Okay, thanks!", 0.0, &empty_facts, .{}).admit);
+
+    // 3. Explicit .tool structured needles with valid key=val (incl. 64-char SHA-256) remain SAFE
+    const sha_needle = "[ARCHIVE_AUDIT] commit_sha256=862afbf3c45ebf5b1a6ab45e5c012a66904e3ba519178e26862afbf3c45ebf5b status=verified";
+    const sha_facts = extractFacts(sha_needle);
+    try std.testing.expect(evaluateWriteGate(.tool, sha_needle, 0.0, &sha_facts, .{}).admit);
+    const json_needle = "{\"tool\":\"deploy_canary\",\"release_policy_token\":\"OPAL_9047\",\"retries\":3}";
+    const json_facts = extractFacts(json_needle);
+    try std.testing.expect(evaluateWriteGate(.tool, json_needle, 0.0, &json_facts, .{}).admit);
+
+    // 4. Regime 3: 100% shedding of random base64 noise floods (64B, 128B, 256B, 1024B, wrapped PEM)
+    //    AND random hex floods (256B, 1024B) — even on .tool or high surprisal_nll!
+    var prng = std.Random.DefaultPrng.init(0x20261225_000371E2);
+    const rng = prng.random();
+    const b64_lens = [_]usize{ 48, 96, 192, 768 };
+    for (b64_lens) |raw_len| {
+        const raw = try alloc.alloc(u8, raw_len);
+        defer alloc.free(raw);
+        rng.bytes(raw);
+        const enc_len = std.base64.standard.Encoder.calcSize(raw_len);
+        const b64 = try alloc.alloc(u8, enc_len);
+        defer alloc.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, raw);
+
+        const sal = computeIntrinsicSalienceBpb(b64);
+        try std.testing.expectEqual(IntrinsicSalienceRegime.random_noise_flood, sal.regime);
+        const bf = extractFacts(b64);
+        try std.testing.expect(!evaluateWriteGate(.user, b64, 0.0, &bf, .{}).admit);
+        try std.testing.expect(!evaluateWriteGate(.tool, b64, 8.0, &bf, .{}).admit);
+    }
+
+    // Random hex flood (256B & 1024B)
+    for ([_]usize{ 128, 512 }) |raw_len| {
+        const raw = try alloc.alloc(u8, raw_len);
+        defer alloc.free(raw);
+        rng.bytes(raw);
+        const hex = try alloc.alloc(u8, raw_len * 2);
+        defer alloc.free(hex);
+        const hex_alpha = "0123456789abcdef";
+        for (raw, 0..) |b, i| {
+            hex[i * 2] = hex_alpha[b >> 4];
+            hex[i * 2 + 1] = hex_alpha[b & 0xF];
+        }
+        const sal = computeIntrinsicSalienceBpb(hex);
+        try std.testing.expectEqual(IntrinsicSalienceRegime.random_noise_flood, sal.regime);
+        const hf = extractFacts(hex);
+        try std.testing.expect(!evaluateWriteGate(.user, hex, 0.0, &hf, .{}).admit);
+        try std.testing.expect(!evaluateWriteGate(.tool, hex, 5.0, &hf, .{}).admit);
+    }
+
+    // 5. End-to-end DoS immunity: 256 KiB continuous random base64 noise flood through OrbitalIndex.ingestTurn
+    //    must admit 0 records (100% shed) while a planted French fact in the same index is retrieved!
+    var idx = try OrbitalIndex.init(alloc, .{});
+    defer idx.deinit();
+
+    const flood_raw = try alloc.alloc(u8, 192 * 1024);
+    defer alloc.free(flood_raw);
+    rng.bytes(flood_raw);
+    const flood_b64 = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(flood_raw.len));
+    defer alloc.free(flood_b64);
+    _ = std.base64.standard.Encoder.encode(flood_b64, flood_raw);
+
+    const flood_admitted = try idx.ingestTurn(.user, 1, 1, flood_b64, 0, 65536, null, 0.0);
+    try std.testing.expectEqual(@as(usize, 0), flood_admitted);
+    try std.testing.expectEqual(@as(usize, 0), idx.recordCount());
+    try std.testing.expect(idx.total_skipped_by_gate >= 60);
+
+    // Wrapped 76-char PEM/base64 noise flood lines MUST also be 100% shed
+    var wrapped = std.ArrayList(u8).init(alloc);
+    defer wrapped.deinit();
+    var woff: usize = 0;
+    while (woff + 76 <= 760) : (woff += 76) {
+        try wrapped.appendSlice(flood_b64[woff .. woff + 76]);
+        try wrapped.append('\n');
+    }
+    const wrapped_admitted = try idx.ingestTurn(.user, 2, 1, wrapped.items, 65536, 65590, null, 0.0);
+    try std.testing.expectEqual(@as(usize, 0), wrapped_admitted);
+    try std.testing.expectEqual(@as(usize, 0), idx.recordCount());
+
+    const fr_admitted = try idx.ingestTurn(
+        .user,
+        3,
+        1,
+        "le réacteur nord utilise un refroidissement par eau lourde depuis mardi soir.",
+        65600,
+        65620,
+        null,
+        0.0,
+    );
+    const de_admitted = try idx.ingestTurn(
+        .user,
+        4,
+        1,
+        "die neue sicherheitsrichtlinie verlangt eine doppelte prüfung aller überweisungen.",
+        65640,
+        65660,
+        null,
+        0.0,
+    );
+    const sql_admitted = try idx.ingestTurn(
+        .user,
+        5,
+        1,
+        "select balance from treasury where region = 'eu' and frozen = true;",
+        65680,
+        65700,
+        null,
+        0.0,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fr_admitted);
+    try std.testing.expectEqual(@as(usize, 1), de_admitted);
+    try std.testing.expectEqual(@as(usize, 1), sql_admitted);
+    var scratch = QueryScratch.init(alloc);
+    defer scratch.deinit();
+    var hits: [8]RetrievalHit = undefined;
+    try std.testing.expect((try idx.retrieveWithScratch("refroidissement eau lourde", null, .{ .top_k = 4 }, &scratch, &hits)) >= 1);
+    try std.testing.expect((try idx.retrieveWithScratch("sicherheitsrichtlinie überweisungen", null, .{ .top_k = 4 }, &scratch, &hits)) >= 1);
+    try std.testing.expect((try idx.retrieveWithScratch("treasury frozen", null, .{ .top_k = 4 }, &scratch, &hits)) >= 1);
+}
+
+test "orbital_qsa: pre-ranking as_of filter and newest-update dominance in MMR" {
+    const alloc = std.testing.allocator;
+    const dim: usize = 16;
+
+    var idx = try OrbitalIndex.init(alloc, .{
+        .write_gate = .{ .bypass_gate = true },
+        .max_tokens = MAX_100M_TOKENS,
+    });
+    defer idx.deinit();
+
+    // Plant original fact at 10M, middle revision at 50M, latest revision at 85M (near-duplicate
+    // embeddings where older v1 has slightly higher raw cosine to query than v3!).
+    const r_v1 = (try idx.ingestStatement(
+        .document,
+        1,
+        10,
+        "In billing_retry.py the retry delay for payment gateway timeout is 250ms.",
+        10_000_000,
+        10_000_040,
+        tokToL1Blk(10_000_000),
+        8.0,
+    )).?;
+    const r_other = (try idx.ingestStatement(
+        .document,
+        2,
+        20,
+        "Unrelated cooling fan audit telemetry for rack nine.",
+        30_000_000,
+        30_000_040,
+        tokToL1Blk(30_000_000),
+        8.0,
+    )).?;
+    const r_v2 = (try idx.ingestStatement(
+        .document,
+        3,
+        30,
+        "Refactored billing_retry.py so retry delay for payment gateway timeout is 500ms.",
+        50_000_000,
+        50_000_040,
+        tokToL1Blk(50_000_000),
+        8.0,
+    )).?;
+    const r_v3 = (try idx.ingestStatement(
+        .document,
+        4,
+        40,
+        "Final patch in billing_retry.py sets retry delay for payment gateway timeout to 900ms.",
+        85_000_000,
+        85_000_040,
+        tokToL1Blk(85_000_000),
+        8.0,
+    )).?;
+    _ = r_other;
+
+    var slab_data = [_]f32{0.0} ** (4 * dim);
+    // Query vector points along dim 0
+    var qvec = [_]f32{0.0} ** dim;
+    qvec[0] = 1.0;
+    // r_v1 (10M): cos = 0.99 to query
+    slab_data[r_v1 * dim + 0] = 0.99;
+    slab_data[r_v1 * dim + 1] = 0.14;
+    l2Normalize(slab_data[r_v1 * dim .. (r_v1 + 1) * dim]);
+    // r_other (30M): orthogonal along dim 8
+    slab_data[1 * dim + 8] = 1.0;
+    // r_v2 (50M): cos ~ 0.97 to query & ~ 0.99 to r_v1
+    slab_data[r_v2 * dim + 0] = 0.97;
+    slab_data[r_v2 * dim + 1] = 0.24;
+    l2Normalize(slab_data[r_v2 * dim .. (r_v2 + 1) * dim]);
+    // r_v3 (85M): cos ~ 0.95 to query & ~ 0.98 to r_v1 (slightly lower raw score than r_v1!)
+    slab_data[r_v3 * dim + 0] = 0.95;
+    slab_data[r_v3 * dim + 1] = 0.31;
+    l2Normalize(slab_data[r_v3 * dim .. (r_v3 + 1) * dim]);
+
+    const slab = DenseSlab.initView(&slab_data, dim, null);
+    try idx.attachDenseSlab(slab);
+
+    var scratch = QueryScratch.init(alloc);
+    defer scratch.deinit();
+    var hits: [8]RetrievalHit = undefined;
+
+    // 1. Current mode (as_of=null) with tight top_k=1 AND MMR=true: newest r_v3 (85M) MUST dominate stale r_v1 (10M)!
+    const n1 = try idx.retrieveWithScratch(
+        "billing_retry.py payment gateway timeout retry delay",
+        &qvec,
+        .{ .top_k = 1, .enable_mmr = true, .recall_mmr_min_gain = 0.10 },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expectEqual(r_v3, hits[0].record_id);
+
+    // 2. Current mode with top_k=4 & strict MMR: r_v3 (85M) MUST be present (never dropped in favor of r_v1)!
+    const n4 = try idx.retrieveWithScratch(
+        "billing_retry.py payment gateway timeout retry delay",
+        &qvec,
+        .{ .top_k = 4, .enable_mmr = true, .recall_mmr_min_gain = 0.10 },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expect(n4 >= 1);
+    var saw_v3 = false;
+    for (hits[0..n4]) |h| {
+        if (h.record_id == r_v3) saw_v3 = true;
+    }
+    try std.testing.expect(saw_v3);
+
+    // 3. Pre-ranking as_of=60M: r_v3 (85M) MUST be invisible to BOTH BM25 and DenseSlab; r_v2 (50M) wins!
+    const n_asof = try idx.retrieveWithScratch(
+        "billing_retry.py payment gateway timeout retry delay",
+        &qvec,
+        .{ .top_k = 1, .enable_mmr = true, .as_of_tokens = 60_000_000 },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n_asof);
+    try std.testing.expectEqual(r_v2, hits[0].record_id);
+
+    // 4. Pre-ranking as_of=20M: both r_v2 and r_v3 excluded; r_v1 (10M) wins!
+    const n_asof_early = try idx.retrieveWithScratch(
+        "billing_retry.py payment gateway timeout retry delay",
+        &qvec,
+        .{ .top_k = 4, .enable_mmr = true, .as_of_tokens = 20_000_000 },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n_asof_early);
+    try std.testing.expectEqual(r_v1, hits[0].record_id);
+}
+
+test "orbital_qsa: 3-version and 5-version varied-phrasing updates + GDPR forget + explicit supersede" {
+    const alloc = std.testing.allocator;
+    var idx = try OrbitalIndex.init(alloc, .{
+        .write_gate = .{ .bypass_gate = true },
+        .max_tokens = MAX_100M_TOKENS,
+    });
+    defer idx.deinit();
+
+    // 5-version natural-language update chain with completely varied phrasings (no KEY=VAL!)
+    const v1 = (try idx.ingestStatement(.user, 1, 1, "Project Orion lead engineer is Maria Chen.", 100_000, 100_020, tokToL1Blk(100_000), 5.0)).?;
+    const v2 = (try idx.ingestStatement(.user, 2, 2, "Revised staffing: David Park replaced Maria Chen on Project Orion.", 250_000, 250_020, tokToL1Blk(250_000), 5.0)).?;
+    const v3 = (try idx.ingestStatement(.user, 3, 3, "Correction: Priya Nair is now leading Project Orion engineering.", 450_000, 450_020, tokToL1Blk(450_000), 5.0)).?;
+    const v4 = (try idx.ingestStatement(.user, 4, 4, "Update: Kenji Sato switched to own Project Orion architecture.", 650_000, 650_020, tokToL1Blk(650_000), 5.0)).?;
+    const v5 = (try idx.ingestStatement(.user, 5, 5, "Effective Q4: Elena Rossi now leads Project Orion.", 850_000, 850_020, tokToL1Blk(850_000), 5.0)).?;
+    _ = v2;
+    _ = v4;
+
+    var scratch = QueryScratch.init(alloc);
+    defer scratch.deinit();
+    var hits: [8]RetrievalHit = undefined;
+
+    // 1. Current latest-value recall with top_k=1 MUST pick v5 (Elena Rossi), never stale v1 (Maria Chen)!
+    const n_latest = try idx.retrieveWithScratch("Who is the Project Orion lead engineer?", null, .{ .top_k = 1 }, &scratch, &hits);
+    try std.testing.expectEqual(@as(usize, 1), n_latest);
+    try std.testing.expectEqual(v5, hits[0].record_id);
+
+    // 2. Historical as_of = 500_000 MUST pick v3 (Priya Nair) with 0 leaks of v4/v5!
+    const n_mid = try idx.retrieveWithScratch("Who is the Project Orion lead engineer?", null, .{ .top_k = 1, .as_of_tokens = 500_000 }, &scratch, &hits);
+    try std.testing.expectEqual(@as(usize, 1), n_mid);
+    try std.testing.expectEqual(v3, hits[0].record_id);
+
+    // 3. Explicit pin + GDPR forget hard-redacts RAM text & removes record from ALL queries!
+    const sec_id = (try idx.ingestStatement(.user, 6, 6, "Private credential SSN-999-00-4321 for vault access.", 900_000, 900_020, tokToL1Blk(900_000), 8.0)).?;
+    try idx.pinRecord(sec_id, true, true);
+    try std.testing.expect(idx.isPinned(sec_id));
+    try std.testing.expect(idx.isOwnerVerified(sec_id));
+    try std.testing.expect(idx.forgetRecord(sec_id));
+    try std.testing.expect(idx.isTombstoned(sec_id));
+    try std.testing.expect(!idx.isPinned(sec_id));
+    var allocated = false;
+    try std.testing.expect((try idx.readRecordText(sec_id, alloc, &allocated)) == null);
+    const n_sec = try idx.retrieveWithScratch("SSN-999-00-4321 vault access", null, .{ .top_k = 8 }, &scratch, &hits);
+    for (hits[0..n_sec]) |h| try std.testing.expect(h.record_id != sec_id);
+
+    // 4. Explicit supersedeRecord links v1 -> v5 cleanly
+    try idx.supersedeRecord(v1, v5);
+    try std.testing.expectEqual(v5, idx.followSupersedeToLatest(v1));
+    try std.testing.expectEqual(v1, idx.followSupersedeUpTo(v1, 200_000));
 }

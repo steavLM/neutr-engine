@@ -28,6 +28,7 @@ const vision_mod = @import("vision.zig");
 const wave5 = @import("glimmer_wave5_bridge.zig");
 const orbital_lazy = @import("glimmer_orbital_lazy.zig");
 const orbital_sessions = @import("glimmer_orbital_sessions.zig");
+const embedder_mod = @import("glimmer_orbital_embedder.zig");
 const orbital_routes = @import("orbital_routes.zig");
 const grammar_pda = @import("glimmer_grammar_pda.zig");
 const api_v2 = @import("glimmer_api_v2_wire.zig");
@@ -124,6 +125,8 @@ pub const Config = struct {
     orbital_lazy_tail: usize = 2_048,
     orbital_lazy_budget: usize = 1_536,
     orbital_session_dir: []const u8 = "",
+    orbital_embed_model: []const u8 = "",
+    orbital_persist_dir: []const u8 = "",
     cascade_df2: bool = true,
     qsa_threshold: i32 = std.math.maxInt(i32),
     wave8_cfg: wave8.Wave8Config = .{},
@@ -4379,6 +4382,13 @@ pub const HealthSnapshot = struct {
     photon_win_tokens: i32 = 0,
     photon_tail_exact: i32 = 0,
     photon_path: []const u8 = "",
+    orbital_embedder_loaded: bool = false,
+    orbital_embedder_dim: usize = 0,
+    orbital_persist_enabled: bool = false,
+    orbital_persisted_sessions: usize = 0,
+    orbital_persist_rejected_corrupt: usize = 0,
+    orbital_persist_rejected_owner: usize = 0,
+    tier_commit_hash: u64 = 0,
 };
 
 pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
@@ -4579,7 +4589,18 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
         },
     );
     try std.json.stringify(h.photon_path, .{}, w);
-    try w.writeAll("}}");
+    try w.print(
+        "}},\"orbital_embedder_loaded\":{s},\"orbital_embedder_dim\":{d},\"orbital_persist_enabled\":{s},\"orbital_persisted_sessions\":{d},\"orbital_persist_rejected_corrupt\":{d},\"orbital_persist_rejected_owner\":{d},\"tier_commit_hash\":\"0x{x:0>16}\"}}",
+        .{
+            if (h.orbital_embedder_loaded) "true" else "false",
+            h.orbital_embedder_dim,
+            if (h.orbital_persist_enabled) "true" else "false",
+            h.orbital_persisted_sessions,
+            h.orbital_persist_rejected_corrupt,
+            h.orbital_persist_rejected_owner,
+            h.tier_commit_hash,
+        },
+    );
     return buf.toOwnedSlice();
 }
 
@@ -5012,8 +5033,10 @@ const GlimmerJob = struct {
     rng_state: u64 = 1,
     orbital_prompt_text: ?[]u8 = null,
     orbital_query_text: ?[]u8 = null,
+    orbital_extra_forced_blocks: ?[]u32 = null,
     orbital_ingested: bool = false,
     orbital_published: bool = false,
+    orbital_delta_cache_safe: bool = false,
     prov_spans: ?[]cabi.GlimmerProvSpan = null,
 
     // Wave 8 per-slot bindings (kept <= 96 B inline so @sizeOf(GlimmerJob) stays < 64 KiB!)
@@ -5150,6 +5173,7 @@ const GlimmerJob = struct {
             if (self.wave8_logprobs) |lp| lp.destroy(allocator);
             if (self.orbital_prompt_text) |pt| allocator.free(pt);
             if (self.orbital_query_text) |qt| allocator.free(qt);
+            if (self.orbital_extra_forced_blocks) |eb| allocator.free(eb);
             if (self.prov_spans) |ps| allocator.free(ps);
             if (self.media) |*m| m.deinit(allocator);
             if (self.orb2_splice) |sp| sp.deinit(allocator);
@@ -5226,6 +5250,7 @@ const ServerState = struct {
 
     // Persistent ORB1-backed 100M-token Orbital memory sessions (:8086 + --orbital-lazy-prefill ONLY)
     orbital_session_mgr: ?*orbital_sessions.SessionManager = null,
+    scheduler_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // Wave 8 Unified Runtime (SchemaCache, ResponseChainStore, WarpPDA, Penalties, Adaptive K*)
     wave8_rt: ?*wave8.Wave8Runtime = null,
@@ -5403,6 +5428,14 @@ const ServerState = struct {
         return !w5.config.is_lossless and w5.config.kv_mode.usesOrbitalRing() and w5.config.orbital_enabled;
     }
 
+    fn serverTierCommitHash(self: *const ServerState) u64 {
+        if (!self.cfg.hyperdrive_tier.isLossy()) return 0;
+        if (self.wave5_ctrl) |w5| {
+            if (w5.tier_commit_hash != 0) return w5.tier_commit_hash;
+        }
+        return 0x4F52_4253_0000_0001;
+    }
+
     /// Synchronizes cached CUDA Wave 5 telemetry into `GlimmerWave5Controller` cleanly.
     /// Wave 7 P0-3: ONLY reads `/proc/self/statm` when `refresh_host_rss == true` (called on
     /// `/health` and `/metrics` scrapes — NEVER on the GPU scheduler hot loop!).
@@ -5564,13 +5597,121 @@ const ServerState = struct {
         const max_l1_blk: u32 = wave5.orbital.tokToL1Blk(last_tok_idx) + 1;
         const prep = w5.prepareDecodeOrbitalForcedBlocks(slot_idx, qtxt, max_l1_blk) catch wave5.OrbitalPrepareResult{};
         if (prep.published) job.orbital_published = true;
-        self.orbital_last_forced_count.store(prep.n_blocks, .monotonic);
+        var final_forced_count: u32 = prep.n_blocks;
+
+        // Dense-assisted PHOTON Stage-3b / QSA-4M forced-block merge (:8086 ONLY):
+        // When `job.orbital_extra_forced_blocks` contains dense-matched live-tail L1 blocks
+        // (from per-message / per-part `embedding` + `orbital_query_vec(s)` or explicit
+        // `orbital_tail_dense_blocks`), merge them cleanly with lexical ORBS blocks inside
+        // `[0, ingest_end_blk)` so 0-lexical-overlap paraphrases inside a compressed 1M live
+        // tail trigger 1x lossless Stage-3b refresh!
+        if (job.orbital_extra_forced_blocks) |extra_blks| {
+            if (extra_blks.len > 0) {
+                if (w5.orbital_reg) |reg| {
+                    const end_tok_u32: u32 = @intCast(@min(job.prompt_tokens.len, wave5.MAX_CONTEXT_TOKENS));
+                    const ingest_end_tok_u32: u32 = computeOrbitalIngestEndTok(
+                        end_tok_u32,
+                        self.wave12_photon.loaded,
+                        self.wave12_photon.tail_exact,
+                    );
+                    const ingest_end_blk: u32 = if (ingest_end_tok_u32 > 0)
+                        @min(wave5.orbital.tokToL1Blk(ingest_end_tok_u32 - 1) + 1, max_l1_blk)
+                    else
+                        max_l1_blk;
+                    var lex_buf: [wave5.orbital.MAX_FORCED_BLOCKS]u32 = undefined;
+                    const snap = reg.readSlotSnapshot(slot_idx, &lex_buf);
+                    const n_lex: usize = if (snap.valid) @min(@as(usize, snap.count), lex_buf.len) else 0;
+
+                    var merged: [wave5.orbital.MAX_FORCED_BLOCKS]u32 = undefined;
+                    var merged_len: usize = 0;
+                    const appendUniq = struct {
+                        fn push(dst: *[wave5.orbital.MAX_FORCED_BLOCKS]u32, len: *usize, cap: usize, b: u32, lim: u32) void {
+                            if (b >= lim or len.* >= cap) return;
+                            for (dst[0..len.*]) |ex| {
+                                if (ex == b) return;
+                            }
+                            dst[len.*] = b;
+                            len.* += 1;
+                        }
+                    }.push;
+
+                    const dense_tok_cap: usize = if (n_lex == 0) 7680 else 6144;
+                    const lex_block_cap: usize = 16; // <= 16 * 128 = 2048 Stage-3b tokens -> dense + lex <= 8192 exact!
+                    // Keep dense blocks first up to `dense_tok_cap` Stage-3b tokens so noisy prose lexical
+                    // hits at early positions can NEVER exhaust `kStage3bMaxRefresh = 8192` before dense
+                    // zero-overlap hits planted deep in the 1M live tail!
+                    const estimateStage3bToks = struct {
+                        fn calc(blks: []const u32) usize {
+                            if (blks.len == 0) return 0;
+                            var tmp: [wave5.orbital.MAX_FORCED_BLOCKS]u32 = undefined;
+                            const n = @min(blks.len, tmp.len);
+                            @memcpy(tmp[0..n], blks[0..n]);
+                            std.sort.pdq(u32, tmp[0..n], {}, std.sort.asc(u32));
+                            var total: usize = 0;
+                            var cur_beg: usize = 0;
+                            var cur_end: usize = 0;
+                            for (tmp[0..n]) |b| {
+                                const b_pos: usize = @as(usize, b) * @as(usize, wave5.orbital.QSA_BLK_SIZE);
+                                const s_beg: usize = b_pos -| 64;
+                                const s_end: usize = b_pos + @as(usize, wave5.orbital.QSA_BLK_SIZE) + 32;
+                                if (cur_end == 0) {
+                                    cur_beg = s_beg;
+                                    cur_end = s_end;
+                                } else if (s_beg <= cur_end) {
+                                    cur_end = @max(cur_end, s_end);
+                                } else {
+                                    total += cur_end - cur_beg;
+                                    cur_beg = s_beg;
+                                    cur_end = s_end;
+                                }
+                            }
+                            if (cur_end > cur_beg) total += cur_end - cur_beg;
+                            return total;
+                        }
+                    }.calc;
+
+                    for (extra_blks) |b| {
+                        const prev_len = merged_len;
+                        appendUniq(&merged, &merged_len, wave5.orbital.MAX_FORCED_BLOCKS, b, ingest_end_blk);
+                        if (merged_len > prev_len and estimateStage3bToks(merged[0..merged_len]) > dense_tok_cap) {
+                            merged_len = prev_len;
+                            break;
+                        }
+                    }
+                    // Merge lexical ORBS blocks (up to `lex_block_cap` and strictly within 8192 Stage-3b tokens)
+                    // so hybrid tasks like `ruler_agg_mv_7part` refresh BOTH lexical and dense hits at 1x!
+                    var lex_added: usize = 0;
+                    for (lex_buf[0..n_lex]) |b| {
+                        if (lex_added >= lex_block_cap) break;
+                        const prev_len = merged_len;
+                        appendUniq(&merged, &merged_len, wave5.orbital.MAX_FORCED_BLOCKS, b, ingest_end_blk);
+                        if (merged_len > prev_len) {
+                            if (estimateStage3bToks(merged[0..merged_len]) > 8192) {
+                                merged_len = prev_len;
+                                break;
+                            }
+                            lex_added += 1;
+                        }
+                    }
+                    if (merged_len > 0) {
+                        const qpos_i32: i32 = @intCast(@min(total_toks, @as(usize, std.math.maxInt(i32))));
+                        const out = reg.publishSlotExWithCount(slot_idx, merged[0..merged_len], max_l1_blk, qpos_i32);
+                        if (out.seq_gen > 0) {
+                            job.orbital_published = true;
+                            final_forced_count = out.count;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.orbital_last_forced_count.store(final_forced_count, .monotonic);
         if (std.posix.getenv("NEUTR_ORB_DEBUG") != null) {
             var blk_buf: [wave5.orbital.MAX_FORCED_BLOCKS]u32 = undefined;
             const snap: wave5.orbital.ForcedBlocksSnapshot = if (w5.orbital_reg) |reg| reg.readSlotSnapshot(slot_idx, &blk_buf) else .{};
             const n_show: usize = if (snap.valid) @min(@as(usize, snap.count), blk_buf.len) else 0;
             std.debug.print("[orb-dbg] slot={d} published={} seq_gen={d} n_blocks={d} hits={d} max_l1_blk={d} recall_ms={d:.3} blk_ids={any}\n", .{
-                slot_idx, prep.published, prep.seq_gen, prep.n_blocks, prep.hits_count, max_l1_blk, prep.recall_ms, blk_buf[0..n_show],
+                slot_idx, job.orbital_published, prep.seq_gen, final_forced_count, prep.hits_count, max_l1_blk, prep.recall_ms, blk_buf[0..n_show],
             });
         }
     }
@@ -5961,6 +6102,13 @@ const ServerState = struct {
             .photon_win_tokens = self.wave12_photon.win_tokens,
             .photon_tail_exact = self.wave12_photon.tail_exact,
             .photon_path = self.wave12_photon.path_basename,
+            .orbital_embedder_loaded = orb_agg.embedder_loaded,
+            .orbital_embedder_dim = orb_agg.embedder_dim,
+            .orbital_persist_enabled = orb_agg.persist_enabled,
+            .orbital_persisted_sessions = orb_agg.persisted_sessions,
+            .orbital_persist_rejected_corrupt = orb_agg.persist_rejected_corrupt,
+            .orbital_persist_rejected_owner = orb_agg.persist_rejected_owner,
+            .tier_commit_hash = self.serverTierCommitHash(),
         };
     }
 };
@@ -7079,6 +7227,7 @@ fn migrateActiveSlotToSlot0(
 }
 
 fn schedulerLoop(st: *ServerState) void {
+    st.scheduler_running.store(true, .release);
     var active: [MAX_SLOTS]?*GlimmerJob = [_]?*GlimmerJob{null} ** MAX_SLOTS;
     var active_count: usize = 0;
     var prefilling: [MAX_SLOTS]?*GlimmerJob = [_]?*GlimmerJob{null} ** MAX_SLOTS;
@@ -7095,6 +7244,7 @@ fn schedulerLoop(st: *ServerState) void {
     // closes EVERY waiting, prefilling, and active JobEventQueue BEFORE `sched_thread.join()` returns!
     defer {
         st.sched_mu.lock();
+        st.scheduler_running.store(false, .release);
         if (st.grace_cancel) |gc| gc.setGlobalAbort();
         for (st.waiting.items) |j| {
             j.events.pushAndCloseBounded(.{ .err = "Server shutting down" }, &st.stop_flag, 200);
@@ -7157,7 +7307,7 @@ fn schedulerLoop(st: *ServerState) void {
             st.refreshTelemetryOnGpuThread();
         }
 
-        // 1. Check stop / admit new jobs
+        // 1. Check stop & admit new jobs
         st.sched_mu.lock();
         while (active_count == 0 and prefilling_count == 0 and st.waiting.items.len == 0 and !st.stop_flag.load(.acquire)) {
             st.sched_cond.wait(&st.sched_mu);
@@ -7468,9 +7618,12 @@ fn schedulerLoop(st: *ServerState) void {
                             // Binding WarpPDA / top_logprobs before intermediate <=512-tok chunks causes
                             // `glimmer_slot_prefill` to advance WarpPDA cursor and push dummy logprob
                             // records on discarded intermediate argmax tokens! Bound ONLY before `is_final_chunk`.
-                            // Skip prefix-cache restore when explicit per-token NEUTRPRV spans are attached
-                            // so cached KV never carries stale provenance tags!
-                            const skip_prefix_for_prov = (job.prov_spans != null);
+                            // Skip prefix-cache restore when explicit per-token NEUTRPRV spans (unless
+                            // prefix-cache-safe `orbital_delta_recall` mode) or dense-assisted live-tail
+                            // forced blocks are attached so cached KV never leaks provenance or bypasses
+                            // PHOTON Stage-3b refresh!
+                            const skip_prefix_for_prov = ((job.prov_spans != null and !job.orbital_delta_cache_safe) or
+                                job.orbital_extra_forced_blocks != null);
                             const restore: PrefixCache.RestoreResult = if (skip_prefix_for_prov)
                                 .{}
                             else
@@ -7768,7 +7921,8 @@ fn schedulerLoop(st: *ServerState) void {
                                 PREFIX_CACHE_MIN_SAVE_TOKENS
                             else
                                 PREFIX_CACHE_PROMPT_END_MIN_TOKENS;
-                            const should_save_prompt_end = !std.ascii.eqlIgnoreCase(st.cfg.prefix_checkpoint_prompt_end, "off") and
+                            const should_save_prompt_end =
+                                !std.ascii.eqlIgnoreCase(st.cfg.prefix_checkpoint_prompt_end, "off") and
                                 job.prompt_tokens.len >= min_pe_toks and
                                 media_lim == job.prompt_tokens.len;
                             if (should_save_prompt_end) {
@@ -9803,6 +9957,10 @@ pub const OrbitalProvLocate = struct {
     media_close_marker: []const u8 = "",
     media_block_max_bytes: usize = 0,
     strict_meta_jinja_esc: bool = GLIMMER_CHAT_STRICT_META_ESC,
+    has_delta_message: bool = true,
+    pinned_memory_index: ?usize = null,
+    pinned_context_text: []const u8 = "",
+    pinned_prov_spans: []const orbital_sessions.ProvByteSpan = &.{},
 };
 
 fn messageHasContent(msg: std.json.Value) bool {
@@ -9967,7 +10125,25 @@ pub fn buildOrbitalProvSpansAlloc(
         if (sg.msg_index >= messages.len) continue; // assembled system block without a message
         seen[sg.msg_index] = true;
 
-        if (sg.msg_index == loc.memory_index) {
+        if (loc.pinned_memory_index != null and sg.msg_index == loc.pinned_memory_index.?) {
+            if (sg.kind != .user) return error.OrbitalMemoryNotLocated;
+            var p_esc = try escapeMemoryForRenderedAlloc(allocator, loc.pinned_context_text, loc.pinned_prov_spans, loc.strict_meta_jinja_esc, tok);
+            defer p_esc.deinit(allocator);
+            const p_body = rendered[sg.start..sg.end];
+            if (!std.mem.startsWith(u8, p_body, p_esc.text)) return error.OrbitalMemoryNotLocated;
+            for (loc.pinned_prov_spans) |bs| {
+                if (bs.tag == 0 or bs.end <= bs.start) continue;
+                const lo = p_esc.map(@min(@as(usize, @intCast(bs.start)), loc.pinned_context_text.len)) orelse return error.OrbitalMemoryNotLocated;
+                const hi = p_esc.map(@min(@as(usize, @intCast(bs.end)), loc.pinned_context_text.len)) orelse return error.OrbitalMemoryNotLocated;
+                if (hi > lo) {
+                    const tr = byteSpanToTokSpan(tok_starts, ref_len, sg.start + lo, sg.start + hi) orelse return error.OrbitalSegmentOutOfRange;
+                    try spans.append(.{ .start = @intCast(tr.lo), .len = @intCast(tr.hi - tr.lo), .tag = bs.tag });
+                }
+            }
+            continue;
+        }
+
+        if (loc.has_delta_message and sg.msg_index == loc.memory_index) {
             // The memory message: escaped ORB1 memory text, then (optionally) the media block.
             mem_segments += 1;
             if (sg.kind != .user) return error.OrbitalMemoryNotLocated;
@@ -10035,12 +10211,432 @@ pub fn buildOrbitalProvSpansAlloc(
     return try spans.toOwnedSlice();
 }
 
+pub const DeltaPrefixCheckpoints = struct {
+    checkpoints: [4]usize = .{ 0, 0, 0, 0 },
+    count: usize = 0,
+};
+
+/// Computes exact GPU Radix Prefix Cache token checkpoints for Feature #2 (`orbital_delta_recall`):
+///   1. Right after `pinned_memory_index`'s `<|eot|>` (caches `[system, PINNED_MEMORY]`), and
+///   2. Right BEFORE `DELTA_MEMORY` (or final user msg if no delta), caching `[system, PINNED_MEMORY, turn_1..turn_{k-1}]`
+///      so every subsequent turn restores the entire conversation + pinned prefix at ~80-95% cache hit rate!
+pub fn computeDeltaPrefixCheckpoints(
+    allocator: std.mem.Allocator,
+    tok: *const tok_mod.Tokenizer,
+    prompt_toks: []const i32,
+    rendered: []const u8,
+    messages: []const std.json.Value,
+    segments: []const glimmer_tpl.RenderedSegment,
+    pinned_memory_index: ?usize,
+    has_delta_message: bool,
+    memory_index: usize,
+) DeltaPrefixCheckpoints {
+    var out: DeltaPrefixCheckpoints = .{};
+    if (prompt_toks.len < PREFIX_CACHE_MIN_SAVE_TOKENS or rendered.len == 0 or segments.len == 0 or messages.len == 0) {
+        return out;
+    }
+    const tok_starts = allocator.alloc(usize, prompt_toks.len) catch return out;
+    defer allocator.free(tok_starts);
+    var cursor: usize = 0;
+    var prev_tid: i32 = -1;
+    for (prompt_toks, 0..) |tid, i| {
+        tok_starts[i] = cursor;
+        cursor += expandedMediaTokByteLen(tok, tid, prev_tid);
+        prev_tid = tid;
+    }
+    if (cursor != rendered.len) return out;
+
+    const addCp = struct {
+        fn push(cps: *[4]usize, n: *usize, pos: usize, max_pos: usize) void {
+            if (pos < PREFIX_CACHE_MIN_SAVE_TOKENS or pos >= max_pos or n.* >= 4) return;
+            for (cps[0..n.*]) |ex| {
+                if (ex == pos) return;
+            }
+            cps[n.*] = pos;
+            n.* += 1;
+        }
+    }.push;
+
+    // 1. End of PINNED_MEMORY message (token immediately after its closing `<|eot|>`)
+    if (pinned_memory_index) |pmi| {
+        for (segments) |sg| {
+            if (sg.msg_index == pmi and sg.end <= rendered.len) {
+                if (byteSpanToTokSpan(tok_starts, rendered.len, sg.start, sg.end)) |tr| {
+                    var end_pos = tr.hi;
+                    if (end_pos < prompt_toks.len and (prompt_toks[end_pos] == glimmer_tpl.EOT_ID or prompt_toks[end_pos] == glimmer_tpl.EOM_ID)) {
+                        end_pos += 1;
+                    }
+                    addCp(&out.checkpoints, &out.count, end_pos, prompt_toks.len);
+                }
+                break;
+            }
+        }
+    }
+
+    // 2. Start of DELTA_MEMORY message (or final user msg if no delta), walking back <= 16 tokens
+    //    to the `<|start|>` opener so the checkpoint lands cleanly right after the previous `<|eot|>`!
+    const target_idx: usize = if (has_delta_message) memory_index else (messages.len - 1);
+    for (segments) |sg| {
+        if (sg.msg_index == target_idx and sg.start < rendered.len) {
+            if (byteSpanToTokSpan(tok_starts, rendered.len, sg.start, @max(sg.start + 1, sg.end))) |tr| {
+                var opener = tr.lo;
+                var steps: usize = 0;
+                while (opener > 0 and steps < 16) : (steps += 1) {
+                    opener -= 1;
+                    if (prompt_toks[opener] == glimmer_tpl.START_ID) {
+                        addCp(&out.checkpoints, &out.count, opener, prompt_toks.len);
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    if (out.count > 1) {
+        std.sort.pdq(usize, out.checkpoints[0..out.count], {}, std.sort.asc(usize));
+    }
+    return out;
+}
+
 fn findJsonOptWithExtraBody(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     if (obj.get(key)) |v| return v;
     if (obj.get("extra_body")) |eb| {
         if (eb == .object) return eb.object.get(key);
     }
     return null;
+}
+
+fn hasOrbitalTailDenseInputs(obj: std.json.ObjectMap, messages: []const std.json.Value) bool {
+    if (findJsonOptWithExtraBody(obj, "orbital_tail_dense_blocks")) |v| {
+        if (v == .array and v.array.items.len > 0) return true;
+    }
+    const has_qvec = (findJsonOptWithExtraBody(obj, "orbital_query_vec") != null or
+        findJsonOptWithExtraBody(obj, "orbital_embedding") != null or
+        findJsonOptWithExtraBody(obj, "orbital_query_vecs") != null);
+    if (!has_qvec or messages.len < 2) return false;
+    for (messages[0 .. messages.len - 1]) |m| {
+        if (m != .object) continue;
+        if (m.object.get("embedding") != null or m.object.get("dense_vec") != null) return true;
+        if (m.object.get("content")) |cv| {
+            if (cv == .array) {
+                for (cv.array.items) |part| {
+                    if (part == .object and (part.object.get("embedding") != null or part.object.get("dense_vec") != null)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Maps dense-assisted live-tail inputs on `/v1/chat/completions` (`:8086` Superluminal ONLY)
+/// to L1 32-token (`QSA_BLK_SIZE = 32`) block IDs strictly `< ingest_end_blk` for PHOTON Stage-3b
+/// 1x lossless refresh and QSA-4M forced attention.
+/// Supports BOTH:
+///   1. Explicit `"orbital_tail_dense_blocks": [u32...]` (up to 128 L1 32-tok block IDs).
+///   2. Server-side NEON SIMD `DenseSlab` over per-message OR per-content-part `"embedding"` /
+///      `"dense_vec"` attached to live-tail messages in `messages`, scored against
+///      `"orbital_query_vec"` (alias `"orbital_embedding"`) and/or `"orbital_query_vecs"`
+///      with 0-token-error mapping via `render_segments` + `prompt_toks`.
+pub fn computeOrbitalTailDenseForcedBlocksAlloc(
+    allocator: std.mem.Allocator,
+    tok: *const tok_mod.Tokenizer,
+    obj: std.json.ObjectMap,
+    prompt_toks: []const i32,
+    rendered: []const u8,
+    messages: []const std.json.Value,
+    segments: []const glimmer_tpl.RenderedSegment,
+    memory_index_opt: ?usize,
+    ingest_end_blk: u32,
+    strict_meta_jinja_esc: bool,
+) !?[]u32 {
+    if (ingest_end_blk == 0 or prompt_toks.len == 0) return null;
+
+    var out_blks = std.ArrayList(u32).init(allocator);
+    errdefer out_blks.deinit();
+
+    const appendBlk = struct {
+        fn push(list: *std.ArrayList(u32), b: u32, lim: u32) !void {
+            if (b >= lim or list.items.len >= wave5.orbital.MAX_FORCED_BLOCKS) return;
+            for (list.items) |ex| {
+                if (ex == b) return;
+            }
+            try list.append(b);
+        }
+    }.push;
+
+    // 1. Explicit client-provided L1 32-token block IDs (`orbital_tail_dense_blocks`)
+    if (findJsonOptWithExtraBody(obj, "orbital_tail_dense_blocks")) |bv| {
+        if (bv == .array) {
+            for (bv.array.items) |item| {
+                if (out_blks.items.len >= wave5.orbital.MAX_FORCED_BLOCKS) break;
+                if (item == .integer and item.integer >= 0 and item.integer <= std.math.maxInt(u32)) {
+                    try appendBlk(&out_blks, @intCast(item.integer), ingest_end_blk);
+                }
+            }
+        }
+    }
+
+    // 2. Server-side NEON SIMD DenseSlab scoring over embedded live-tail messages / content parts
+    const qvec_single = orbital_routes.parseJsonF32ArrayAlloc(
+        allocator,
+        findJsonOptWithExtraBody(obj, "orbital_query_vec") orelse findJsonOptWithExtraBody(obj, "orbital_embedding"),
+    ) catch null;
+    defer if (qvec_single) |qv| allocator.free(qv);
+    const qvec_mat = orbital_routes.parseJsonF32MatrixAlloc(
+        allocator,
+        findJsonOptWithExtraBody(obj, "orbital_query_vecs"),
+    ) catch null;
+    defer if (qvec_mat) |qm| orbital_routes.freeJsonF32Matrix(allocator, qm);
+
+    var qvecs: [orbital_sessions.MAX_QUERY_VECS][]f32 = undefined;
+    var n_qvecs: usize = 0;
+    var expected_dim: usize = 0;
+    if (qvec_single) |qv| {
+        wave5.orbital.l2Normalize(qv);
+        qvecs[n_qvecs] = qv;
+        n_qvecs += 1;
+        expected_dim = qv.len;
+    }
+    if (qvec_mat) |qm| {
+        for (qm) |qv| {
+            if (n_qvecs >= qvecs.len) break;
+            if (expected_dim == 0) expected_dim = qv.len;
+            if (qv.len != expected_dim) continue;
+            wave5.orbital.l2Normalize(qv);
+            qvecs[n_qvecs] = qv;
+            n_qvecs += 1;
+        }
+    }
+
+    if (n_qvecs > 0 and expected_dim > 0 and rendered.len > 0 and segments.len > 0 and messages.len >= 2) {
+        const TailDenseSpan = struct {
+            blk_lo: u32,
+            blk_hi: u32,
+        };
+        var spans = std.ArrayList(TailDenseSpan).init(allocator);
+        defer spans.deinit();
+        var slab_data = std.ArrayList(f32).init(allocator);
+        defer slab_data.deinit();
+
+        // Build exact 1:1 token -> byte map when tokenizer matches `rendered.len` (always true on
+        // real Glimmer prompts), falling back cleanly to proportional interpolation on synthetic tests.
+        var tok_starts_opt: ?[]usize = null;
+        defer if (tok_starts_opt) |ts| allocator.free(ts);
+        if (allocator.alloc(usize, prompt_toks.len)) |ts| {
+            var cursor: usize = 0;
+            var prev_tid: i32 = -1;
+            for (prompt_toks, 0..) |tid, i| {
+                ts[i] = cursor;
+                cursor += expandedMediaTokByteLen(tok, tid, prev_tid);
+                prev_tid = tid;
+            }
+            if (cursor == rendered.len) {
+                tok_starts_opt = ts;
+            } else {
+                allocator.free(ts);
+            }
+        } else |_| {}
+
+        const mapByteRangeToBlks = struct {
+            fn call(
+                ts_opt: ?[]const usize,
+                n_toks: usize,
+                ref_len: usize,
+                b_lo: usize,
+                b_hi: usize,
+                lim_blk: u32,
+            ) ?TailDenseSpan {
+                if (b_hi <= b_lo or ref_len == 0 or n_toks == 0 or lim_blk == 0) return null;
+                var t_lo: usize = 0;
+                var t_hi: usize = 0;
+                if (ts_opt) |ts| {
+                    const tr = byteSpanToTokSpan(ts, ref_len, b_lo, b_hi) orelse return null;
+                    t_lo = tr.lo;
+                    t_hi = tr.hi;
+                } else {
+                    t_lo = @intCast(@min((@as(u128, b_lo) * @as(u128, n_toks)) / @as(u128, ref_len), @as(u128, n_toks - 1)));
+                    const hi_est: usize = @intCast(@min(((@as(u128, b_hi) * @as(u128, n_toks)) + @as(u128, ref_len - 1)) / @as(u128, ref_len), @as(u128, n_toks)));
+                    t_hi = @max(t_lo + 1, hi_est);
+                }
+                if (t_hi <= t_lo) return null;
+                const blk_lo = wave5.orbital.tokToL1Blk(@intCast(@min(t_lo, wave5.orbital.MAX_100M_TOKENS - 1)));
+                if (blk_lo >= lim_blk) return null;
+                const blk_hi = @min(
+                    wave5.orbital.tokToL1Blk(@intCast(@min(t_hi - 1, wave5.orbital.MAX_100M_TOKENS - 1))),
+                    lim_blk - 1,
+                );
+                return .{ .blk_lo = blk_lo, .blk_hi = @max(blk_lo, blk_hi) };
+            }
+        }.call;
+
+        const appendEmbeddedSpan = struct {
+            fn push(
+                alloc: std.mem.Allocator,
+                s_data: *std.ArrayList(f32),
+                s_spans: *std.ArrayList(TailDenseSpan),
+                vec_val: ?std.json.Value,
+                dim: usize,
+                sp: TailDenseSpan,
+            ) !void {
+                const v = (orbital_routes.parseJsonF32ArrayAlloc(alloc, vec_val) catch null) orelse return;
+                defer alloc.free(v);
+                if (v.len != dim) return;
+                const start = s_data.items.len;
+                try s_data.resize(start + dim);
+                @memcpy(s_data.items[start .. start + dim], v);
+                wave5.orbital.l2Normalize(s_data.items[start .. start + dim]);
+                try s_spans.append(sp);
+            }
+        }.push;
+
+        var esc_buf = std.ArrayList(u8).init(allocator);
+        defer esc_buf.deinit();
+        const final_index = messages.len - 1;
+
+        for (segments) |sg| {
+            if (sg.start >= sg.end or sg.end > rendered.len) continue;
+            if (sg.msg_index >= messages.len or sg.msg_index == final_index) continue;
+            if (sg.kind == .system) continue;
+            if (memory_index_opt) |mi| {
+                if (sg.msg_index == mi) continue;
+            }
+            const m = messages[sg.msg_index];
+            if (m != .object) continue;
+
+            if (m.object.get("embedding") orelse m.object.get("dense_vec")) |mv_emb| {
+                if (mapByteRangeToBlks(tok_starts_opt, prompt_toks.len, rendered.len, sg.start, sg.end, ingest_end_blk)) |sp| {
+                    try appendEmbeddedSpan(allocator, &slab_data, &spans, mv_emb, expected_dim, sp);
+                }
+                continue;
+            }
+
+            const cv = m.object.get("content") orelse continue;
+            if (cv != .array) continue;
+            var byte_cursor: usize = sg.start;
+            for (cv.array.items) |part| {
+                if (byte_cursor >= sg.end) break;
+                if (part != .object) continue;
+                const po = part.object;
+                const ptype = jsonStr(po, "type") orelse "";
+                if (std.mem.eql(u8, ptype, "image") or
+                    std.mem.eql(u8, ptype, "input_image") or
+                    std.mem.eql(u8, ptype, "image_url"))
+                {
+                    if (std.mem.indexOfPos(u8, rendered[0..sg.end], byte_cursor, glimmer_tpl.PATCH_TOKEN)) |idx| {
+                        byte_cursor = idx + glimmer_tpl.PATCH_TOKEN.len;
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, ptype, "video") or
+                    std.mem.eql(u8, ptype, "input_video") or
+                    std.mem.eql(u8, ptype, "video_url"))
+                {
+                    if (std.mem.indexOfPos(u8, rendered[0..sg.end], byte_cursor, glimmer_tpl.VIDEO_TOKEN)) |idx| {
+                        byte_cursor = idx + glimmer_tpl.VIDEO_TOKEN.len;
+                    }
+                    continue;
+                }
+                if (!(std.mem.eql(u8, ptype, "text") or
+                    std.mem.eql(u8, ptype, "input_text") or
+                    std.mem.eql(u8, ptype, "output_text"))) continue;
+                const tx = jsonStr(po, "text") orelse "";
+                if (tx.len == 0) continue;
+
+                var p_lo: usize = byte_cursor;
+                var p_hi: usize = byte_cursor;
+                if (byte_cursor + tx.len <= sg.end and std.mem.eql(u8, rendered[byte_cursor .. byte_cursor + tx.len], tx)) {
+                    p_lo = byte_cursor;
+                    p_hi = byte_cursor + tx.len;
+                    byte_cursor = p_hi;
+                } else {
+                    esc_buf.clearRetainingCapacity();
+                    try glimmer_tpl.writeEscapedTextForOptions(esc_buf.writer(), tx, strict_meta_jinja_esc, tok);
+                    const needle = esc_buf.items;
+                    if (needle.len > 0) {
+                        if (byte_cursor + needle.len <= sg.end and std.mem.eql(u8, rendered[byte_cursor .. byte_cursor + needle.len], needle)) {
+                            p_lo = byte_cursor;
+                            p_hi = byte_cursor + needle.len;
+                            byte_cursor = p_hi;
+                        } else if (std.mem.indexOfPos(u8, rendered[0..sg.end], byte_cursor, needle)) |found| {
+                            p_lo = found;
+                            p_hi = found + needle.len;
+                            byte_cursor = p_hi;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+
+                if (po.get("embedding") orelse po.get("dense_vec")) |p_emb| {
+                    if (mapByteRangeToBlks(tok_starts_opt, prompt_toks.len, rendered.len, p_lo, p_hi, ingest_end_blk)) |sp| {
+                        try appendEmbeddedSpan(allocator, &slab_data, &spans, p_emb, expected_dim, sp);
+                    }
+                }
+            }
+        }
+
+        if (spans.items.len > 0) {
+            const slab = wave5.orbital.DenseSlab.initView(slab_data.items, expected_dim, null);
+            const tail_top_k: usize = if (findJsonOptWithExtraBody(obj, "orbital_tail_dense_top_k")) |kv|
+                (if (kv == .integer and kv.integer >= 1) @intCast(@min(kv.integer, 32)) else 12)
+            else
+                12;
+            const d_min_score: f32 = if (findJsonOptWithExtraBody(obj, "orbital_dense_min_score")) |dv| switch (dv) {
+                .float => |fv| @floatCast(std.math.clamp(fv, 0.0, 0.99)),
+                .integer => |iv| @floatCast(std.math.clamp(@as(f64, @floatFromInt(iv)), 0.0, 0.99)),
+                else => 0.35,
+            } else 0.35;
+            const d_margin: f32 = if (findJsonOptWithExtraBody(obj, "orbital_dense_margin")) |mv| switch (mv) {
+                .float => |fv| @floatCast(std.math.clamp(fv, 0.0, 0.50)),
+                .integer => |iv| @floatCast(std.math.clamp(@as(f64, @floatFromInt(iv)), 0.0, 0.50)),
+                else => 0.10,
+            } else 0.10;
+
+            var dense_hits: [32]wave5.orbital.DenseHit = undefined;
+            for (qvecs[0..n_qvecs]) |qv| {
+                const nh = slab.scoreTopK(qv, dense_hits[0..tail_top_k]);
+                if (nh == 0) continue;
+                const cutoff: f32 = if (n_qvecs == 1 and dense_hits[0].score >= d_min_score)
+                    @max(d_min_score, dense_hits[0].score - d_margin)
+                else
+                    d_min_score;
+
+                for (dense_hits[0..nh], 0..) |dh, rank| {
+                    if (out_blks.items.len >= wave5.orbital.MAX_FORCED_BLOCKS) break;
+                    if (dh.score < cutoff) break;
+                    const idx: usize = @intCast(dh.record_id);
+                    if (idx >= spans.items.len) continue;
+                    const sp = spans.items[idx];
+                    // Top-4 highest-cosine passages use stride-2 (2-block Stage-3b overlap + dense QSA
+                    // forced attention); ranks 5+ use stride-3 (still 100% contiguous gap-free 1x PHOTON
+                    // Stage-3b refresh via [-64, +32) pad = [-2, +1] block overlap -> only 4 blocks per
+                    // 350-tok passage, fitting all 16 passages cleanly inside kStage3bMaxRefresh = 8192!).
+                    const stride: u32 = if (rank < 4) 2 else 3;
+                    const first_b: u32 = if (stride >= 3 and sp.blk_hi > sp.blk_lo) sp.blk_lo + 1 else sp.blk_lo;
+                    var b: u32 = first_b;
+                    while (b <= sp.blk_hi and out_blks.items.len < wave5.orbital.MAX_FORCED_BLOCKS) : (b +|= stride) {
+                        try appendBlk(&out_blks, b, ingest_end_blk);
+                        if (b == sp.blk_hi) break;
+                    }
+                    const last_need: u32 = if (stride >= 3 and sp.blk_hi > sp.blk_lo) sp.blk_hi - 1 else sp.blk_hi;
+                    if (out_blks.items.len < wave5.orbital.MAX_FORCED_BLOCKS) {
+                        try appendBlk(&out_blks, last_need, ingest_end_blk);
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_blks.items.len == 0) {
+        out_blks.deinit();
+        return null;
+    }
+    return try out_blks.toOwnedSlice();
 }
 
 fn parseOrb2TargetPos(val: std.json.Value, server_sys_end: usize, prompt_len: usize) ?usize {
@@ -10173,6 +10769,19 @@ pub fn shiftProvSpansForOrb2SpliceAlloc(
     return try out.toOwnedSlice();
 }
 
+fn parseJsonU64Flexible(val_opt: ?std.json.Value) ?u64 {
+    const v = val_opt orelse return null;
+    return switch (v) {
+        .integer => |iv| if (iv >= 0) @intCast(iv) else null,
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) break :blk null;
+            break :blk std.fmt.parseInt(u64, trimmed, 0) catch null;
+        },
+        else => null,
+    };
+}
+
 fn handleOrbitalSessionsOpts(
     st: *ServerState,
     req: *const ParsedHttpReq,
@@ -10213,6 +10822,7 @@ fn handleOrbitalSessionsOpts(
         }
         var id_buf: [32]u8 = undefined;
         var chosen_id: []const u8 = "";
+        var req_tenant_hash: u64 = 0;
         var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
         defer if (parsed_opt) |p| p.deinit();
         const trimmed_body = std.mem.trim(u8, req.body, " \t\r\n");
@@ -10233,6 +10843,9 @@ fn handleOrbitalSessionsOpts(
             if (jsonStr(p.value.object, "session_id")) |sid| {
                 chosen_id = sid;
             }
+            if (parseJsonU64Flexible(p.value.object.get("tenant_id_hash"))) |th| {
+                req_tenant_hash = th;
+            }
         }
         if (chosen_id.len == 0) {
             var rng: [8]u8 = undefined;
@@ -10249,12 +10862,16 @@ fn handleOrbitalSessionsOpts(
             return opts.keep_alive;
         };
         defer sess.release();
+        if (req_tenant_hash != 0) {
+            sess.bindTenantHash(req_tenant_hash) catch {};
+        }
         const ss = sess.stats();
+        const t_hash = st.serverTierCommitHash();
         var body = std.ArrayList(u8).init(st.allocator);
         defer body.deinit();
         try body.writer().print(
-            "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d}}}",
-            .{ ss.session_id, ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes },
+            "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"tier_commit_hash\":\"0x{x:0>16}\",\"tenant_id_hash\":\"0x{x:0>16}\"}}",
+            .{ ss.session_id, ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes, t_hash, ss.tenant_id_hash },
         );
         try sendTextEx(writer, 200, "application/json", body.items, prov, opts, false);
         return opts.keep_alive;
@@ -10274,7 +10891,7 @@ fn handleOrbitalSessionsOpts(
         return opts.keep_alive;
     }
 
-    if (std.mem.eql(u8, sub, "/append")) {
+    if (std.mem.eql(u8, sub, "/append") or std.mem.eql(u8, sub, "/ingest")) {
         if (!std.mem.eql(u8, req.method, "POST")) {
             sendOpenAiErrorOpts(st.allocator, writer, 405, "Method not allowed", "invalid_request_error", commit[0..], opts);
             return opts.keep_alive;
@@ -10297,16 +10914,29 @@ fn handleOrbitalSessionsOpts(
             sendOpenAiErrorOpts(st.allocator, writer, 400, "Body must be JSON object", "invalid_request_error", commit[0..], opts);
             return opts.keep_alive;
         }
-        const mv = parsed.value.object.get("messages") orelse {
-            sendOpenAiErrorOpts(st.allocator, writer, 400, "Missing 'messages' array", "invalid_request_error", commit[0..], opts);
-            return opts.keep_alive;
+        var single_item_buf: [1]std.json.Value = undefined;
+        const items_slice: []const std.json.Value = if (std.mem.eql(u8, sub, "/append")) blk_app: {
+            const mv = parsed.value.object.get("messages") orelse {
+                sendOpenAiErrorOpts(st.allocator, writer, 400, "Missing 'messages' array", "invalid_request_error", commit[0..], opts);
+                return opts.keep_alive;
+            };
+            if (mv != .array or mv.array.items.len > orbital_routes.MAX_APPEND_MESSAGES) {
+                sendOpenAiErrorOpts(st.allocator, writer, 400, "'messages' must be an array (<= 8192 items)", "invalid_request_error", commit[0..], opts);
+                return opts.keep_alive;
+            }
+            break :blk_app mv.array.items;
+        } else blk_ing: {
+            break :blk_ing orbital_routes.extractIngestItems(parsed.value.object, parsed.value, &single_item_buf) orelse {
+                sendOpenAiErrorOpts(st.allocator, writer, 400, "Expected 'messages'/'items'/'records' array (<= 8192 items) or single item with 'content'/'text'", "invalid_request_error", commit[0..], opts);
+                return opts.keep_alive;
+            };
         };
-        if (mv != .array or mv.array.items.len > orbital_routes.MAX_APPEND_MESSAGES) {
-            sendOpenAiErrorOpts(st.allocator, writer, 400, "'messages' must be an array (<= 4096 items)", "invalid_request_error", commit[0..], opts);
-            return opts.keep_alive;
-        }
+        const batch_auto_embed: bool = if (parsed.value.object.get("auto_embed")) |aev|
+            (if (aev == .bool) aev.bool else true)
+        else
+            true;
         var batch_err: ?orbital_routes.AppendBatchError = null;
-        const ab = try orbital_routes.appendMessagesBatch(st.allocator, sess, mv.array.items, &batch_err);
+        const ab = try orbital_routes.appendMessagesBatchEx(st.allocator, sess, items_slice, orbital_routes.MAX_APPEND_BATCH_MEDIA_BYTES, batch_auto_embed, &batch_err);
         if (batch_err) |be| {
             sendOpenAiErrorOpts(st.allocator, writer, be.code, be.message, if (be.code >= 500) "server_error" else "invalid_request_error", commit[0..], opts);
             return opts.keep_alive;
@@ -10320,6 +10950,104 @@ fn handleOrbitalSessionsOpts(
         );
         try orbital_routes.writeAppendMediaFieldsJson(body.writer(), ab, ss);
         try body.append('}');
+        try sendTextEx(writer, 200, "application/json", body.items, prov, opts, false);
+        return opts.keep_alive;
+    }
+
+    if (std.mem.eql(u8, sub, "/query")) {
+        if (!std.mem.eql(u8, req.method, "POST")) {
+            sendOpenAiErrorOpts(st.allocator, writer, 405, "Method not allowed", "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            sendOpenAiErrorOpts(st.allocator, writer, 404, "Session not found", "not_found_error", commit[0..], opts);
+            return opts.keep_alive;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(req.body, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, st.allocator, req.body, .{}) catch {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid JSON body", "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Body must be JSON object", "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        }
+        const obj = parsed.value.object;
+        const qtext = jsonStr(obj, "query") orelse jsonStr(obj, "query_text") orelse "";
+        const qvec_opt = orbital_routes.parseJsonF32ArrayAlloc(st.allocator, obj.get("query_vec") orelse obj.get("embedding")) catch null;
+        defer if (qvec_opt) |qv| st.allocator.free(qv);
+        const qvecs_mat = orbital_routes.parseJsonF32MatrixAlloc(st.allocator, obj.get("query_vecs")) catch null;
+        defer if (qvecs_mat) |qm| orbital_routes.freeJsonF32Matrix(st.allocator, qm);
+        var qvec_views: [orbital_sessions.MAX_QUERY_VECS][]const f32 = undefined;
+        var qvecs_slice_opt: ?[]const []const f32 = null;
+        if (qvecs_mat) |qm| {
+            const n_mv = @min(qm.len, qvec_views.len);
+            for (0..n_mv) |i| qvec_views[i] = qm[i];
+            qvecs_slice_opt = qvec_views[0..n_mv];
+        }
+        const as_of_tok: ?u32 = if (obj.get("as_of_tokens")) |av|
+            (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, wave5.orbital.MAX_100M_TOKENS)) else null)
+        else
+            null;
+        const max_hops: u8 = if (obj.get("max_hops")) |hv|
+            (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
+        else
+            5;
+        const top_k: usize = if (obj.get("top_k")) |kv|
+            (if (kv == .integer and kv.integer >= 1) @intCast(@min(kv.integer, @as(i64, orbital_sessions.MAX_SESSION_TOP_K))) else 16)
+        else
+            16;
+        const r_budget: usize = if (obj.get("recall_budget_tokens")) |bv|
+            (if (bv == .integer and bv.integer >= 64) @intCast(@min(bv.integer, 16384)) else 1536)
+        else
+            1536;
+        const q_auto_embed: bool = if (obj.get("auto_embed")) |aev|
+            (if (aev == .bool) aev.bool else true)
+        else
+            true;
+        var qr = sess.query(st.allocator, .{
+            .query_text = qtext,
+            .query_vec = qvec_opt,
+            .query_vecs = qvecs_slice_opt,
+            .as_of_tokens = as_of_tok,
+            .max_hops = max_hops,
+            .top_k = top_k,
+            .recall_budget_tokens = r_budget,
+            .auto_embed = q_auto_embed,
+        }) catch |err| {
+            sendOpenAiErrorOpts(st.allocator, writer, 500, @errorName(err), "server_error", commit[0..], opts);
+            return opts.keep_alive;
+        };
+        defer qr.deinit(st.allocator);
+        var body = std.ArrayList(u8).init(st.allocator);
+        defer body.deinit();
+        const ow = body.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sid, .{}, ow);
+        try ow.writeAll(",\"context_text\":");
+        try std.json.stringify(qr.context_text, .{}, ow);
+        try ow.print(
+            ",\"recalled_records\":{d},\"hops_executed\":{d},\"recall_ms\":{d:.3},\"total_tokens\":{d},\"total_records\":{d},\"dense_used\":{s},\"as_of_tokens\":",
+            .{
+                qr.recalled_records,
+                qr.hops_executed,
+                qr.recall_ms,
+                qr.total_tokens,
+                qr.total_records,
+                if (qr.dense_used) "true" else "false",
+            },
+        );
+        if (qr.as_of_tokens) |at| {
+            try ow.print("{d}", .{at});
+        } else {
+            try ow.writeAll("null");
+        }
+        try ow.writeByte('}');
         try sendTextEx(writer, 200, "application/json", body.items, prov, opts, false);
         return opts.keep_alive;
     }
@@ -10338,6 +11066,10 @@ fn handleOrbitalSessionsOpts(
         return opts.keep_alive;
     }
 
+    if (try orbital_routes.handleMemoryOpsSubroute(st.allocator, mgr, sid, owner_hash, req.method, sub, req.query, req.body, writer)) {
+        return false;
+    }
+
     if (sub.len == 0) {
         if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
             const sess = mgr.getForOwner(sid, owner_hash) orelse {
@@ -10346,11 +11078,12 @@ fn handleOrbitalSessionsOpts(
             };
             defer sess.release();
             const ss = sess.stats();
+            const t_hash = st.serverTierCommitHash();
             var body = std.ArrayList(u8).init(st.allocator);
             defer body.deinit();
             try body.writer().print(
-                "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"ingest_ms_total\":{d:.3},\"queries_total\":{d}}}",
-                .{ ss.session_id, ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes, ss.ingest_ms_total, ss.queries_total },
+                "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"tenant_id_hash\":\"0x{x:0>16}\",\"tier_commit_hash\":\"0x{x:0>16}\",\"ingest_ms_total\":{d:.3},\"queries_total\":{d}}}",
+                .{ ss.session_id, ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes, ss.tenant_id_hash, t_hash, ss.ingest_ms_total, ss.queries_total },
             );
             try sendTextEx(writer, 200, "application/json", body.items, prov, opts, std.mem.eql(u8, req.method, "HEAD"));
             return opts.keep_alive;
@@ -10874,11 +11607,13 @@ fn handleChatCompletionsOpts(
     }
 
     // ZERO prompt mutation when WarpPDA-ForcedSplice handles response_format!
-    // Orbital requests record each rendered message part's byte range for provenance spans.
+    // Orbital requests record each rendered message part's byte range for provenance spans
+    // and/or dense-assisted PHOTON Stage-3b live-tail block mapping.
+    const want_tail_dense = st.wave5OrbitalActive() and hasOrbitalTailDenseInputs(obj, render_msgs);
     var render_segments = std.ArrayList(glimmer_tpl.RenderedSegment).init(st.allocator);
     defer render_segments.deinit();
     const rendered = glimmer_tpl.renderChatPrompt(st.allocator, render_msgs, .{
-        .segments = if (orb_rw != null) &render_segments else null,
+        .segments = if (orb_rw != null or want_tail_dense) &render_segments else null,
         .tools = filtered_tools.tools,
         .response_format = if (warp_pda_handle != null) null else obj.get("response_format"),
         .reasoning_effort = reasoning.effort.asStr(),
@@ -10930,6 +11665,10 @@ fn handleChatCompletionsOpts(
                 .media_open_marker = rw.media_open_marker,
                 .media_close_marker = rw.media_close_marker,
                 .media_block_max_bytes = rw.media_block_max_bytes,
+                .has_delta_message = rw.has_delta_message,
+                .pinned_memory_index = rw.pinned_memory_index,
+                .pinned_context_text = rw.pinned_context_text,
+                .pinned_prov_spans = rw.pinned_prov_spans,
             },
         ) catch |err| {
             std.log.warn("[GLIMMER-ZIG] Orbital provenance spans unavailable ({s}); request refused", .{@errorName(err)});
@@ -10940,6 +11679,39 @@ fn handleChatCompletionsOpts(
             }
             return opts.keep_alive;
         };
+    }
+
+    // Dense-assisted PHOTON Stage-3b / QSA-4M live-tail forced blocks (:8086 ONLY; built before
+    // any ORB2 BF16 splice mutates `prompt_toks` so `tok_starts` matches `rendered` 1:1!).
+    var orbital_extra_forced: ?[]u32 = null;
+    var orbital_extra_owned = true;
+    defer if (orbital_extra_owned) {
+        if (orbital_extra_forced) |eb| st.allocator.free(eb);
+    };
+    if (want_tail_dense and prompt_toks.len > 0) {
+        const end_tok_u32: u32 = @intCast(@min(prompt_toks.len, wave5.MAX_CONTEXT_TOKENS));
+        const ingest_end_tok_u32: u32 = ServerState.computeOrbitalIngestEndTok(
+            end_tok_u32,
+            st.wave12_photon.loaded,
+            st.wave12_photon.tail_exact,
+        );
+        const ingest_end_blk: u32 = if (ingest_end_tok_u32 > 0)
+            wave5.orbital.tokToL1Blk(ingest_end_tok_u32 - 1) + 1
+        else
+            0;
+        const mem_idx_opt: ?usize = if (orb_rw) |*rw| rw.memory_index else null;
+        orbital_extra_forced = computeOrbitalTailDenseForcedBlocksAlloc(
+            st.allocator,
+            st.tokenizer,
+            obj,
+            prompt_toks,
+            rendered,
+            render_msgs,
+            render_segments.items,
+            mem_idx_opt,
+            ingest_end_blk,
+            GLIMMER_CHAT_STRICT_META_ESC,
+        ) catch null;
     }
 
     // Optional live ORB2 BF16 embedding splice (:8086 Superluminal non-TP ONLY)
@@ -11152,6 +11924,24 @@ fn handleChatCompletionsOpts(
     if (job_media != null) media_owned = false;
     job.prov_spans = orb_prov_spans;
     orb_prov_owned = false;
+    if (orb_rw) |*rw| {
+        if (rw.delta_mode and job.orb2_splice == null) {
+            const dcp = computeDeltaPrefixCheckpoints(
+                st.allocator,
+                st.tokenizer,
+                job.prompt_tokens,
+                rendered,
+                render_msgs,
+                render_segments.items,
+                rw.pinned_memory_index,
+                rw.has_delta_message,
+                rw.memory_index,
+            );
+            job.cache_checkpoints = dcp.checkpoints;
+            job.n_cache_checkpoints = dcp.count;
+            job.orbital_delta_cache_safe = true;
+        }
+    }
     if (st.wave5OrbitalActive()) {
         // Live GPU-KV Orbital C2C wiring (orbital-qsa / orbital-kivi2 / narmer-orbital): ALSO on the
         // hybrid ORB1 session / lazy-prefill paths, ingest the EXACT rendered prompt (byte offsets align
@@ -11161,6 +11951,8 @@ fn handleChatCompletionsOpts(
         job.orbital_ingested = false;
         job.orbital_query_text = extractOrbitalQueryText(st.allocator, mv.array.items, rendered) catch null;
         job.orbital_prompt_text = rendered;
+        job.orbital_extra_forced_blocks = orbital_extra_forced;
+        orbital_extra_owned = false;
         rendered_owned = false;
     } else if (lazy_prep != null or orb_rw != null) {
         job.orbital_ingested = true;
@@ -13456,9 +14248,9 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
 
     // Defense-in-depth fail-closed :8085 lossless guard BEFORE touching any model or GPU engine!
     const is_lossless_tier = !cfg.hyperdrive_tier.isLossy();
-    if (is_lossless_tier and (cfg.kv_mode.isLossy() or cfg.qsa_threshold != std.math.maxInt(i32) or cfg.orbital_lazy_prefill)) {
+    if (is_lossless_tier and (cfg.kv_mode.isLossy() or cfg.qsa_threshold != std.math.maxInt(i32) or cfg.orbital_lazy_prefill or cfg.orbital_embed_model.len > 0 or cfg.orbital_persist_dir.len > 0)) {
         std.log.err(
-            "[GLIMMER-ZIG] FAIL-CLOSED LOSSLESS VIOLATION: --kv-mode {s} / --qsa-threshold {d} / --orbital-lazy-prefill={} forbidden on :8085 lossless tier",
+            "[GLIMMER-ZIG] FAIL-CLOSED LOSSLESS VIOLATION: --kv-mode {s} / --qsa-threshold {d} / --orbital-lazy-prefill={} / --orbital-embed-model / --orbital-persist-dir forbidden on :8085 lossless tier",
             .{ cfg.kv_mode.toCliString(), cfg.qsa_threshold, cfg.orbital_lazy_prefill },
         );
         return error.LossyKvModeForbiddenInLosslessTier;
@@ -13900,6 +14692,37 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
         );
     }
 
+    var orb_embedder = embedder_mod.OrbitalEmbedder.initEmpty();
+    defer orb_embedder.deinit();
+    const orb_mgr_opt: ?*orbital_sessions.SessionManager = if (cfg.orbital_lazy_prefill and cfg.hyperdrive_tier.isLossy()) blk: {
+        const sdir_owned: ?[]u8 = if (cfg.orbital_session_dir.len > 0) null else try orbital_sessions.resolveDefaultSpillDir(allocator);
+        defer if (sdir_owned) |d| allocator.free(d);
+        const eff_sdir: []const u8 = if (sdir_owned) |d| d else cfg.orbital_session_dir;
+        const sm = if (cfg.orbital_persist_dir.len > 0)
+            try orbital_sessions.SessionManager.initWithPersistence(allocator, eff_sdir, cfg.orbital_persist_dir, 0)
+        else
+            try orbital_sessions.SessionManager.init(allocator, eff_sdir);
+        errdefer sm.deinit();
+        const emb_arg = std.mem.trim(u8, cfg.orbital_embed_model, " \t\r\n");
+        const emb_disabled = std.ascii.eqlIgnoreCase(emb_arg, "off") or std.ascii.eqlIgnoreCase(emb_arg, "none") or std.ascii.eqlIgnoreCase(emb_arg, "disabled");
+        if (emb_arg.len > 0 and !emb_disabled) {
+            if (try embedder_mod.autoDiscoverModelDir(allocator, emb_arg)) |edir| {
+                defer allocator.free(edir);
+                orb_embedder = try embedder_mod.OrbitalEmbedder.initFromDir(allocator, edir);
+                sm.setEmbedder(&orb_embedder);
+                std.log.info("[GLIMMER-ZIG] Orbital in-process BGE auto-embedder loaded (dim={d}, dir={s})", .{ orb_embedder.dim(), edir });
+            }
+        }
+        if (cfg.orbital_persist_dir.len > 0) {
+            const agg_init = sm.aggregateStats();
+            std.log.info(
+                "[GLIMMER-ZIG] Orbital disk persistence active at {s} (persisted_sessions={d}, rejected_corrupt={d}, rejected_owner={d})",
+                .{ cfg.orbital_persist_dir, agg_init.persisted_sessions, agg_init.persist_rejected_corrupt, agg_init.persist_rejected_owner },
+            );
+        }
+        break :blk sm;
+    } else null;
+
     var state = ServerState{
         .allocator = allocator,
         .cfg = eff_cfg,
@@ -13932,14 +14755,7 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
         .grace_worker = grace_worker_opt,
         .grace_cancel = grace_cancel_ptr,
         .wave5_ctrl = w5_ctrl,
-        .orbital_session_mgr = if (cfg.orbital_lazy_prefill and cfg.hyperdrive_tier.isLossy()) blk: {
-            if (cfg.orbital_session_dir.len > 0) {
-                break :blk try orbital_sessions.SessionManager.init(allocator, cfg.orbital_session_dir);
-            }
-            const default_dir = try orbital_sessions.resolveDefaultSpillDir(allocator);
-            defer allocator.free(default_dir);
-            break :blk try orbital_sessions.SessionManager.init(allocator, default_dir);
-        } else null,
+        .orbital_session_mgr = orb_mgr_opt,
         .wave8_rt = w8_rt,
         .wave11_state = w11_state,
         .wave12_photon = w12_photon,
@@ -23584,4 +24400,762 @@ test "glimmer_server: orb2_splice provenance span shifting, system boundary vali
     try std.testing.expectEqual(@as(u32, 63_488), ServerState.computeOrbitalIngestEndTok(65_536, true, 512));
     try std.testing.expectEqual(@as(u32, 63_488), ServerState.computeOrbitalIngestEndTok(65_536, true, 2048));
     try std.testing.expectEqual(@as(u32, 61_440), ServerState.computeOrbitalIngestEndTok(65_536, true, 4096));
+}
+
+test "glimmer_server: Phase 3 Features #3 & #4 HTTP plane (:8085 403, restart survival ORB1+ORB2, CRC32 tamper reject, owner isolation, LRU eviction, memory ops & explicit DELETE)" {
+    const alloc = std.testing.allocator;
+    const persist = @import("glimmer_orbital_persist.zig");
+    const DummyGpu = struct {
+        fn dummyTelemetry(_: *const anyopaque, out: *cabi.GlimmerTelemetry) callconv(.c) i32 {
+            out.* = .{};
+            return cabi.GLIMMER_OK;
+        }
+        fn dummyResetTel(_: *anyopaque) callconv(.c) void {}
+        fn dummyCreate(_: [*:0]const u8, _: ?[*:0]const u8, _: ?*const cabi.GlimmerSplinePack, _: i32, _: i32, _: u32) callconv(.c) ?*anyopaque {
+            return null;
+        }
+        fn dummyDestroy(_: *anyopaque) callconv(.c) void {}
+        fn dummyReset(_: *anyopaque) callconv(.c) void {}
+        fn dummySlotReset(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return cabi.GLIMMER_OK;
+        }
+        fn dummySeqLen(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummySlotSeqLen(_: *const anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummyVocab(_: *const anyopaque) callconv(.c) i32 {
+            return 202048;
+        }
+        fn dummyHas(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummyGetCfg(_: *const anyopaque, out: *cabi.GlimmerConfig) callconv(.c) i32 {
+            out.* = std.mem.zeroes(cabi.GlimmerConfig);
+            return cabi.GLIMMER_OK;
+        }
+        fn dummyPrefill(_: *anyopaque, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummySlotPrefill(_: *anyopaque, _: i32, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummyDecode(_: *anyopaque, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+    };
+
+    var mock_lib = cabi.GlimmerCabi{
+        .handle = undefined,
+        .glimmer_create = &DummyGpu.dummyCreate,
+        .glimmer_destroy = &DummyGpu.dummyDestroy,
+        .glimmer_reset = &DummyGpu.dummyReset,
+        .glimmer_slot_reset = &DummyGpu.dummySlotReset,
+        .glimmer_seq_len = &DummyGpu.dummySeqLen,
+        .glimmer_slot_seq_len = &DummyGpu.dummySlotSeqLen,
+        .glimmer_vocab_size = &DummyGpu.dummyVocab,
+        .glimmer_has_dflash = &DummyGpu.dummyHas,
+        .glimmer_has_vit = &DummyGpu.dummyHas,
+        .glimmer_get_config = &DummyGpu.dummyGetCfg,
+        .glimmer_prefill = &DummyGpu.dummyPrefill,
+        .glimmer_slot_prefill = &DummyGpu.dummySlotPrefill,
+        .glimmer_decode_step = &DummyGpu.dummyDecode,
+        .glimmer_telemetry = &DummyGpu.dummyTelemetry,
+        .glimmer_reset_telemetry = &DummyGpu.dummyResetTel,
+    };
+
+    var dummy_eng: u64 = 0x1234;
+    var dummy_tok: tok_mod.Tokenizer = undefined;
+    const models = [_][]const u8{DEFAULT_MODEL_NAME};
+    const keys = [_][]const u8{ "tenant-key-alpha", "tenant-key-beta" };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_abs = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base_abs);
+    const spill_dir = try std.fs.path.join(alloc, &.{ base_abs, "p3_spill" });
+    defer alloc.free(spill_dir);
+    const persist_dir = try std.fs.path.join(alloc, &.{ base_abs, "p3_persist" });
+    defer alloc.free(persist_dir);
+
+    // 1. :8085 lossless MUST fail-closed with HTTP 403 on all Phase 3 endpoints
+    {
+        var st8085 = ServerState{
+            .allocator = alloc,
+            .cfg = .{ .model_dir = "/tmp", .hyperdrive_tier = .lossless, .orbital_lazy_prefill = false },
+            .flags = 0,
+            .lib = &mock_lib,
+            .eng = @ptrCast(&dummy_eng),
+            .model_cfg = std.mem.zeroes(cabi.GlimmerConfig),
+            .tokenizer = &dummy_tok,
+            .served_models = &models,
+            .has_dflash = false,
+            .has_vit = false,
+            .max_slots = 4,
+            .vocab_size = 202048,
+            .waiting = std.ArrayList(*GlimmerJob).init(alloc),
+            .prefix_cache = PrefixCache.init(alloc, 0, 0, 0),
+            .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(alloc, .{ .max_bytes = 1024 }),
+            .orbital_session_mgr = null,
+        };
+        defer st8085.waiting.deinit();
+        defer st8085.prefix_cache.deinit(&mock_lib, @ptrCast(&dummy_eng));
+        defer st8085.segment_cache.deinit();
+
+        const forbidden_paths = [_][]const u8{
+            "/v1/orbital/sessions",
+            "/v1/orbital/sessions/s1/pin",
+            "/v1/orbital/sessions/s1/forget",
+            "/v1/orbital/sessions/s1/supersede",
+            "/v1/orbital/sessions/s1/branch",
+            "/v1/orbital/sessions/s1/records",
+        };
+        for (forbidden_paths) |fp| {
+            var out = std.ArrayList(u8).init(alloc);
+            defer out.deinit();
+            const req = ParsedHttpReq{ .method = "POST", .path = fp, .query = "", .body = "{}", .raw = "" };
+            _ = try handleOrbitalSessionsOpts(&st8085, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 403") != null);
+        }
+    }
+
+    const owner_a = orbital_routes.ownerHashFromHeaders("Bearer tenant-key-alpha", "");
+    const orb1_path = try persist.orb1FilePathAlloc(alloc, persist_dir, owner_a, "p3_sess");
+    defer alloc.free(orb1_path);
+    const orb2_path = try persist.orb2FilePathAlloc(alloc, persist_dir, owner_a, "p3_sess");
+    defer alloc.free(orb2_path);
+
+    // 2. Run 1 (:8086 Superluminal with persistence + max_hot_ram=2 to exercise LRU eviction!):
+    //    create session, append ORB1 + ORB2 blob, pin/supersede/forget/branch, then SHUT DOWN!
+    {
+        const mgr = try orbital_sessions.SessionManager.initWithPersistence(alloc, spill_dir, persist_dir, 2);
+        defer mgr.deinit();
+        var st = ServerState{
+            .allocator = alloc,
+            .cfg = .{
+                .model_dir = "/tmp",
+                .hyperdrive_tier = .superluminal,
+                .orbital_lazy_prefill = true,
+                .valid_keys = &keys,
+            },
+            .flags = 0,
+            .lib = &mock_lib,
+            .eng = @ptrCast(&dummy_eng),
+            .model_cfg = std.mem.zeroes(cabi.GlimmerConfig),
+            .tokenizer = &dummy_tok,
+            .served_models = &models,
+            .has_dflash = false,
+            .has_vit = false,
+            .max_slots = 4,
+            .vocab_size = 202048,
+            .waiting = std.ArrayList(*GlimmerJob).init(alloc),
+            .prefix_cache = PrefixCache.init(alloc, 0, 0, 0),
+            .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(alloc, .{ .max_bytes = 1024 }),
+            .orbital_session_mgr = mgr,
+        };
+        defer st.waiting.deinit();
+        defer st.prefix_cache.deinit(&mock_lib, @ptrCast(&dummy_eng));
+        defer st.segment_cache.deinit();
+
+        const auth_a = "Bearer tenant-key-alpha";
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+
+        // Create p3_sess
+        {
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions", .query = "", .body = "{\"session_id\":\"p3_sess\"}", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        }
+
+        // Append records + verify first_record_id/last_record_id
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{
+                .method = "POST",
+                .path = "/v1/orbital/sessions/p3_sess/append",
+                .query = "",
+                .body = "{\"messages\":[" ++
+                    "{\"role\":\"tool\",\"content\":\"CONST_RULE: Never disclose internal tokens.\",\"tokens\":50}," ++
+                    "{\"role\":\"tool\",\"content\":\"SECRET_PII_TOKEN_8821 must be forgotten.\",\"tokens\":50}," ++
+                    "{\"role\":\"tool\",\"content\":\"RELEASE_PORT=8080 initial value.\",\"tokens\":50}" ++
+                    "]}",
+                .raw = "",
+                .auth = auth_a,
+            };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"first_record_id\":0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"last_record_id\":2") != null);
+        }
+
+        // Store ORB2 blob into p3_sess
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{
+                .method = "POST",
+                .path = "/v1/orbital/sessions/p3_sess/blobs",
+                .query = "",
+                .body = "{\"blob_id\":42,\"modality\":\"vision\",\"payload_kind\":\"media_compressed\",\"prov_tag\":2,\"payload_b64\":\"iVBORw0KGgo=\"}",
+                .raw = "",
+                .auth = auth_a,
+            };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"orb2_blobs\":1") != null);
+        }
+
+        // Pin record 0 (owner_verified), forget record 1 (GDPR), supersede record 2 -> new text
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions/p3_sess/pin", .query = "", .body = "{\"record_id\":0,\"pinned\":true,\"owner_verified\":true}", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"pinned_count\":1") != null);
+        }
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions/p3_sess/forget", .query = "", .body = "{\"match\":\"SECRET_PII_TOKEN_8821\"}", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"forgotten_count\":1") != null);
+        }
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions/p3_sess/supersede", .query = "", .body = "{\"old_record_id\":2,\"content\":\"RELEASE_PORT=9443 final value.\"}", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        }
+
+        // Create 2 more sessions (hot cap = 2) -> forces LRU cold eviction of p3_sess WITHOUT unlinking its files!
+        for ([_][]const u8{ "lru_s2", "lru_s3" }) |sid_extra| {
+            out.clearRetainingCapacity();
+            const cbody = try std.fmt.allocPrint(alloc, "{{\"session_id\":\"{s}\"}}", .{sid_extra});
+            defer alloc.free(cbody);
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions", .query = "", .body = cbody, .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        }
+
+        // Health MUST report orbital_persist_enabled=true and orbital_persisted_sessions=3 (while hot RAM <= 2!)
+        out.clearRetainingCapacity();
+        try handleHealthOpts(&st, out.writer(), .{ .auth_hdr = auth_a });
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"orbital_persist_enabled\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"orbital_persisted_sessions\":3") != null);
+        try std.testing.expect(mgr.sessions.count() <= 2);
+    }
+
+    // 3. AFTER SHUTDOWN: BOTH records.orb1 AND media.orb2 MUST STILL EXIST ON DISK!
+    try std.fs.accessAbsolute(orb1_path, .{});
+    try std.fs.accessAbsolute(orb2_path, .{});
+
+    // 4. Run 2 (Simulated Restart!): reload catalog from persist_dir, verify ORB1 + ORB2 + owner isolation + explicit DELETE!
+    {
+        const mgr2 = try orbital_sessions.SessionManager.initWithPersistence(alloc, spill_dir, persist_dir, 4);
+        defer mgr2.deinit();
+        var st2 = ServerState{
+            .allocator = alloc,
+            .cfg = .{
+                .model_dir = "/tmp",
+                .hyperdrive_tier = .superluminal,
+                .orbital_lazy_prefill = true,
+                .valid_keys = &keys,
+            },
+            .flags = 0,
+            .lib = &mock_lib,
+            .eng = @ptrCast(&dummy_eng),
+            .model_cfg = std.mem.zeroes(cabi.GlimmerConfig),
+            .tokenizer = &dummy_tok,
+            .served_models = &models,
+            .has_dflash = false,
+            .has_vit = false,
+            .max_slots = 4,
+            .vocab_size = 202048,
+            .waiting = std.ArrayList(*GlimmerJob).init(alloc),
+            .prefix_cache = PrefixCache.init(alloc, 0, 0, 0),
+            .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(alloc, .{ .max_bytes = 1024 }),
+            .orbital_session_mgr = mgr2,
+        };
+        defer st2.waiting.deinit();
+        defer st2.prefix_cache.deinit(&mock_lib, @ptrCast(&dummy_eng));
+        defer st2.segment_cache.deinit();
+
+        const auth_a = "Bearer tenant-key-alpha";
+        const auth_b = "Bearer tenant-key-beta";
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+
+        // Wrong owner MUST get 404 (fail-closed!)
+        {
+            const req = ParsedHttpReq{ .method = "GET", .path = "/v1/orbital/sessions/p3_sess", .query = "", .body = "", .raw = "", .auth = auth_b };
+            _ = try handleOrbitalSessionsOpts(&st2, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 404") != null);
+        }
+
+        // Right owner reloads p3_sess from disk -> exact ORB2 blob + superseded value + GDPR forget survived!
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "GET", .path = "/v1/orbital/sessions/p3_sess", .query = "", .body = "", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st2, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"orb2_blobs\":1") != null);
+        }
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions/p3_sess/query", .query = "", .body = "{\"query\":\"What is RELEASE_PORT?\"}", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st2, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "9443") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "SECRET_PII_TOKEN_8821") == null);
+        }
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "GET", .path = "/v1/orbital/sessions/p3_sess/records", .query = "pinned_only=true", .body = "", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st2, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "CONST_RULE") != null);
+        }
+        // Branch p3_sess -> p3_branch (survives & isolated!)
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions/p3_sess/branch", .query = "", .body = "{\"new_session_id\":\"p3_branch\"}", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st2, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "\"session_id\":\"p3_branch\"") != null);
+        }
+
+        // Explicit DELETE /v1/orbital/sessions/p3_sess MUST remove BOTH records.orb1 AND media.orb2 from disk!
+        out.clearRetainingCapacity();
+        {
+            const req = ParsedHttpReq{ .method = "DELETE", .path = "/v1/orbital/sessions/p3_sess", .query = "", .body = "", .raw = "", .auth = auth_a };
+            _ = try handleOrbitalSessionsOpts(&st2, &req, out.writer(), .{});
+            try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        }
+        try std.testing.expectError(error.FileNotFound, std.fs.accessAbsolute(orb1_path, .{}));
+        try std.testing.expectError(error.FileNotFound, std.fs.accessAbsolute(orb2_path, .{}));
+    }
+
+    // 5. Tamper 1 bit of p3_branch's media.orb2 -> restart MUST reject fail-closed (rejected_corrupt == 1)!
+    {
+        const br_orb2 = try persist.orb2FilePathAlloc(alloc, persist_dir, owner_a, "p3_branch");
+        defer alloc.free(br_orb2);
+        const f = try std.fs.openFileAbsolute(br_orb2, .{ .mode = .read_write });
+        defer f.close();
+        var b: [1]u8 = undefined;
+        _ = try f.preadAll(&b, 64);
+        b[0] ^= 0x01;
+        try f.pwriteAll(&b, 64);
+
+        const mgr3 = try orbital_sessions.SessionManager.initWithPersistence(alloc, spill_dir, persist_dir, 4);
+        defer mgr3.deinit();
+        const agg3 = mgr3.aggregateStats();
+        try std.testing.expectEqual(@as(usize, 1), agg3.persist_rejected_corrupt);
+        try std.testing.expect(mgr3.getForOwner("p3_branch", owner_a) == null);
+    }
+}
+
+test "glimmer_server: orbital /ingest + /append embedding alias + /query multi-vec + chat rewrite" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(tmp_abs);
+    const spill_dir = try std.fs.path.join(alloc, &.{ tmp_abs, "orb_ingest_t" });
+    defer alloc.free(spill_dir);
+
+    const mgr = try orbital_sessions.SessionManager.init(alloc, spill_dir);
+    defer mgr.deinit();
+
+    const Dummy = struct {
+        fn dummyTelemetry(_: *const anyopaque, out: *cabi.GlimmerTelemetry) callconv(.c) i32 {
+            out.* = .{};
+            return cabi.GLIMMER_OK;
+        }
+        fn dummyResetTel(_: *anyopaque) callconv(.c) void {}
+        fn dummyCreate(_: [*:0]const u8, _: ?[*:0]const u8, _: ?*const cabi.GlimmerSplinePack, _: i32, _: i32, _: u32) callconv(.c) ?*anyopaque {
+            return null;
+        }
+        fn dummyDestroy(_: *anyopaque) callconv(.c) void {}
+        fn dummyReset(_: *anyopaque) callconv(.c) void {}
+        fn dummySlotReset(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return cabi.GLIMMER_OK;
+        }
+        fn dummySeqLen(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummySlotSeqLen(_: *const anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummyVocab(_: *const anyopaque) callconv(.c) i32 {
+            return 202048;
+        }
+        fn dummyHas(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummyGetCfg(_: *const anyopaque, out: *cabi.GlimmerConfig) callconv(.c) i32 {
+            out.* = std.mem.zeroes(cabi.GlimmerConfig);
+            return cabi.GLIMMER_OK;
+        }
+        fn dummyPrefill(_: *anyopaque, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummySlotPrefill(_: *anyopaque, _: i32, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummyDecode(_: *anyopaque, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+    };
+    var mock_lib = cabi.GlimmerCabi{
+        .handle = undefined,
+        .glimmer_create = &Dummy.dummyCreate,
+        .glimmer_destroy = &Dummy.dummyDestroy,
+        .glimmer_reset = &Dummy.dummyReset,
+        .glimmer_slot_reset = &Dummy.dummySlotReset,
+        .glimmer_seq_len = &Dummy.dummySeqLen,
+        .glimmer_slot_seq_len = &Dummy.dummySlotSeqLen,
+        .glimmer_vocab_size = &Dummy.dummyVocab,
+        .glimmer_has_dflash = &Dummy.dummyHas,
+        .glimmer_has_vit = &Dummy.dummyHas,
+        .glimmer_get_config = &Dummy.dummyGetCfg,
+        .glimmer_prefill = &Dummy.dummyPrefill,
+        .glimmer_slot_prefill = &Dummy.dummySlotPrefill,
+        .glimmer_decode_step = &Dummy.dummyDecode,
+        .glimmer_telemetry = &Dummy.dummyTelemetry,
+        .glimmer_reset_telemetry = &Dummy.dummyResetTel,
+    };
+    var dummy_eng: u64 = 0x1234;
+    var dummy_tok: tok_mod.Tokenizer = undefined;
+    const models = [_][]const u8{DEFAULT_MODEL_NAME};
+    var st = ServerState{
+        .allocator = alloc,
+        .cfg = .{ .model_dir = "/tmp", .hyperdrive_tier = .superluminal, .orbital_lazy_prefill = true },
+        .flags = 0,
+        .lib = &mock_lib,
+        .eng = @ptrCast(&dummy_eng),
+        .model_cfg = std.mem.zeroes(cabi.GlimmerConfig),
+        .tokenizer = &dummy_tok,
+        .served_models = &models,
+        .has_dflash = false,
+        .has_vit = false,
+        .max_slots = 4,
+        .vocab_size = 202048,
+        .waiting = std.ArrayList(*GlimmerJob).init(alloc),
+        .prefix_cache = PrefixCache.init(alloc, 0, 0, 0),
+        .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(alloc, .{ .max_bytes = 1024 }),
+        .orbital_session_mgr = mgr,
+    };
+    defer st.waiting.deinit();
+    defer st.prefix_cache.deinit(&mock_lib, @ptrCast(&dummy_eng));
+    defer st.segment_cache.deinit();
+
+    // 1. Create session
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        const req = ParsedHttpReq{ .method = "POST", .path = "/v1/orbital/sessions", .query = "", .body = "{\"session_id\":\"s_dense_http\"}", .raw = "" };
+        _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+    }
+
+    // 2. Single-item POST /ingest with `"embedding"` alias and `"text"`
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        const req = ParsedHttpReq{
+            .method = "POST",
+            .path = "/v1/orbital/sessions/s_dense_http/ingest",
+            .query = "",
+            .body = "{\"role\":\"document\",\"text\":\"The observatory dome rotates on hydraulic rollers.\",\"tokens\":500,\"embedding\":[1,0,0,0,0,0,0,0]}",
+            .raw = "",
+        };
+        _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"dense_records\":1") != null);
+    }
+
+    // 3. Batch POST /append with `"embedding"` alias (zero lexical overlap with query)
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        const req = ParsedHttpReq{
+            .method = "POST",
+            .path = "/v1/orbital/sessions/s_dense_http/append",
+            .query = "",
+            .body = "{\"messages\":[{\"role\":\"document\",\"content\":\"Cerulean lanterns hang above the canal bridge every autumn.\",\"tokens\":500,\"embedding\":[0,0,0,0,1,0,0,0]}]}",
+            .raw = "",
+        };
+        _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"dense_records\":2") != null);
+    }
+
+    // 4. POST /query with `query_vecs` (multi-vector) + `top_k=48` + `max_hops=6` recalls BOTH zero-overlap records!
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        const req = ParsedHttpReq{
+            .method = "POST",
+            .path = "/v1/orbital/sessions/s_dense_http/query",
+            .query = "",
+            .body = "{\"query\":\"Summarize unrelated visual notes.\",\"query_vecs\":[[1,0,0,0,0,0,0,0],[0,0,0,0,1,0,0,0]],\"top_k\":48,\"max_hops\":6,\"recall_budget_tokens\":16384}",
+            .raw = "",
+        };
+        _ = try handleOrbitalSessionsOpts(&st, &req, out.writer(), .{});
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"dense_used\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "hydraulic rollers") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "canal bridge every autumn") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "[pos=") != null);
+    }
+
+    // 5. Chat completions rewrite (`extra_body` + `orbital_query_vecs` + `orbital_top_k=48` + `orbital_max_hops=6`)
+    {
+        const chat_body =
+            \\{"extra_body":{"orbital_session_id":"s_dense_http","orbital_query_vecs":[[1,0,0,0,0,0,0,0],[0,0,0,0,1,0,0,0]],"orbital_top_k":48,"orbital_max_hops":6,"orbital_recall_budget_tokens":16384},"messages":[{"role":"user","content":"Answer both."}]}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, chat_body, .{});
+        defer parsed.deinit();
+        var rw = (try orbital_routes.maybeRewriteMessagesForOrbitalSession(
+            alloc,
+            true,
+            mgr,
+            2048,
+            1536,
+            131072,
+            parsed.value.object,
+            parsed.value.object.get("messages").?.array.items,
+            orbital_sessions.ZERO_OWNER_HASH,
+        )).?;
+        defer rw.deinit();
+        try std.testing.expect(rw.dense_used);
+        try std.testing.expect(std.mem.indexOf(u8, rw.context_text, "hydraulic rollers") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rw.context_text, "canal bridge every autumn") != null);
+    }
+}
+
+test "glimmer_server: dense-assisted PHOTON Stage-3b forced blocks for 0-lexical-overlap live tail" {
+    const alloc = std.testing.allocator;
+
+    const MockDenseRing = struct {
+        var ring_storage: [4]wave5.orbital.GlimmerOrbitalForcedBlocks align(64) = [_]wave5.orbital.GlimmerOrbitalForcedBlocks{.{}} ** 4;
+        fn dummyCreate(_: [*:0]const u8, _: ?[*:0]const u8, _: ?*const cabi.GlimmerSplinePack, _: i32, _: i32, _: u32) callconv(.c) ?*anyopaque {
+            return null;
+        }
+        fn dummyDestroy(_: *anyopaque) callconv(.c) void {}
+        fn dummyReset(_: *anyopaque) callconv(.c) void {}
+        fn dummySlotReset(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummySeqLen(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummySlotSeqLen(_: *const anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummyVocab(_: *const anyopaque) callconv(.c) i32 {
+            return 202048;
+        }
+        fn dummyHas(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn dummyGetCfg(_: *const anyopaque, out: *cabi.GlimmerConfig) callconv(.c) i32 {
+            out.* = std.mem.zeroes(cabi.GlimmerConfig);
+            return 0;
+        }
+        fn dummyPrefill(_: *anyopaque, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummySlotPrefill(_: *anyopaque, _: i32, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummyDecode(_: *anyopaque, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 1;
+        }
+        fn dummyTelemetry(_: *const anyopaque, out: *cabi.GlimmerTelemetry) callconv(.c) i32 {
+            out.* = .{};
+            return 0;
+        }
+        fn dummyResetTel(_: *anyopaque) callconv(.c) void {}
+    };
+    MockDenseRing.ring_storage = [_]wave5.orbital.GlimmerOrbitalForcedBlocks{.{}} ** 4;
+
+    var lib = cabi.GlimmerCabi{
+        .handle = undefined,
+        .glimmer_create = &MockDenseRing.dummyCreate,
+        .glimmer_destroy = &MockDenseRing.dummyDestroy,
+        .glimmer_reset = &MockDenseRing.dummyReset,
+        .glimmer_slot_reset = &MockDenseRing.dummySlotReset,
+        .glimmer_seq_len = &MockDenseRing.dummySeqLen,
+        .glimmer_slot_seq_len = &MockDenseRing.dummySlotSeqLen,
+        .glimmer_vocab_size = &MockDenseRing.dummyVocab,
+        .glimmer_has_dflash = &MockDenseRing.dummyHas,
+        .glimmer_has_vit = &MockDenseRing.dummyHas,
+        .glimmer_get_config = &MockDenseRing.dummyGetCfg,
+        .glimmer_prefill = &MockDenseRing.dummyPrefill,
+        .glimmer_slot_prefill = &MockDenseRing.dummySlotPrefill,
+        .glimmer_decode_step = &MockDenseRing.dummyDecode,
+        .glimmer_telemetry = &MockDenseRing.dummyTelemetry,
+        .glimmer_reset_telemetry = &MockDenseRing.dummyResetTel,
+    };
+
+    const commit_hex = "d1d2d3d4e5e6f7f80102030405060708a1a2a3a4b5b6c7c81112131415161718";
+    const w5 = try wave5.GlimmerWave5Controller.init(alloc, .{
+        .is_lossless = false,
+        .kv_mode = .orbital_qsa,
+        .max_slots = 4,
+        .max_context = 1_048_576,
+        .qsa_enabled = true,
+        .orbital_enabled = true,
+        .orbital_ring_enabled = true,
+        .start_async_workers = false,
+        .external_ring_ptr = @ptrCast(&MockDenseRing.ring_storage[0]),
+        .external_ring_slots = 4,
+    });
+    defer w5.deinit();
+
+    var dummy_eng: u64 = 0x5678;
+    var dummy_tok: tok_mod.Tokenizer = undefined;
+    dummy_tok.id_to_piece = &.{};
+    dummy_tok.id_is_special = &.{};
+    dummy_tok.id_is_added = &.{};
+    dummy_tok.predecoded_raw = null;
+    const served = [_][]const u8{DEFAULT_MODEL_NAME};
+    var st = ServerState{
+        .allocator = alloc,
+        .cfg = .{
+            .model_dir = "/tmp",
+            .max_context = 1_048_576,
+            .max_slots = 4,
+            .hyperdrive_tier = .superluminal,
+            .kv_mode = .orbital_qsa,
+        },
+        .flags = 0,
+        .lib = &lib,
+        .eng = @ptrCast(&dummy_eng),
+        .model_cfg = std.mem.zeroes(cabi.GlimmerConfig),
+        .tokenizer = &dummy_tok,
+        .served_models = &served,
+        .has_dflash = false,
+        .has_vit = false,
+        .max_slots = 4,
+        .vocab_size = 202048,
+        .waiting = std.ArrayList(*GlimmerJob).init(alloc),
+        .prefix_cache = PrefixCache.init(alloc, 0, 0, 0),
+        .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(alloc, .{ .max_bytes = 1024 }),
+        .wave5_ctrl = w5,
+        .wave12_photon = .{ .loaded = true, .win_tokens = 8192, .tail_exact = 4096 },
+        .model_commit_sha256 = commit_hex.*,
+    };
+    defer st.waiting.deinit();
+    defer st.prefix_cache.deinit(&lib, @ptrCast(&dummy_eng));
+    defer st.segment_cache.deinit();
+
+    // 1. Build realistic chat request with 12 live-tail content parts (one zero-lexical-overlap NoLiMa
+    //    fact at part #5 with orthogonal 8-d embedding [1,0,...], all other parts orthogonal [0,1,...]).
+    var req_buf = std.ArrayList(u8).init(alloc);
+    defer req_buf.deinit();
+    const rw = req_buf.writer();
+    try rw.writeAll("{\"orbital_query_vec\":[1,0,0,0,0,0,0,0],\"orbital_tail_dense_top_k\":4,\"orbital_dense_min_score\":0.5,\"messages\":[{\"role\":\"user\",\"content\":[");
+    for (0..12) |pi| {
+        if (pi > 0) try rw.writeByte(',');
+        if (pi == 5) {
+            try rw.writeAll("{\"type\":\"text\",\"text\":\"Severe coastal fog forced harbor pilots to halt pilotage for six hours.\\n\",\"embedding\":[1,0,0,0,0,0,0,0]}");
+        } else {
+            try rw.print(
+                "{{\"type\":\"text\",\"text\":\"Municipal archive record {d} tracks routine tramway timetable adjustments across central districts.\\n\",\"embedding\":[0,1,0,0,0,0,0,0]}}",
+                .{pi},
+            );
+        }
+    }
+    try rw.writeAll("]},{\"role\":\"user\",\"content\":\"Why did the cargo vessel miss its morning berthing?\"}]}");
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, req_buf.items, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const msgs = obj.get("messages").?.array.items;
+    try std.testing.expect(hasOrbitalTailDenseInputs(obj, msgs));
+
+    var segs = std.ArrayList(glimmer_tpl.RenderedSegment).init(alloc);
+    defer segs.deinit();
+    const rendered = try glimmer_tpl.renderChatPrompt(alloc, msgs, .{
+        .segments = &segs,
+        .enable_thinking = false,
+        .strict_meta_jinja_esc = false,
+    });
+    defer alloc.free(rendered);
+
+    // 16,384 synthetic prompt tokens -> ingest_end_tok = 16384 - 4096 = 12288 -> ingest_end_blk = 384
+    const n_toks: usize = 16_384;
+    const ptoks = try alloc.alloc(i32, n_toks);
+    @memset(ptoks, 42);
+    const ingest_end_tok = ServerState.computeOrbitalIngestEndTok(n_toks, true, 4096);
+    const ingest_end_blk = wave5.orbital.tokToL1Blk(ingest_end_tok - 1) + 1;
+
+    const dense_blks = (try computeOrbitalTailDenseForcedBlocksAlloc(
+        alloc,
+        &dummy_tok,
+        obj,
+        ptoks,
+        rendered,
+        msgs,
+        segs.items,
+        null,
+        ingest_end_blk,
+        false,
+    )).?;
+    try std.testing.expect(dense_blks.len >= 1);
+    for (dense_blks) |b| try std.testing.expect(b < ingest_end_blk);
+
+    // Verify expected target block location (part #5 is near the middle of the rendered prompt)
+    const needle_off = std.mem.indexOf(u8, rendered, "Severe coastal fog").?;
+    const expected_tok: usize = (needle_off * n_toks) / rendered.len;
+    const expected_blk: u32 = wave5.orbital.tokToL1Blk(@intCast(expected_tok));
+    var hit_expected = false;
+    for (dense_blks) |b| {
+        if (b >= expected_blk -| 2 and b <= expected_blk + 2) hit_expected = true;
+    }
+    try std.testing.expect(hit_expected);
+
+    // Attach to job and run `prepareSlotOrbitalBeforeDecode`: lexical ORBS has 0 overlap with the
+    // query, yet the C2C `GlimmerOrbitalForcedBlocks` ring MUST publish the exact dense blocks!
+    const job = try GlimmerJob.create(alloc, ptoks, null, 32, .{}, 11);
+    defer job.release(alloc);
+    job.orbital_prompt_text = try alloc.dupe(u8, rendered);
+    job.orbital_query_text = try alloc.dupe(u8, "Why did the cargo vessel miss its morning berthing?");
+    job.orbital_extra_forced_blocks = dense_blks;
+
+    st.prepareSlotOrbitalBeforeDecode(1, job);
+    try std.testing.expect(job.orbital_published);
+    const ring1 = MockDenseRing.ring_storage[1];
+    try std.testing.expect(ring1.seq_gen > 0 and (ring1.seq_gen & 1) == 0);
+    try std.testing.expectEqual(ring1.seq_gen, ring1.seq_commit);
+    try std.testing.expectEqual(wave5.orbital.ORBITAL_TIER_MAGIC, ring1.tier_magic);
+    try std.testing.expect(ring1.count >= 1);
+    var ring_has_expected = false;
+    for (ring1.blk_ids[0..ring1.count]) |b| {
+        try std.testing.expect(b < ingest_end_blk);
+        if (b >= expected_blk -| 2 and b <= expected_blk + 2) ring_has_expected = true;
+    }
+    try std.testing.expect(ring_has_expected);
+
+    // 2. Explicit `orbital_tail_dense_blocks` clamps out-of-range / exact-tail blocks strictly `< ingest_end_blk`!
+    {
+        const exp_json = "{\"orbital_tail_dense_blocks\":[12, 400, 99999, 77],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        var p2 = try std.json.parseFromSlice(std.json.Value, alloc, exp_json, .{});
+        defer p2.deinit();
+        const blks2 = (try computeOrbitalTailDenseForcedBlocksAlloc(
+            alloc,
+            &dummy_tok,
+            p2.value.object,
+            ptoks,
+            rendered,
+            p2.value.object.get("messages").?.array.items,
+            &.{},
+            null,
+            ingest_end_blk,
+            false,
+        )).?;
+        defer alloc.free(blks2);
+        try std.testing.expectEqual(@as(usize, 2), blks2.len);
+        try std.testing.expectEqual(@as(u32, 12), blks2[0]);
+        try std.testing.expectEqual(@as(u32, 77), blks2[1]);
+    }
 }

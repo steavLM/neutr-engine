@@ -668,6 +668,8 @@ pub const CliOptions = struct {
     orbital_lazy_tail: usize = 2_048,
     orbital_lazy_budget: usize = 1_536,
     orbital_session_dir: []const u8 = "",
+    orbital_embed_model: []const u8 = "",
+    orbital_persist_dir: []const u8 = "",
     wave8_cli: glimmer_wave8.Wave8Config = .{},
     mflash_kv_cli: bool = false,
     mflash_pool_pages_4k: u32 = 4096,
@@ -785,6 +787,8 @@ pub const CliOptions = struct {
         if (http_common.envStr("STRATA_BOARD_EMBED_MODEL")) |ev| {
             opts.board_embed_model = ev;
         }
+        opts.orbital_embed_model = http_common.envStr("STRATA_ORBITAL_EMBED_MODEL") orelse "";
+        opts.orbital_persist_dir = http_common.envStr("STRATA_ORBITAL_PERSIST_DIR") orelse "";
         opts.vision_mode = resolveDefaultVisionMode(
             http_common.envStr("STRATA_VISION_MODE"),
             http_common.envStr("STRATA_VISION_DYNAMIC"),
@@ -849,7 +853,7 @@ pub fn printHelp() void {
             "  --vmm-kv / --no-vmm-kv                Toggle VMM-backed paged KV cache (auto-ON for --kv-mode full-vmm)\n" ++
             "  --kv-mode auto|full-vmm|qsa|orbital-qsa|narmer-nope|kivi2|keepkv20|narmer-orbital|orbital-kivi2\n" ++
             "  --qsa | --qsa-threshold 65536         QSA sparse attention (superluminal-only)\n" ++
-            "  --orbital-lazy-prefill [--orbital-lazy-thresh 16384] [--orbital-lazy-tail 2048] [--orbital-lazy-budget 1536] [--orbital-session-dir <dir>]  (:8086 superluminal-only)\n" ++
+            "  --orbital-lazy-prefill [--orbital-lazy-thresh 16384] [--orbital-lazy-tail 2048] [--orbital-lazy-budget 1536] [--orbital-session-dir <dir>] [--orbital-embed-model <dir|auto|off>] [--orbital-persist-dir <dir>]  (:8086 superluminal-only)\n" ++
             "  --vram-budget-gib <gib>               VRAM budget cap for strata_tiered_cache\n" ++
             "                                        (default: 24 GiB explicit, auto-sized on fallback)\n" ++
             "  --cache-policy <policy> | --cache-dir <dir>\n" ++
@@ -1154,6 +1158,10 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
             };
         } else if (std.mem.eql(u8, a, "--orbital-session-dir")) {
             opts.orbital_session_dir = try nextArgVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--orbital-embed-model")) {
+            opts.orbital_embed_model = try nextArgVal(args, &i);
+        } else if (std.mem.eql(u8, a, "--orbital-persist-dir")) {
+            opts.orbital_persist_dir = try nextArgVal(args, &i);
         } else if (std.mem.eql(u8, a, "--cascade-df2")) {
             opts.wave5_cli.cascade_df2 = true;
         } else if (std.mem.eql(u8, a, "--no-cascade-df2")) {
