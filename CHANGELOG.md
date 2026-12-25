@@ -5,6 +5,26 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ## [1.3.1] - 2026-12-25
 
+### Added
+
+- **Engine-Native Three-Tier Memory (`:8086` Superluminal only; strictly denied
+  on `:8085` Lossless):**
+  - **Tier 1 (Hot GPU Working Memory):** active `:8086` GPU `d_kv_prov`
+    provenance bias across Full-VMM, `QSA-4M`, `KIVI-2`, and TC-Flash, plus
+    Stage-1 intrinsic salience and dense-assisted `PHOTON` Stage-3b refresh.
+  - **Tier 2 (Warm RAM / Pinned Session Memory):** pure-Zig in-process
+    `BAAI/bge-small-en-v1.5` auto-embedder (`--orbital-embed-model`),
+    3-regime zero-regex intrinsic band-pass write gate, prefix-cache-safe
+    pinned & delta recall (`orbital_delta_recall`), and first-class memory
+    operations (`/pin`, GDPR `/forget`, `/supersede`, `/branch`, `/records`,
+    and `as_of` point-in-time travel).
+  - **Tier 3 (Cold Persistent NVMe Episodic Memory):** restart-safe `ORB1`
+    (`records.orb1`), `ORB2` (`media.orb2`), and zero-copy `mmap` FP16
+    `dense.f16` slabs (`--orbital-persist-dir`) with LRU session catalog
+    eviction, fail-closed CRC32 and `owner_hash` checks on reload, and
+    explicit-`DELETE`-only cleanup (see
+    [`docs/THREE_TIER_ORBITAL.md`](docs/THREE_TIER_ORBITAL.md)).
+
 ### Fixed
 
 - **Portable `x86_64` AVX2 (`x86_64_v3`) release & Docker binaries (zero AVX-512):**
@@ -15,7 +35,7 @@ This project uses [Semantic Versioning](https://semver.org/).
   and `aarch64` builds target `-Dcpu=baseline`. Users on pre-AVX2 CPUs can build
   pure SSE2 binaries with `make zig-build ZIG_CPU=baseline` (or
   `docker build --build-arg ZIG_CPU=baseline ...`). If `v1.3.0` failed with
-  `Illegal instruction`, install `v1.3.1`. Engine CUDA code is unchanged.
+  `Illegal instruction`, install `v1.3.1`.
 - Both CI and the release workflow now disassemble every `x86_64` Zig binary
   and fail closed if any AVX-512 instruction is emitted.
 
