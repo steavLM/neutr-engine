@@ -418,13 +418,12 @@ struct GlimmerHandle {
   // Opt-In (:8086 Superluminal ONLY) Glimmer-PHOTON (`GHF1`, 0 B VRAM when unloaded!)
   glimmer_photon::GlimmerPhotonRuntime    w12_photon{};
   std::string                             w12_photon_path{};
-  // Opt-In (:8086 Superluminal ONLY) Certified Selective Global-KV state (default OFF)
-  bool                                    selective_kv_active               = false;
-  neutr_selective_kv::SelectiveKvParams   selective_kv_cfg{};
-  double                                  selective_kv_max_kl_bound         = 0.0;
-  uint64_t                                selective_kv_steps_evaluated      = 0ULL;
-  uint64_t                                selective_kv_steps_certified      = 0ULL;
-  uint64_t                                selective_kv_steps_fallback_exact = 0ULL;
+  // Opt-In (:8086 Superluminal ONLY) Certified Selective Global-KV runtime (0 B VRAM when OFF)
+  bool                                     selective_kv_active               = false;
+  neutr_selective_kv::SelectiveKvParams    selective_kv_cfg{};
+  glimmer_selkv::GlimmerSelectiveKvRuntime selkv_rt{};
+  uint64_t                                 graph_selkv_gen                   = 0ULL;
+  bool                                     graph_selkv_active                = false;
 #endif  // STRATA_ENABLE_SUPERLUMINAL_ENABLED
 
   void invalidate_graphs(bool keep_warppda_graph = false) {
@@ -490,6 +489,8 @@ struct GlimmerHandle {
     narmer_orbital.destroy();
     qsa_ws.destroy();
     qsa_cache.destroy();
+    selkv_rt.destroy();
+    selective_kv_active = false;
     mix1_pack.release();
 #endif  // STRATA_ENABLE_SUPERLUMINAL_ENABLED
 
@@ -600,7 +601,14 @@ struct GlimmerHandle {
           end_pos, std::max<int32_t>(16, prefill_chunk_cap));
       return kv.ensure_slot_capacity(slot, stage_cap, s);
     }
-    return kv.ensure_slot_capacity(slot, end_pos, s);
+    if (!kv.ensure_slot_capacity(slot, end_pos, s)) return false;
+    if (is_superluminal_tier() && selective_kv_active && selkv_rt.ready &&
+        kv_mode == GLIMMER_KV_FULL_VMM) {
+      bool selkv_grew = false;
+      if (!selkv_rt.ensure_slot_capacity(slot, end_pos, s, &selkv_grew)) return false;
+      if (selkv_grew) invalidate_graphs();
+    }
+    return true;
   }
 #else
   bool is_kivi2_mode() const noexcept { return false; }
@@ -865,6 +873,9 @@ struct GlimmerHandle {
     w11_exl3_dir.clear();
     w12_photon.destroy();
     w12_photon_path.clear();
+    selkv_rt.destroy();
+    selective_kv_active = false;
+    graph_selkv_active  = false;
     kv_mode             = GLIMMER_KV_FULL_VMM;
     kv_tier_commit_hash = 0ULL;
     narmer_bounded_global_vmm = false;
@@ -2017,6 +2028,11 @@ struct GlimmerHandle {
         if (!qsa4m.ensure_slot_capacity(0, kv_need, stream)) return GLIMMER_ERR_OOM;
       } else if (is_superluminal_tier() && kv_mode == GLIMMER_KV_QSA && qsa_cache.ready) {
         if (!qsa_cache.ensure_slot_capacity(0, kv_need, stream)) return GLIMMER_ERR_OOM;
+      } else if (is_superluminal_tier() && kv_mode == GLIMMER_KV_FULL_VMM &&
+                 selective_kv_active && selkv_rt.ready) {
+        bool selkv_grew = false;
+        if (!selkv_rt.ensure_slot_capacity(0, kv_need, stream, &selkv_grew)) return GLIMMER_ERR_OOM;
+        if (selkv_grew) invalidate_graphs();
       }
 #endif
     }
@@ -2453,6 +2469,9 @@ struct GlimmerHandle {
           } else if (is_superluminal_tier() && kv_mode == GLIMMER_KV_QSA && qsa_cache.ready) {
             glimmer_qsa::launch_glimmer_qsa_update_all_layers(
                 kv, qsa_cache, 0, c_args.d_prev_pos0, 0, M_run, s);
+          } else if (is_superluminal_tier() && kv_mode == GLIMMER_KV_FULL_VMM &&
+                     selective_kv_active && selkv_rt.ready) {
+            selkv_rt.update_all_layers(kv, 0, c_args.d_prev_pos0, 0, M_run, s, c_args.d_new_pos0);
           }
 #endif
         }

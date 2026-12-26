@@ -172,6 +172,9 @@ GLIMMER_API int32_t glimmer_gpu_prefix_load(
       h->qsa4m.rebuild_slot(h->kv, slot_id, ps.seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
       (void)glimmer_qsa::launch_glimmer_qsa_rebuild_slot(h->kv, h->qsa_cache, slot_id, ps.seq_len, h->stream);
+    } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_FULL_VMM &&
+               h->selective_kv_active && h->selkv_rt.ready) {
+      (void)h->selkv_rt.rebuild_slot(h->kv, slot_id, ps.seq_len, h->stream);
     } else if (h->is_nope_kv_mode()) {
       h->nope_slots[slot_id].reset_slot(h->stream);
       if (h->narmer_orbital.ready) h->narmer_orbital.evict_slot(slot_id, h->nvme_pager);
@@ -453,6 +456,9 @@ GLIMMER_API int32_t glimmer_host_prefix_load(
       h->qsa4m.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
       (void)glimmer_qsa::launch_glimmer_qsa_rebuild_slot(h->kv, h->qsa_cache, slot_id, hdr.seq_len, h->stream);
+    } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_FULL_VMM &&
+               h->selective_kv_active && h->selkv_rt.ready) {
+      (void)h->selkv_rt.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
     } else if (h->is_nope_kv_mode()) {
       h->nope_slots[slot_id].reset_slot(h->stream);
       if (h->narmer_orbital.ready) h->narmer_orbital.evict_slot(slot_id, h->nvme_pager);
@@ -540,6 +546,7 @@ GLIMMER_API int32_t glimmer_telemetry(
                (h->has_dflash ? h->dflash.kv_vram_bytes : 0ull) +
                ((h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) ? h->qsa_cache.physical_bytes() : 0ull) +
                ((h->is_qsa4m_mode() && h->qsa4m.ready) ? h->qsa4m.physical_bytes() : 0ull) +
+               ((h->selective_kv_active && h->selkv_rt.ready) ? h->selkv_rt.physical_bytes() : 0ull) +
                nope_bytes;
     vram_bytes_tot = h->weight_vram_bytes + h->scratch_vram_bytes + kv_bytes + df_bytes + extra_bytes;
   }
@@ -1734,6 +1741,9 @@ GLIMMER_API int32_t glimmer_wave8_mmap_brain_load(void* h_raw, int32_t slot_id, 
       h->qsa4m.rebuild_slot(h->kv, slot_id, seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
       (void)glimmer_qsa::launch_glimmer_qsa_rebuild_slot(h->kv, h->qsa_cache, slot_id, seq_len, h->stream);
+    } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_FULL_VMM &&
+               h->selective_kv_active && h->selkv_rt.ready) {
+      (void)h->selkv_rt.rebuild_slot(h->kv, slot_id, seq_len, h->stream);
     } else if (h->is_nope_kv_mode()) {
       h->nope_slots[slot_id].reset_slot(h->stream);
       if (h->narmer_orbital.ready) h->narmer_orbital.evict_slot(slot_id, h->nvme_pager);
@@ -2784,6 +2794,21 @@ GLIMMER_API int32_t glimmer_selective_kv_configure(
   if (rc != neutr_selective_kv::kStatusOk) {
     return rc;
   }
+  if (h->stream) (void)cudaStreamSynchronize(h->stream);
+  if (!h->selkv_rt.init(h->max_slots, params, h->kv.cfg.device_id)) {
+    h->selective_kv_active = false;
+    return GLIMMER_W8_ERR_CUDA;
+  }
+  for (int32_t sid = 0; sid < h->max_slots; ++sid) {
+    if (h->slot_seq_len[sid] > 0) {
+      if (!h->selkv_rt.rebuild_slot(h->kv, sid, h->slot_seq_len[sid], h->stream)) {
+        h->selkv_rt.destroy();
+        h->selective_kv_active = false;
+        return GLIMMER_W8_ERR_CUDA;
+      }
+    }
+  }
+  if (h->stream) (void)cudaStreamSynchronize(h->stream);
   h->selective_kv_cfg    = params;
   h->selective_kv_active = true;
   h->invalidate_graphs();
@@ -2795,18 +2820,15 @@ GLIMMER_API int32_t glimmer_selective_kv_get_telemetry(
   const auto* h = static_cast<const GlimmerHandle*>(h_raw);
   if (!h || !out) return GLIMMER_W8_ERR_INVALID;
   std::memset(out, 0, sizeof(*out));
-  if (h->hyperdrive_mode < GLIMMER_HYPERDRIVE_TURBO || !h->selective_kv_active) {
+  if (h->hyperdrive_mode < GLIMMER_HYPERDRIVE_TURBO || !h->selective_kv_active || !h->selkv_rt.ready) {
     return GLIMMER_W8_OK;
   }
-  out->active                = 1;
-  out->block_size            = h->selective_kv_cfg.block_size;
-  out->top_p_blocks          = h->selective_kv_cfg.top_p_blocks;
-  out->eta_summary           = h->selective_kv_cfg.eta_summary;
-  out->kl_budget             = static_cast<double>(h->selective_kv_cfg.kl_budget);
-  out->max_observed_kl_bound = h->selective_kv_max_kl_bound;
-  out->steps_evaluated       = h->selective_kv_steps_evaluated;
-  out->steps_certified       = h->selective_kv_steps_certified;
-  out->steps_fallback_exact  = h->selective_kv_steps_fallback_exact;
+  out->active       = 1;
+  out->block_size   = h->selective_kv_cfg.block_size;
+  out->top_p_blocks = h->selective_kv_cfg.top_p_blocks;
+  out->eta_summary  = h->selective_kv_cfg.eta_summary;
+  out->kl_budget    = static_cast<double>(h->selective_kv_cfg.kl_budget);
+  h->selkv_rt.read_telemetry(out);
   return GLIMMER_W8_OK;
 }
 
