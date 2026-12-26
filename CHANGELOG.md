@@ -3,6 +3,27 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-26
+
+### Added
+
+- **Lossless Shadow Suffix (Lazy JSON-Escaped, Unified-Diff & Line-Strip Views) + Polynomial Numeric Drafter + Adaptive `W=16/32/64` Escalation (`:8085` Lossless & `:8086`, `0 B` extra VRAM, `0.000000 KL`):**
+  - Added header-only C++17/C++20 `engines/common/neutr_shadow_suffix.h`, pure-Zig mirror `zig/src/shadow_suffix.zig`, and host C++20 unit suite `tests/common/test_shadow_suffix.cpp` (128K incremental SAM + `O(1)` cursor continuation, lazy JSON-escaped / unified-diff / line-number-stripped shadow views 100% dormant on plain prose, degree `0..3` finite-difference numeric progression drafter, non-wasteful `WideVerifyPolicy` `>=18/22` for `W=32` & `>=36/42` for `W=64`, and bijective SplitMix64 Exponential-Race sampler).
+  - **Muse Glimmer 1.5:** Enabled PCIe and WarpPDA Grace coherent mailbox polling by default (`NEUTR_DISABLE_GRACE_POLL` opt-out); added additive `GraceFlags` (`WIDE_32`, `WIDE_64`, `FROM_CURSOR`, `SHADOW_VIEW`, `NUMERIC_PROG`, preserving 320 B `GlimmerMailboxChannel` layout); wired `WideVerifyPolicy` and a sibling `IF(h_ver64)` branch into the CascadeDF2 conditional CUDA Graph (`spec_devloop_runner.cuh`, `spec_devloop_kernels.cuh`); removed the `K=15` poll clamp on `SPEC_GREEDY_TREE64` and updated `W=64` context-edge & DynCtx guards.
+  - **Qwen4:** Added `strata_slot_set_cpu_suffix_hints_ex` (up to 63 tokens + metadata), per-slot `ShadowSuffixDrafter`, and host-orchestrated `B=1` `W=32/64` wide target verify reusing existing `kMaxBatchVerM=256` buffers (`STRATA_WIDE_VERIFY=1`).
+- **Exact Exponential-Race (`T > 0`) Lossless Sampled Speculative Verification (`0.000000 KL`):**
+  - **Muse Glimmer 1.5:** Unlocked `CascadeDF2` (`W=32`) and added a 0B-spill 2-stage `W=64` pruned Gumbel-Max / Exponential-Race verifier (`k_glimmer_verify_tree64_ze_*`, bit-exact with `glimmer_okc::gumbel_noise_f64`) on `:8085 SAFE` at `T > 0`.
+  - **Qwen4:** Removed the `!req.needs_sampling` CPU suffix hint gate in `zig/src/engine.zig` and wired `neutr_spec::exp_race_draw` into `cuda_slot_spec_step_batch` and `W=32/64` wide verify keyed on immutable `(req_seed, abs_pos)` (`STRATA_EXP_RACE_SPEC=1`).
+- **Qwen4 `sm_120` 9th-Route Shared-Expert Fusion (`NVFP4_SH9`):**
+  - Default-enabled `B32MoeShexpDesc` 9th-route shared-expert fusion on `sm_120` (`STRATA_NO_B32_FUSE_SHEXP=1` kill-switch) and closed the `M=1` mixed-P6 (3/40 outlier layers) and `M=2..7` (`strata_moe_tc_min_m` -> `4` on `sm_120`) unfused shared-expert gaps with zero `__global__` kernel modifications and zero spill regressions across all 4 CUDA architectures.
+- **Zero-Recapture VMM GPU Sleep & Wake (`POST /v1/sleep`, `POST /v1/wake_up`, `--sleep-on-idle`, `--sleep-level`):**
+  - Added `StrataVmmSlab` and `StrataVmmArena` in `engines/common/strata_vmm_kv.cuh` (CUDA + ROCm HIP), wrapped Qwen4 weight slabs (`d_backbone`, `d_experts`, `d_mtp_weights`) + VMM KV pools and Glimmer VMM KV/prefix pools, and exported `glimmer_sleep` / `glimmer_wake_up` / `glimmer_is_sleeping` and `strata_sleep` / `strata_wake_up` / `strata_is_sleeping` unmapping physical VRAM while preserving virtual addresses and captured CUDA/HIP graphs (zero graph recapture on wake).
+  - Wired `POST /v1/sleep?level=1|2`, `POST /v1/wake_up`, `--sleep-on-idle <sec>` (`NEUTR_SLEEP_ON_IDLE_SEC`), `--sleep-level <1|2>` (`NEUTR_SLEEP_LEVEL`), automatic wake-on-request, `/health` sleep state fields, and Prometheus `neutr_gpu_sleeping` / `neutr_gpu_sleep_total` across both Glimmer and Qwen servers.
+- **Agentic Zero-Decode Streaming Prefill (`POST`/`DELETE /v1/prefill`), Full-Prompt-Hit Zero-Layer `Resume`, & Grammar-Only Tool Subsetting (`allowed_tools`):**
+  - **Zero-Layer Exact-Hit `Resume`:** Captures the final pre-LM-head hidden vector (13 KiB BF16 in Glimmer `GLMRPFX3`, 64 KiB FP32 in Qwen) plus unconstrained greedy `cached_argmax_tok` on every prefill chunk; exact length-`N` prefix hits execute **0 transformer layers** (Tier A cached argmax -> 0 LM-head; Tier B `glimmer_slot_resume_lm_head` / `strata_resume_lm_head` -> 1-row LM-head with full WarpPDA, sampling, and logprobs).
+  - **Zero-Decode Streaming Prefill:** Added `POST /v1/prefill`, `DELETE /v1/prefill`, `max_tokens: 0` / `prefill_only: true`, and `ephemeral: true` (evict-first, skip NVMe offload) across both servers so agentic post-tool prefill overlaps with local tool execution.
+  - **Grammar-Only Tool Subsetting (`allowed_tools`):** Stops mutating token-0 `tools`/`system` prompts across `allowed_tools` and `tool_choice` changes for 100% KV prefix reuse; enforces callable tool subsets strictly in Glimmer WarpPDA (`.required_subset` & `.auto_subset`, including `/v1/messages`) and Qwen `ToolGrammarState` (`.free_or_tool_call` + permanent `<tool_call>` ban on empty subset) with defense-in-depth post-parse filtering in `glimmer_template.zig` and `tokenizer.zig`.
+
 ## [1.4.1] - 2026-12-26
 
 ### Fixed
