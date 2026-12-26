@@ -36,6 +36,11 @@ pub const FinishReason = enum {
     }
 };
 
+pub const PrefixEvictResult = struct {
+    evicted: usize = 0,
+    freed_bytes: usize = 0,
+};
+
 pub const HealthSnapshot = struct {
     status_ok: bool,
     model: []const u8,
@@ -47,6 +52,12 @@ pub const HealthSnapshot = struct {
     prefill_chunk: usize = 0,
     unsafe_excess_total: f64 = 0.0,
     lossless_verified: bool = false,
+    sleeping: bool = false,
+    sleep_level: i32 = 0,
+    sleep_on_idle_sec: u64 = 0,
+    sleep_count: u64 = 0,
+    last_sleep_ms: f64 = 0.0,
+    last_wake_ms: f64 = 0.0,
 
     /// Fail-closed health gate: backend is healthy only if status_ok is true and
     /// unsafe_excess_total is finite and strictly 0.0.
@@ -94,6 +105,9 @@ pub const EngineVTable = struct {
     step: *const fn (ctx: *anyopaque, params: StepParams) EngineError!StepResult,
     stats: *const fn (ctx: *anyopaque) EngineStats,
     supportsLossless: *const fn (ctx: *anyopaque) bool,
+    sleep: ?*const fn (ctx: *anyopaque, level: i32) EngineError!void = null,
+    wakeUp: ?*const fn (ctx: *anyopaque) EngineError!void = null,
+    evictPrefix: ?*const fn (ctx: *anyopaque, tokens: ?[]const i32, tag_hash: u64, evict_children: bool) PrefixEvictResult = null,
 };
 
 /// Fat-pointer wrapper binding an opaque backend instance to its `EngineVTable`.
@@ -123,6 +137,21 @@ pub const EngineHandle = struct {
 
     pub fn supportsLossless(self: EngineHandle) bool {
         return self.vtable.supportsLossless(self.ptr);
+    }
+
+    pub fn sleep(self: EngineHandle, level: i32) EngineError!void {
+        const f = self.vtable.sleep orelse return error.Unsupported;
+        return f(self.ptr, level);
+    }
+
+    pub fn wakeUp(self: EngineHandle) EngineError!void {
+        const f = self.vtable.wakeUp orelse return error.Unsupported;
+        return f(self.ptr);
+    }
+
+    pub fn evictPrefix(self: EngineHandle, tokens: ?[]const i32, tag_hash: u64, evict_children: bool) PrefixEvictResult {
+        const f = self.vtable.evictPrefix orelse return .{};
+        return f(self.ptr, tokens, tag_hash, evict_children);
     }
 };
 

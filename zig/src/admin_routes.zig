@@ -355,13 +355,19 @@ pub fn formatHealthJsonEx(allocator: std.mem.Allocator, ctx: *ServerCtx, include
         },
     );
     try w.print(
-        "\"unsafe_excess_total\":{d:.6},\"host_rss_gib\":{d:.3},\"mem_total_gib\":{d:.2},\"mem_available_gib\":{d:.2}," ++
+        "\"unsafe_excess_total\":{d:.6},\"sleeping\":{s},\"sleep_level\":{d},\"sleep_on_idle_sec\":{d},\"sleep_count\":{d},\"last_sleep_ms\":{d:.2},\"last_wake_ms\":{d:.2},\"host_rss_gib\":{d:.3},\"mem_total_gib\":{d:.2},\"mem_available_gib\":{d:.2}," ++
             "\"runtime_stats\":{{\"total_vram_bytes\":{d},\"mtp_vram_bytes\":{d},\"ple_host_ram_bytes\":{d}," ++
             "\"cuda_graph_captured\":{d},\"mtp_graph_captured\":{d}," ++
             "\"spec_rounds\":{d},\"spec_drafts_offered\":{d},\"spec_drafts_accepted\":{d}," ++
             "\"spec_draft_ms\":{d:.2},\"spec_verify_ms\":{d:.2}}}}}",
         .{
             h.unsafe_excess_total,
+            if (h.sleeping) "true" else "false",
+            h.sleep_level,
+            h.sleep_on_idle_sec,
+            h.sleep_count,
+            h.last_sleep_ms,
+            h.last_wake_ms,
             mem.host_rss_gib,
             mem.mem_total_gib,
             mem.mem_avail_gib,
@@ -378,6 +384,451 @@ pub fn formatHealthJsonEx(allocator: std.mem.Allocator, ctx: *ServerCtx, include
         },
     );
     return .{ .ok = status_ok, .json = try buf.toOwnedSlice() };
+}
+
+pub fn formatMetricsPrometheus(allocator: std.mem.Allocator, ctx: *ServerCtx) ![]u8 {
+    const h = ctx.engine.healthSnapshot();
+    var buf = std.ArrayList(u8).init(allocator);
+    errdefer buf.deinit();
+    const w = buf.writer();
+    try w.print(
+        "# HELP neutr_gpu_sleeping Whether the GPU backend is currently in VMM sleep (1=sleeping, 0=awake)\n" ++
+            "# TYPE neutr_gpu_sleeping gauge\n" ++
+            "neutr_gpu_sleeping {d}\n" ++
+            "# HELP neutr_gpu_sleep_level Active GPU sleep level (0=awake, 1=CPU offload, 2=discard weights)\n" ++
+            "# TYPE neutr_gpu_sleep_level gauge\n" ++
+            "neutr_gpu_sleep_level {d}\n" ++
+            "# HELP neutr_gpu_sleep_total Total number of GPU sleep transitions\n" ++
+            "# TYPE neutr_gpu_sleep_total counter\n" ++
+            "neutr_gpu_sleep_total {d}\n" ++
+            "# HELP neutr_gpu_last_sleep_ms Duration of the most recent GPU sleep transition in ms\n" ++
+            "# TYPE neutr_gpu_last_sleep_ms gauge\n" ++
+            "neutr_gpu_last_sleep_ms {d:.2}\n" ++
+            "# HELP neutr_gpu_last_wake_ms Duration of the most recent GPU wake transition in ms\n" ++
+            "# TYPE neutr_gpu_last_wake_ms gauge\n" ++
+            "neutr_gpu_last_wake_ms {d:.2}\n" ++
+            "# HELP neutr_active_slots Currently active serving slots\n" ++
+            "# TYPE neutr_active_slots gauge\n" ++
+            "neutr_active_slots {d}\n" ++
+            "# HELP neutr_max_slots Configured maximum concurrent slots\n" ++
+            "# TYPE neutr_max_slots gauge\n" ++
+            "neutr_max_slots {d}\n" ++
+            "# HELP neutr_prefix_cache_entries Number of cached prefix entries in RAM\n" ++
+            "# TYPE neutr_prefix_cache_entries gauge\n" ++
+            "neutr_prefix_cache_entries {d}\n" ++
+            "# HELP neutr_prefix_cache_hits_total Total prefix cache hits\n" ++
+            "# TYPE neutr_prefix_cache_hits_total counter\n" ++
+            "neutr_prefix_cache_hits_total {d}\n" ++
+            "# HELP neutr_prefix_cache_misses_total Total prefix cache misses\n" ++
+            "# TYPE neutr_prefix_cache_misses_total counter\n" ++
+            "neutr_prefix_cache_misses_total {d}\n" ++
+            "# HELP neutr_prefix_cache_saved_tokens_total Total prompt tokens saved by prefix cache\n" ++
+            "# TYPE neutr_prefix_cache_saved_tokens_total counter\n" ++
+            "neutr_prefix_cache_saved_tokens_total {d}\n" ++
+            "# HELP neutr_vmm_kv_mapped_bytes Current VMM KV mapped bytes on GPU\n" ++
+            "# TYPE neutr_vmm_kv_mapped_bytes gauge\n" ++
+            "neutr_vmm_kv_mapped_bytes {d}\n" ++
+            "# HELP neutr_unsafe_excess_total Latched NeuTR fail-closed domain excess\n" ++
+            "# TYPE neutr_unsafe_excess_total gauge\n" ++
+            "neutr_unsafe_excess_total {d:.6}\n",
+        .{
+            @as(u8, if (h.sleeping) 1 else 0),
+            h.sleep_level,
+            h.sleep_count,
+            h.last_sleep_ms,
+            h.last_wake_ms,
+            h.active_slots,
+            h.max_slots,
+            h.prefix_cache.entries,
+            h.prefix_cache.hits,
+            h.prefix_cache.misses,
+            h.prefix_cache.saved_tokens,
+            h.vmm_kv.mapped_bytes,
+            h.unsafe_excess_total,
+        },
+    );
+    return buf.toOwnedSlice();
+}
+
+pub fn hashPrefixId(raw_opt: ?[]const u8) u64 {
+    const raw = raw_opt orelse return 0;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0) return 0;
+    const h = std.hash.Wyhash.hash(0x517cc1b727220a95, t);
+    return if (h == 0) 1 else h;
+}
+
+pub fn parseSleepLevelFromRequest(allocator: std.mem.Allocator, raw_target: []const u8, body_buf: []const u8) error{ InvalidSleepLevel, InvalidJsonBody }!i32 {
+    var level_opt: ?i32 = null;
+
+    if (std.mem.indexOfScalar(u8, raw_target, '?')) |qidx| {
+        const qs = raw_target[qidx + 1 ..];
+        var it = std.mem.splitScalar(u8, qs, '&');
+        while (it.next()) |kv| {
+            if (std.mem.startsWith(u8, kv, "level=")) {
+                const raw_v = std.mem.trim(u8, kv["level=".len..], " \t\r\n");
+                const parsed_lvl = std.fmt.parseInt(i32, raw_v, 10) catch return error.InvalidSleepLevel;
+                if (parsed_lvl != 1 and parsed_lvl != 2) return error.InvalidSleepLevel;
+                level_opt = parsed_lvl;
+            }
+        }
+    }
+
+    const trimmed_body = std.mem.trim(u8, body_buf, " \t\r\n");
+    if (trimmed_body.len > 0) {
+        if (!grammar_pda.validateJsonNestingDepth(trimmed_body, 32)) return error.InvalidJsonBody;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed_body, .{}) catch return error.InvalidJsonBody;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidJsonBody;
+        if (parsed.value.object.get("level")) |lv| {
+            if (lv != .null) {
+                const parsed_lvl: i32 = switch (lv) {
+                    .integer => |iv| if (iv == 1 or iv == 2) @intCast(iv) else return error.InvalidSleepLevel,
+                    .string => |sv| blk_s: {
+                        const v = std.fmt.parseInt(i32, std.mem.trim(u8, sv, " \t\r\n"), 10) catch return error.InvalidSleepLevel;
+                        if (v != 1 and v != 2) return error.InvalidSleepLevel;
+                        break :blk_s v;
+                    },
+                    else => return error.InvalidSleepLevel,
+                };
+                if (level_opt) |ql| {
+                    if (ql != parsed_lvl) return error.InvalidSleepLevel;
+                }
+                level_opt = parsed_lvl;
+            }
+        }
+    }
+
+    return level_opt orelse 1;
+}
+
+pub fn handleSleepPost(
+    allocator: std.mem.Allocator,
+    ctx: *ServerCtx,
+    writer: anytype,
+    raw_target: []const u8,
+    body_buf: []const u8,
+) void {
+    const level = parseSleepLevelFromRequest(allocator, raw_target, body_buf) catch |err| {
+        const msg = if (err == error.InvalidSleepLevel)
+            "Invalid sleep level: expected 1 or 2"
+        else
+            "Invalid JSON body";
+        sendErrorJson(allocator, writer, 400, msg, "invalid_request_error") catch {};
+        return;
+    };
+    const res = ctx.engine.requestSleep(level) catch |err| {
+        const code: u16 = switch (err) {
+            error.InvalidSleepLevel => 400,
+            error.SleepUnsupported => 501,
+            else => 500,
+        };
+        sendErrorJson(allocator, writer, code, @errorName(err), if (code == 400) "invalid_request_error" else "server_error") catch {};
+        return;
+    };
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    out.writer().print(
+        "{{\"ok\":true,\"status\":\"sleeping\",\"sleeping\":{s},\"sleep_level\":{d},\"elapsed_ms\":{d:.2},\"sleep_count\":{d},\"already_sleeping\":{s}}}",
+        .{
+            if (res.sleeping) "true" else "false",
+            res.sleep_level,
+            res.elapsed_ms,
+            res.sleep_count,
+            if (res.already_in_state) "true" else "false",
+        },
+    ) catch return;
+    sendJson(writer, 200, out.items, "") catch {};
+}
+
+pub fn handleWakeUpPost(
+    allocator: std.mem.Allocator,
+    ctx: *ServerCtx,
+    writer: anytype,
+) void {
+    const res = ctx.engine.requestWakeUp() catch |err| {
+        const code: u16 = if (err == error.SleepUnsupported) 501 else 500;
+        sendErrorJson(allocator, writer, code, @errorName(err), "server_error") catch {};
+        return;
+    };
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    out.writer().print(
+        "{{\"ok\":true,\"status\":\"awake\",\"sleeping\":{s},\"sleep_level\":{d},\"elapsed_ms\":{d:.2},\"sleep_count\":{d},\"already_awake\":{s}}}",
+        .{
+            if (res.sleeping) "true" else "false",
+            res.sleep_level,
+            res.elapsed_ms,
+            res.sleep_count,
+            if (res.already_in_state) "true" else "false",
+        },
+    ) catch return;
+    sendJson(writer, 200, out.items, "") catch {};
+}
+
+/// Agentic Zero-Decode Streaming Prefill (`POST /v1/prefill`) and Prefix Eviction (`DELETE /v1/prefill`).
+pub fn tryHandlePrefillRoute(
+    allocator: std.mem.Allocator,
+    ctx: *ServerCtx,
+    conn: std.net.Server.Connection,
+    writer: anytype,
+    method: []const u8,
+    path: []const u8,
+    auth_hdr: ?[]const u8,
+    x_admin_key_hdr: ?[]const u8,
+    content_len: usize,
+    expect_continue: bool,
+    body_pref: []const u8,
+) bool {
+    if (!std.mem.eql(u8, path, "/v1/prefill")) return false;
+
+    const is_post = std.mem.eql(u8, method, "POST");
+    const is_delete = std.mem.eql(u8, method, "DELETE");
+    if (!is_post and !is_delete) {
+        sendErrorJson(allocator, writer, 405, "Method not allowed: expected POST or DELETE /v1/prefill", "invalid_request_error") catch {};
+        return true;
+    }
+
+    if (!server_ctx.verifyBearerAuth(auth_hdr, ctx.valid_keys) and
+        !json_util.verifyAdminAuth(auth_hdr, x_admin_key_hdr, ctx.admin_keys))
+    {
+        sendErrorJson(allocator, writer, 401, "Invalid or missing bearer API key", "authentication_error") catch {};
+        return true;
+    }
+
+    if (content_len == 0 or content_len > 64 * 1024 * 1024) {
+        sendErrorJson(allocator, writer, 400, "Request body empty or too large", "invalid_request_error") catch {};
+        return true;
+    }
+
+    const body_buf = (if (body_pref.len >= content_len) blk_pref: {
+        var empty_fbs = std.io.fixedBufferStream(@as([]const u8, ""));
+        break :blk_pref http_common.readBoundedBody(allocator, empty_fbs.reader(), writer, content_len, expect_continue, body_pref, 64 * 1024 * 1024);
+    } else http_common.readBoundedBody(allocator, conn.stream.reader(), writer, content_len, expect_continue, body_pref, 64 * 1024 * 1024)) catch {
+        sendErrorJson(allocator, writer, 400, "Failed to read request body", "invalid_request_error") catch {};
+        return true;
+    };
+    defer allocator.free(body_buf);
+
+    if (!grammar_pda.validateJsonNestingDepth(body_buf, 64)) {
+        sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error") catch {};
+        return true;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_buf, .{}) catch {
+        sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error") catch {};
+        return true;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        sendErrorJson(allocator, writer, 400, "JSON body must be an object", "invalid_request_error") catch {};
+        return true;
+    }
+    const obj = parsed.value.object;
+
+    const prefix_id_opt = server_ctx.jsonNonEmptyStr(obj, "prefix_id");
+    const tag_hash = hashPrefixId(prefix_id_opt);
+
+    var owned_prompt: ?[]u8 = null;
+    defer if (owned_prompt) |p| allocator.free(p);
+    var prompt_text: ?[]const u8 = null;
+    var owned_tokens: ?[]i32 = null;
+    defer if (owned_tokens) |t| allocator.free(t);
+    var media: vision_mod.ExtractedMedia = .{};
+    defer media.deinit(allocator);
+
+    if (obj.get("tokens")) |tv| {
+        if (tv != .null) {
+            if (tv != .array or tv.array.items.len == 0) {
+                sendErrorJson(allocator, writer, 400, "tokens must be a non-empty array of integers", "invalid_request_error") catch {};
+                return true;
+            }
+            const tbuf = allocator.alloc(i32, tv.array.items.len) catch {
+                sendErrorJson(allocator, writer, 500, "OutOfMemory", "server_error") catch {};
+                return true;
+            };
+            for (tv.array.items, 0..) |item, idx| {
+                if (item != .integer or item.integer < 0 or item.integer > std.math.maxInt(i32)) {
+                    allocator.free(tbuf);
+                    sendErrorJson(allocator, writer, 400, "tokens entries must be non-negative 32-bit integers", "invalid_request_error") catch {};
+                    return true;
+                }
+                tbuf[idx] = @intCast(item.integer);
+            }
+            owned_tokens = tbuf;
+        }
+    } else if (obj.get("messages")) |mv| {
+        if (mv != .null) {
+            if (mv != .array or mv.array.items.len == 0) {
+                sendErrorJson(allocator, writer, 400, "messages must be a non-empty list", "invalid_request_error") catch {};
+                return true;
+            }
+            var tools_slice: ?[]const std.json.Value = null;
+            if (obj.get("tools")) |tlv| {
+                if (tlv == .array and tlv.array.items.len > 0) tools_slice = tlv.array.items;
+            }
+            const reasoning_opts = server_ctx.resolveReasoningOptionsForStyle(
+                obj,
+                ctx.engine.cfg.default_enable_thinking,
+                ctx.engine.cfg.default_reasoning_effort,
+                ctx.chat_template,
+            ) catch {
+                sendErrorJson(allocator, writer, 400, "Invalid reasoning_effort", "invalid_request_error") catch {};
+                return true;
+            };
+            var preserve_thinking = server_ctx.jsonBool(obj, "preserve_thinking", true);
+            if (obj.get("chat_template_kwargs")) |ctv| {
+                if (ctv == .object) preserve_thinking = server_ctx.jsonBool(ctv.object, "preserve_thinking", preserve_thinking);
+            }
+            const add_gen = server_ctx.jsonBool(obj, "add_generation_prompt", true);
+            if (is_post) {
+                media = vision_mod.extractMediaFromMessages(allocator, mv.array.items) catch {
+                    sendErrorJson(allocator, writer, 400, "Failed to extract image/video items from messages", "invalid_request_error") catch {};
+                    return true;
+                };
+            }
+            var norm_msgs = vision_mod.normalizeMessagesForChatRender(allocator, mv.array.items, ctx.chat_template) catch {
+                sendErrorJson(allocator, writer, 400, "Failed to normalize multimodal chat messages", "invalid_request_error") catch {};
+                return true;
+            };
+            defer if (norm_msgs) |*nm| nm.deinit();
+            const raw_render_msgs = if (norm_msgs) |nm| nm.messages else mv.array.items;
+
+            var sanitized_msgs = server_ctx.sanitizeUntrustedMessages(allocator, ctx.engine.tokenizer, raw_render_msgs, null) catch {
+                sendErrorJson(allocator, writer, 500, "Failed to sanitize untrusted messages", "server_error") catch {};
+                return true;
+            };
+            defer if (sanitized_msgs) |*sm| sm.deinit();
+            if (sanitized_msgs) |sm| ctx.engine.recordSpoofAttemptsBlocked(sm.neutralized_count);
+            const render_msgs = if (sanitized_msgs) |sm| sm.messages else raw_render_msgs;
+
+            owned_prompt = tok_mod.renderChat(
+                allocator,
+                ctx.chat_template,
+                render_msgs,
+                tools_slice,
+                reasoning_opts.enable_thinking,
+                reasoning_opts.reasoning_effort,
+                add_gen,
+                preserve_thinking,
+            ) catch {
+                sendErrorJson(allocator, writer, 400, "Failed to render chat messages", "invalid_request_error") catch {};
+                return true;
+            };
+            prompt_text = owned_prompt.?;
+        }
+    } else if (obj.get("prompt")) |pv| {
+        if (pv != .null) {
+            if (pv != .string or pv.string.len == 0) {
+                sendErrorJson(allocator, writer, 400, "prompt must be a non-empty string", "invalid_request_error") catch {};
+                return true;
+            }
+            prompt_text = pv.string;
+        }
+    }
+
+    if (is_delete) {
+        const evict_children = server_ctx.jsonBool(obj, "evict_children", false);
+        var encoded_del: ?[]i32 = null;
+        defer if (encoded_del) |et| allocator.free(et);
+        const toks_for_evict: ?[]const i32 = if (owned_tokens) |ot|
+            ot
+        else if (prompt_text) |pt| blk_enc: {
+            encoded_del = ctx.engine.tokenizer.encode(allocator, pt) catch {
+                sendErrorJson(allocator, writer, 500, "Tokenization failed", "server_error") catch {};
+                return true;
+            };
+            break :blk_enc encoded_del.?;
+        } else null;
+
+        if (toks_for_evict == null and tag_hash == 0) {
+            sendErrorJson(allocator, writer, 400, "DELETE /v1/prefill requires prefix_id, messages, prompt, or tokens", "invalid_request_error") catch {};
+            return true;
+        }
+        const ev = ctx.engine.evictPrefixEntries(toks_for_evict, tag_hash, evict_children);
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        out.writer().print("{{\"evicted\":{d},\"freed_bytes\":{d}}}", .{ ev.evicted, ev.freed_bytes }) catch return true;
+        sendJson(writer, 200, out.items, "") catch {};
+        return true;
+    }
+
+    // POST /v1/prefill
+    if (owned_tokens == null and prompt_text == null) {
+        sendErrorJson(allocator, writer, 400, "POST /v1/prefill requires messages, prompt, or tokens", "invalid_request_error") catch {};
+        return true;
+    }
+    const ephemeral = server_ctx.jsonBool(obj, "ephemeral", false);
+    const t0_ns = std.time.nanoTimestamp();
+    const submit_params = eng_mod.SamplingParams{
+        .max_tokens = 0,
+        .prefill_only = true,
+        .force_prefix_save = true,
+        .ephemeral_prefix = ephemeral,
+        .prefix_tag_hash = tag_hash,
+        .media_items = media.items,
+    };
+    const req = (if (owned_tokens) |ot|
+        ctx.engine.submitTokens(ot, submit_params)
+    else
+        ctx.engine.submit(prompt_text.?, submit_params)) catch |err| {
+        sendErrorJson(allocator, writer, 400, server_ctx.visionErrorMessage(err), "invalid_request_error") catch {};
+        return true;
+    };
+    defer {
+        req.cancelled.store(true, .release);
+        req.release();
+    }
+
+    var done_stats: ?eng_mod.DoneStats = null;
+    defer if (done_stats) |*ds| ds.deinit(allocator);
+    while (true) {
+        const ev = req.event_q.popTimeout(500 * std.time.ns_per_ms) orelse {
+            if (http_common.isClientDisconnected(conn.stream.handle)) return true;
+            continue;
+        };
+        switch (ev) {
+            .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close => {},
+            .delta => |s| allocator.free(s),
+            .err => |msg| {
+                defer allocator.free(msg);
+                sendErrorJson(allocator, writer, 500, msg, "server_error") catch {};
+                return true;
+            },
+            .done => |ds| {
+                done_stats = ds;
+                break;
+            },
+        }
+    }
+    const ds = done_stats.?;
+    const elapsed_ms = @as(f64, @floatFromInt(std.time.nanoTimestamp() - t0_ns)) / 1_000_000.0;
+    const total_tokens = ds.prompt_tokens;
+    const cached_tokens = ds.prefix_cached_tokens;
+    const prefilled_tokens = if (total_tokens > cached_tokens) total_tokens - cached_tokens else 0;
+    const prefix_cached = (req.saved_prefix_snap_id > 0) or (cached_tokens == total_tokens and total_tokens > 0);
+
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+    w.print(
+        "{{\"object\":\"prefill\",\"prefilled_tokens\":{d},\"cached_tokens\":{d},\"total_tokens\":{d},\"prefix_cached\":{s},\"elapsed_ms\":{d:.2},\"ephemeral\":{s}",
+        .{
+            prefilled_tokens,
+            cached_tokens,
+            total_tokens,
+            if (prefix_cached) "true" else "false",
+            elapsed_ms,
+            if (ephemeral) "true" else "false",
+        },
+    ) catch return true;
+    if (prefix_id_opt) |pid| {
+        w.writeAll(",\"prefix_id\":") catch return true;
+        std.json.stringify(pid, .{}, w) catch return true;
+    }
+    w.writeByte('}') catch return true;
+    sendJson(writer, 200, out.items, "") catch {};
+    return true;
 }
 
 pub fn formatModelsJson(allocator: std.mem.Allocator, ctx: *ServerCtx) ![]u8 {
@@ -1293,4 +1744,29 @@ test "admin_routes: formatHealthJsonEx minimal unauthenticated response, cached 
     try std.testing.expect(std.mem.indexOf(u8, full_res.json, "\"orbital_calls_total\":12") != null);
     try std.testing.expect(std.mem.indexOf(u8, full_res.json, "\"prefix_cache_disk\":{\"enabled\":false,\"entries\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, full_res.json, "\"dir\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, full_res.json, "\"sleeping\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_res.json, "\"sleep_level\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_res.json, "\"sleep_count\":0") != null);
+
+    // 3. Prometheus /metrics exposes GPU sleep gauges & counters
+    const prom = try formatMetricsPrometheus(alloc, &ctx);
+    defer alloc.free(prom);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "neutr_gpu_sleeping 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "neutr_gpu_sleep_total 0\n") != null);
+}
+
+test "admin_routes: parseSleepLevelFromRequest and hashPrefixId" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(i32, 1), try parseSleepLevelFromRequest(alloc, "/v1/sleep", ""));
+    try std.testing.expectEqual(@as(i32, 2), try parseSleepLevelFromRequest(alloc, "/v1/sleep?level=2", ""));
+    try std.testing.expectEqual(@as(i32, 1), try parseSleepLevelFromRequest(alloc, "/v1/sleep?foo=bar&level=1", ""));
+    try std.testing.expectEqual(@as(i32, 2), try parseSleepLevelFromRequest(alloc, "/v1/sleep", "{\"level\":2}"));
+    try std.testing.expectEqual(@as(i32, 2), try parseSleepLevelFromRequest(alloc, "/v1/sleep?level=2", "{\"level\":2}"));
+    try std.testing.expectError(error.InvalidSleepLevel, parseSleepLevelFromRequest(alloc, "/v1/sleep?level=3", ""));
+    try std.testing.expectError(error.InvalidSleepLevel, parseSleepLevelFromRequest(alloc, "/v1/sleep", "{\"level\":0}"));
+    try std.testing.expectError(error.InvalidSleepLevel, parseSleepLevelFromRequest(alloc, "/v1/sleep?level=1", "{\"level\":2}"));
+    try std.testing.expectEqual(@as(u64, 0), hashPrefixId(null));
+    try std.testing.expectEqual(@as(u64, 0), hashPrefixId("   "));
+    try std.testing.expect(hashPrefixId("sess-42") != 0);
+    try std.testing.expectEqual(hashPrefixId("sess-42"), hashPrefixId(" sess-42 "));
 }

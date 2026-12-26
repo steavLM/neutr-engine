@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -663,6 +664,8 @@ int32_t strata_prefix_save(void* handle, int32_t kv_len);
 int32_t strata_slot_prefix_save(void* handle, int32_t slot_id, int32_t kv_len);
 int32_t strata_prefix_restore(void* handle, int32_t snap_id);
 void strata_prefix_free(void* handle, int32_t snap_id);
+int32_t strata_resume_lm_head(void* handle, float* out_last_logits);
+int32_t strata_get_cached_argmax(void* handle);
 void strata_get_telemetry(void* handle, float* out_excess, float* out_tail);
 void strata_get_stats(void* handle, strata::RuntimeStats* out_stats);
 void strata_slot_release(void* handle, int32_t slot_id);
@@ -680,6 +683,9 @@ void strata_set_prefill_profile(void* handle, int32_t enabled);
 void strata_set_w3_fp4_prefill(int32_t mode);
 void strata_set_v135_lt_mask(void* handle, int32_t mask);
 int32_t strata_hotswap_moe(void* handle, int32_t target_mode, float mass_thresh, int32_t min_k, int32_t max_k, int64_t vmm_cap_mib, int64_t vmm_warm_mib);
+int32_t strata_sleep(void* handle, int32_t level);
+int32_t strata_wake_up(void* handle);
+int32_t strata_is_sleeping(void* handle);
 void strata_set_qsa_enabled(void* handle, int32_t enabled);
 void strata_test_q8x2_quant_dequant(const float* src, float* dst, int32_t cols);
 int32_t strata_load_dflash2(void* handle, const char* dir_path);
@@ -722,6 +728,7 @@ int64_t strata_slot_prefix_state_bytes(void* h, int32_t sid, int32_t kv_len);
 int64_t strata_slot_export_prefix_state(void* h, int32_t sid, int32_t kv_len, uint8_t* out, int64_t cap);
 int32_t strata_slot_import_prefix_state(void* h, int32_t sid, const uint8_t* in, int64_t nbytes);
 int32_t strata_slot_set_cpu_suffix_hints(void* h, int32_t sid, const int32_t* ids, int32_t len);
+int32_t strata_slot_set_cpu_suffix_hints_ex(void* handle, int32_t slot_id, const int32_t* hint_ids, int32_t hint_len, int32_t matched_len, int32_t from_cursor, int32_t source_kind, int32_t recommended_tier);
 const uint8_t* strata_get_ple_host_ptr(void* h, int64_t* out_nbytes, int32_t* out_row_bytes);
 int32_t strata_slot_loopd_pipeline(void* handle, int32_t slot_id, int32_t cur_tok, int32_t pos0, int32_t max_rounds, int32_t token_budget, const strata::SlotSpecParams* sp, const int32_t* eos_ids, int32_t n_eos, int32_t ignore_eos, int32_t block_premature_eos, int32_t* out_toks, int32_t* out_eos_guard_saves);
 int32_t strata_load_loopd_lora(void* handle, const char* ldra_path);

@@ -464,10 +464,16 @@ static int32_t run_spec_devloop_slot0(
       eff_k, eff_rounds, eff_max_out, temperature, top_p, top_k, min_p,
       seed_in, eos_ids_or_null, n_eos);
 
-  // Guard CascadeDF2 against context edge (requires M = 32 headroom across burst)
+  // Guard CascadeDF2 against context edge (requires M = 32 headroom across burst,
+  // or M = 64 when Grace C2C W=64 wide verification is active on spec_runner!)
+  const bool cascade_w64_eligible =
+      rcfg.enable_cascade_df2 &&
+      (h->spec_runner != nullptr && h->spec_runner->d_grace_mailbox != nullptr);
+  const int32_t cascade_req_m =
+      cascade_w64_eligible ? glimmer_wave9::kTree64Nodes : kMaxCascadeBlock;
   if (rcfg.enable_cascade_df2 &&
-      !(eff_max_out > kMaxSpecBlock && rem_ctx >= kMaxCascadeBlock &&
-        pos0 + eff_max_out + kMaxCascadeBlock <= h->max_ctx)) {
+      !(eff_max_out > kMaxSpecBlock && rem_ctx >= cascade_req_m &&
+        pos0 + eff_max_out + cascade_req_m <= h->max_ctx)) {
     rcfg.enable_cascade_df2 = false;
   }
 
@@ -506,16 +512,20 @@ static int32_t run_spec_devloop_slot0(
     rcfg.max_new_tokens     = eff_max_out;
   }
 
+  const bool cascade_w64_active =
+      rcfg.enable_cascade_df2 &&
+      (h->spec_runner != nullptr && h->spec_runner->d_grace_mailbox != nullptr);
   const int32_t active_verify_m =
       (rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? rcfg.tree64_m_budget :
+      (cascade_w64_active)                       ? glimmer_wave9::kTree64Nodes :
       (rcfg.enable_cascade_df2)                  ? kMaxCascadeBlock :
       (glimmer::is_spec_tree_mode(rcfg.mode))    ? glimmer::kSpecTreeNodes :
                                                    (rcfg.draft_k + 1);
-  // Set pad_block = 64 whenever SPEC_GREEDY_TREE64 is eligible so VMM pre-maps full M<=64 pages!
+  // Set pad_block = 64 whenever SPEC_GREEDY_TREE64 or CascadeDF2 W=64 is eligible so VMM pre-maps full M<=64 pages!
   const int32_t pad_block =
-      (rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? glimmer_wave9::kTree64Nodes :
-      (rcfg.enable_cascade_df2)                  ? kMaxCascadeBlock :
-                                                   kMaxSpecBlock;
+      (rcfg.mode == glimmer::SPEC_GREEDY_TREE64 || cascade_w64_active) ? glimmer_wave9::kTree64Nodes :
+      (rcfg.enable_cascade_df2)                                        ? kMaxCascadeBlock :
+                                                                         kMaxSpecBlock;
 
   // Ensure even the FINAL round of a multi-round WHILE burst NEVER writes verify slots past max_ctx!
   if (pos0 + eff_max_out + active_verify_m - 1 > h->max_ctx) {

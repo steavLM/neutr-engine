@@ -527,6 +527,329 @@ struct StrataVmmSlotSet {
   ~StrataVmmSlotSet() { destroy(); }
 };
 
+// =============================================================================
+// Zero-Recapture VMM Slab & Bump Arena (GPU Sleep / Wake, CUDA + ROCm HIP)
+// =============================================================================
+// Reserves a fixed contiguous virtual address range (`va_base`) via CUDA/HIP
+// Driver VMM (`cuMemAddressReserve`). On `sleep(level)`:
+//   * level == 1: copies physical device bytes to host RAM backup, then unmaps
+//                 and releases physical GPU handles (`cuMemUnmap` + `cuMemRelease`)
+//                 while KEEPING `va_base` reserved -> 0 CUDA/HIP graph recapture!
+//   * level == 2: skips host backup (caller reloads or zeroes on wake) and
+//                 immediately unmaps + releases physical GPU handles.
+// On `wake(stream)`: remaps fresh physical chunks at the EXACT SAME `va_base`,
+// restores host backup (if level == 1) or zeroes (if level == 2 && zero_on_wake),
+// and runs a ROCm coherency sync when `STRATA_HIP_AMD` is defined.
+struct StrataVmmSlab {
+  int device_id = 0;
+  size_t gran = 0;
+  size_t logical_bytes = 0;
+  size_t mapped_bytes_size = 0;  // granularity-aligned VA & physical size
+  vmm_detail::CUmemAllocationProp prop{};
+  vmm_detail::CUmemAccessDesc access{};
+  vmm_detail::CUdeviceptr va_base = 0;
+  std::vector<vmm_detail::CUmemGenericAllocationHandle> chunks;
+  std::vector<uint8_t> host_backup;
+  bool mapped = false;
+  int32_t slept_level = 0;
+
+  bool active() const noexcept { return va_base != 0 && mapped_bytes_size > 0; }
+  bool is_sleeping() const noexcept { return active() && !mapped && slept_level > 0; }
+
+  template <typename T = void>
+  T* ptr() const noexcept {
+    return reinterpret_cast<T*>(va_base);
+  }
+
+  size_t physical_bytes() const noexcept { return mapped ? mapped_bytes_size : 0u; }
+
+  bool init(int dev_id, size_t bytes, cudaStream_t zero_stream = nullptr) {
+    destroy();
+    if (bytes == 0) return false;
+    auto& api = vmm_detail::driver();
+    if (!api.load()) return false;
+    if (cudaSetDevice(dev_id) != cudaSuccess) return false;
+    (void)cudaFree(nullptr);
+    if (api.cuInit(0) != vmm_detail::kCudaSuccess) return false;
+
+    vmm_detail::CUdevice cdev = 0;
+    if (api.cuDeviceGet(&cdev, dev_id) != vmm_detail::kCudaSuccess) return false;
+    int vmm_ok = 0;
+    if (api.cuDeviceGetAttribute(&vmm_ok, vmm_detail::kAttrVmmSupported, cdev) != vmm_detail::kCudaSuccess || !vmm_ok) {
+      return false;
+    }
+
+    std::memset(&prop, 0, sizeof(prop));
+    prop.type = vmm_detail::kMemAllocTypePinned;
+    prop.location.type = vmm_detail::kMemLocTypeDevice;
+    prop.location.id = cdev;
+
+    size_t g = 0;
+    if (api.cuMemGetAllocationGranularity(&g, &prop, vmm_detail::kMemGranMinimum) != vmm_detail::kCudaSuccess || g == 0) {
+      return false;
+    }
+
+    std::memset(&access, 0, sizeof(access));
+    access.location.type = vmm_detail::kMemLocTypeDevice;
+    access.location.id = cdev;
+    access.flags = vmm_detail::kMemAccessReadWrite;
+
+    const size_t aligned = ((bytes + g - 1u) / g) * g;
+    vmm_detail::CUdeviceptr va = 0;
+    if (api.cuMemAddressReserve(&va, aligned, g, 0, 0) != vmm_detail::kCudaSuccess || va == 0) {
+      return false;
+    }
+
+    device_id = dev_id;
+    gran = g;
+    logical_bytes = bytes;
+    mapped_bytes_size = aligned;
+    va_base = va;
+    mapped = false;
+    slept_level = 0;
+
+    if (!map_physical(zero_stream, /*zero_fill=*/true)) {
+      destroy();
+      return false;
+    }
+    return true;
+  }
+
+  bool map_physical(cudaStream_t s = nullptr, bool zero_fill = false) {
+    if (!active()) return false;
+    if (mapped) return true;
+    auto& api = vmm_detail::driver();
+    // Chunk physical backing in 64 MiB handles (aligned to `gran`) so large slabs
+    // avoid thousands of tiny cuMemCreate calls while staying resilient to fragmentation.
+    const size_t chunk_sz = std::max<size_t>(gran, ((64ULL << 20) / gran) * gran);
+    chunks.clear();
+    size_t off = 0;
+    bool ok = true;
+    while (off < mapped_bytes_size) {
+      const size_t take = std::min<size_t>(chunk_sz, mapped_bytes_size - off);
+      vmm_detail::CUmemGenericAllocationHandle h = 0;
+      if (api.cuMemCreate(&h, take, &prop, 0) != vmm_detail::kCudaSuccess) {
+        ok = false;
+        break;
+      }
+      if (api.cuMemMap(va_base + off, take, 0, h, 0) != vmm_detail::kCudaSuccess) {
+        (void)api.cuMemRelease(h);
+        ok = false;
+        break;
+      }
+      if (api.cuMemSetAccess(va_base + off, take, &access, 1) != vmm_detail::kCudaSuccess) {
+        (void)api.cuMemUnmap(va_base + off, take);
+        (void)api.cuMemRelease(h);
+        ok = false;
+        break;
+      }
+      chunks.push_back(h);
+      off += take;
+    }
+    if (!ok) {
+      unmap_physical_unlocked();
+      return false;
+    }
+    mapped = true;
+    if (zero_fill) {
+      if (s) {
+        (void)cudaMemsetAsync(reinterpret_cast<void*>(va_base), 0, mapped_bytes_size, s);
+      } else {
+        (void)cudaMemset(reinterpret_cast<void*>(va_base), 0, mapped_bytes_size);
+      }
+    }
+#ifdef STRATA_HIP_AMD
+    if (s) {
+      (void)cudaStreamSynchronize(s);
+    } else {
+      (void)cudaDeviceSynchronize();
+    }
+#endif
+    return true;
+  }
+
+  void unmap_physical_unlocked() {
+    if (!active()) return;
+    auto& api = vmm_detail::driver();
+    const size_t chunk_sz = (gran > 0) ? std::max<size_t>(gran, ((64ULL << 20) / gran) * gran) : 0u;
+    size_t off = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      const size_t take = std::min<size_t>(chunk_sz, mapped_bytes_size - off);
+      (void)api.cuMemUnmap(va_base + off, take);
+      if (chunks[i] != 0) (void)api.cuMemRelease(chunks[i]);
+      off += take;
+    }
+    chunks.clear();
+    mapped = false;
+  }
+
+  // Caller MUST synchronize all GPU streams touching this slab before calling sleep()!
+  bool sleep(int32_t level, bool preserve_on_l1 = true) {
+    if (!active()) return true;
+    if (!mapped) {
+      slept_level = level;
+      return true;
+    }
+    if (level == 1 && preserve_on_l1) {
+      try {
+        host_backup.resize(logical_bytes);
+      } catch (...) {
+        host_backup.clear();
+        host_backup.shrink_to_fit();
+        return false;
+      }
+      const cudaError_t ce = cudaMemcpy(
+          host_backup.data(), reinterpret_cast<const void*>(va_base),
+          logical_bytes, cudaMemcpyDeviceToHost);
+      if (ce != cudaSuccess) {
+        host_backup.clear();
+        host_backup.shrink_to_fit();
+        return false;
+      }
+    } else {
+      host_backup.clear();
+      host_backup.shrink_to_fit();
+    }
+    unmap_physical_unlocked();
+    slept_level = level;
+    return true;
+  }
+
+  // Remaps physical backing at the exact preserved VA and restores Level-1 host backup (if any).
+  bool wake(cudaStream_t s = nullptr, bool zero_if_no_backup = true) {
+    if (!active()) return true;
+    if (mapped) {
+      slept_level = 0;
+      return true;
+    }
+    const bool has_backup = !host_backup.empty() && host_backup.size() == logical_bytes;
+    if (!map_physical(s, /*zero_fill=*/(!has_backup && zero_if_no_backup))) {
+      return false;
+    }
+    if (has_backup) {
+      const cudaError_t ce = s
+          ? cudaMemcpyAsync(reinterpret_cast<void*>(va_base), host_backup.data(),
+                            logical_bytes, cudaMemcpyHostToDevice, s)
+          : cudaMemcpy(reinterpret_cast<void*>(va_base), host_backup.data(),
+                       logical_bytes, cudaMemcpyHostToDevice);
+      if (ce != cudaSuccess) {
+        unmap_physical_unlocked();
+        return false;
+      }
+      if (s) (void)cudaStreamSynchronize(s);
+      host_backup.clear();
+      host_backup.shrink_to_fit();
+    }
+    slept_level = 0;
+    return true;
+  }
+
+  void destroy() {
+    host_backup.clear();
+    host_backup.shrink_to_fit();
+    if (active()) {
+      if (mapped || !chunks.empty()) {
+        unmap_physical_unlocked();
+      }
+      (void)vmm_detail::driver().cuMemAddressFree(va_base, mapped_bytes_size);
+    }
+    va_base = 0;
+    logical_bytes = 0;
+    mapped_bytes_size = 0;
+    gran = 0;
+    mapped = false;
+    slept_level = 0;
+  }
+
+  ~StrataVmmSlab() { destroy(); }
+};
+
+// Multi-slab bump arena of fixed-VA VMM slabs (supports sub-allocating per-layer
+// weight tensors while retaining zero-recapture sleep/wake across the entire set).
+struct StrataVmmArena {
+  int device_id = 0;
+  size_t slab_bytes = 512ULL << 20;  // 512 MiB default slab granularity
+  std::vector<StrataVmmSlab*> slabs;
+  size_t cur_off = 0;
+  size_t total_allocated = 0;
+  int32_t slept_level = 0;
+
+  bool active() const noexcept { return !slabs.empty(); }
+  bool is_sleeping() const noexcept { return slept_level > 0; }
+
+  void configure(int dev_id, size_t default_slab_bytes = (512ULL << 20)) {
+    device_id = dev_id;
+    slab_bytes = std::max<size_t>(64ULL << 20, default_slab_bytes);
+  }
+
+  void* alloc(size_t bytes, size_t align = 256u) {
+    if (bytes == 0 || slept_level > 0) return nullptr;
+    const size_t a = std::max<size_t>(16u, align);
+    if (!slabs.empty()) {
+      const size_t aligned_off = (cur_off + a - 1u) & ~(a - 1u);
+      if (aligned_off + bytes <= slabs.back()->logical_bytes) {
+        cur_off = aligned_off + bytes;
+        total_allocated += bytes;
+        return slabs.back()->ptr<uint8_t>() + aligned_off;
+      }
+    }
+    const size_t new_sz = std::max<size_t>(slab_bytes, ((bytes + (2ULL << 20) - 1u) / (2ULL << 20)) * (2ULL << 20));
+    auto* slab = new StrataVmmSlab();
+    if (!slab->init(device_id, new_sz)) {
+      delete slab;
+      return nullptr;
+    }
+    slabs.push_back(slab);
+    cur_off = bytes;
+    total_allocated += bytes;
+    return slab->ptr<void>();
+  }
+
+  size_t physical_bytes() const noexcept {
+    size_t tot = 0;
+    for (const auto* s : slabs) {
+      if (s) tot += s->physical_bytes();
+    }
+    return tot;
+  }
+
+  bool sleep(int32_t level, bool preserve_on_l1 = true) {
+    if (slept_level > 0) return true;
+    for (size_t i = 0; i < slabs.size(); ++i) {
+      if (!slabs[i]->sleep(level, preserve_on_l1)) {
+        for (size_t j = 0; j < i; ++j) (void)slabs[j]->wake(nullptr, false);
+        return false;
+      }
+    }
+    slept_level = level;
+    return true;
+  }
+
+  bool wake(cudaStream_t s = nullptr, bool zero_if_no_backup = false) {
+    if (slept_level == 0) return true;
+    for (auto* sl : slabs) {
+      if (!sl->wake(s, zero_if_no_backup)) return false;
+    }
+    slept_level = 0;
+    return true;
+  }
+
+  void destroy() {
+    for (auto* sl : slabs) {
+      if (sl) {
+        sl->destroy();
+        delete sl;
+      }
+    }
+    slabs.clear();
+    cur_off = 0;
+    total_allocated = 0;
+    slept_level = 0;
+  }
+
+  ~StrataVmmArena() { destroy(); }
+};
+
 }  // namespace strata
 
 #endif  // __CUDACC__

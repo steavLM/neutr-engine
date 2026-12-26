@@ -2864,17 +2864,18 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
   rcfg.is_neutr             = df2_is_neutr;
   rcfg.target_writes_argmax = true;
   const bool is_greedy_t = (temperature <= glimmer::kSpecGreedyTempEps);
+  const bool is_ze_safe  = (!is_greedy_t) && (hyperdrive_mode == GLIMMER_HYPERDRIVE_SAFE);
   const bool kv_allows_cascade =
       !is_tp() &&
       (cascade_df2_enabled != 0) &&
-      is_greedy_t &&
+      (is_greedy_t || is_ze_safe) &&
       (rcfg.max_new_tokens > 16) &&
       (hyperdrive_mode != GLIMMER_HYPERDRIVE_OFF) &&
       (kv_mode != GLIMMER_KV_NARMER_NOPE) &&
       (kv_mode != GLIMMER_KV_NARMER_ORBITAL) &&
       !is_kivi2_mode();
   rcfg.enable_cascade_df2   = kv_allows_cascade && (rcfg.draft_k == 15);
-  if (!is_greedy_t) {
+  if (!is_greedy_t && !is_ze_safe) {
     rcfg.cascade_cfg.t_ver16_ms        = 70.0f;
     rcfg.cascade_cfg.t_ver32_ms        = 105.0f;
     rcfg.cascade_cfg.min_p_tail        = 0.92f;
@@ -2910,7 +2911,7 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
     rcfg.cascade_cfg.min_e1            = 7.0f;
     rcfg.cascade_cfg.hysteresis_margin = 0.05f;
   }
-  if (is_greedy_t) {
+  if (is_greedy_t || is_ze_safe) {
     static const float env_tver16 = []() -> float {
       const char* ev = std::getenv("NEUTR_CASCADE_TVER16_MS");
       if (!ev || !ev[0]) return -1.0f;

@@ -820,6 +820,16 @@ pub const WarpPdaCompileRequest = union(enum) {
     precompiled: grammar_pda.CompiledSchemaHandle,
 };
 
+/// Returns `true` iff `tc` forces output to begin immediately at `<atem:function_calls>`
+/// (`.required`, `.named`, `.required_subset`), and `false` for `.auto_subset` (where normal
+/// prose/thinking is permitted before or instead of an allowed tool invocation).
+pub inline fn isForcedAtemToolChoice(tc: grammar_pda.ToolChoiceConstraint) bool {
+    return switch (tc) {
+        .required, .named, .required_subset => true,
+        .auto_subset => false,
+    };
+}
+
 /// Uploads a pinned `CompiledSchemaHandle`'s contiguous 346,304-byte wire payload
 /// (`[WarpPdaTable (144,256 B) | uint8_t token_trans_cls[202,048]]`) to GPU `slot_id` with ZERO copy!
 /// Returns `GLIMMER_W8_ERR_UNSUPPORTED` when the loaded `.so` lacks `glimmer_wave8_set_slot_warp_pda` (P0-2).
@@ -2197,4 +2207,75 @@ test "7. CUDA P0-1: 346,304 B contiguous [WarpPdaTable | token_trans_cls[202048]
     // Verify printable ASCII string/digit tokens map to non-zero transition classes in wire_cls!
     try std.testing.expect(wire_cls['a'] != 0);
     try std.testing.expect(wire_cls['5'] != 0);
+}
+
+test "8. Wave8Runtime ATEM allowed_tools required_subset & auto_subset compilation + cache reuse" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "{",          "}",            "[",            "]",             ":",
+        ",",          "\"",           "0",            "-",             ".",
+        "true",       "false",        "null",         "{\"",           "\":\"",
+        "\":{\"",     "\":",          ",\"",          "\",",           "\",\"",
+        "\"}",        "\":[",         "\"]",          "<",             "</",
+        ">",          "=\"",          "\">",          "atem",          "call",
+        " name",      "\n",           "function",     "_calls",        "invoke",
+        "parameter",  "alpha",        "beta",         "gamma",         "x",
+    };
+    const is_sp = [_]bool{false} ** pieces.len;
+    var pre = try grammar_pda.VocabPreclassifier.initFromDecodedSlices(alloc, &pieces, &is_sp);
+    defer pre.deinit();
+
+    var eng = MockWave8Engine{};
+    const lib = MockWave8Engine.makeMockCabi(true);
+    const rt = try alloc.create(Wave8Runtime);
+    rt.* = .{
+        .allocator = alloc,
+        .vocab_pre = pre,
+        .schema_cache = grammar_pda.CompiledSchemaCache.init(alloc, 16),
+        .response_store = api_v2.ResponseChainStore.init(alloc, 16),
+        .history_capacity = 16,
+        .configured_flags = WAVE9_DEFAULT_LOSSLESS_FLAGS,
+        .active_flags = WAVE9_DEFAULT_LOSSLESS_FLAGS,
+        .cabi_supported = true,
+        .warp_pda_cabi_available = true,
+    };
+    // Ownership of `pre` transferred into `rt.vocab_pre`; prevent double-free by not calling `pre.deinit()` directly.
+    defer {
+        rt.vocab_pre = null;
+        rt.deinit();
+    }
+
+    const tj =
+        \\[{"type":"function","function":{"name":"alpha","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}},
+        \\ {"type":"function","function":{"name":"beta","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}},
+        \\ {"type":"function","function":{"name":"gamma","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}}]
+    ;
+
+    const sub_ab = [_][]const u8{ "alpha", "beta" };
+    const sub_ba = [_][]const u8{ "beta", "alpha" };
+    try std.testing.expect(isForcedAtemToolChoice(.{ .required_subset = &sub_ab }));
+    try std.testing.expect(!isForcedAtemToolChoice(.{ .auto_subset = &sub_ab }));
+    try std.testing.expect(!isForcedAtemToolChoice(.{ .auto_subset = &.{} }));
+
+    {
+        var g1 = try bindSlotWarpPda(rt, &lib, @ptrCast(&eng), 0, .{
+            .atem_tools = .{ .tools_json = tj, .tool_choice = .{ .auto_subset = &sub_ab }, .format = .atem_function_calls_xml },
+        });
+        defer g1.deinit();
+        try std.testing.expectEqual(@as(u32, 346_304), eng.warp_pda_last_bytes);
+    }
+    {
+        var g2 = try bindSlotWarpPda(rt, &lib, @ptrCast(&eng), 0, .{
+            .atem_tools = .{ .tools_json = tj, .tool_choice = .{ .auto_subset = &sub_ba }, .format = .atem_function_calls_xml },
+        });
+        defer g2.deinit();
+        try std.testing.expectEqual(@as(u64, 1), rt.schemaCacheStats().hits);
+    }
+    {
+        var g3 = try bindSlotWarpPda(rt, &lib, @ptrCast(&eng), 0, .{
+            .atem_tools = .{ .tools_json = tj, .tool_choice = .{ .required_subset = &sub_ab }, .format = .atem_function_calls_xml },
+        });
+        defer g3.deinit();
+        try std.testing.expectEqual(@as(u64, 2), rt.schemaCacheStats().misses);
+    }
 }

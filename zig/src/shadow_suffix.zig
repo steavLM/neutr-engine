@@ -278,9 +278,294 @@ pub fn shadowStripLineNumbers(allocator: std.mem.Allocator, raw: []const u8) !?[
     return try out.toOwnedSlice();
 }
 
+/// Build unified-diff `+`/`-`/` ` prefixed shadow view of raw UTF-8 text so
+/// unified-diff patches match unmodified source text directly across `+/-` prefixes.
+pub fn shadowUnifiedDiff(allocator: std.mem.Allocator, raw: []const u8, prefix_ch: u8) ![]u8 {
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    try out.ensureTotalCapacity(raw.len + raw.len / 16 + 16);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        try out.append(prefix_ch);
+        const nl_opt = std.mem.indexOfScalarPos(u8, raw, pos, '\n');
+        const end = if (nl_opt) |nl| nl + 1 else raw.len;
+        try out.appendSlice(raw[pos..end]);
+        pos = end;
+    }
+    return try out.toOwnedSlice();
+}
+
+const PolyColumnFit = struct {
+    ok: bool = false,
+    deg: usize = 0,
+    tab: [4]i64 = .{ 0, 0, 0, 0 },
+
+    fn advance(self: *PolyColumnFit) i64 {
+        var k: usize = self.deg;
+        while (k > 0) {
+            k -= 1;
+            self.tab[k] += self.tab[k + 1];
+        }
+        return self.tab[0];
+    }
+};
+
+fn fitPolynomialColumn(vals: []const i64) PolyColumnFit {
+    var fit = PolyColumnFit{};
+    const n = vals.len;
+    if (n < 3 or n > 12) return fit;
+
+    var lvl: [4][12]i64 = undefined;
+    var len: [4]usize = .{ 0, 0, 0, 0 };
+    len[0] = n;
+    for (0..n) |i| lvl[0][i] = vals[i];
+    for (1..4) |k| {
+        len[k] = if (len[k - 1] > 0) len[k - 1] - 1 else 0;
+        for (0..len[k]) |i| {
+            lvl[k][i] = lvl[k - 1][i + 1] - lvl[k - 1][i];
+        }
+    }
+
+    for (0..4) |deg| {
+        const need: usize = if (deg == 0) 3 else deg + 2;
+        if (n < need or len[deg] < 2) continue;
+        var constant = true;
+        for (1..len[deg]) |i| {
+            if (lvl[deg][i] != lvl[deg][0]) {
+                constant = false;
+                break;
+            }
+        }
+        if (!constant) continue;
+        fit.ok = true;
+        fit.deg = deg;
+        for (0..deg + 1) |k| fit.tab[k] = lvl[k][len[k] - 1];
+        return fit;
+    }
+    return fit;
+}
+
+inline fn isDigitTok(tok: i32, digit0: i32) bool {
+    return tok >= digit0 and tok <= digit0 + 9;
+}
+
+/// Proposes up to `out.len` exact continuation tokens for repeating structured
+/// templates containing polynomial numeric columns (degrees 0..3) over single-digit
+/// token IDs `[digit0, digit0 + 9]`. Strictly lossless (verified by target model).
+pub fn numericProgressionDraft(hist: []const i32, digit0: i32, out: []i32) usize {
+    if (out.len == 0 or digit0 < 0 or hist.len < 9) return 0;
+    const cap_k = @min(out.len, 63);
+
+    const TokSeg = struct {
+        is_num: bool,
+        value: i64,
+        width: usize,
+        zero_pad: bool,
+        lit_start: usize,
+        lit_len: usize,
+    };
+
+    const win_start: usize = if (hist.len > 512) hist.len - 512 else 0;
+    var segs_buf: [512]TokSeg = undefined;
+    var ns: usize = 0;
+
+    var i: usize = win_start;
+    while (i < hist.len and ns < segs_buf.len) {
+        if (isDigitTok(hist[i], digit0)) {
+            const d0 = i;
+            var val: i64 = 0;
+            var overflow = false;
+            while (i < hist.len and isDigitTok(hist[i], digit0)) {
+                if (i - d0 >= 12) {
+                    overflow = true;
+                    break;
+                }
+                val = val * 10 + @as(i64, hist[i] - digit0);
+                i += 1;
+            }
+            if (overflow) {
+                while (i < hist.len and isDigitTok(hist[i], digit0)) : (i += 1) {}
+                segs_buf[ns] = .{ .is_num = false, .value = 0, .width = 0, .zero_pad = false, .lit_start = d0, .lit_len = i - d0 };
+            } else {
+                const w = i - d0;
+                const zpad = (w > 1 and hist[d0] == digit0);
+                segs_buf[ns] = .{ .is_num = true, .value = val, .width = w, .zero_pad = zpad, .lit_start = d0, .lit_len = w };
+            }
+            ns += 1;
+        } else {
+            const l0 = i;
+            while (i < hist.len and !isDigitTok(hist[i], digit0)) : (i += 1) {}
+            segs_buf[ns] = .{ .is_num = false, .value = 0, .width = 0, .zero_pad = false, .lit_start = l0, .lit_len = i - l0 };
+            ns += 1;
+        }
+    }
+    if (ns < 6) return 0;
+
+    const segs = segs_buf[0..ns];
+
+    var P: usize = 2;
+    while (P <= 16) : (P += 1) {
+        var tail_lit: usize = 0;
+        while (tail_lit <= 1) : (tail_lit += 1) {
+            if (tail_lit == 1 and segs[ns - 1].is_num) continue;
+            if (ns < tail_lit) continue;
+            const end_s = ns - tail_lit;
+            if (end_s < 3 * P) continue;
+
+            var n_rows: usize = 1;
+            while (n_rows < 8 and end_s >= (n_rows + 1) * P) {
+                const row_cur = end_s - (n_rows + 1) * P;
+                const row_last = end_s - P;
+                var match = true;
+                for (0..P) |j| {
+                    const a = segs[row_cur + j];
+                    const b = segs[row_last + j];
+                    if (a.is_num != b.is_num) {
+                        match = false;
+                        break;
+                    }
+                    if (!a.is_num) {
+                        if (a.lit_len != b.lit_len or
+                            !std.mem.eql(i32, hist[a.lit_start .. a.lit_start + a.lit_len], hist[b.lit_start .. b.lit_start + b.lit_len]))
+                        {
+                            match = false;
+                            break;
+                        }
+                    }
+                }
+                if (!match) break;
+                n_rows += 1;
+            }
+            if (n_rows < 3) continue;
+
+            var start_seg_j: usize = 0;
+            var lit_skip_toks: usize = 0;
+            if (tail_lit == 1) {
+                const tpl0 = segs[end_s - P];
+                const tail = segs[ns - 1];
+                if (tpl0.is_num or tail.lit_len > tpl0.lit_len) continue;
+                if (!std.mem.eql(i32, hist[tpl0.lit_start .. tpl0.lit_start + tail.lit_len], hist[tail.lit_start .. tail.lit_start + tail.lit_len])) {
+                    continue;
+                }
+                if (tail.lit_len == tpl0.lit_len) {
+                    start_seg_j = 1;
+                    lit_skip_toks = 0;
+                } else {
+                    start_seg_j = 0;
+                    lit_skip_toks = tail.lit_len;
+                }
+            }
+
+            var col_fits: [16]PolyColumnFit = .{PolyColumnFit{}} ** 16;
+            var col_pad_width: [16]usize = .{0} ** 16;
+            var all_cols_ok = true;
+            var any_num_col = false;
+            var col_vals_buf: [12]i64 = undefined;
+
+            for (0..P) |j| {
+                const ref_idx = end_s - P + j;
+                if (!segs[ref_idx].is_num) continue;
+                any_num_col = true;
+                var all_zpad = true;
+                const zwidth = segs[ref_idx].width;
+                for (0..n_rows) |r| {
+                    const s = segs[end_s - (n_rows - r) * P + j];
+                    col_vals_buf[r] = s.value;
+                    if (!s.zero_pad or s.width != zwidth) all_zpad = false;
+                }
+                const f = fitPolynomialColumn(col_vals_buf[0..n_rows]);
+                if (!f.ok) {
+                    all_cols_ok = false;
+                    break;
+                }
+                col_fits[j] = f;
+                if (all_zpad) col_pad_width[j] = zwidth;
+            }
+            if (!all_cols_ok or !any_num_col) continue;
+
+            var emitted: usize = 0;
+            var j = start_seg_j;
+            var first_skip = lit_skip_toks;
+            while (emitted < cap_k) {
+                const tpl = segs[end_s - P + j];
+                if (!tpl.is_num) {
+                    var t = first_skip;
+                    while (t < tpl.lit_len and emitted < cap_k) : (t += 1) {
+                        out[emitted] = hist[tpl.lit_start + t];
+                        emitted += 1;
+                    }
+                    first_skip = 0;
+                } else {
+                    const next_v = col_fits[j].advance();
+                    if (next_v < 0) return emitted;
+                    var digits: [24]u8 = undefined;
+                    var nd: usize = 0;
+                    var tmp: i64 = next_v;
+                    while (true) {
+                        digits[nd] = @intCast(@as(u8, '0') + @as(u8, @intCast(@mod(tmp, 10))));
+                        nd += 1;
+                        tmp = @divTrunc(tmp, 10);
+                        if (tmp == 0 or nd >= 20) break;
+                    }
+                    while (nd < col_pad_width[j] and nd < 20) {
+                        digits[nd] = '0';
+                        nd += 1;
+                    }
+                    var d = nd;
+                    while (d > 0 and emitted < cap_k) {
+                        d -= 1;
+                        out[emitted] = digit0 + @as(i32, digits[d] - '0');
+                        emitted += 1;
+                    }
+                }
+                j = (j + 1) % P;
+            }
+            if (emitted > 0) return emitted;
+        }
+    }
+    return 0;
+}
+
 // =============================================================================
 // Unit Tests
 // =============================================================================
+
+test "numericProgressionDraft predicts degree 0..2 progressions and zero-padding" {
+    const digit0: i32 = 100;
+    const tok_row: i32 = 500;
+    const tok_col: i32 = 501;
+    const tok_nl: i32 = 502;
+    // "row 1: 1\nrow 2: 4\nrow 3: 9\nrow 4: 16\nrow 5: 25\n"
+    const hist = [_]i32{
+        tok_row, digit0 + 1, tok_col, digit0 + 1, tok_nl,
+        tok_row, digit0 + 2, tok_col, digit0 + 4, tok_nl,
+        tok_row, digit0 + 3, tok_col, digit0 + 9, tok_nl,
+        tok_row, digit0 + 4, tok_col, digit0 + 1, digit0 + 6, tok_nl,
+        tok_row, digit0 + 5, tok_col, digit0 + 2, digit0 + 5, tok_nl,
+    };
+    var out: [32]i32 = undefined;
+    const n = numericProgressionDraft(&hist, digit0, &out);
+    try std.testing.expect(n >= 12);
+    // Next row: "row 6: 36\n"
+    try std.testing.expectEqual(tok_row, out[0]);
+    try std.testing.expectEqual(digit0 + 6, out[1]);
+    try std.testing.expectEqual(tok_col, out[2]);
+    try std.testing.expectEqual(digit0 + 3, out[3]);
+    try std.testing.expectEqual(digit0 + 6, out[4]);
+    try std.testing.expectEqual(tok_nl, out[5]);
+    // Following row: "row 7: 49\n"
+    try std.testing.expectEqual(tok_row, out[6]);
+    try std.testing.expectEqual(digit0 + 7, out[7]);
+    try std.testing.expectEqual(tok_col, out[8]);
+    try std.testing.expectEqual(digit0 + 4, out[9]);
+    try std.testing.expectEqual(digit0 + 9, out[10]);
+    try std.testing.expectEqual(tok_nl, out[11]);
+
+    // Unified-diff shadow transform
+    const diff = try shadowUnifiedDiff(std.testing.allocator, "line1\nline2\n", '+');
+    defer std.testing.allocator.free(diff);
+    try std.testing.expectEqualStrings("+line1\n+line2\n", diff);
+}
 
 test "WideVerifyPolicy enforces non-wasteful W=16/32/64 escalation" {
     const pol = WideVerifyPolicy{};

@@ -93,11 +93,16 @@ enum GlimmerGraceSource : int32_t {
 };
 
 enum GlimmerGraceFlags : uint32_t {
-  GLIMMER_GRACE_FLAG_NONE       = 0u,
-  GLIMMER_GRACE_FLAG_RENAMED    = 1u << 0,  // AlphaSAM emitted >= 1 renamed identifier/literal
-  GLIMMER_GRACE_FLAG_DEEP_GT4K  = 1u << 1,  // Match distance > 4,096 (beyond GPU 4K ring!)
-  GLIMMER_GRACE_FLAG_TURN1_COLD = 1u << 2,  // Cold Turn-1 workspace hit from GraceCorpusIndex
-  GLIMMER_GRACE_FLAG_TIP_EXT    = 1u << 3,  // Tip extension anchored at tip of DFlash-2 draft
+  GLIMMER_GRACE_FLAG_NONE         = 0u,
+  GLIMMER_GRACE_FLAG_RENAMED      = 1u << 0,  // AlphaSAM emitted >= 1 renamed identifier/literal
+  GLIMMER_GRACE_FLAG_DEEP_GT4K    = 1u << 1,  // Match distance > 4,096 (beyond GPU 4K ring!)
+  GLIMMER_GRACE_FLAG_TURN1_COLD   = 1u << 2,  // Cold Turn-1 workspace hit from GraceCorpusIndex
+  GLIMMER_GRACE_FLAG_TIP_EXT      = 1u << 3,  // Tip extension anchored at tip of DFlash-2 draft
+  GLIMMER_GRACE_FLAG_WIDE_32      = 1u << 4,  // Eligible for W=32 wide verification escalation
+  GLIMMER_GRACE_FLAG_WIDE_64      = 1u << 5,  // Eligible for W=64 wide verification escalation
+  GLIMMER_GRACE_FLAG_FROM_CURSOR  = 1u << 6,  // Draft originated from cursor-locked SAM continuation
+  GLIMMER_GRACE_FLAG_SHADOW_VIEW  = 1u << 7,  // Draft originated from lazy shadow view (JSON/diff/line-strip)
+  GLIMMER_GRACE_FLAG_NUMERIC_PROG = 1u << 8,  // Draft originated from polynomial numeric progression
 };
 
 enum GlimmerCancelReason : uint32_t {
@@ -712,6 +717,9 @@ void k_glimmer_poll_grace_mailbox(
       const uint32_t if_v = (existing_bypass != 0) ? 0u : 1u;
       if (d_meta_out != nullptr) {
         GlimmerGracePollMeta m{};
+        m.draft_len     = existing_len;
+        m.match_len     = existing_mlen;
+        m.flags         = 0u;
         m.bypass_dflash = existing_bypass;
         m.dflash_if_val = if_v;
         d_meta_out[b]   = m;

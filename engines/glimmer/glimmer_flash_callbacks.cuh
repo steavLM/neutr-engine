@@ -15,6 +15,22 @@
 
 namespace glimmer_engine {
 
+// Offset variant of k_glimmer_mask_emitted_tail for W=64 chunks without overflowing d_emitted_masked[32] (0B spills!).
+__global__ __launch_bounds__(32)
+void k_glimmer_mask_emitted_tail_offset(
+    const int32_t* __restrict__ d_src,
+    const int32_t* __restrict__ d_n_comm,
+    int32_t*       __restrict__ d_dst,
+    int32_t                     offset,
+    int32_t                     chunk_len) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid < chunk_len) {
+    const int32_t idx = offset + tid;
+    const int32_t n   = *d_n_comm;
+    d_dst[tid] = (idx < n) ? d_src[idx] : -1;
+  }
+}
+
 void GlimmerBaseVerifyCallback::operator()(
     const glimmer::GlimmerVerifyRequest& req, cudaStream_t s) const {
   if (h->is_tp()) {
@@ -156,14 +172,22 @@ void GlimmerBaseInjectCallback::operator()(
         cctx.d_accepted_tree_indices, h->df2_is_neutr, h->df2_spline_tbl, s);
   }
 
-  // 4. Keep :8086 DynCtx OOV cache updated with emitted tokens (100% WHILE-graph safe; committed <= 32!)
+  // 4. Keep :8086 DynCtx OOV cache updated with emitted tokens (100% WHILE-graph safe; chunked <= 32 for W=64!)
   if (h->is_superluminal_tier() && h->dynctx.active &&
       cctx.d_round_emitted != nullptr && h->d_emitted_masked != nullptr) {
-    const int32_t dyn_n = std::min<int32_t>(cctx.n_verify_tokens, kMaxCascadeBlock);
-    k_glimmer_mask_emitted_tail<<<1u, 32u, 0, s>>>(
-        cctx.d_round_emitted, cctx.d_n_committed, h->d_emitted_masked, dyn_n);
-    h->dynctx.ingest_and_pack_gpu(
-        h->lm_weight_view(), sid, h->d_emitted_masked, dyn_n, s, 64);
+    const int32_t total_n = std::min<int32_t>(cctx.n_verify_tokens, glimmer::kSpecMaxVerifyNodes);
+    for (int32_t off = 0; off < total_n; off += kMaxCascadeBlock) {
+      const int32_t chunk = std::min<int32_t>(kMaxCascadeBlock, total_n - off);
+      if (off == 0) {
+        k_glimmer_mask_emitted_tail<<<1u, 32u, 0, s>>>(
+            cctx.d_round_emitted, cctx.d_n_committed, h->d_emitted_masked, chunk);
+      } else {
+        k_glimmer_mask_emitted_tail_offset<<<1u, 32u, 0, s>>>(
+            cctx.d_round_emitted, cctx.d_n_committed, h->d_emitted_masked, off, chunk);
+      }
+      h->dynctx.ingest_and_pack_gpu(
+          h->lm_weight_view(), sid, h->d_emitted_masked, chunk, s, 64);
+    }
   }
 }
 

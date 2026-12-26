@@ -441,7 +441,8 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         !alloc_sc(h->d_slot_ids_batch, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)) ||
         !alloc_sc(h->d_pos_ids_batch, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)) ||
         !alloc_sc(h->d_batch_sample_descs, static_cast<size_t>(kBatchLogitsRows) * sizeof(BatchRowSampleDesc)) ||
-        !alloc_sc(h->d_emitted_masked, static_cast<size_t>(kMaxCascadeBlock) * sizeof(int32_t)) ||
+        !alloc_sc(h->d_emitted_masked, static_cast<size_t>(glimmer::kSpecTree64Nodes) * sizeof(int32_t)) ||
+        !alloc_sc(h->d_slot_last_hidden, static_cast<size_t>(h->max_slots) * kHidden * sizeof(__nv_bfloat16)) ||
         !alloc_sc(h->d_tok_ids, M_ch * sizeof(int32_t)) ||
         !alloc_sc(h->d_h, M_ch * kHidden * sizeof(__nv_bfloat16)) ||
         !alloc_sc(h->d_x_norm, M_ch * kHidden * sizeof(__nv_bfloat16)) ||
@@ -465,6 +466,9 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         h->use_sm120_cublaslt_mlp) {
       if (!h->ensure_w4a16_mlp_scratch()) { delete h; return nullptr; }
     }
+    h->slot_last_hidden_valid.assign(static_cast<size_t>(h->max_slots), 0u);
+    h->slot_last_hidden_seq_len.assign(static_cast<size_t>(h->max_slots), 0);
+    h->slot_last_argmax_tok.assign(static_cast<size_t>(h->max_slots), -1);
 
     // Wave 10 / 10.5 Pre-Allocated Graph-Safe Workspaces (single-GPU; 0 B in TP mode!)
     if (glimmer_lmhead_fused::alloc_workspace(&h->fused_lm_ws, 64, kHidden, 512, dev_prof.device_id) != cudaSuccess) {
@@ -500,11 +504,13 @@ GLIMMER_API GlimmerHandle* glimmer_create(
 
   }
 
-  // 7. Initialize Wave 4-N5 Grace 20-Core NVLink-C2C Coherent Arena + GPU N-Gram / SAM Pool
+  // 7. Initialize Wave 4-N5 Grace 20-Core NVLink-C2C / PCIe Coherent Arena + GPU N-Gram / SAM Pool
   {
     int dev_id = 0;
     (void)cudaGetDevice(&dev_id);
     (void)h->grace_arena.init(dev_id);
+    h->grace_mbox_poll_enabled =
+        h->grace_arena.initialized && !parse_env_bool("NEUTR_DISABLE_GRACE_POLL", false);
   }
   if (h->use_sam) {
     glimmer::GlimmerNgramSamConfig scfg{};
@@ -603,8 +609,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
           GlimmerBaseInjectCallback{h},
           draft_fn);
       if (h->grace_arena.initialized) {
-        const bool enable_grace_mbox_poll =
-            h->grace_arena.caps.is_grace_c2c || parse_env_bool("NEUTR_FORCE_GRACE_POLL", false);
+        const bool enable_grace_mbox_poll = h->grace_mbox_poll_enabled;
         h->spec_runner->set_grace_hooks(
             enable_grace_mbox_poll ? h->grace_arena.d_mailbox : nullptr,
             h->grace_arena.d_cancel);
@@ -666,6 +671,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
   // starves the 78 MiB active SWA KV + streaming weights; cap default persist budget
   // at 16 MiB (leaving 80 MiB unreserved!). Explicit NEUTR_L2_PERSIST_MB overrides.
   size_t l2_pin_bytes = 0;
+  size_t l2_hw_limit_bytes = 0;
   const char* ev_l2_persist_mb = std::getenv("NEUTR_L2_PERSIST_MB");
   const bool explicit_l2_persist_env = (ev_l2_persist_mb != nullptr && ev_l2_persist_mb[0] != '\0');
   if (!explicit_l2_persist_env &&
@@ -696,7 +702,8 @@ GLIMMER_API GlimmerHandle* glimmer_create(
       attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
       attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
       if (cudaStreamSetAttribute(h->stream, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
-        l2_pin_bytes = win_bytes;
+        l2_pin_bytes      = win_bytes;
+        l2_hw_limit_bytes = target_persist;
       } else {
         (void)cudaGetLastError();
       }
@@ -709,12 +716,17 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         h->kv.global_base_bytes(),
         h->kv.global_slot_stride_bytes(),
         /*hit_ratio=*/1.0f);
+    if (l2_pin_bytes > 0) {
+      l2_hw_limit_bytes = dev_prof.recommended_l2_persist_bytes();
+    }
   }
   if (l2_pin_bytes > 0) {
     // P0-3: Preserve glimmer_create Global NoPE KV persisting L2 window (16 MiB default on RTX 5090)!
     // Seed cached window state AFTER register_region() so ensure_hot_window_for_gemm()
     // sees has_active_window_on_stream(h->stream) == true and NEVER shrinks
     // cudaLimitPersistingL2CacheSize (e.g. 48 MiB -> 19.5 MiB on RTX 5090)!
+    h->l2_persist_win_bytes = l2_pin_bytes;
+    h->l2_persist_hw_limit  = (l2_hw_limit_bytes > 0) ? l2_hw_limit_bytes : l2_pin_bytes;
     h->wave8_l2_policy.register_region(
         glimmer_streamk::L2HotRegionKind::SLOT0_NOPE_KV,
         h->kv.global_base_bytes(), l2_pin_bytes);
@@ -951,7 +963,8 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
         !alloc_sc(h->d_slot_ids_batch, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)) ||
         !alloc_sc(h->d_pos_ids_batch, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)) ||
         !alloc_sc(h->d_batch_sample_descs, static_cast<size_t>(kBatchLogitsRows) * sizeof(BatchRowSampleDesc)) ||
-        !alloc_sc(h->d_emitted_masked, static_cast<size_t>(kMaxCascadeBlock) * sizeof(int32_t)) ||
+        !alloc_sc(h->d_emitted_masked, static_cast<size_t>(glimmer::kSpecTree64Nodes) * sizeof(int32_t)) ||
+        !alloc_sc(h->d_slot_last_hidden, static_cast<size_t>(h->max_slots) * kHidden * sizeof(__nv_bfloat16)) ||
         !alloc_sc(h->d_tok_ids, M_ch * sizeof(int32_t)) ||
         !alloc_sc(h->d_h, M_ch * kHidden * sizeof(__nv_bfloat16)) ||
         !alloc_sc(h->d_logits, static_cast<size_t>(kBatchLogitsRows) * kVocab * sizeof(float)) ||
@@ -961,6 +974,9 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
       delete h;
       return nullptr;
     }
+    h->slot_last_hidden_valid.assign(static_cast<size_t>(h->max_slots), 0u);
+    h->slot_last_hidden_seq_len.assign(static_cast<size_t>(h->max_slots), 0);
+    h->slot_last_argmax_tok.assign(static_cast<size_t>(h->max_slots), -1);
   }
 
   // 4. Initialize Multi-GPU TP Engine (single-pass safetensors zero-requant slice + upload across all GPUs!)
@@ -982,6 +998,8 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
 
   // 5. Initialize Grace Coherent Arena + SAM Pool on Rank 0
   (void)h->grace_arena.init(dev_ids[0]);
+  h->grace_mbox_poll_enabled =
+      h->grace_arena.initialized && !parse_env_bool("NEUTR_DISABLE_GRACE_POLL", false);
   if (h->use_sam) {
     glimmer::GlimmerNgramSamConfig scfg{};
     scfg.max_draft_k    = 15;
@@ -1071,8 +1089,7 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
           GlimmerBaseInjectCallback{h},
           draft_fn);
       if (h->grace_arena.initialized) {
-        const bool enable_grace_mbox_poll =
-            h->grace_arena.caps.is_grace_c2c || parse_env_bool("NEUTR_FORCE_GRACE_POLL", false);
+        const bool enable_grace_mbox_poll = h->grace_mbox_poll_enabled;
         h->spec_runner->set_grace_hooks(
             enable_grace_mbox_poll ? h->grace_arena.d_mailbox : nullptr,
             h->grace_arena.d_cancel);
@@ -1166,6 +1183,19 @@ GLIMMER_API int32_t glimmer_slot_reset(GlimmerHandle* h, int32_t slot_id) {
   h->slot_seq_len[slot_id] = 0;
   h->slot_sam_len[slot_id] = 0;
   h->slot_tokens[slot_id].clear();
+  if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
+    h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = 0u;
+  }
+  if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
+    h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = 0;
+  }
+  if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+    h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = -1;
+  }
+  if (h->sleep_level > 0) {
+    if (slot_id == 0) h->ar_tap_count = 0;
+    return GLIMMER_OK;
+  }
   if (slot_id == 0) {
     h->ar_tap_count = 0;
     if (h->spec_state.calib.view.d_tau_depth != nullptr) {
@@ -1273,6 +1303,7 @@ static int32_t glimmer_slot_prefill_chunk_impl(
   if (!h || !tokens || n_tokens <= 0 || slot_id < 0 || slot_id >= h->max_slots) {
     return GLIMMER_ERR_INVALID_ARG;
   }
+  if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
   if (no_sync && (slot_id >= kMaxSlots || is_final_chunk == 0 || out_logits_or_null != nullptr ||
                   h->d_logit_mask[slot_id] != nullptr ||
                   h->slot_needs_wave8_penalties(slot_id) ||
@@ -1318,6 +1349,7 @@ static int32_t glimmer_slot_prefill_chunk_impl(
   const auto t0 = GlimmerHandle::Clock::now();
   int32_t pos = start_pos;
   int32_t done = 0;
+  bool captured_last_hidden = false;
 
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   // Glimmer-PHOTON inference (:8086 single-GPU NVFP4_UNIT/BF16 + QSA-4M, or KIVI-2/orbital-kivi2 INT2-g64).
@@ -1495,6 +1527,7 @@ static int32_t glimmer_slot_prefill_chunk_impl(
       pos  += cur_photon_win;
       done += cur_photon_win;
       h->slot_seq_len[slot_id] = pos;
+      captured_last_hidden = false;
       if (photon_stats_on) {
         h->w12_photon.slot_windows[slot_id]   += 1;
         h->w12_photon.slot_comp_toks[slot_id] += cur_photon_win;
@@ -1769,6 +1802,10 @@ static int32_t glimmer_slot_prefill_chunk_impl(
         orb_tier_hash = h->kv_tier_commit_hash;
       }
 #endif
+      __nv_bfloat16* tp_last_hid_dst =
+          (is_last_iter && h->d_slot_last_hidden != nullptr)
+              ? (h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden)
+              : nullptr;
       if (!h->tp->run_prefill_chunk(
               slot_id, tokens + done, /*r0_vlm_embeds_opt=*/nullptr, chunk, pos,
               chunk_needs_taps, chunk_needs_taps ? h->d_df2_taps : nullptr,
@@ -1781,9 +1818,11 @@ static int32_t glimmer_slot_prefill_chunk_impl(
               /*tap_skip=*/skip,
               /*df2_taps_cap=*/h->df2_taps_cap,
               orb_frame_opt,
-              orb_tier_hash)) {
+              orb_tier_hash,
+              tp_last_hid_dst)) {
         return GLIMMER_ERR_CUDA;
       }
+      if (tp_last_hid_dst != nullptr) captured_last_hidden = true;
       tok_dev_for_sam = h->tp->ranks[0].d_tok_ids;
       if (is_last_chunk) {
         if (use_neutr_cap) {
@@ -1848,6 +1887,16 @@ static int32_t glimmer_slot_prefill_chunk_impl(
         ns.frame.active_len = ns.active_frame_len();
       }
 #endif
+      if (is_last_iter && h->d_slot_last_hidden != nullptr) {
+        const __nv_bfloat16* last_h =
+            h->d_x_norm + static_cast<int64_t>(chunk - 1) * kHidden;
+        cudaMemcpyAsync(
+            h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
+            last_h,
+            static_cast<size_t>(kHidden) * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, h->stream);
+        captured_last_hidden = true;
+      }
     }
 
     if (chunk_needs_taps && cnt > 0) {
@@ -1925,6 +1974,15 @@ static int32_t glimmer_slot_prefill_chunk_impl(
   if (!final_chunk) {
     h->slot_seq_len[slot_id] = pos;
     h->slot_sam_len[slot_id] = pos;
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
+      h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = captured_last_hidden ? 1u : 0u;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
+      h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = captured_last_hidden ? pos : 0;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = -1;
+    }
     h->record_slot_tokens(slot_id, tokens, n_tokens);
     const auto t1 = GlimmerHandle::Clock::now();
     h->prefill_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1971,6 +2029,15 @@ static int32_t glimmer_slot_prefill_chunk_impl(
     }
     h->slot_seq_len[slot_id] = pos;
     h->slot_sam_len[slot_id] = ingested_first_emitted ? (pos + 1) : pos;
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
+      h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = captured_last_hidden ? 1u : 0u;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
+      h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = captured_last_hidden ? pos : 0;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = -1;
+    }
     h->record_slot_tokens(slot_id, tokens, n_tokens);
     const auto t1 = GlimmerHandle::Clock::now();
     h->prefill_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2002,6 +2069,20 @@ static int32_t glimmer_slot_prefill_chunk_impl(
   }
   h->slot_seq_len[slot_id] = pos;
   h->slot_sam_len[slot_id] = ingested_first_emitted ? (pos + 1) : pos;
+  {
+    const bool unconstrained_greedy =
+        (out_logits_or_null == nullptr) && !has_mask && !w8_pen && !w8_pda;
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
+      h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = captured_last_hidden ? 1u : 0u;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
+      h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = captured_last_hidden ? pos : 0;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] =
+          (captured_last_hidden && unconstrained_greedy) ? next_tok : -1;
+    }
+  }
   h->record_slot_tokens(slot_id, tokens, n_tokens);
 
   const auto t1 = GlimmerHandle::Clock::now();
@@ -2042,6 +2123,7 @@ GLIMMER_API int32_t glimmer_prefill_burst_sync(
   if (!h || !slot_ids || !out_next_toks || n_slots < 0 || n_slots > kMaxSlots) {
     return GLIMMER_ERR_INVALID_ARG;
   }
+  if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
   if (n_slots == 0) return GLIMMER_OK;
   for (int32_t i = 0; i < n_slots; ++i) {
     if (slot_ids[i] < 0 || slot_ids[i] >= h->max_slots || slot_ids[i] >= kMaxSlots) {
@@ -2063,8 +2145,14 @@ GLIMMER_API int32_t glimmer_prefill_burst_sync(
     return GLIMMER_ERR_CUDA;
   }
   for (int32_t i = 0; i < n_slots; ++i) {
-    const int32_t tok = h_all[slot_ids[i]];
-    out_next_toks[i] = (tok >= 0 && tok < h->cfg.vocab_size) ? tok : GLIMMER_ERR_STATE;
+    const int32_t sid = slot_ids[i];
+    const int32_t tok = h_all[sid];
+    const bool ok_tok = (tok >= 0 && tok < h->cfg.vocab_size);
+    out_next_toks[i] = ok_tok ? tok : GLIMMER_ERR_STATE;
+    if (ok_tok && h->has_valid_last_hidden(sid) &&
+        static_cast<size_t>(sid) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(sid)] = tok;
+    }
   }
   return GLIMMER_OK;
 }
@@ -2107,6 +2195,7 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
   if (!h || !tokens || n_tokens <= 0 || slot_id < 0 || slot_id >= h->max_slots) {
     return GLIMMER_ERR_INVALID_ARG;
   }
+  if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
   if (n_media <= 0 || !pixel_patches || !grid_thw || n_patches <= 0) {
     return glimmer_slot_prefill(h, slot_id, tokens, n_tokens, out_logits_or_null);
   }
@@ -2317,6 +2406,10 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
     const bool vlm_use_neutr_cap = vlm_must_mat && h->use_neutr_splines && h->spline_bank.is_initialized();
 
     if (h->is_tp()) {
+      __nv_bfloat16* vlm_tp_last_hid =
+          (is_last_chunk && h->d_slot_last_hidden != nullptr)
+              ? (h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden)
+              : nullptr;
       if (!h->tp->run_prefill_chunk(
               slot_id, /*h_tokens=*/nullptr, /*r0_vlm_embeds_opt=*/h->d_h, chunk, pos,
               chunk_needs_taps, chunk_needs_taps ? h->d_df2_taps : nullptr,
@@ -2327,7 +2420,10 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
               (vlm_has_mask || vlm_use_neutr_cap) ? nullptr : h->d_argmax_ids,
               (vlm_has_mask || vlm_use_neutr_cap) ? nullptr : h->d_argmax_vals,
               /*tap_skip=*/skip,
-              /*df2_taps_cap=*/h->df2_taps_cap)) {
+              /*df2_taps_cap=*/h->df2_taps_cap,
+              nullptr,
+              0ULL,
+              vlm_tp_last_hid)) {
         if (d_dst_pos) cudaFree(d_dst_pos);
         cudaFree(d_vis_all);
         return GLIMMER_ERR_CUDA;
@@ -2398,6 +2494,13 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
     if (is_last_chunk && !h->is_tp()) {
       const __nv_bfloat16* last_h =
           h->d_x_norm + static_cast<int64_t>(chunk - 1) * kHidden;
+      if (h->d_slot_last_hidden != nullptr) {
+        cudaMemcpyAsync(
+            h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
+            last_h,
+            static_cast<size_t>(kHidden) * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, h->stream);
+      }
       h->enqueue_lm_head(last_h, 1, slot_id,
                          (out_logits_or_null != nullptr), true, h->stream, nullptr, nullptr,
                          (out_logits_or_null == nullptr));
@@ -2436,6 +2539,26 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
 
   h->slot_seq_len[slot_id] = pos;
   h->slot_sam_len[slot_id] = ingested_first_emitted ? (pos + 1) : pos;
+  {
+    const bool vlm_has_hid = (h->d_slot_last_hidden != nullptr);
+    const bool vlm_unconstrained_greedy =
+        (out_logits_or_null == nullptr) &&
+        (h->d_logit_mask[slot_id] == nullptr) &&
+        !h->slot_needs_wave8_penalties(slot_id) &&
+        !h->slot_needs_wave8_warp_pda(slot_id);
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
+      h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = vlm_has_hid ? 1u : 0u;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
+      h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = vlm_has_hid ? pos : 0;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] =
+          (vlm_has_hid && vlm_unconstrained_greedy && next_tok >= 0 && next_tok < h->cfg.vocab_size)
+              ? next_tok
+              : -1;
+    }
+  }
   h->record_slot_tokens(slot_id, tokens, n_tokens);
   const auto t1 = GlimmerHandle::Clock::now();
   h->prefill_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2463,6 +2586,352 @@ GLIMMER_API int32_t glimmer_get_vision_cache_stats(
   out->misses        = snap.misses;
   out->evictions     = snap.evictions;
   return GLIMMER_OK;
+}
+
+// -----------------------------------------------------------------------------
+// 2b. Zero-Recapture CUDA VMM Sleep/Wake & Full-Prompt-Hit Zero-Layer Resume
+//     (Unconditionally exported on BOTH :8085 lossless and :8086 superluminal!)
+// -----------------------------------------------------------------------------
+
+GLIMMER_API int32_t glimmer_sleep(GlimmerHandle* h, int32_t level) {
+  if (!h || (level != 1 && level != 2)) return GLIMMER_ERR_INVALID_ARG;
+  if (h->sleep_level > 0) return GLIMMER_OK;
+
+  // Reset lightweight slot side-state on stream BEFORE draining & unmapping VMM KV.
+  // None of these calls invalidate captured CUDA Graphs.
+  for (int32_t s = 0; s < h->max_slots; ++s) {
+    if (h->has_dflash) h->dflash.reset_kv(s, h->stream);
+    if (h->sam_ready)  h->sam_pool.reset_slot(s, h->stream);
+    if (h->dynctx.active) h->dynctx.reset_slot(s, h->stream);
+#if STRATA_ENABLE_SUPERLUMINAL_ENABLED
+    if (h->nope_slots[s].frame.ready) {
+      h->nope_slots[s].reset_slot(h->stream);
+      h->init_narmer_prov_slot_tags(s, h->stream);
+    }
+    if (h->full_prov_bias.enabled) {
+      (void)h->full_prov_bias.reset_slot(s, h->stream);
+    }
+    if (h->narmer_orbital.ready) h->narmer_orbital.evict_slot(s, h->nvme_pager);
+    if (h->nvme_pager.is_initialized()) h->nvme_pager.evict_slot(s);
+    if (h->orbital_ring.h_ring != nullptr && s < h->orbital_ring.n_slots &&
+        h->kv_tier_commit_hash != 0ULL) {
+      glimmer_qsa4m::host_clear_orbital_forced(
+          &h->orbital_ring.h_ring[s], s, h->kv_tier_commit_hash);
+    }
+#endif
+    h->reset_wave8_slot_state(s);
+  }
+
+  // Synchronize streams & device, and clear persisting L2 window BEFORE unmapping VMM KV.
+  if (h->stream) {
+    const cudaError_t se = cudaStreamSynchronize(h->stream);
+    if (se != cudaSuccess) {
+      std::fprintf(stderr, "[glimmer] glimmer_sleep stream sync failed: %s\n", cudaGetErrorString(se));
+      return GLIMMER_ERR_CUDA;
+    }
+  }
+  const cudaError_t de = cudaDeviceSynchronize();
+  if (de != cudaSuccess) {
+    std::fprintf(stderr, "[glimmer] glimmer_sleep device sync failed: %s\n", cudaGetErrorString(de));
+    return GLIMMER_ERR_CUDA;
+  }
+  if (!h->is_tp()) {
+    h->wave8_l2_policy.reset_window(h->stream);
+  } else {
+    (void)cudaCtxResetPersistingL2Cache();
+    (void)cudaGetLastError();
+  }
+
+  // Evict & free all GPU prefix cache entries (d_swa, d_global, d_df2_k, d_df2_v, d_last_hidden).
+  uint64_t reclaimed = 0ULL;
+  for (auto& kvp : h->gpu_prefixes) {
+    if (h->is_tp()) {
+      // In TP mode, `swa_bytes` tracks per-rank KV bytes (reclaimed inside tp->sleep_vmm()).
+      reclaimed += static_cast<uint64_t>(kvp.second.df2_kv_bytes);
+      if (kvp.second.has_last_hidden && kvp.second.d_last_hidden != nullptr) {
+        reclaimed += static_cast<uint64_t>(glimmer_engine::kHidden) * sizeof(__nv_bfloat16);
+      }
+    } else {
+      reclaimed += static_cast<uint64_t>(kvp.second.total_bytes());
+    }
+    kvp.second.free_gpu();
+  }
+  h->gpu_prefixes.clear();
+  h->gpu_prefix_used_bytes = 0;
+
+  // Release ALL VMM physical KV chunks (`keep_pages = 0`) and trim free handle caches back to OS,
+  // preserving every reserved `va_base` and every captured CUDA Graph (ZERO graph invalidation!).
+  if (h->is_tp()) {
+    reclaimed += h->tp->sleep_vmm();
+  } else {
+    const size_t kv_before = h->kv.vmm_pool.mapped_bytes() + h->kv.vmm_pool.cached_free_bytes();
+    if (h->kv.global_vmm.active()) {
+      for (int32_t s = 0; s < h->max_slots; ++s) {
+        h->kv.global_vmm.release_slot(s, 0u);
+      }
+    }
+    if (h->kv.swa_vmm.active()) {
+      for (int32_t s = 0; s < h->max_slots; ++s) {
+        h->kv.swa_vmm.release_slot(s, 0u);
+      }
+    }
+    h->kv.vmm_pool.trim_free_cache();
+    const size_t kv_after = h->kv.vmm_pool.mapped_bytes() + h->kv.vmm_pool.cached_free_bytes();
+    if (kv_before > kv_after) reclaimed += static_cast<uint64_t>(kv_before - kv_after);
+
+#if STRATA_ENABLE_SUPERLUMINAL_ENABLED
+    if (h->qsa4m.ready && h->qsa4m.vmm_active) {
+      const size_t q4_before = h->qsa4m.vmm_pool.mapped_bytes() + h->qsa4m.vmm_pool.cached_free_bytes();
+      for (int32_t s = 0; s < h->max_slots; ++s) {
+        h->qsa4m.l1_vmm.release_slot(s, 0u);
+        h->qsa4m.l2_vmm.release_slot(s, 0u);
+        h->qsa4m.l3_vmm.release_slot(s, 0u);
+      }
+      h->qsa4m.vmm_pool.trim_free_cache();
+      const size_t q4_after = h->qsa4m.vmm_pool.mapped_bytes() + h->qsa4m.vmm_pool.cached_free_bytes();
+      if (q4_before > q4_after) reclaimed += static_cast<uint64_t>(q4_before - q4_after);
+    }
+    if (h->qsa_cache.ready && h->qsa_cache.vmm_active) {
+      const size_t qc_before = h->qsa_cache.vmm_pool.mapped_bytes() + h->qsa_cache.vmm_pool.cached_free_bytes();
+      for (int32_t s = 0; s < h->max_slots; ++s) {
+        h->qsa_cache.blk_k_vmm.release_slot(s, 0u);
+        h->qsa_cache.l2_vmm.release_slot(s, 0u);
+      }
+      h->qsa_cache.vmm_pool.trim_free_cache();
+      const size_t qc_after = h->qsa_cache.vmm_pool.mapped_bytes() + h->qsa_cache.vmm_pool.cached_free_bytes();
+      if (qc_before > qc_after) reclaimed += static_cast<uint64_t>(qc_before - qc_after);
+    }
+#endif
+  }
+
+  // Clear per-slot logical sequence & cached hidden/argmax state.
+  for (int32_t s = 0; s < h->max_slots; ++s) {
+    h->slot_seq_len[s] = 0;
+    h->slot_sam_len[s] = 0;
+    h->slot_tokens[s].clear();
+    if (static_cast<size_t>(s) < h->slot_last_hidden_valid.size()) {
+      h->slot_last_hidden_valid[static_cast<size_t>(s)] = 0u;
+    }
+    if (static_cast<size_t>(s) < h->slot_last_hidden_seq_len.size()) {
+      h->slot_last_hidden_seq_len[static_cast<size_t>(s)] = 0;
+    }
+    if (static_cast<size_t>(s) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(s)] = -1;
+    }
+    if (h->d_logit_mask[s] != nullptr) {
+      cudaFree(h->d_logit_mask[s]);
+      h->d_logit_mask[s] = nullptr;
+      h->logit_mask_words[s] = 0;
+    }
+  }
+  h->ar_tap_count          = 0;
+  h->sleep_level           = level;
+  h->sleep_reclaimed_bytes = reclaimed;
+  return GLIMMER_OK;
+}
+
+GLIMMER_API int32_t glimmer_wake_up(GlimmerHandle* h) {
+  if (!h) return GLIMMER_ERR_INVALID_ARG;
+  if (h->sleep_level == 0) return GLIMMER_OK;
+
+  // Re-prewarm VMM page 0 on prewarm slots (at the exact same preserved `va_base`!) with
+  // ZERO CUDA Graph invalidation.
+  if (h->is_tp()) {
+    if (!h->tp->wake_vmm()) return GLIMMER_ERR_OOM;
+  } else {
+    if (h->kv.global_vmm.active() || h->kv.swa_vmm.active()) {
+      const int32_t prewarm_n = std::max<int32_t>(1, std::min<int32_t>(h->max_slots, h->vmm_prewarm_slots));
+      for (int32_t ws = 0; ws < prewarm_n; ++ws) {
+        const bool ok = h->is_kivi2_mode()
+                            ? h->kv.ensure_slot_swa_only(ws, h->stream)
+                            : h->kv.ensure_slot_capacity(ws, 16, h->stream);
+        if (!ok) {
+          if (ws == 0) return GLIMMER_ERR_OOM;
+          break;
+        }
+      }
+    }
+#if STRATA_ENABLE_SUPERLUMINAL_ENABLED
+    if (h->is_qsa4m_mode() && h->qsa4m.ready && h->qsa4m.vmm_active) {
+      if (!h->qsa4m.ensure_slot_capacity(0, 16, h->stream)) return GLIMMER_ERR_OOM;
+    } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA &&
+               h->qsa_cache.ready && h->qsa_cache.vmm_active) {
+      if (!h->qsa_cache.ensure_slot_capacity(0, 16, h->stream)) return GLIMMER_ERR_OOM;
+    }
+#endif
+
+    // Restore persisting L2 cache policy window on `h->stream` if previously configured.
+    if (h->l2_persist_win_bytes > 0 && h->kv.global_base_bytes() != nullptr) {
+      const size_t limit_b =
+          (h->l2_persist_hw_limit > 0) ? h->l2_persist_hw_limit : h->l2_persist_win_bytes;
+      if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, limit_b) == cudaSuccess) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.base_ptr  = h->kv.global_base_bytes();
+        attr.accessPolicyWindow.num_bytes = h->l2_persist_win_bytes;
+        attr.accessPolicyWindow.hitRatio  = 1.0f;
+        attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
+        if (cudaStreamSetAttribute(h->stream, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
+          const auto& dev_prof = glimmer_hw::glimmer_device_profile();
+          h->wave8_l2_policy.cached_device_id      = dev_prof.device_id;
+          h->wave8_l2_policy.cached_policy_epoch   = h->wave8_l2_policy.policy_epoch;
+          h->wave8_l2_policy.cached_hw_limit_bytes = h->l2_persist_win_bytes;
+          h->wave8_l2_policy.cached_stream         = h->stream;
+          h->wave8_l2_policy.cached_win_ptr        = h->kv.global_base_bytes();
+          h->wave8_l2_policy.cached_win_bytes      = h->l2_persist_win_bytes;
+          h->wave8_l2_policy.cached_hit_ratio      = 1.0f;
+        } else {
+          (void)cudaGetLastError();
+        }
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+
+    if (h->stream) {
+      const cudaError_t se = cudaStreamSynchronize(h->stream);
+      if (se != cudaSuccess) {
+        std::fprintf(stderr, "[glimmer] glimmer_wake_up stream sync failed: %s\n", cudaGetErrorString(se));
+        return GLIMMER_ERR_CUDA;
+      }
+    }
+  }
+
+  h->sleep_level           = 0;
+  h->sleep_reclaimed_bytes = 0ULL;
+  return GLIMMER_OK;
+}
+
+GLIMMER_API int32_t glimmer_is_sleeping(const GlimmerHandle* h) {
+  return h ? h->sleep_level : GLIMMER_ERR_INVALID_ARG;
+}
+
+GLIMMER_API int32_t glimmer_slot_resume_lm_head(
+    GlimmerHandle* h, int32_t slot_id, float* out_logits_or_null) {
+  using namespace glimmer_engine;
+  if (!h || h->sleep_level != 0 || slot_id < 0 || slot_id >= h->max_slots) {
+    return GLIMMER_ERR_INVALID_ARG;
+  }
+  if (!h->has_valid_last_hidden(slot_id)) {
+    return GLIMMER_ERR_INVALID_ARG;
+  }
+  if (h->wave8_pda_is_dead_or_desynced(slot_id)) {
+    return GLIMMER_ERR_STATE;
+  }
+
+  const int32_t pos        = h->slot_seq_len[slot_id];
+  const auto lmv           = h->lm_weight_view();
+  const bool dynctx_on     = !h->is_tp() && h->is_superluminal_tier() && h->dynctx.active;
+  const bool has_mask      = (h->d_logit_mask[slot_id] != nullptr);
+  const bool w8_pen        = h->slot_needs_wave8_penalties(slot_id);
+  const bool w8_pda        = h->slot_needs_wave8_warp_pda(slot_id);
+  const bool w8_lp         = h->slot_needs_wave8_logprobs(slot_id);
+  const bool must_mat      = (out_logits_or_null != nullptr) || has_mask || w8_pen || w8_pda || w8_lp;
+  const bool use_neutr_cap = must_mat && h->use_neutr_splines && h->spline_bank.is_initialized();
+  const bool post_argmax   = has_mask || use_neutr_cap || w8_pen || w8_pda;
+  const bool unconstrained_greedy =
+      (out_logits_or_null == nullptr) && !has_mask && !w8_pen && !w8_pda;
+
+  if (w8_pen && !h->slot_pen_hist_synced[slot_id]) {
+    h->wave8_rebuild_penalty_history(slot_id);
+  }
+
+  const __nv_bfloat16* cached_h =
+      h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden;
+
+  // Run ONLY the LM-Head (0 transformer layers!) on the cached 13 KiB post-RMSNorm hidden vector.
+  if (h->is_tp()) {
+    if (!h->tp->run_lm_head_from_hidden(
+            cached_h,
+            /*materialize_logits=*/must_mat,
+            /*apply_softcap=*/!use_neutr_cap,
+            must_mat ? h->d_logits : nullptr,
+            post_argmax ? nullptr : h->d_argmax_ids,
+            post_argmax ? nullptr : h->d_argmax_vals)) {
+      return GLIMMER_ERR_CUDA;
+    }
+    if (use_neutr_cap) {
+      (void)glimmer_neutr::launch_neutr_logit_softcap_f32(
+          h->spline_bank, h->d_logits, h->d_logits, h->cfg.vocab_size, h->stream, true);
+    }
+    if (has_mask) {
+      dim3 gm(static_cast<unsigned>((h->cfg.vocab_size + 255) / 256), 1u);
+      k_glimmer_apply_logit_mask_f32<<<gm, 256, 0, h->stream>>>(
+          h->d_logits, h->d_logit_mask[slot_id], h->logit_mask_words[slot_id], 1, h->cfg.vocab_size);
+    }
+    if (w8_pen) {
+      h->enqueue_wave8_apply_penalties_single(slot_id, h->d_logits, h->stream);
+    }
+    if (w8_pda) {
+      h->enqueue_wave8_apply_warp_pda_mask(slot_id, h->d_logits, h->stream);
+    }
+    if (post_argmax) {
+      k_glimmer_argmax_f32<<<1, 256, 0, h->stream>>>(
+          h->d_logits, h->d_argmax_ids, h->d_argmax_vals, 1, h->cfg.vocab_size);
+    }
+  } else {
+    h->enqueue_lm_head(
+        cached_h, /*M_lm=*/1, slot_id,
+        /*materialize_logits=*/(out_logits_or_null != nullptr),
+        /*need_argmax=*/true, h->stream, nullptr, nullptr,
+        /*allow_hyperdrive_shortlist=*/(out_logits_or_null == nullptr));
+  }
+
+  // Match glimmer_slot_prefill_chunk_impl: ingest emitted token into SAM/DynCtx when greedy
+  // (guarded by slot_sam_len == pos so repeated resume calls never double-ingest).
+  const bool need_first_emit_ingest = (out_logits_or_null == nullptr) && (h->slot_sam_len[slot_id] == pos);
+  const bool ingested_first_emitted = (h->sam_ready && h->use_sam && need_first_emit_ingest);
+  if (ingested_first_emitted) {
+    h->sam_pool.enqueue_ingest(slot_id, h->d_argmax_ids, 1, h->stream);
+  } else if (h->sam_ready && h->use_sam) {
+    h->sam_pool.wait_async_ingest(slot_id, h->stream);
+  }
+  if (dynctx_on && need_first_emit_ingest) {
+    h->dynctx.ingest_and_pack_gpu(lmv, slot_id, h->d_argmax_ids, 1, h->stream, 64);
+  }
+
+  GlimmerWave8TopLogprobsResult h_pf_lp{};
+  if (w8_lp) {
+    h->enqueue_wave8_extract_top_logprobs_single(slot_id, h->d_logits, h->d_argmax_ids, 1.0f, h->stream, &h_pf_lp);
+  }
+
+  int32_t next_tok = -1;
+  cudaMemcpyAsync(&next_tok, h->d_argmax_ids, sizeof(int32_t), cudaMemcpyDeviceToHost, h->stream);
+  if (out_logits_or_null != nullptr) {
+    cudaMemcpyAsync(out_logits_or_null, h->d_logits,
+                    static_cast<size_t>(h->cfg.vocab_size) * sizeof(float),
+                    cudaMemcpyDeviceToHost, h->stream);
+  }
+  {
+    const cudaError_t ce_sync = cudaStreamSynchronize(h->stream);
+    if (ce_sync != cudaSuccess) {
+      std::fprintf(stderr, "[glimmer] CUDA sync error in glimmer_slot_resume_lm_head: %s\n",
+                   cudaGetErrorString(ce_sync));
+      return GLIMMER_ERR_CUDA;
+    }
+  }
+  if (next_tok < 0 || next_tok >= h->cfg.vocab_size) return GLIMMER_ERR_STATE;
+
+  if (w8_lp) {
+    h->wave8_push_top_logprob_host(slot_id, h_pf_lp);
+  }
+  if (w8_pda && !h->wave8_advance_pda_after_emit(slot_id, next_tok)) {
+    return GLIMMER_ERR_STATE;
+  }
+  if (ingested_first_emitted) {
+    h->slot_sam_len[slot_id] = pos + 1;
+  }
+  if (unconstrained_greedy && static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+    h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = next_tok;
+  }
+  return next_tok;
+}
+
+GLIMMER_API int32_t glimmer_slot_cached_argmax(const GlimmerHandle* h, int32_t slot_id) {
+  if (!h || h->sleep_level != 0 || !h->has_valid_last_hidden(slot_id)) return -1;
+  const size_t idx = static_cast<size_t>(slot_id);
+  if (idx >= h->slot_last_argmax_tok.size()) return -1;
+  return h->slot_last_argmax_tok[idx];
 }
 
 }  // extern "C"

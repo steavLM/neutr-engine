@@ -18,6 +18,7 @@ const vision_mod = @import("vision.zig");
 const agent_feed = @import("agent_feed.zig");
 const tool_shield = @import("tool_id_shield.zig");
 const orbital_routes = @import("orbital_routes.zig");
+const admin_routes = @import("admin_routes.zig");
 
 const ServerCtx = server_ctx.ServerCtx;
 const sendJson = server_ctx.sendJson;
@@ -148,10 +149,22 @@ pub fn handleOpenAiGeneration(
     } else if (obj.get("max_tokens") != null and obj.get("max_tokens").? != .null) {
         max_tokens_i64 = server_ctx.jsonInt(obj, "max_tokens", max_tokens_i64);
     }
-    if (max_tokens_i64 <= 0) {
-        sendErrorJson(allocator, writer, 400, "max_tokens must be positive", "invalid_request_error") catch {};
+    if (max_tokens_i64 < 0) {
+        sendErrorJson(allocator, writer, 400, "max_tokens must be non-negative", "invalid_request_error") catch {};
         return;
     }
+    var req_prefill_only = server_ctx.jsonBool(obj, "prefill_only", false);
+    var req_ephemeral_prefix = server_ctx.jsonBool(obj, "ephemeral", false);
+    var req_prefix_id: ?[]const u8 = server_ctx.jsonNonEmptyStr(obj, "prefix_id");
+    if (obj.get("extra_body")) |eb| {
+        if (eb == .object) {
+            if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(eb.object, "prefill_only", false);
+            if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(eb.object, "ephemeral", false);
+            if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(eb.object, "prefix_id");
+        }
+    }
+    const prefill_only = req_prefill_only or (max_tokens_i64 == 0);
+    const prefix_tag_hash = admin_routes.hashPrefixId(req_prefix_id);
 
     const temperature = server_ctx.jsonFloat(obj, "temperature", 0.0);
     var thinking_temperature: ?f64 = null;
@@ -345,7 +358,35 @@ pub fn handleOpenAiGeneration(
     else
         .none;
     const parallel_tool_calls = server_ctx.jsonBool(obj, "parallel_tool_calls", true);
-    const eff_tools_slice: ?[]const std.json.Value = if (tool_choice == .none) null else tools_slice;
+    var raw_allowed_tools: ?std.json.Value = obj.get("allowed_tools");
+    if (raw_allowed_tools == null) {
+        if (obj.get("extra_body")) |eb| {
+            if (eb == .object) raw_allowed_tools = eb.object.get("allowed_tools");
+        }
+    }
+    const allowed_tools_owned: ?[]const []const u8 = if (is_chat)
+        tool_gram.parseAllowedTools(allocator, raw_allowed_tools, tools_slice, tool_choice) catch |err| {
+            const msg = switch (err) {
+                error.InvalidAllowedTools => "Invalid allowed_tools: expected an array of non-empty tool name strings",
+                error.UnknownAllowedTool => "allowed_tools contains a tool name not present in tools",
+                error.AllowedToolsConflictWithNamedChoice => "allowed_tools conflicts with named tool_choice",
+                error.RequiredToolChoiceWithEmptyAllowedTools => "allowed_tools cannot be empty when tool_choice is 'required'",
+                error.OutOfMemory => "Out of memory",
+            };
+            sendErrorJson(allocator, writer, if (err == error.OutOfMemory) 500 else 400, msg, if (err == error.OutOfMemory) "server_error" else "invalid_request_error") catch {};
+            return;
+        }
+    else
+        null;
+    defer if (allowed_tools_owned) |at| allocator.free(at);
+    const allowed_tools_slice: ?[]const []const u8 = allowed_tools_owned;
+    // Prefix-preserving: ALWAYS pass the full unfiltered `tools_slice` to `renderChat(...)`
+    // so token-0 `system` + `tools` stay byte-identical across tool_choice / allowed_tools!
+    const render_tools_slice: ?[]const std.json.Value = tools_slice;
+    const parse_tools_enabled = (tools_slice != null) and
+        (tool_choice != .none) and
+        !(allowed_tools_slice != null and allowed_tools_slice.?.len == 0);
+    const eff_tools_slice: ?[]const std.json.Value = if (parse_tools_enabled) tools_slice else null;
 
     const reasoning_opts = server_ctx.resolveReasoningOptionsForStyle(
         obj,
@@ -446,7 +487,7 @@ pub fn handleOpenAiGeneration(
             allocator,
             ctx.chat_template,
             render_msgs,
-            eff_tools_slice,
+            render_tools_slice,
             enable_thinking,
             reasoning_effort,
             true,
@@ -592,10 +633,14 @@ pub fn handleOpenAiGeneration(
         .disable_spec = disable_spec,
         .photon_req_mode = req_photon_mode,
         .tool_choice = tool_choice,
-        .tools_json = eff_tools_slice,
+        .tools_json = render_tools_slice,
+        .allowed_tools = allowed_tools_slice,
         .parallel_tool_calls = parallel_tool_calls,
         .media_items = media.items,
-        .force_prefix_save = agent_meta.force_prefix_save,
+        .force_prefix_save = agent_meta.force_prefix_save or prefill_only,
+        .prefill_only = prefill_only,
+        .ephemeral_prefix = req_ephemeral_prefix,
+        .prefix_tag_hash = prefix_tag_hash,
         .domain_sig_override = board_cluster_sig,
         .team_hash = agent_meta.team_hash,
         .session_id = req_session_id,
@@ -625,11 +670,11 @@ pub fn handleOpenAiGeneration(
     const created = std.time.timestamp();
 
     if (!stream) {
-        writeNonStreamingResponse(allocator, ctx, conn, writer, req, is_chat, cid, created, req_model, hex_id, eff_tools_slice, return_token_ids);
+        writeNonStreamingResponse(allocator, ctx, conn, writer, req, is_chat, cid, created, req_model, hex_id, eff_tools_slice, allowed_tools_slice, return_token_ids);
         return;
     }
 
-    writeStreamingResponse(allocator, ctx, conn, writer, req, is_chat, cid, created, req_model, hex_id, enable_thinking, eff_tools_slice, include_usage);
+    writeStreamingResponse(allocator, ctx, conn, writer, req, is_chat, cid, created, req_model, hex_id, enable_thinking, eff_tools_slice, allowed_tools_slice, include_usage);
 }
 
 pub fn writeUsageJson(w: anytype, ds: eng_mod.DoneStats) !void {
@@ -657,6 +702,7 @@ fn writeNonStreamingResponse(
     req_model: []const u8,
     hex_id: []const u8,
     eff_tools_slice: ?[]const std.json.Value,
+    allowed_tools_slice: ?[]const []const u8,
     return_token_ids: bool,
 ) void {
     var done_stats: ?eng_mod.DoneStats = null;
@@ -713,8 +759,12 @@ fn writeNonStreamingResponse(
             ds.started_in_think,
             ds.think_open_byte_pos,
             ds.think_close_byte_pos,
+            allowed_tools_slice,
         ) catch return;
         defer pa.deinit();
+        if (use_token_id_shield) {
+            tok_mod.filterParsedAssistantAllowedTools(&pa, allowed_tools_slice);
+        }
         const fin = if (pa.tool_calls.len > 0) "tool_calls" else ds.finish_reason;
 
         w.writeAll("{\"id\":") catch return;
@@ -841,6 +891,7 @@ fn writeStreamingResponse(
     hex_id: []const u8,
     enable_thinking: bool,
     eff_tools_slice: ?[]const std.json.Value,
+    allowed_tools_slice: ?[]const []const u8,
     include_usage: bool,
 ) void {
     const tcp_nodelay: c_int = 1;
@@ -945,6 +996,7 @@ fn writeStreamingResponse(
         hex_id[0..12],
         is_chat and ctx.engine.tool_ids.hasToolCallTokens(),
     );
+    stream_parser.allowed_tools = allowed_tools_slice;
     defer stream_parser.deinit();
 
     var done_stats: ?eng_mod.DoneStats = null;
@@ -1076,7 +1128,7 @@ fn writeStreamingResponse(
 
 test "parseAssistantOutputEx handles truncated unclosed thinking" {
     const alloc = std.testing.allocator;
-    var pa = try tok_mod.parseAssistantOutputEx(alloc, "Let me check step 1...", false, null, "abcdef012345", true);
+    var pa = try tok_mod.parseAssistantOutputEx(alloc, "Let me check step 1...", false, null, "abcdef012345", true, null);
     defer pa.deinit();
     try std.testing.expectEqualStrings("", pa.content);
     try std.testing.expectEqualStrings("Let me check step 1...", pa.reasoning.?);

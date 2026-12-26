@@ -2083,11 +2083,21 @@ fn extractTagNameAttr(buf: []const u8, attr_start: usize) ?AttrExtract {
     return null;
 }
 
+pub fn isToolNameAllowed(allowed_tools: ?[]const []const u8, name: []const u8) bool {
+    const allow = allowed_tools orelse return true;
+    for (allow) |a| {
+        if (std.mem.eql(u8, a, name)) return true;
+    }
+    return false;
+}
+
 fn isDeclaredToolOrFallbackAllowed(
     tools: ?[]const std.json.Value,
+    allowed_tools: ?[]const []const u8,
     fallback_name: []const u8,
 ) bool {
     if (fallback_name.len == 0 or std.mem.eql(u8, fallback_name, "tool")) return false;
+    if (!isToolNameAllowed(allowed_tools, fallback_name)) return false;
     const tlist = tools orelse return true;
     if (tlist.len == 0) return true;
     for (tlist) |tv| {
@@ -2186,6 +2196,19 @@ pub fn parseAtemFunctionCalls(
     tools: ?[]const std.json.Value,
     out: *std.ArrayList(ParsedToolCall),
 ) !usize {
+    return parseAtemFunctionCallsEx(allocator, payload, fallback_name, req_tag, start_idx, tools, null, out);
+}
+
+pub fn parseAtemFunctionCallsEx(
+    allocator: std.mem.Allocator,
+    payload: []const u8,
+    fallback_name: []const u8,
+    req_tag: []const u8,
+    start_idx: usize,
+    tools: ?[]const std.json.Value,
+    allowed_tools: ?[]const []const u8,
+    out: *std.ArrayList(ParsedToolCall),
+) !usize {
     const invoke_open = "<atem:invoke";
     const invoke_close = "</atem:invoke>";
     const fc_open = "<atem:function_calls";
@@ -2229,9 +2252,9 @@ pub fn parseAtemFunctionCalls(
         const param_count = try parseAtemParamsIntoJson(allocator, body, fname, tools, aw);
         try aw.writeByte('}');
 
-        // Reject any invoke containing malformed/unclosed `<atem:parameter>` or unclosed `<atem:invoke>`
-        // instead of silently executing partial arguments on a bash/write tool!
-        if (param_count == null or invoke_unclosed or fname.len == 0) {
+        // Reject any invoke containing malformed/unclosed `<atem:parameter>`, unclosed `<atem:invoke>`,
+        // or a tool name excluded by `allowed_tools` (defense-in-depth post-parse filtering!).
+        if (param_count == null or invoke_unclosed or fname.len == 0 or !isToolNameAllowed(allowed_tools, fname)) {
             allocator.free(fname);
             args_json.deinit();
             continue;
@@ -2251,7 +2274,7 @@ pub fn parseAtemFunctionCalls(
 
     if (emitted == 0 and
         std.mem.indexOf(u8, payload, invoke_open) == null and
-        isDeclaredToolOrFallbackAllowed(tools, fallback_name))
+        isDeclaredToolOrFallbackAllowed(tools, allowed_tools, fallback_name))
     {
         var fc_cur: usize = 0;
         while (std.mem.indexOfPos(u8, payload, fc_cur, fc_open)) |fc_pos| {
@@ -2369,6 +2392,8 @@ pub const ParserOptions = struct {
     prefilled_self: bool = false,
     /// Optional tool definitions for schema-aware ATEM parameter typing.
     tools: ?[]const std.json.Value = null,
+    /// Optional defense-in-depth subset of allowed tool names; disallowed invokes are dropped cleanly.
+    allowed_tools: ?[]const []const u8 = null,
 };
 
 pub const GlimmerStreamParser = struct {
@@ -2409,6 +2434,7 @@ pub const GlimmerStreamParser = struct {
     allocator: std.mem.Allocator,
     req_tag: []const u8,
     tools: ?[]const std.json.Value,
+    allowed_tools: ?[]const []const u8 = null,
     mode: Mode,
     header_buf: std.ArrayList(u8),
     body_buf: std.ArrayList(u8),
@@ -2428,6 +2454,7 @@ pub const GlimmerStreamParser = struct {
     atem_active_call_idx: usize = 0,
     atem_param_count: usize = 0,
     atem_emitted_any_invoke: bool = false,
+    atem_suppress_cur_invoke: bool = false,
     atem_cur_fn: std.ArrayList(u8),
     atem_cur_param: std.ArrayList(u8),
     atem_cur_schema_type: ?[]const u8 = null,
@@ -2438,6 +2465,7 @@ pub const GlimmerStreamParser = struct {
             .allocator = allocator,
             .req_tag = opts.req_tag,
             .tools = opts.tools,
+            .allowed_tools = opts.allowed_tools,
             .mode = if (opts.prefilled_user) .body_user else if (opts.prefilled_self) .body_self else .expect_header,
             .header_buf = std.ArrayList(u8).init(allocator),
             .body_buf = std.ArrayList(u8).init(allocator),
@@ -2476,6 +2504,7 @@ pub const GlimmerStreamParser = struct {
         self.atem_active_call_idx = 0;
         self.atem_param_count = 0;
         self.atem_emitted_any_invoke = false;
+        self.atem_suppress_cur_invoke = false;
         self.atem_cur_fn.clearRetainingCapacity();
         self.atem_cur_param.clearRetainingCapacity();
         self.atem_cur_schema_type = null;
@@ -2854,13 +2883,14 @@ pub const GlimmerStreamParser = struct {
             calls.deinit();
         }
 
-        const n = try parseAtemFunctionCalls(
+        const n = try parseAtemFunctionCallsEx(
             self.allocator,
             payload,
             self.recipient_buf.items,
             self.req_tag,
             self.tool_count,
             self.tools,
+            self.allowed_tools,
             &calls,
         );
 
@@ -3086,7 +3116,7 @@ pub const GlimmerStreamParser = struct {
             switch (self.atem_state) {
                 .outside_invoke => {
                     const inv_pos = std.mem.indexOfPos(u8, buf, self.atem_parse_pos, invoke_open) orelse {
-                        if (isDeclaredToolOrFallbackAllowed(self.tools, self.recipient_buf.items)) {
+                        if (isDeclaredToolOrFallbackAllowed(self.tools, self.allowed_tools, self.recipient_buf.items)) {
                             const fc_open = "<atem:function_calls";
                             const fc_close = "</atem:function_calls>";
                             var fc_scan = self.atem_parse_pos;
@@ -3110,13 +3140,14 @@ pub const GlimmerStreamParser = struct {
                                     for (calls.items) |tc| tc.deinit(self.allocator);
                                     calls.deinit();
                                 }
-                                const n = try parseAtemFunctionCalls(
+                                const n = try parseAtemFunctionCallsEx(
                                     self.allocator,
                                     buf[fc_pos..fc_slice_end],
                                     self.recipient_buf.items,
                                     self.req_tag,
                                     self.tool_count,
                                     self.tools,
+                                    self.allowed_tools,
                                     &calls,
                                 );
                                 self.atem_parse_pos = fc_slice_end;
@@ -3178,11 +3209,21 @@ pub const GlimmerStreamParser = struct {
                     self.atem_parse_pos = inv_attr.tag_end;
                     if (self.atem_cur_fn.items.len == 0) continue;
 
+                    // Defense-in-depth `allowed_tools` filter: drop disallowed invokes cleanly without emitting events!
+                    if (!isToolNameAllowed(self.allowed_tools, self.atem_cur_fn.items)) {
+                        if (!inv_attr.self_closing) {
+                            self.atem_suppress_cur_invoke = true;
+                            self.atem_state = .in_invoke_seek_param;
+                        }
+                        continue;
+                    }
+
                     const call_idx = self.tool_count;
                     self.tool_count += 1;
                     self.atem_active_call_idx = call_idx;
                     self.atem_param_count = 0;
                     self.atem_emitted_any_invoke = true;
+                    self.atem_suppress_cur_invoke = false;
 
                     var id_buf: [96]u8 = undefined;
                     const id = std.fmt.bufPrint(&id_buf, "call_{s}_{d}", .{ self.req_tag, call_idx }) catch "call_glimmer_0";
@@ -3199,8 +3240,11 @@ pub const GlimmerStreamParser = struct {
                     const c_pos = std.mem.indexOfPos(u8, buf, self.atem_parse_pos, invoke_close);
 
                     if (c_pos != null and (p_pos == null or c_pos.? < p_pos.?)) {
-                        try self.flushAtemJsonScratch(cb);
-                        try cb.onToolCallEnd(self.atem_active_call_idx);
+                        if (!self.atem_suppress_cur_invoke) {
+                            try self.flushAtemJsonScratch(cb);
+                            try cb.onToolCallEnd(self.atem_active_call_idx);
+                        }
+                        self.atem_suppress_cur_invoke = false;
                         self.atem_parse_pos = c_pos.? + invoke_close.len;
                         self.atem_state = .outside_invoke;
                         continue;
@@ -3220,8 +3264,14 @@ pub const GlimmerStreamParser = struct {
                             self.atem_parse_pos = ppos;
                             break;
                         };
-                        try self.assignUnescapedAttr(&self.atem_cur_param, pattr.raw_value);
                         self.atem_parse_pos = pattr.tag_end;
+                        if (self.atem_suppress_cur_invoke) {
+                            if (!pattr.self_closing) {
+                                self.atem_state = .in_param_string_streaming;
+                            }
+                            continue;
+                        }
+                        try self.assignUnescapedAttr(&self.atem_cur_param, pattr.raw_value);
                         if (self.atem_cur_param.items.len == 0) continue;
 
                         if (self.atem_param_count > 0) try jw.writeByte(',');
@@ -3250,26 +3300,34 @@ pub const GlimmerStreamParser = struct {
                 },
                 .in_param_string_streaming => {
                     if (std.mem.indexOfPos(u8, buf, self.atem_parse_pos, param_close)) |pend| {
-                        const val_chunk = buf[self.atem_parse_pos..pend];
-                        if (val_chunk.len > 0) try writeJsonEscapedFragment(jw, val_chunk);
-                        try jw.writeByte('"');
+                        if (!self.atem_suppress_cur_invoke) {
+                            const val_chunk = buf[self.atem_parse_pos..pend];
+                            if (val_chunk.len > 0) try writeJsonEscapedFragment(jw, val_chunk);
+                            try jw.writeByte('"');
+                        }
                         self.atem_parse_pos = pend + param_close.len;
                         self.atem_state = .in_invoke_seek_param;
                         continue;
                     }
                     const avail = buf[self.atem_parse_pos..];
                     if (is_end) {
-                        if (avail.len > 0) try writeJsonEscapedFragment(jw, avail);
-                        try jw.writeByte('"');
+                        if (!self.atem_suppress_cur_invoke) {
+                            if (avail.len > 0) try writeJsonEscapedFragment(jw, avail);
+                            try jw.writeByte('"');
+                        }
                         self.atem_parse_pos = buf.len;
                         self.atem_state = .in_invoke_seek_param;
                         break;
                     }
                     const raw_safe = avail.len -| (param_close.len - 1);
-                    const safe = utf8CompletePrefixLen(avail[0..raw_safe]);
-                    if (safe > 0) {
-                        try writeJsonEscapedFragment(jw, avail[0..safe]);
-                        self.atem_parse_pos += safe;
+                    if (self.atem_suppress_cur_invoke) {
+                        self.atem_parse_pos += raw_safe;
+                    } else {
+                        const safe = utf8CompletePrefixLen(avail[0..raw_safe]);
+                        if (safe > 0) {
+                            try writeJsonEscapedFragment(jw, avail[0..safe]);
+                            self.atem_parse_pos += safe;
+                        }
                     }
                     break;
                 },
@@ -3310,7 +3368,10 @@ pub const GlimmerStreamParser = struct {
         try self.flushAtemJsonScratch(cb);
 
         if (is_end and self.atem_state != .outside_invoke) {
-            try cb.onToolCallEnd(self.atem_active_call_idx);
+            if (!self.atem_suppress_cur_invoke) {
+                try cb.onToolCallEnd(self.atem_active_call_idx);
+            }
+            self.atem_suppress_cur_invoke = false;
             self.atem_state = .outside_invoke;
         }
     }
@@ -3335,7 +3396,9 @@ pub const GlimmerStreamParser = struct {
                 }
             } else if (self.atem_state != .outside_invoke) {
                 if (comptime cbSupportsStreamingTools(CbT)) {
-                    try cb.onToolCallEnd(self.atem_active_call_idx);
+                    if (!self.atem_suppress_cur_invoke) {
+                        try cb.onToolCallEnd(self.atem_active_call_idx);
+                    }
                 }
             }
             self.tool_buf.clearRetainingCapacity();
@@ -5707,4 +5770,122 @@ test "glimmer_template: headerless WarpPDA <atem:function_calls> parses into too
         try std.testing.expect(std.mem.indexOf(u8, cap.tool_args.items, "|start|") != null);
         try std.testing.expect(std.mem.indexOf(u8, cap.tool_args.items, "image") != null);
     }
+}
+
+test "glimmer_template: allowed_tools defense-in-depth post-parse filtering (buffered, streaming & fallback)" {
+    const alloc = std.testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},
+        \\ {"type":"function","function":{"name":"delete_db","parameters":{"type":"object","properties":{"target":{"type":"string"}}}}}]
+    ;
+    var parsed_tools = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
+    defer parsed_tools.deinit();
+
+    const allowed = [_][]const u8{"read_file"};
+    const multi_xml =
+        "<|start|>assistant to=tool<|message|><atem:function_calls>\n" ++
+        "<atem:invoke name=\"delete_db\">\n" ++
+        "<atem:parameter name=\"target\">prod</atem:parameter>\n" ++
+        "</atem:invoke>\n" ++
+        "<atem:invoke name=\"read_file\">\n" ++
+        "<atem:parameter name=\"path\">src/main.zig</atem:parameter>\n" ++
+        "</atem:invoke>\n" ++
+        "</atem:function_calls><|eot|>";
+
+    // 1. Buffered `onToolCall` path drops `delete_db` and keeps `read_file`
+    {
+        const BufCap = struct {
+            alloc: std.mem.Allocator,
+            names: std.ArrayList([]u8),
+            content: std.ArrayList(u8),
+            pub fn onContent(self: *@This(), s: []const u8) !void {
+                try self.content.appendSlice(s);
+            }
+            pub fn onToolCall(self: *@This(), _: usize, tc: ParsedToolCall) !void {
+                defer tc.deinit(self.alloc);
+                try self.names.append(try self.alloc.dupe(u8, tc.name));
+            }
+        };
+        var cap = BufCap{
+            .alloc = alloc,
+            .names = std.ArrayList([]u8).init(alloc),
+            .content = std.ArrayList(u8).init(alloc),
+        };
+        defer {
+            for (cap.names.items) |n| alloc.free(n);
+            cap.names.deinit();
+            cap.content.deinit();
+        }
+        var p = GlimmerStreamParser.init(alloc, .{
+            .req_tag = "buf_alw",
+            .tools = parsed_tools.value.array.items,
+            .allowed_tools = &allowed,
+        });
+        defer p.deinit();
+        _ = try p.feedBytes(multi_xml, &cap);
+        try p.finish(&cap);
+        try std.testing.expectEqual(@as(usize, 1), cap.names.items.len);
+        try std.testing.expectEqualStrings("read_file", cap.names.items[0]);
+        try std.testing.expectEqualStrings("", cap.content.items);
+    }
+
+    // 2. Streaming `pumpAtemStream` path (1-byte chunks!) drops `delete_db` with zero events and emits ONLY `read_file`
+    {
+        const StreamCap = struct {
+            alloc: std.mem.Allocator,
+            starts: std.ArrayList([]u8),
+            deltas: std.ArrayList(u8),
+            ends: usize = 0,
+            pub fn onToolCallStart(self: *@This(), _: usize, _: []const u8, name: []const u8) !void {
+                try self.starts.append(try self.alloc.dupe(u8, name));
+            }
+            pub fn onToolCallArgsDelta(self: *@This(), _: usize, d: []const u8) !void {
+                try self.deltas.appendSlice(d);
+            }
+            pub fn onToolCallEnd(self: *@This(), _: usize) !void {
+                self.ends += 1;
+            }
+        };
+        var scap = StreamCap{
+            .alloc = alloc,
+            .starts = std.ArrayList([]u8).init(alloc),
+            .deltas = std.ArrayList(u8).init(alloc),
+        };
+        defer {
+            for (scap.starts.items) |n| alloc.free(n);
+            scap.starts.deinit();
+            scap.deltas.deinit();
+        }
+        var p = GlimmerStreamParser.init(alloc, .{
+            .req_tag = "str_alw",
+            .tools = parsed_tools.value.array.items,
+            .allowed_tools = &allowed,
+        });
+        defer p.deinit();
+        for (0..multi_xml.len) |i| {
+            _ = try p.feedBytes(multi_xml[i .. i + 1], &scap);
+        }
+        try p.finish(&scap);
+        try std.testing.expectEqual(@as(usize, 1), scap.starts.items.len);
+        try std.testing.expectEqualStrings("read_file", scap.starts.items[0]);
+        try std.testing.expectEqual(@as(usize, 1), scap.ends);
+        try std.testing.expect(std.mem.indexOf(u8, scap.deltas.items, "src/main.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, scap.deltas.items, "prod") == null);
+    }
+
+    // 3. Fallback `<atem:function_calls>` without `<atem:invoke>` respects `allowed_tools` & empty `allowed_tools` blocks ALL!
+    const fallback_xml =
+        "<atem:function_calls>\n" ++
+        "<atem:parameter name=\"target\">prod</atem:parameter>\n" ++
+        "</atem:function_calls>";
+    var calls = std.ArrayList(ParsedToolCall).init(alloc);
+    defer {
+        for (calls.items) |tc| tc.deinit(alloc);
+        calls.deinit();
+    }
+    const n_blocked = try parseAtemFunctionCallsEx(alloc, fallback_xml, "delete_db", "fb", 0, parsed_tools.value.array.items, &allowed, &calls);
+    try std.testing.expectEqual(@as(usize, 0), n_blocked);
+
+    const n_empty = try parseAtemFunctionCallsEx(alloc, multi_xml, "read_file", "emp", 0, parsed_tools.value.array.items, &.{}, &calls);
+    try std.testing.expectEqual(@as(usize, 0), n_empty);
 }

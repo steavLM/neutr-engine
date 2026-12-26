@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Standalone pure-host C ABI translation unit for NeuTR Strata Qwen 3.8 / Qwen 4.
-// Exports 128 extern "C" symbols (plus 8 in strata_ondevice_loop.cuh = 136 total in engines/qwen/qwen_cabi.h).
+// Exports 134 extern "C" symbols (plus 8 in strata_ondevice_loop.cuh = 142 total in engines/qwen/qwen_cabi.h).
 // Zero ggml_quant_kernels.cuh, neutr_splines.cuh, strata_*.cuh, __global__ kernels,
 // __constant__ symbols, or Qwen38Engine field layout dependencies (~1s host rebuild!).
 
@@ -104,6 +104,14 @@ void strata_prefix_free(void* handle, int32_t snap_id) {
   strata::cabi_impl::strata_prefix_free(handle, snap_id);
 }
 
+int32_t strata_resume_lm_head(void* handle, float* out_last_logits) {
+  return strata::cabi_impl::strata_resume_lm_head(handle, out_last_logits);
+}
+
+int32_t strata_get_cached_argmax(void* handle) {
+  return strata::cabi_impl::strata_get_cached_argmax(handle);
+}
+
 void strata_get_telemetry(void* handle, float* out_excess, float* out_tail) {
   strata::cabi_impl::strata_get_telemetry(handle, out_excess, out_tail);
 }
@@ -170,6 +178,18 @@ void strata_set_v135_lt_mask(void* handle, int32_t mask) {
 
 int32_t strata_hotswap_moe(void* handle, int32_t target_mode, float mass_thresh, int32_t min_k, int32_t max_k, int64_t vmm_cap_mib, int64_t vmm_warm_mib) {
   return strata::cabi_impl::strata_hotswap_moe(handle, target_mode, mass_thresh, min_k, max_k, vmm_cap_mib, vmm_warm_mib);
+}
+
+int32_t strata_sleep(void* handle, int32_t level) {
+  return strata::cabi_impl::strata_sleep(handle, level);
+}
+
+int32_t strata_wake_up(void* handle) {
+  return strata::cabi_impl::strata_wake_up(handle);
+}
+
+int32_t strata_is_sleeping(void* handle) {
+  return strata::cabi_impl::strata_is_sleeping(handle);
 }
 
 void strata_set_qsa_enabled(void* handle, int32_t enabled) {
@@ -338,6 +358,10 @@ int32_t strata_slot_import_prefix_state(void* h, int32_t sid, const uint8_t* in,
 
 int32_t strata_slot_set_cpu_suffix_hints(void* h, int32_t sid, const int32_t* ids, int32_t len) {
   return strata::cabi_impl::strata_slot_set_cpu_suffix_hints(h, sid, ids, len);
+}
+
+int32_t strata_slot_set_cpu_suffix_hints_ex(void* handle, int32_t slot_id, const int32_t* hint_ids, int32_t hint_len, int32_t matched_len, int32_t from_cursor, int32_t source_kind, int32_t recommended_tier) {
+  return strata::cabi_impl::strata_slot_set_cpu_suffix_hints_ex(handle, slot_id, hint_ids, hint_len, matched_len, from_cursor, source_kind, recommended_tier);
 }
 
 const uint8_t* strata_get_ple_host_ptr(void* h, int64_t* out_nbytes, int32_t* out_row_bytes) {

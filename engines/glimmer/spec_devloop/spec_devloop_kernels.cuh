@@ -507,27 +507,33 @@ void k_glimmer_cascade_gpu_sam_tail_probe(
   }
 }
 
-// 4g-w5d. CascadeDF2 Dispatch + Bypass Linear Tree-16/Tree-32 Builder (`<<<1, 32>>>`, 0B spills!)
+// 4g-w5d. CascadeDF2 Dispatch + Bypass Linear Tree-16/Tree-32/Tree-64 Builder (`<<<1, 32>>>`, 0B spills!)
 // Handles BOTH SAM/Grace bypass (`d_bypass_flag[0] != 0`) AND DFlash-2 gate dispatch
-// (`d_bypass_flag[0] == 0`), sets conditional CUDA Graph handles (`h_hop2, h_build_tree32,
-// h_ver16, h_ver32`), and atomically tracks exact step counts `[m16, m32_df2, m32_sam]`.
+// (`d_bypass_flag[0] == 0`), sets strictly mutually exclusive conditional CUDA Graph handles
+// (`h_hop2, h_build_tree32, h_ver16, h_ver32, h_ver64`), enforces non-wasteful WideVerifyPolicy
+// thresholds (W=64: dl>=36 strong / dl>=42 general; W=32: dl>=18 strong / dl>=22 general; else W=16),
+// and atomically tracks exact step counts `[m16, m32_df2, m32_sam]`.
 __global__ __launch_bounds__(32)
 void k_glimmer_cascade_dispatch_and_bypass(
-    const int32_t*                      __restrict__ d_bypass_flag,
-    const int32_t*                      __restrict__ d_anchor_tok,
-    const int32_t*                      __restrict__ d_draft_toks,
-    int32_t*                            __restrict__ d_draft_len,
-    int32_t                                          vocab_size,
-    int32_t*                            __restrict__ d_cascade_mode,
-    int32_t*                            __restrict__ d_cascade_target_m,
-    int32_t*                            __restrict__ d_cascade_do_hop2,
-    int32_t*                            __restrict__ d_cascade_do_ver32,
-    glimmer_cascade::GlimmerCascadeTree32View        ctree,
-    uint64_t*                           __restrict__ d_cascade_step_counts,
-    GlimmerCondHandle_t                              h_hop2,
-    GlimmerCondHandle_t                              h_build_tree32,
-    GlimmerCondHandle_t                              h_ver16,
-    GlimmerCondHandle_t                              h_ver32) {
+    const int32_t*                              __restrict__ d_bypass_flag,
+    const int32_t*                              __restrict__ d_anchor_tok,
+    const int32_t*                              __restrict__ d_draft_toks,
+    int32_t*                                    __restrict__ d_draft_len,
+    int32_t                                                  vocab_size,
+    int32_t*                                    __restrict__ d_cascade_mode,
+    int32_t*                                    __restrict__ d_cascade_target_m,
+    int32_t*                                    __restrict__ d_cascade_do_hop2,
+    int32_t*                                    __restrict__ d_cascade_do_ver32,
+    glimmer_cascade::GlimmerCascadeTree32View                ctree,
+    uint64_t*                                   __restrict__ d_cascade_step_counts,
+    GlimmerCondHandle_t                                      h_hop2,
+    GlimmerCondHandle_t                                      h_build_tree32,
+    GlimmerCondHandle_t                                      h_ver16,
+    GlimmerCondHandle_t                                      h_ver32,
+    GlimmerCondHandle_t                                      h_ver64        = 0,
+    const glimmer_grace::GlimmerGracePollMeta*  __restrict__ d_grace_meta   = nullptr,
+    const GlimmerNgramSamMeta*                  __restrict__ d_sam_meta     = nullptr,
+    int32_t                                                  allow_w64      = 0) {
   if (blockIdx.x != 0) return;
   const int32_t lane   = static_cast<int32_t>(threadIdx.x);
   const int32_t bypass = (d_bypass_flag != nullptr) ? __ldg(d_bypass_flag) : 0;
@@ -535,15 +541,45 @@ void k_glimmer_cascade_dispatch_and_bypass(
   if (bypass != 0) {
     int32_t dl = (d_draft_len != nullptr) ? __ldg(d_draft_len) : 0;
     if (dl < 0) dl = 0;
-    if (dl > kSpecCascadeNodes - 1) dl = kSpecCascadeNodes - 1;
+    if (dl > kSpecMaxVerifyNodes - 1) dl = kSpecMaxVerifyNodes - 1;
 
-    const int32_t active = (dl > kSpecMaxDraftK) ? kSpecCascadeNodes : kSpecTreeNodes;
-    const int32_t mode   = (active == kSpecCascadeNodes)
-        ? static_cast<int32_t>(glimmer_cascade::CascadeMode::M32_SAM_EXTEND)
-        : static_cast<int32_t>(glimmer_cascade::CascadeMode::M16_TREE16);
+    int32_t  match_len = 0;
+    uint32_t flags     = 0u;
+    if (d_grace_meta != nullptr) {
+      match_len = __ldg(&d_grace_meta[0].match_len);
+      flags     = __ldg(&d_grace_meta[0].flags);
+    }
+    if (match_len <= 0 && d_sam_meta != nullptr) {
+      match_len = __ldg(&d_sam_meta[0].matched_len);
+    }
+
+    // Exact WideVerifyPolicy thresholds matching engines/common/neutr_shadow_suffix.h:
+    //   - W=64 iff (h_ver64 != 0 || allow_w64 != 0) AND
+    //       (dl >= 36 && (from_cursor || match_len >= 5 || WIDE_64)) || (dl >= 42 && match_len >= 4)
+    //   - Else W=32 iff
+    //       (dl >= 18 && (from_cursor || match_len >= 5 || WIDE_32)) || (dl >= 22 && match_len >= 4)
+    //   - Else W=16 (eliminates wasteful dl == 16..17 promotion!)
+    const bool from_cursor = ((flags & glimmer_grace::GLIMMER_GRACE_FLAG_FROM_CURSOR) != 0u);
+    const bool flag_w64    = ((flags & glimmer_grace::GLIMMER_GRACE_FLAG_WIDE_64) != 0u);
+    const bool flag_w32    = ((flags & glimmer_grace::GLIMMER_GRACE_FLAG_WIDE_32) != 0u);
+    const bool can_w64     = (h_ver64 != 0) || (allow_w64 != 0);
+
+    const bool want_w64 = can_w64 &&
+        ((dl >= 36 && (from_cursor || match_len >= 5 || flag_w64)) ||
+         (dl >= 42 && match_len >= 4));
+    const bool want_w32 = !want_w64 &&
+        ((dl >= 18 && (from_cursor || match_len >= 5 || flag_w32)) ||
+         (dl >= 22 && match_len >= 4));
+
+    const int32_t active = want_w64 ? kSpecTree64Nodes
+                                    : (want_w32 ? kSpecCascadeNodes : kSpecTreeNodes);
+    const int32_t dl_eff = (dl > active - 1) ? (active - 1) : dl;
+    const int32_t mode   = (active == kSpecTreeNodes)
+        ? static_cast<int32_t>(glimmer_cascade::CascadeMode::M16_TREE16)
+        : static_cast<int32_t>(glimmer_cascade::CascadeMode::M32_SAM_EXTEND);
 
     if (active == kSpecCascadeNodes) {
-      // >15-token Grace C2C suffix bypass: build exact 32-node linear tree for h_ver32!
+      // W=32 Grace C2C suffix bypass: build exact 32-node linear tree for h_ver32!
       const int32_t anchor = spec_devloop_detail::clamp_valid_tok(__ldg(d_anchor_tok), vocab_size);
       int32_t  tok_o = 0;
       int32_t  par_o = -1;
@@ -554,7 +590,7 @@ void k_glimmer_cascade_dispatch_and_bypass(
         par_o = -1;
         dep_o = 0;
         msk_o = 1ULL;
-      } else if (lane <= dl) {
+      } else if (lane <= dl_eff) {
         tok_o = spec_devloop_detail::clamp_valid_tok(__ldg(d_draft_toks + (lane - 1)), vocab_size);
         par_o = lane - 1;
         dep_o = lane;
@@ -573,8 +609,9 @@ void k_glimmer_cascade_dispatch_and_bypass(
     }
 
     if (lane == 0) {
-      if (ctree.d_active_nodes)  ctree.d_active_nodes[0]  = active;
-      if (ctree.d_hop1_tail_nid) ctree.d_hop1_tail_nid[0] = (dl < kSpecMaxDraftK) ? dl : kSpecMaxDraftK;
+      if (d_draft_len)           d_draft_len[0]           = dl_eff;
+      if (ctree.d_active_nodes)  ctree.d_active_nodes[0]  = (active == kSpecCascadeNodes) ? (dl_eff + 1) : kSpecTreeNodes;
+      if (ctree.d_hop1_tail_nid) ctree.d_hop1_tail_nid[0] = (dl_eff < kSpecMaxDraftK) ? dl_eff : kSpecMaxDraftK;
       if (d_cascade_mode)        d_cascade_mode[0]        = mode;
       if (d_cascade_target_m)    d_cascade_target_m[0]    = active;
       if (d_cascade_do_hop2)     d_cascade_do_hop2[0]     = 0;
@@ -585,10 +622,11 @@ void k_glimmer_cascade_dispatch_and_bypass(
 #if GLIMMER_HAS_COND_GRAPH
       if (h_hop2         != 0) cudaGraphSetConditional(h_hop2,         0u);
       if (h_build_tree32 != 0) cudaGraphSetConditional(h_build_tree32, 0u);
-      if (h_ver16        != 0) cudaGraphSetConditional(h_ver16,        (active == kSpecTreeNodes) ? 1u : 0u);
+      if (h_ver16        != 0) cudaGraphSetConditional(h_ver16,        (active == kSpecTreeNodes)    ? 1u : 0u);
       if (h_ver32        != 0) cudaGraphSetConditional(h_ver32,        (active == kSpecCascadeNodes) ? 1u : 0u);
+      if (h_ver64        != 0) cudaGraphSetConditional(h_ver64,        (active == kSpecTree64Nodes)  ? 1u : 0u);
 #else
-      (void)h_hop2; (void)h_build_tree32; (void)h_ver16; (void)h_ver32;
+      (void)h_hop2; (void)h_build_tree32; (void)h_ver16; (void)h_ver32; (void)h_ver64;
 #endif
     }
   } else if (lane == 0) {
@@ -596,7 +634,8 @@ void k_glimmer_cascade_dispatch_and_bypass(
     if (mode < 0 || mode > 2) mode = 0;
     const uint32_t do_hop2  = (mode == static_cast<int32_t>(glimmer_cascade::CascadeMode::M32_CASCADE_DF2)) ? 1u : 0u;
     const uint32_t do_ver32 = (mode != static_cast<int32_t>(glimmer_cascade::CascadeMode::M16_TREE16)) ? 1u : 0u;
-    if (d_draft_len) d_draft_len[0] = do_ver32 ? (kSpecCascadeNodes - 1) : kSpecMaxDraftK;
+    if (d_draft_len)        d_draft_len[0]        = do_ver32 ? (kSpecCascadeNodes - 1) : kSpecMaxDraftK;
+    if (d_cascade_target_m) d_cascade_target_m[0] = do_ver32 ? kSpecCascadeNodes : kSpecTreeNodes;
     if (d_cascade_step_counts) {
       spec_devloop_detail::atomic_add_u64(d_cascade_step_counts + mode, 1ULL);
     }
@@ -605,8 +644,9 @@ void k_glimmer_cascade_dispatch_and_bypass(
     if (h_build_tree32 != 0) cudaGraphSetConditional(h_build_tree32, do_ver32);
     if (h_ver16        != 0) cudaGraphSetConditional(h_ver16,        1u - do_ver32);
     if (h_ver32        != 0) cudaGraphSetConditional(h_ver32,        do_ver32);
+    if (h_ver64        != 0) cudaGraphSetConditional(h_ver64,        0u);
 #else
-    (void)h_hop2; (void)h_build_tree32; (void)h_ver16; (void)h_ver32;
+    (void)h_hop2; (void)h_build_tree32; (void)h_ver16; (void)h_ver32; (void)h_ver64;
 #endif
   }
 }
@@ -1481,13 +1521,13 @@ void k_glimmer_commit_verified_round(
   }
 
   const int32_t bypassed = (d_bypass_flag != nullptr && __ldg(d_bypass_flag + b) != 0) ? 1 : 0;
+  const int32_t max_acc_lim = (mode_int == SPEC_GREEDY_TREE64 && ver_stride > 1) ? (ver_stride - 1) : draft_k;
   int32_t k_eff = draft_k;
   if (d_draft_len != nullptr) {
     const int32_t dl = __ldg(d_draft_len + b);
-    if (dl >= 0 && dl <= draft_k) k_eff = dl;
+    if (dl >= 0 && dl <= max_acc_lim) k_eff = dl;
   }
 
-  const int32_t max_acc_lim = (mode_int == SPEC_GREEDY_TREE64 && ver_stride > 1) ? (ver_stride - 1) : draft_k;
   int32_t n_acc = __ldg(d_verified_n_acc + b);
   if (n_acc < 0) n_acc = 0;
   if (n_acc > max_acc_lim) n_acc = max_acc_lim;
@@ -2538,6 +2578,469 @@ static inline cudaError_t enqueue_verify_ze_or_mze(
       tree, d_target_logits, num_nodes, logit_stride, vocab_size, is_mze,
       d_temperatures, temperature_imm, d_top_k, top_k_imm, d_top_p, top_p_imm,
       d_req_seeds, req_seed_imm, d_pos0, pos0_imm, d_min_p, min_p_imm);
+  return cudaGetLastError();
+}
+
+// 4l-w64. 2-Stage 0B-Spill W=64 Exponential-Race / Zero-Entropy (ZE) Tree-64 Verifier
+// Bit-exact RNG parity with `glimmer_okc::gumbel_noise_f64` (isomorphic to Exponential-Race
+// `argmin_v (-log(u_v) / p_v)` == `argmax_v (z_v / T - log(-log(u_v)))`, exact 0.000000 KL!).
+// Reuses `state->cascade_tree.view.d_verify_partials` ([B, 32, 8] = 256*B partials -> up to S=4 splits/node!).
+static constexpr int32_t kTree64VerifySplitMax =
+    (glimmer_cascade::kTree32Nodes * glimmer_cascade::kCascadeVerifySplitMax) / kSpecTree64Nodes;
+static_assert(kTree64VerifySplitMax >= 1 &&
+                  kSpecTree64Nodes * kTree64VerifySplitMax <=
+                      glimmer_cascade::kTree32Nodes * glimmer_cascade::kCascadeVerifySplitMax,
+              "kTree64VerifySplitMax must fit inside CascadeNodePartial[32 * kCascadeVerifySplitMax]");
+
+// Stage 1 (Unfiltered full-vocab, float4 __ldg, need_g > 38.0 bound pruning, 0B spills on sm_86/89/120a/121a!)
+__global__ __launch_bounds__(256, 4)
+void k_glimmer_verify_tree64_ze_stage1(
+    glimmer_tree64::GlimmerOmniTree64View           tree,
+    const float*                       __restrict__ target_logits,    // [B, logits_seq_stride, V]
+    int32_t                                         vocab_size,
+    float                                           temperature,
+    const uint64_t*                    __restrict__ d_req_seeds,
+    uint64_t                                        req_seed_imm,
+    const int32_t*                     __restrict__ d_pos0,
+    int32_t                                         pos0_imm,
+    int32_t                                         splits_per_node,  // S in [1, kTree64VerifySplitMax]
+    glimmer_cascade::CascadeNodePartial* __restrict__ d_partials,     // [B, 64, S]
+    int32_t                                         logits_seq_stride = kSpecTree64Nodes) {
+  __shared__ double  s_g[8];
+  __shared__ int32_t s_v[8];
+  __shared__ float   s_lv[8];
+
+  const int32_t S          = max(splits_per_node, 1);
+  const int32_t bid        = static_cast<int32_t>(blockIdx.x);
+  const int32_t split_id   = bid % S;
+  const int32_t bn         = bid / S;
+  const int32_t node_v     = bn & 63;
+  const int32_t b          = bn >> 6;
+  const int32_t seq_stride = (logits_seq_stride > 0) ? logits_seq_stride : kSpecTree64Nodes;
+  const size_t  node_off   = static_cast<size_t>(b) * kSpecTree64Nodes + node_v;
+
+  const int32_t active = (tree.d_active_nodes != nullptr)
+      ? min(min(max(__ldg(tree.d_active_nodes + b), 1), kSpecTree64Nodes), seq_stride)
+      : min(kSpecTree64Nodes, seq_stride);
+
+  if (node_v >= active || (node_v > 0 && __ldg(tree.d_tree_parent + node_off) == -2)) {
+    if (threadIdx.x == 0) {
+      glimmer_cascade::CascadeNodePartial p;
+      p.best_g   = -DBL_MAX;
+      p.best_tok = 0x7FFFFFFF;
+      p.best_lv  = -FLT_MAX;
+      d_partials[node_off * S + split_id] = p;
+    }
+    return;
+  }
+
+  const int tid  = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid  = tid >> 5;
+
+  const size_t   logit_row = static_cast<size_t>(b) * static_cast<size_t>(seq_stride) + node_v;
+  const uint64_t seed      = (d_req_seeds != nullptr) ? __ldg(d_req_seeds + b)
+                                                      : (req_seed_imm + static_cast<uint64_t>(b));
+  const int32_t  pos0      = (d_pos0      != nullptr) ? __ldg(d_pos0 + b) : pos0_imm;
+  const int32_t  abs_pos   = pos0 + __ldg(tree.d_tree_depth + node_off);
+  const bool     greedy    = !(temperature > 0.0f);
+  const double   inv_t     = greedy ? 1.0 : (1.0 / static_cast<double>(temperature > 1.0e-7f ? temperature : 1.0e-7f));
+
+  const float* row_v = target_logits + logit_row * static_cast<size_t>(vocab_size);
+
+  const int32_t chunk4  = (((vocab_size + 3) >> 2) + S - 1) / S;
+  const int32_t v_begin = min(vocab_size, (split_id * chunk4) << 2);
+  const int32_t v_end   = min(vocab_size, ((split_id + 1) * chunk4) << 2);
+
+  double  best_g  = -DBL_MAX;
+  int32_t best_v  = 0x7FFFFFFF;
+  float   best_lv = -FLT_MAX;
+  double  prune_g = -DBL_MAX;
+
+  if (v_begin < v_end) {
+    if (greedy) {
+      for (int32_t v = v_begin + tid; v < v_end; v += 256) {
+        const float lv = __ldg(row_v + v);
+        if (!isfinite(lv)) continue;
+        const double g = static_cast<double>(lv);
+        if (g > best_g || (g == best_g && v < best_v)) {
+          best_g  = g;
+          best_v  = v;
+          best_lv = lv;
+        }
+      }
+    } else if ((reinterpret_cast<uintptr_t>(row_v) & 15u) == 0u) {
+      const int32_t idx4_beg = v_begin >> 2;
+      const int32_t idx4_end = v_end >> 2;
+      const float4* l4 = reinterpret_cast<const float4*>(row_v);
+      int32_t iter = 0;
+      for (int32_t base4 = idx4_beg; base4 < idx4_end; base4 += 256, ++iter) {
+        const int32_t idx4 = base4 + tid;
+        if (idx4 < idx4_end) {
+          const float4 f4 = __ldg(l4 + idx4);
+          const int32_t v0 = idx4 << 2;
+          if (isfinite(f4.x)) glimmer_okc::okc_detail::eval_gumbel_pruned(f4.x, v0 + 0, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+          if (isfinite(f4.y)) glimmer_okc::okc_detail::eval_gumbel_pruned(f4.y, v0 + 1, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+          if (isfinite(f4.z)) glimmer_okc::okc_detail::eval_gumbel_pruned(f4.z, v0 + 2, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+          if (isfinite(f4.w)) glimmer_okc::okc_detail::eval_gumbel_pruned(f4.w, v0 + 3, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+        }
+        if (iter == 0 || iter == 1 || iter == 4 || iter == 12) {
+          prune_g = __shfl_sync(0xFFFFFFFFu, glimmer_okc::okc_detail::warp_max_f64(best_g), 0);
+        }
+      }
+      const int32_t tail_v = (idx4_end << 2) + tid;
+      if (tail_v < v_end) {
+        const float lv = __ldg(row_v + tail_v);
+        if (isfinite(lv)) {
+          glimmer_okc::okc_detail::eval_gumbel_pruned(lv, tail_v, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+        }
+      }
+    } else {
+      int32_t iter = 0;
+      for (int32_t base = v_begin; base < v_end; base += 256, ++iter) {
+        const int32_t v = base + tid;
+        if (v < v_end) {
+          const float lv = __ldg(row_v + v);
+          if (isfinite(lv)) {
+            glimmer_okc::okc_detail::eval_gumbel_pruned(lv, v, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+          }
+        }
+        if (iter == 0 || iter == 1 || iter == 4 || iter == 12) {
+          prune_g = __shfl_sync(0xFFFFFFFFu, glimmer_okc::okc_detail::warp_max_f64(best_g), 0);
+        }
+      }
+    }
+  }
+
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const double  og  = __shfl_down_sync(0xFFFFFFFFu, best_g,  o);
+    const int32_t ov  = __shfl_down_sync(0xFFFFFFFFu, best_v,  o);
+    const float   olv = __shfl_down_sync(0xFFFFFFFFu, best_lv, o);
+    if (og > best_g || (og == best_g && ov < best_v)) {
+      best_g  = og;
+      best_v  = ov;
+      best_lv = olv;
+    }
+  }
+  if (lane == 0) {
+    s_g[wid]  = best_g;
+    s_v[wid]  = best_v;
+    s_lv[wid] = best_lv;
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    double  wg  = (lane < 8) ? s_g[lane]  : -DBL_MAX;
+    int32_t wv  = (lane < 8) ? s_v[lane]  : 0x7FFFFFFF;
+    float   wlv = (lane < 8) ? s_lv[lane] : -FLT_MAX;
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      const double  og  = __shfl_down_sync(0xFFFFFFFFu, wg,  o);
+      const int32_t ov  = __shfl_down_sync(0xFFFFFFFFu, wv,  o);
+      const float   olv = __shfl_down_sync(0xFFFFFFFFu, wlv, o);
+      if (og > wg || (og == wg && ov < wv)) {
+        wg  = og;
+        wv  = ov;
+        wlv = olv;
+      }
+    }
+    if (lane == 0) {
+      glimmer_cascade::CascadeNodePartial p;
+      p.best_g   = wg;
+      p.best_tok = wv;
+      p.best_lv  = wlv;
+      d_partials[node_off * S + split_id] = p;
+    }
+  }
+}
+
+// Stage 1 (Truncated top_k / min_p / top_p, 1 CTA/node, 256 thr, 0B spills on sm_86/89/120a/121a!)
+__global__ __launch_bounds__(256, 4)
+void k_glimmer_verify_tree64_ze_topk_stage1(
+    glimmer_tree64::GlimmerOmniTree64View           tree,
+    const float*                       __restrict__ target_logits,    // [B, logits_seq_stride, V]
+    int32_t                                         vocab_size,
+    float                                           temperature,
+    int32_t                                         top_k,
+    float                                           top_p,
+    const uint64_t*                    __restrict__ d_req_seeds,
+    uint64_t                                        req_seed_imm,
+    const int32_t*                     __restrict__ d_pos0,
+    int32_t                                         pos0_imm,
+    glimmer_cascade::CascadeNodePartial* __restrict__ d_partials,     // [B, 64] (S = 1)
+    float                                           min_p             = 0.0f,
+    const float*                       __restrict__ d_min_p           = nullptr,
+    int32_t                                         logits_seq_stride = kSpecTree64Nodes) {
+  __shared__ double   s_f64[8];
+  __shared__ uint32_t s_u32[8];
+  __shared__ int32_t  s_v[8];
+  __shared__ float    s_lv[8];
+
+  const int32_t bn         = static_cast<int32_t>(blockIdx.x);
+  const int32_t node_v     = bn & 63;
+  const int32_t b          = bn >> 6;
+  const int32_t seq_stride = (logits_seq_stride > 0) ? logits_seq_stride : kSpecTree64Nodes;
+  const size_t  node_off   = static_cast<size_t>(b) * kSpecTree64Nodes + node_v;
+
+  const int32_t active = (tree.d_active_nodes != nullptr)
+      ? min(min(max(__ldg(tree.d_active_nodes + b), 1), kSpecTree64Nodes), seq_stride)
+      : min(kSpecTree64Nodes, seq_stride);
+
+  if (node_v >= active || (node_v > 0 && __ldg(tree.d_tree_parent + node_off) == -2)) {
+    if (threadIdx.x == 0) {
+      glimmer_cascade::CascadeNodePartial p;
+      p.best_g   = -DBL_MAX;
+      p.best_tok = 0x7FFFFFFF;
+      p.best_lv  = -FLT_MAX;
+      d_partials[node_off] = p;
+    }
+    return;
+  }
+
+  const int tid  = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid  = tid >> 5;
+
+  const size_t   logit_row = static_cast<size_t>(b) * static_cast<size_t>(seq_stride) + node_v;
+  const uint64_t seed      = (d_req_seeds != nullptr) ? __ldg(d_req_seeds + b)
+                                                      : (req_seed_imm + static_cast<uint64_t>(b));
+  const int32_t  pos0      = (d_pos0      != nullptr) ? __ldg(d_pos0 + b) : pos0_imm;
+  const float    eff_mp    = (d_min_p     != nullptr) ? __ldg(d_min_p + b) : min_p;
+  const int32_t  abs_pos   = pos0 + __ldg(tree.d_tree_depth + node_off);
+  const bool     greedy    = !(temperature > 0.0f);
+  const double   inv_t     = greedy ? 1.0 : (1.0 / static_cast<double>(temperature > 1.0e-7f ? temperature : 1.0e-7f));
+  const float*   row_v     = target_logits + logit_row * static_cast<size_t>(vocab_size);
+
+  double  best_g  = -DBL_MAX;
+  int32_t best_v  = 0x7FFFFFFF;
+  float   best_lv = -FLT_MAX;
+
+  if (greedy) {
+    for (int32_t v = tid; v < vocab_size; v += 256) {
+      const float lv = __ldg(row_v + v);
+      if (!isfinite(lv)) continue;
+      const double g = static_cast<double>(lv);
+      if (g > best_g || (g == best_g && v < best_v)) {
+        best_g  = g;
+        best_v  = v;
+        best_lv = lv;
+      }
+    }
+  } else {
+    uint32_t tau_k = 0u;
+    const bool need_trunc = (top_k > 0 && top_k < vocab_size) || (top_p > 0.0f && top_p < 1.0f) || (eff_mp > 0.0f);
+    if (need_trunc) {
+      tau_k = glimmer_cascade::detail::cta_compute_row_tau_key(
+          row_v, vocab_size, inv_t, top_k, top_p, eff_mp, s_f64, s_u32);
+    }
+
+    double prune_g = -DBL_MAX;
+    int32_t iter = 0;
+    for (int32_t base = 0; base < vocab_size; base += 256, ++iter) {
+      const int32_t v = base + tid;
+      if (v < vocab_size) {
+        const float lv = __ldg(row_v + v);
+        if (isfinite(lv) && (tau_k == 0u || glimmer_okc::okc_detail::float_to_ord_u32(lv) >= tau_k)) {
+          glimmer_okc::okc_detail::eval_gumbel_pruned(lv, v, inv_t, seed, abs_pos, prune_g, best_g, best_v, best_lv);
+        }
+      }
+      if (iter == 0 || iter == 1 || iter == 4 || iter == 12) {
+        prune_g = __shfl_sync(0xFFFFFFFFu, glimmer_okc::okc_detail::warp_max_f64(best_g), 0);
+      }
+    }
+  }
+
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const double  og  = __shfl_down_sync(0xFFFFFFFFu, best_g,  o);
+    const int32_t ov  = __shfl_down_sync(0xFFFFFFFFu, best_v,  o);
+    const float   olv = __shfl_down_sync(0xFFFFFFFFu, best_lv, o);
+    if (og > best_g || (og == best_g && ov < best_v)) {
+      best_g  = og;
+      best_v  = ov;
+      best_lv = olv;
+    }
+  }
+  if (lane == 0) {
+    s_f64[wid] = best_g;
+    s_v[wid]   = best_v;
+    s_lv[wid]  = best_lv;
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    double  wg  = (lane < 8) ? s_f64[lane] : -DBL_MAX;
+    int32_t wv  = (lane < 8) ? s_v[lane]   : 0x7FFFFFFF;
+    float   wlv = (lane < 8) ? s_lv[lane]  : -FLT_MAX;
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      const double  og  = __shfl_down_sync(0xFFFFFFFFu, wg,  o);
+      const int32_t ov  = __shfl_down_sync(0xFFFFFFFFu, wv,  o);
+      const float   olv = __shfl_down_sync(0xFFFFFFFFu, wlv, o);
+      if (og > wg || (og == wg && ov < wv)) {
+        wg  = og;
+        wv  = ov;
+        wlv = olv;
+      }
+    }
+    if (lane == 0) {
+      glimmer_cascade::CascadeNodePartial p;
+      p.best_g   = wg;
+      p.best_tok = wv;
+      p.best_lv  = wlv;
+      d_partials[node_off] = p;
+    }
+  }
+}
+
+// Stage 2: 2-Warp (64-thread) Reduction across S Splits + Exact 64-Node Tree Walk (0B spills!)
+__global__ __launch_bounds__(64, 8)
+void k_glimmer_verify_tree64_ze_stage2(
+    glimmer_tree64::GlimmerOmniTree64View                 tree,
+    const glimmer_cascade::CascadeNodePartial* __restrict__ d_partials,  // [B, 64, S]
+    int32_t                                               splits_per_node,
+    int32_t                                               logits_seq_stride = kSpecTree64Nodes) {
+  __shared__ int32_t  s_tok[kSpecTree64Nodes];
+  __shared__ int32_t  s_dep[kSpecTree64Nodes];
+  __shared__ int32_t  s_pred[kSpecTree64Nodes];
+  __shared__ uint32_t s_m[2];
+  __shared__ uint32_t s_c[2];
+
+  const int32_t b          = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid        = static_cast<int32_t>(threadIdx.x);  // 0..63
+  const int32_t wid        = tid >> 5;                           // 0..1
+  const int32_t lane       = tid & 31;                           // 0..31
+  const size_t  t_base     = static_cast<size_t>(b) * kSpecTree64Nodes;
+  const int32_t S          = max(splits_per_node, 1);
+  const int32_t seq_stride = (logits_seq_stride > 0) ? logits_seq_stride : kSpecTree64Nodes;
+  const int32_t active     = (tree.d_active_nodes != nullptr)
+      ? min(min(max(__ldg(tree.d_active_nodes + b), 1), kSpecTree64Nodes), seq_stride)
+      : min(kSpecTree64Nodes, seq_stride);
+
+  const bool own = (tid < active);
+  int32_t pred = 0;
+  if (own) {
+    const size_t pbase = (t_base + tid) * static_cast<size_t>(S);
+    double  bg = -DBL_MAX;
+    int32_t bv = 0x7FFFFFFF;
+    for (int32_t s = 0; s < S; ++s) {
+      const glimmer_cascade::CascadeNodePartial p = d_partials[pbase + s];
+      if (p.best_g > bg || (p.best_g == bg && p.best_tok < bv)) {
+        bg = p.best_g;
+        bv = p.best_tok;
+      }
+    }
+    if (bv < 0 || bv == 0x7FFFFFFF) bv = 0;
+    pred = bv;
+  }
+
+  const int32_t my_tok = own ? __ldg(tree.d_tree_tokens + t_base + tid) : -1;
+  const int32_t my_par = own ? __ldg(tree.d_tree_parent + t_base + tid) : -2;
+  const int32_t my_dep = own ? __ldg(tree.d_tree_depth  + t_base + tid) : 0;
+
+  s_tok[tid]  = my_tok;
+  s_dep[tid]  = my_dep;
+  s_pred[tid] = pred;
+  tree.d_accepted_tree_indices[t_base + tid] = (tid == 0) ? 0 : -1;
+  tree.d_out_toks[t_base + tid]              = 0;
+  __syncthreads();
+
+  int32_t cur   = 0;
+  int32_t n_acc = 0;
+  int32_t bonus = s_pred[0];
+  int32_t r_dep = -1;
+  int32_t r_tok = -1;
+
+  #pragma unroll 1
+  for (int32_t step = 0; step < kSpecTree64Nodes; ++step) {
+    const int32_t tgt      = s_pred[cur];
+    const bool    is_child = own && (tid > cur) && (my_par == cur);
+    const bool    is_match = is_child && (my_tok == tgt);
+
+    const uint32_t wm = __ballot_sync(0xFFFFFFFFu, is_match);
+    const uint32_t wc = __ballot_sync(0xFFFFFFFFu, is_child);
+    if (lane == 0) {
+      s_m[wid] = wm;
+      s_c[wid] = wc;
+    }
+    __syncthreads();
+
+    const uint64_t match_mask = (static_cast<uint64_t>(s_m[1]) << 32) | static_cast<uint64_t>(s_m[0]);
+    const uint64_t child_mask = (static_cast<uint64_t>(s_c[1]) << 32) | static_cast<uint64_t>(s_c[0]);
+
+    if (match_mask != 0ULL) {
+      const int32_t next_nid = __ffsll(static_cast<long long>(match_mask)) - 1;
+      if (tid == 0) {
+        tree.d_out_toks[t_base + n_acc]                  = tgt;
+        tree.d_accepted_tree_indices[t_base + n_acc + 1] = next_nid;
+      }
+      cur = next_nid;
+      ++n_acc;
+    } else {
+      bonus = tgt;
+      if (child_mask != 0ULL) {
+        const int32_t first_child = __ffsll(static_cast<long long>(child_mask)) - 1;
+        r_dep = s_dep[cur];
+        r_tok = s_tok[first_child];
+      }
+      break;
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    tree.d_out_toks[t_base + n_acc] = bonus;
+    if (tree.d_n_accepted       != nullptr) tree.d_n_accepted[b]       = n_acc;
+    if (tree.d_bonus_tok        != nullptr) tree.d_bonus_tok[b]        = bonus;
+    if (tree.d_reject_depth     != nullptr) tree.d_reject_depth[b]     = r_dep;
+    if (tree.d_reject_draft_tok != nullptr) tree.d_reject_draft_tok[b] = r_tok;
+  }
+}
+
+static inline cudaError_t enqueue_verify_tree64_ze(
+    int32_t                                      batch_size,
+    const glimmer_tree64::GlimmerOmniTree64View& tree,
+    const float*                                 target_logits,
+    int32_t                                      vocab_size,
+    float                                        temperature,
+    int32_t                                      top_k,
+    float                                        top_p,
+    const uint64_t*                              d_req_seeds,
+    uint64_t                                     req_seed_imm,
+    const int32_t*                               d_pos0,
+    int32_t                                      pos0_imm,
+    float                                        min_p,
+    const float*                                 d_min_p,
+    glimmer_cascade::CascadeNodePartial*         d_partials,
+    cudaStream_t                                 stream            = nullptr,
+    int32_t                                      logits_seq_stride = kSpecTree64Nodes) {
+  if (batch_size <= 0) return cudaSuccess;
+  if (d_partials == nullptr || target_logits == nullptr) return cudaErrorInvalidValue;
+  const bool truncated = (top_k > 0 && top_k < vocab_size) ||
+                         (top_p > 0.0f && top_p < 1.0f) ||
+                         (min_p > 0.0f) || (d_min_p != nullptr);
+  if (!truncated) {
+    const int32_t S = glimmer_hw::glimmer_device_profile().verify_gumbel_splits(
+        batch_size, kSpecTree64Nodes, kTree64VerifySplitMax);
+    k_glimmer_verify_tree64_ze_stage1<<<
+        static_cast<uint32_t>(batch_size * kSpecTree64Nodes * S), 256u, 0, stream>>>(
+        tree, target_logits, vocab_size, temperature,
+        d_req_seeds, req_seed_imm, d_pos0, pos0_imm, S, d_partials, logits_seq_stride);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) return ce;
+    k_glimmer_verify_tree64_ze_stage2<<<static_cast<uint32_t>(batch_size), 64u, 0, stream>>>(
+        tree, d_partials, S, logits_seq_stride);
+    return cudaGetLastError();
+  }
+  k_glimmer_verify_tree64_ze_topk_stage1<<<
+      static_cast<uint32_t>(batch_size * kSpecTree64Nodes), 256u, 0, stream>>>(
+      tree, target_logits, vocab_size, temperature, top_k, top_p,
+      d_req_seeds, req_seed_imm, d_pos0, pos0_imm, d_partials, min_p, d_min_p, logits_seq_stride);
+  cudaError_t ce = cudaGetLastError();
+  if (ce != cudaSuccess) return ce;
+  k_glimmer_verify_tree64_ze_stage2<<<static_cast<uint32_t>(batch_size), 64u, 0, stream>>>(
+      tree, d_partials, 1, logits_seq_stride);
   return cudaGetLastError();
 }
 

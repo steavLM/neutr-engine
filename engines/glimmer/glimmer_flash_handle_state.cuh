@@ -72,10 +72,11 @@ struct GlimmerHandle {
   glimmer_mixed::GlimmerRaggedBatchDesc     batch_desc;
   glimmer_mixed::GlimmerMixedAttnWorkspace  batch_attn_ws;
   glimmer_engine::BatchRowSampleDesc*       d_batch_sample_descs = nullptr;  // [64]
-  int32_t*                                  d_emitted_masked     = nullptr;  // [16]
+  int32_t*                                  d_emitted_masked     = nullptr;  // [64] (glimmer::kSpecTree64Nodes)
 
-  // Wave 4-N5 Grace 20-Core NVLink-C2C Coherent Mailbox + 0-us Cancel Mask Arena
+  // Wave 4-N5 Grace 20-Core NVLink-C2C / PCIe Coherent Mailbox + 0-us Cancel Mask Arena
   glimmer_grace::GlimmerGraceCoherentArena  grace_arena;
+  bool                                      grace_mbox_poll_enabled = false;
 
   // Wave 4 `:8086` Superluminal-ONLY Accelerators (NEVER allocated or invoked on `:8085`!)
   bool                                      superluminal_init_attempted = false;
@@ -177,6 +178,20 @@ struct GlimmerHandle {
   int32_t                        slot_seq_len[glimmer_engine::kMaxSlots]{};
   int32_t                        slot_sam_len[glimmer_engine::kMaxSlots]{};
   std::vector<int32_t>           slot_tokens[glimmer_engine::kMaxSlots];
+  __nv_bfloat16*                 d_slot_last_hidden = nullptr;  // [max_slots, kHidden] BF16 (13 KiB/slot)
+  std::vector<uint8_t>           slot_last_hidden_valid;
+  std::vector<int32_t>           slot_last_hidden_seq_len;
+  std::vector<int32_t>           slot_last_argmax_tok;
+
+  bool has_valid_last_hidden(int32_t slot_id) const noexcept {
+    if (d_slot_last_hidden == nullptr || slot_id < 0 || slot_id >= max_slots) return false;
+    const size_t idx = static_cast<size_t>(slot_id);
+    return idx < slot_last_hidden_valid.size() &&
+           idx < slot_last_hidden_seq_len.size() &&
+           slot_last_hidden_valid[idx] != 0u &&
+           slot_seq_len[slot_id] > 0 &&
+           slot_last_hidden_seq_len[idx] == slot_seq_len[slot_id];
+  }
   int32_t*                       d_pos0_scalar      = nullptr;
   int32_t*                       d_slot_ids_batch   = nullptr;
   int32_t*                       d_pos_ids_batch    = nullptr;
@@ -263,6 +278,13 @@ struct GlimmerHandle {
 
   // GPU Prefix Snapshot Cache
   std::unordered_map<int32_t, glimmer_engine::GpuPrefixSlot> gpu_prefixes;
+  size_t                         gpu_prefix_used_bytes  = 0;
+
+  // Zero-Recapture CUDA VMM Sleep & Wake State (preserves reserved VAs & captured CUDA Graphs)
+  int32_t                        sleep_level            = 0;
+  uint64_t                       sleep_reclaimed_bytes  = 0ULL;
+  size_t                         l2_persist_win_bytes   = 0;
+  size_t                         l2_persist_hw_limit    = 0;
 
 
   // Reusable host buffers
@@ -453,6 +475,12 @@ struct GlimmerHandle {
 
     for (auto& kvp : gpu_prefixes) kvp.second.free_gpu();
     gpu_prefixes.clear();
+    gpu_prefix_used_bytes = 0;
+    sleep_level           = 0;
+    sleep_reclaimed_bytes = 0ULL;
+    slot_last_hidden_valid.clear();
+    slot_last_hidden_seq_len.clear();
+    slot_last_argmax_tok.clear();
 
     destroy_wave8_all();
 
@@ -520,6 +548,7 @@ struct GlimmerHandle {
     cf(d_tok_ids); cf(d_h); cf(d_x_norm); cf(d_qkvg); cf(d_q_rot);
     cf(d_attn_out); cf(d_sub_out); cf(d_mlp_act_bf16); cf(d_mlp_gateup_bf16); cf(d_prefill_f16);
     cf(d_logits); cf(d_argmax_ids); cf(d_argmax_vals);
+    cf(d_slot_last_hidden);
 
     cf(d_df2_taps); cf(d_ar_tap_ring);
     cf(d_df2_draft_out); cf(d_df2_draft_len);
@@ -2157,13 +2186,37 @@ struct GlimmerHandle {
       wcfg.cancel_expected_gen  = cancel_expected_gen;
     }
 
+    const bool warppda_grace_enabled =
+        grace_mbox_poll_enabled && grace_arena.initialized && grace_arena.d_mailbox != nullptr;
+
     auto sam_propose_cond_fn = [&](const glimmer_warppda_graph::WarpPdaDraftArgs& d_args,
                                    glimmer_warppda_graph::WarpPdaCondHandle_t h_dflash,
                                    cudaStream_t s) {
       glimmer::k_glimmer_ngram_sam_propose<<<1u, 32u, 0, s>>>(
           sam_st, d_args.d_draft_out, d_args.d_draft_len, d_args.draft_k,
-          spec_state.d_bypass_flag, static_cast<glimmer::GlimmerCondHandle_t>(h_dflash),
+          spec_state.d_bypass_flag,
+          warppda_grace_enabled ? static_cast<glimmer::GlimmerCondHandle_t>(0)
+                                : static_cast<glimmer::GlimmerCondHandle_t>(h_dflash),
           spec_state.d_sam_meta, sam_min_hit, sam_shared_ptr);
+      if (warppda_grace_enabled) {
+        glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, s>>>(
+            grace_arena.d_mailbox,
+            /*d_slot_ids=*/nullptr,
+            d_args.d_anchor_tok,
+            d_args.d_pos0,
+            /*B_slots=*/1,
+            /*max_k=*/d_args.draft_k,
+            /*draft_stride=*/d_args.draft_k,
+            /*min_hit_bypass=*/sam_min_hit,
+            /*min_match_len=*/glimmer_grace::kDefaultMinMatch,
+            d_args.d_draft_out,
+            d_args.d_draft_len,
+            spec_state.d_bypass_flag,
+            (spec_state.d_sam_meta != nullptr) ? &spec_state.d_sam_meta[0].matched_len : nullptr,
+            /*merge_with_existing=*/1,
+            static_cast<glimmer_grace::CondHandle_t>(h_dflash),
+            spec_state.d_grace_poll_meta);
+      }
     };
 
     int32_t df2_stage2_k = dflash.cfg.selector_top_k;
@@ -2181,6 +2234,25 @@ struct GlimmerHandle {
         glimmer::k_glimmer_ngram_sam_propose<<<1u, 32u, 0, s>>>(
             sam_st, spec_state.d_sam_draft_toks, spec_state.d_sam_draft_len, d_args.draft_k,
             spec_state.d_bypass_flag, 0, spec_state.d_sam_meta, sam_min_hit, sam_shared_ptr);
+        if (warppda_grace_enabled) {
+          glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, s>>>(
+              grace_arena.d_mailbox,
+              /*d_slot_ids=*/nullptr,
+              d_args.d_anchor_tok,
+              d_args.d_pos0,
+              /*B_slots=*/1,
+              /*max_k=*/d_args.draft_k,
+              /*draft_stride=*/d_args.draft_k,
+              /*min_hit_bypass=*/sam_min_hit,
+              /*min_match_len=*/glimmer_grace::kDefaultMinMatch,
+              spec_state.d_sam_draft_toks,
+              spec_state.d_sam_draft_len,
+              spec_state.d_bypass_flag,
+              (spec_state.d_sam_meta != nullptr) ? &spec_state.d_sam_meta[0].matched_len : nullptr,
+              /*merge_with_existing=*/1,
+              static_cast<glimmer_grace::CondHandle_t>(0),
+              spec_state.d_grace_poll_meta);
+        }
       }
       dflash.enqueue_draft_single(
           d_args.draft_k, d_args.d_anchor_tok, d_args.d_pos0,

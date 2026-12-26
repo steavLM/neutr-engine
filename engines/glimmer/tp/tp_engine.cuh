@@ -973,6 +973,52 @@ struct GlimmerTpEngine {
     });
   }
 
+  // Zero-recapture CUDA VMM Sleep across all TP ranks:
+  // resets L2 persisting windows, frees per-rank GPU prefix slots, unmaps all VMM KV slots
+  // (`keep_pages = 0`) and trims VMM free handle caches while keeping every `va_base` and
+  // every captured CUDA Graph intact (ZERO graph invalidation!).
+  uint64_t sleep_vmm() {
+    if (!initialized) return 0ULL;
+    sync_all_ranks();
+    std::atomic<uint64_t> reclaimed{0ULL};
+    pool.run_all([&](int32_t r) {
+      auto& rk = ranks[r];
+      (void)cudaSetDevice(rk.dev_id);
+      (void)cudaDeviceSynchronize();
+      rk.l2_policy.reset_window(rk.stream);
+      uint64_t local_rec = 0ULL;
+      for (auto& kvp : rk.gpu_prefixes) {
+        local_rec += static_cast<uint64_t>(kvp.second.swa_bytes + kvp.second.global_bytes);
+        kvp.second.free_gpu(rk.dev_id);
+      }
+      rk.gpu_prefixes.clear();
+      if (rk.kv.global_vmm_active && rk.kv.global_vmm.active()) {
+        const size_t before = rk.kv.vmm_pool.mapped_bytes() + rk.kv.vmm_pool.cached_free_bytes();
+        for (int32_t s = 0; s < max_slots; ++s) {
+          rk.kv.global_vmm.release_slot(s, 0u);
+        }
+        rk.kv.vmm_pool.trim_free_cache();
+        const size_t after = rk.kv.vmm_pool.mapped_bytes() + rk.kv.vmm_pool.cached_free_bytes();
+        if (before > after) local_rec += static_cast<uint64_t>(before - after);
+      }
+      reclaimed.fetch_add(local_rec, std::memory_order_relaxed);
+    });
+    (void)cudaSetDevice(dev_ids[0]);
+    return reclaimed.load(std::memory_order_relaxed);
+  }
+
+  // Zero-recapture VMM Wake across all TP ranks: re-prewarms slot 0 page 0 without graph invalidation.
+  bool wake_vmm() {
+    if (!initialized) return false;
+    if (!ensure_slot_capacity(0, 16)) {
+      (void)cudaSetDevice(dev_ids[0]);
+      return false;
+    }
+    sync_all_ranks();
+    (void)cudaSetDevice(dev_ids[0]);
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
   // Core Per-Rank 52-Layer TP Forward (Prefill, M=1 AR, M<=64 Linear & OmniTrie-64!)
   // 100% CUDA-Graph Capture Safe!
@@ -1702,7 +1748,8 @@ struct GlimmerTpEngine {
       int32_t              tap_skip     = 0,
       int32_t              df2_taps_cap = kTpPrefillChunk,
       const ::neutr::orbital_tp::OrbitalForcedFrame* r0_orbital_frame_opt = nullptr,
-      uint64_t             orbital_tier_commit_hash = 0ULL) {
+      uint64_t             orbital_tier_commit_hash = 0ULL,
+      __nv_bfloat16*       r0_dst_last_hidden = nullptr) {
     if (chunk <= 0 || chunk > kTpPrefillChunk) return false;
     if (r0_orbital_frame_opt != nullptr && orbital_tier_commit_hash != 0ULL) {
       constexpr int32_t kOrbL1Shift        = 5;     // glimmer_qsa4m::kQsa4ML1Shift (32-tok L1)
@@ -1763,12 +1810,75 @@ struct GlimmerTpEngine {
           /*stage_swa_for_spec=*/false, /*n_splits_override=*/0,
           /*use_tree_mask=*/false, nullptr, nullptr, rk.stream,
           nullptr, nullptr, tap_skip, df2_taps_cap);
+      if (r == 0 && r0_dst_last_hidden != nullptr) {
+        const __nv_bfloat16* last_h = rk.d_x_norm + static_cast<int64_t>(chunk - 1) * kTpHidden;
+        cudaMemcpyAsync(r0_dst_last_hidden, last_h,
+                        static_cast<size_t>(kTpHidden) * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, rk.stream);
+      }
       if (compute_last_lm) {
         const __nv_bfloat16* last_h = rk.d_x_norm + static_cast<int64_t>(chunk - 1) * kTpHidden;
         enqueue_rank_lm_head(
             r, last_h, 1, materialize_logits, apply_softcap,
             r0_dst_logits, r0_dst_argmax, r0_dst_avals, nullptr, rk.stream);
       }
+    });
+    return true;
+  }
+
+  // Zero-layer LM-Head resume from Rank 0's cached [1, kTpHidden] post-RMSNorm BF16 hidden state.
+  bool run_lm_head_from_hidden(
+      const __nv_bfloat16* r0_d_hidden,
+      bool                 materialize_logits,
+      bool                 apply_softcap,
+      float*               r0_dst_logits,
+      int32_t*             r0_dst_argmax,
+      float*               r0_dst_avals) {
+    if (!initialized || r0_d_hidden == nullptr) return false;
+    if (materialize_logits && !comm.p2p_mesh_full) {
+      if (!comm.ensure_pinned_logits_stage()) return false;
+    }
+
+    const size_t hid_b = static_cast<size_t>(kTpHidden) * sizeof(__nv_bfloat16);
+    std::vector<uint16_t> h_bounce;
+    (void)cudaSetDevice(dev_ids[0]);
+    if (r0_d_hidden != ranks[0].d_x_norm) {
+      if (cudaMemcpyAsync(ranks[0].d_x_norm, r0_d_hidden, hid_b,
+                          cudaMemcpyDeviceToDevice, ranks[0].stream) != cudaSuccess) {
+        return false;
+      }
+    }
+    if (comm.p2p_mesh_full) {
+      if (cudaStreamSynchronize(ranks[0].stream) != cudaSuccess) return false;
+      for (int32_t r = 1; r < tp_size; ++r) {
+        if (cudaMemcpyPeerAsync(ranks[r].d_x_norm, dev_ids[r], ranks[0].d_x_norm, dev_ids[0],
+                                hid_b, ranks[r].stream) != cudaSuccess) {
+          return false;
+        }
+      }
+    } else {
+      h_bounce.resize(static_cast<size_t>(kTpHidden));
+      if (cudaMemcpyAsync(h_bounce.data(), ranks[0].d_x_norm, hid_b,
+                          cudaMemcpyDeviceToHost, ranks[0].stream) != cudaSuccess ||
+          cudaStreamSynchronize(ranks[0].stream) != cudaSuccess) {
+        return false;
+      }
+      for (int32_t r = 1; r < tp_size; ++r) {
+        (void)cudaSetDevice(dev_ids[r]);
+        if (cudaMemcpyAsync(ranks[r].d_x_norm, h_bounce.data(), hid_b,
+                            cudaMemcpyHostToDevice, ranks[r].stream) != cudaSuccess) {
+          (void)cudaSetDevice(dev_ids[0]);
+          return false;
+        }
+      }
+      (void)cudaSetDevice(dev_ids[0]);
+    }
+
+    pool.run_all([&](int32_t r) {
+      auto& rk = ranks[r];
+      enqueue_rank_lm_head(
+          r, rk.d_x_norm, 1, materialize_logits, apply_softcap,
+          r0_dst_logits, r0_dst_argmax, r0_dst_avals, nullptr, rk.stream);
     });
     return true;
   }

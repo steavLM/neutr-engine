@@ -460,6 +460,7 @@
     }
 
     cpu_last_res_hc = cpu_res_hc;
+    single_last_res_hc_valid = !cpu_last_res_hc.empty();
     do_hc_mix(hc_head_norm, hc_head_down, hc_head_up, nullptr);
 
     cpu_logits.resize(static_cast<size_t>(cfg.vocab));
@@ -472,6 +473,60 @@
     for (int32_t i = 1; i < cfg.vocab; ++i) {
       if (cpu_logits[i] > best_v) { best_v = cpu_logits[i]; best = i; }
     }
+    single_last_argmax_tok = best;
+    return best;
+  }
+
+  // Full-Prompt-Hit Zero-Layer Resume (CPU fallback): run ONLY final hc_head + lm_head + argmax!
+  int32_t cpu_resume_lm_head(float* out_last_logits) {
+    if (sleep_level != 0) return -1;
+    const int H = cfg.hidden;
+    const int hc = cfg.hc_count;
+    const int hc_dim = hc * H;
+    const int hc_lr = cfg.hc_lowrank;
+    if (!single_last_res_hc_valid || static_cast<int>(cpu_last_res_hc.size()) != hc_dim) return -1;
+    std::vector<float> scratch_row(static_cast<size_t>(std::max({H, hc_dim, hc_lr})));
+    std::vector<float> xn(static_cast<size_t>(hc_dim));
+    std::vector<float> lo(static_cast<size_t>(hc_lr));
+    std::vector<float> hc_gate(static_cast<size_t>(hc_dim));
+    std::vector<float> mixed(static_cast<size_t>(H));
+    for (int g = 0; g < hc; ++g) {
+      const float* ig = cpu_last_res_hc.data() + g * H;
+      const float* wg = hc_head_norm + g * H;
+      float* og = xn.data() + g * H;
+      float ss = 0.0f;
+      for (int i = 0; i < H; ++i) ss += ig[i] * ig[i];
+      float ex = 0.0f, tl = 0.0f;
+      const float inv = eval_rsqrt(cfg.is_neutr, h_tbl, ss / static_cast<float>(H) + cfg.rms_eps, &ex, &tl);
+      for (int i = 0; i < H; ++i) og[i] = ig[i] * inv * wg[i];
+    }
+    cpu_gemv_raw(hc_head_down, xn.data(), lo.data(), scratch_row.data());
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int j = 0; j < hc_lr; ++j) {
+      float ex = 0.0f, tl = 0.0f;
+      lo[j] = eval_silu(cfg.is_neutr, h_tbl, lo[j] * inv_hc, &ex, &tl);
+    }
+    cpu_gemv_raw(hc_head_up, lo.data(), hc_gate.data(), scratch_row.data());
+    for (int i = 0; i < H; ++i) {
+      float acc = 0.0f;
+      for (int s = 0; s < hc; ++s) {
+        float ex = 0.0f, tl = 0.0f;
+        const float sig = eval_sigmoid(cfg.is_neutr, h_tbl, hc_gate[s * H + i], &ex, &tl);
+        acc += xn[s * H + i] * sig;
+      }
+      mixed[i] = acc * inv_hc;
+    }
+    cpu_logits.resize(static_cast<size_t>(cfg.vocab));
+    cpu_gemv_raw(lm_head, mixed.data(), cpu_logits.data(), scratch_row.data());
+    if (out_last_logits) {
+      memcpy(out_last_logits, cpu_logits.data(), static_cast<size_t>(cfg.vocab) * sizeof(float));
+    }
+    int32_t best = 0;
+    float best_v = cpu_logits[0];
+    for (int32_t i = 1; i < cfg.vocab; ++i) {
+      if (cpu_logits[i] > best_v) { best_v = cpu_logits[i]; best = i; }
+    }
+    single_last_argmax_tok = best;
     return best;
   }
 
@@ -840,6 +895,45 @@
       CUDA_CHECK(cudaMemcpyAsync(out_logits, d_logits, static_cast<size_t>(cfg.vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    single_last_res_hc_valid = (d_single_last_res_hc != nullptr);
+    single_last_argmax_tok = h_next_toks_pinned[0];
+    return h_next_toks_pinned[0];
+  }
+
+  // Full-Prompt-Hit Zero-Layer Resume (0 transformer layers):
+  // Runs ONLY hc_head + exact full-vocab lm_head + argmax on cached d_single_last_res_hc!
+  int32_t cuda_resume_lm_head(float* out_last_logits) {
+    if (!cfg.use_cuda || sleep_level != 0 || !single_last_res_hc_valid || !d_single_last_res_hc) return -1;
+    if (dist_device_id >= 0) CUDA_CHECK(cudaSetDevice(dist_device_id));
+    if (batch_async_tail_pending) {
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      batch_async_tail_pending = false;
+    }
+    const int H = cfg.hidden;
+    bool hip_m1_head_fwht = false;
+    bool head_mixed_e4m3_ready = false;
+#ifdef STRATA_HIP_AMD
+    if (!try_launch_rdna35_hc_mix_i4h(d_single_last_res_hc, hc_head_norm, hc_head_down_i4h, hc_head_up_i4h, nullptr, 1,
+                                      false, false, false, false, nullptr, true, nullptr, false, nullptr, false,
+                                      &hip_m1_head_fwht))
+#endif
+    launch_hc_mix_batch(d_single_last_res_hc, hc_head_norm, hc_head_down, hc_head_up, nullptr, 1,
+                        false, false, false, false, nullptr, false, true, false, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, false, false, -1, false,
+                        false, nullptr, &head_mixed_e4m3_ready, false, false, nullptr, false, false,
+                        false, nullptr, hc_head_up_soa_ptr);
+    const bool skip_lm_x = ((lm_head.qtype == GGML_I4_H && hip_m1_head_fwht) ||
+                            (head_mixed_e4m3_ready && is_w3_qtype(lm_head.qtype)));
+    if (all_trunk_mixed_nvfp4 && qtype_supports_dp4a(lm_head.qtype)) launch_quant_q8_1(d_mixed, q_mixed, H, 1);
+    dispatch_gemm_q8_1_cuda(lm_head, q_mixed, d_mixed, 1, d_logits, 1.0f, stream, nullptr, nullptr, d_fp16_x, skip_lm_x);
+    k_argmax_stage1_batch<<<dim3(kArgmaxBlocks, 1), 256, 0, stream>>>(d_logits, cfg.vocab, d_argmax_val, d_argmax_idx);
+    k_argmax_stage2_batch<<<dim3(1, 1), kArgmaxBlocks, 0, stream>>>(d_argmax_val, d_argmax_idx, d_next_toks);
+    CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    if (out_last_logits) {
+      CUDA_CHECK(cudaMemcpyAsync(out_last_logits, d_logits, static_cast<size_t>(cfg.vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    single_last_argmax_tok = h_next_toks_pinned[0];
     return h_next_toks_pinned[0];
   }
 
@@ -1145,6 +1239,8 @@
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         next_tok = h_next_toks_pinned[0];
+        single_last_res_hc_valid = (d_single_last_res_hc != nullptr);
+        single_last_argmax_tok = next_tok;
       } else {
         // Multi-chunk prefill: sync before next chunk reuses pinned H2D staging buffers
         // (h_step_toks_pinned, h_step_pos_pinned, ple_cur_buf). Next chunk's CPU PLE prefetch already overlapped!
@@ -1377,6 +1473,8 @@
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         next_tok = h_next_toks_pinned[0];
+        single_last_res_hc_valid = (d_single_last_res_hc != nullptr);
+        single_last_argmax_tok = next_tok;
       } else {
         CUDA_CHECK(cudaStreamSynchronize(stream));
       }
@@ -2033,6 +2131,8 @@ void strata_slot_release(void* handle, int32_t slot_id) {
     if (static_cast<size_t>(slot_id) < eng->slot_mtp_kv_len.size()) eng->slot_mtp_kv_len[static_cast<size_t>(slot_id)] = -1;
     if (static_cast<size_t>(slot_id) < eng->slot_tok_hists.size()) eng->slot_tok_hists[static_cast<size_t>(slot_id)].clear();
     if (static_cast<size_t>(slot_id) < eng->slot_suffix_caches.size()) eng->slot_suffix_caches[static_cast<size_t>(slot_id)].clear_all();
+    eng->shadow_reset_slot(slot_id);
+    if (slot_id < strata::kMaxBatchSlots) eng->slot_exp_race_seed[slot_id] = 0ULL;
   }
 }
 
@@ -2141,6 +2241,10 @@ void strata_clear_suffix_cache(void* handle) {
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
   eng->suffix_cache.clear_all();
   for (auto& sc : eng->slot_suffix_caches) sc.clear_all();
+  for (int32_t s = 0; s < static_cast<int32_t>(eng->slot_shadow_drafters.size()); ++s) {
+    eng->shadow_reset_slot(s);
+  }
+  for (int32_t s = 0; s < strata::kMaxBatchSlots; ++s) eng->slot_exp_race_seed[s] = 0ULL;
 }
 
 void strata_set_prefill_chunk(void* handle, int32_t chunk_m) {
@@ -2400,11 +2504,8 @@ int32_t strata_hotswap_moe(void* handle,
   }
 
   const int32_t prev_sub4 = eng->moe_sub4_qtype;
-  if (eng->d_experts) {
-    cudaFree(eng->d_experts);
-    eng->d_experts = nullptr;
-    eng->d_experts_bytes = 0;
-  }
+  eng->free_vmm_weight_slab(eng->vmm_experts_slab, eng->d_experts);
+  eng->d_experts_bytes = 0;
   if (eng->d_experts_p6_meta) {
     cudaFree(eng->d_experts_p6_meta);
     eng->d_experts_p6_meta = nullptr;
@@ -3275,6 +3376,14 @@ int32_t strata_slot_set_cpu_suffix_hints(void* h, int32_t sid, const int32_t* id
   auto* e = static_cast<strata::Qwen38Engine*>(h);
   return strata::strata_slot_set_cpu_suffix_hints_impl(e, sid, ids, len);
 }
+int32_t strata_slot_set_cpu_suffix_hints_ex(
+    void* h, int32_t sid, const int32_t* ids, int32_t len,
+    int32_t matched_len, int32_t from_cursor, int32_t source_kind, int32_t recommended_tier) {
+  if (!h) return -1;
+  auto* e = static_cast<strata::Qwen38Engine*>(h);
+  return strata::strata_slot_set_cpu_suffix_hints_ex_impl(
+      e, sid, ids, len, matched_len, from_cursor, source_kind, recommended_tier);
+}
 const uint8_t* strata_get_ple_host_ptr(void* h, int64_t* out_nbytes, int32_t* out_row_bytes) {
   if (!h) return nullptr;
   auto* e = static_cast<strata::Qwen38Engine*>(h);
@@ -3668,13 +3777,387 @@ int32_t strata_slot_spec_devloop(
       sdl = it->second;
     }
   }
-  if (!sdl) return -1;
+  if (!sdl || eng->sleep_level != 0) return -1;
   {
-    int32_t cpu_sfx[16]{};
-    const int32_t n_sfx = strata::strata_slot_consume_cpu_suffix_hints_impl(slot_id, 16, cpu_sfx);
-    if (n_sfx > 0) {
-      const int32_t cpu_sfx_ml = (sp->temp > 0.0f) ? strata::sampled_suffix_min_match_len() : 6;
-      sdl->set_cpu_suffix_hints(slot_id, cpu_sfx, n_sfx, cur_tok, pos0, cpu_sfx_ml, eng->stream);
+    // Query both Zig's UTF-8 Shadow Suffix hints (JSON/diff/line-strip/numeric) and
+    // engine-local ShadowSuffixDrafter (raw SAM + cursor + numeric progression).
+    if (cur_tok >= 0) eng->shadow_observe_slot(slot_id, pos0, &cur_tok, 1);
+
+    int32_t zig_ids[64]{};
+    strata::CpuSuffixHintExMeta zig_meta{};
+    const int32_t n_zig = strata::strata_slot_consume_cpu_suffix_hints_ex_impl(slot_id, 63, zig_ids, &zig_meta);
+
+    int32_t eng_ids[64]{};
+    neutr_spec::ShadowProposal eng_prop{};
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < eng->slot_shadow_drafters.size()) {
+      eng_prop = eng->slot_shadow_drafters[static_cast<size_t>(slot_id)].propose(eng_ids, 63);
+    }
+
+    int32_t best_ids[64]{};
+    int32_t best_len = 0;
+    int32_t best_ml = 0;
+    bool best_cursor = false;
+    int32_t best_tier = static_cast<int32_t>(neutr_spec::WIDE_VERIFY_16);
+    const neutr_spec::WideVerifyPolicy wpol{};
+
+    if (n_zig > 0) {
+      best_len = std::min<int32_t>(n_zig, 63);
+      std::memcpy(best_ids, zig_ids, static_cast<size_t>(best_len) * sizeof(int32_t));
+      best_ml = zig_meta.matched_len;
+      best_cursor = (zig_meta.from_cursor != 0);
+      best_tier = std::max<int32_t>(
+          zig_meta.recommended_tier,
+          static_cast<int32_t>(wpol.select_tier(best_len, best_ml, best_cursor)));
+    }
+    if (eng_prop.draft_len > 0 &&
+        (best_len == 0 || eng_prop.draft_len > best_len ||
+         (eng_prop.draft_len == best_len && eng_prop.matched_len > best_ml))) {
+      best_len = std::min<int32_t>(eng_prop.draft_len, 63);
+      std::memcpy(best_ids, eng_ids, static_cast<size_t>(best_len) * sizeof(int32_t));
+      best_ml = eng_prop.matched_len;
+      best_cursor = eng_prop.from_cursor;
+      best_tier = static_cast<int32_t>(eng_prop.recommended_tier);
+    }
+
+    auto is_stop_eos_tok = [&](int32_t tk) -> bool {
+      if (tk == 248044 || tk == 248046) return true;
+      for (int32_t e = 0; e < n_eos; ++e) {
+        if (eos_ids && eos_ids[e] == tk) return true;
+      }
+      return false;
+    };
+    const bool stop_on_think_close = ((sp->think_mask_flags & (strata::kMaskBitBanInThink | 16)) != 0);
+    const bool ban_tok_active = ((sp->think_mask_flags & 1) != 0);  // kMaskBitThinkClose
+    const int32_t ban_tok_id = sp->ban_tok_id;
+    int32_t valid_len = 0;
+    for (int32_t i = 0; i < best_len; ++i) {
+      const int32_t tk = best_ids[i];
+      if (tk < 0 || tk >= eng->cfg.vocab) break;
+      if (ban_tok_active && ban_tok_id >= 0 && tk == ban_tok_id) break;
+      if (!ignore_eos && is_stop_eos_tok(tk)) break;
+      if (stop_on_think_close && tk == strata::kTokThinkClose) break;
+      ++valid_len;
+    }
+    best_len = valid_len;
+    const int32_t policy_tier = static_cast<int32_t>(wpol.select_tier(best_len, best_ml, best_cursor));
+    const int32_t eff_tier = (best_len >= 18) ? std::max<int32_t>(policy_tier, (best_len >= 36 ? best_tier : std::min<int32_t>(best_tier, 32))) : 16;
+
+    // Host-orchestrated B = 1 Wide Target Verify (W = 32 / 64, 0 B extra VRAM, strictly 0.000000 KL!):
+    // Reuses existing kMaxBatchVerM = 256 target verify buffers when WideVerifyPolicy authorizes W >= 32.
+    if (eng->wide_verify_enabled() &&
+        best_len >= 18 && eff_tier >= static_cast<int32_t>(neutr_spec::WIDE_VERIFY_32) &&
+        token_budget >= 18 &&
+        eng->cfg.use_cuda && eng->cfg.exec_mode == 0 &&
+        slot_id >= 0 && slot_id < eng->batch_pool_cap &&
+        sp->grammar_row_base < 0 &&
+        sp->accept_soft <= 0.0f && sp->accept_top_k <= 1 &&
+        (sp->slot_max_k == 0 || sp->slot_max_k >= 31) &&
+        !(eng->qsa_enabled && eng->qsa_loaded && eng->batch_qsa_enabled) &&
+        eng->get_slot_loop_passes(slot_id) == 1 &&
+        eng->d_slot_spec_params != nullptr && eng->d_ver_row_draft_tok != nullptr &&
+        eng->d_ver_row_draft_q != nullptr && eng->d_ver_accepted != nullptr &&
+        eng->d_ver_corr_tok != nullptr && eng->d_b_m_acc != nullptr &&
+        eng->h_slot_spec_params != nullptr && eng->h_ver_row_draft_tok != nullptr &&
+        eng->h_ver_row_draft_q != nullptr && eng->h_ver_accepted != nullptr &&
+        eng->h_ver_corr_tok != nullptr && eng->h_b_m_acc_pinned != nullptr) {
+      int32_t S_wide = (eff_tier >= static_cast<int32_t>(neutr_spec::WIDE_VERIFY_64) &&
+                        best_len >= 36 &&
+                        (sp->slot_max_k == 0 || sp->slot_max_k >= 63)) ? 64 : 32;
+      auto wide_fits = [&](int32_t s_try) -> bool {
+        if (pos0 + s_try >= eng->cfg.max_context) return false;
+        if (s_try > eng->batch_ver_cap || s_try > eng->scratch_max_m || s_try > strata::kMaxBatchVerM) return false;
+        if (eng->df2.loaded && eng->df2.enabled && s_try > eng->df2.feat_cap) return false;
+        return true;
+      };
+      if (S_wide == 64 && !wide_fits(64)) S_wide = 32;
+      if (wide_fits(S_wide)) {
+        const int32_t k_cap_slot = (sp->slot_max_k > 0) ? sp->slot_max_k : (S_wide - 1);
+        const int32_t K_wide = std::min<int32_t>({best_len, S_wide - 1, k_cap_slot, token_budget - 1});
+        if (K_wide >= 17 && eng->ensure_slot_kv_mapped(slot_id, pos0 + K_wide + 65)) {
+          const int32_t S_run = K_wide + 1;  // 18..64
+          const auto tw0 = std::chrono::steady_clock::now();
+          if (eng->batch_async_tail_pending) {
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+            eng->batch_async_tail_pending = false;
+          }
+          eng->flush_pending_gdn_slot(slot_id);
+
+          eng->h_step_toks_pinned[0] = cur_tok;
+          for (int32_t j = 0; j < K_wide; ++j) eng->h_step_toks_pinned[1 + j] = best_ids[j];
+          eng->h_b_pos_pinned[0] = pos0;
+          eng->h_b_slot_ids_pinned[0] = slot_id;
+          eng->h_b_tok_off_pinned[0] = 0;
+          eng->h_b_tok_off_pinned[1] = S_run;
+
+          const int32_t ple_dim = (eng->cfg.ple_layer_id >= 0) ? (eng->cfg.ple_n_heads * eng->cfg.ple_head_dim) : 0;
+          if (ple_dim > 0) {
+            eng->lookup_ple_batch_slots(1, S_run, &slot_id, eng->h_step_toks_pinned, eng->h_ple_emb_pinned);
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_ple_emb, eng->h_ple_emb_pinned,
+                                       static_cast<size_t>(S_run) * ple_dim * sizeof(float),
+                                       cudaMemcpyHostToDevice, eng->stream));
+          }
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_step_toks, eng->h_step_toks_pinned,
+                                     static_cast<size_t>(S_run) * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, eng->stream));
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_b_pos, eng->h_b_pos_pinned, sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, eng->stream));
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_b_slot_ids, eng->h_b_slot_ids_pinned, sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, eng->stream));
+
+          const strata::SlotSpecParams sp_w = *sp;
+          const bool is_sampled = (sp_w.temp > 0.0f);
+          const bool want_p_export = (is_sampled && eng->d_ver_p_ids != nullptr &&
+                                      eng->d_ver_p_probs != nullptr && eng->d_ver_p_nkeep != nullptr &&
+                                      eng->h_ver_p_ids != nullptr && eng->h_ver_p_probs != nullptr &&
+                                      eng->h_ver_p_nkeep != nullptr);
+          eng->h_slot_spec_params[0] = sp_w;
+          for (int32_t j = 0; j < K_wide; ++j) {
+            eng->h_ver_row_draft_tok[j] = best_ids[j];
+            eng->h_ver_row_draft_q[j] = 1.0f;
+          }
+          eng->h_ver_row_draft_tok[K_wide] = -1;
+          eng->h_ver_row_draft_q[K_wide] = 1.0f;
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_slot_spec_params, eng->h_slot_spec_params,
+                                     sizeof(strata::SlotSpecParams), cudaMemcpyHostToDevice, eng->stream));
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_ver_row_draft_tok, eng->h_ver_row_draft_tok,
+                                     static_cast<size_t>(S_run) * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_ver_row_draft_q, eng->h_ver_row_draft_q,
+                                     static_cast<size_t>(S_run) * sizeof(float), cudaMemcpyHostToDevice, eng->stream));
+          if (is_sampled && eng->d_ver_row_q_ids && eng->d_ver_row_q_probs &&
+              eng->h_ver_row_q_ids && eng->h_ver_row_q_probs) {
+            for (int32_t j = 0; j < S_run; ++j) {
+              int32_t* qi = eng->h_ver_row_q_ids + static_cast<size_t>(j) * strata::kSpecMaxQSupport;
+              float*   qp = eng->h_ver_row_q_probs + static_cast<size_t>(j) * strata::kSpecMaxQSupport;
+              if (j < K_wide) {
+                qi[0] = best_ids[j];
+                qp[0] = 1.0f;
+                qi[1] = -1;
+                qp[1] = 0.0f;
+              } else {
+                qi[0] = -1;
+                qp[0] = 0.0f;
+              }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_ver_row_q_ids, eng->h_ver_row_q_ids,
+                                       static_cast<size_t>(S_run) * strata::kSpecMaxQSupport * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_ver_row_q_probs, eng->h_ver_row_q_probs,
+                                       static_cast<size_t>(S_run) * strata::kSpecMaxQSupport * sizeof(float),
+                                       cudaMemcpyHostToDevice, eng->stream));
+          }
+
+          eng->enqueue_cuda_forward_batch(
+              S_run, /*lm_mode=*/4, /*save_verify_bufs=*/true, /*save_mtp_rin=*/false,
+              /*batch_seqs=*/true, /*seqs_S=*/S_run, /*tree_alt_start=*/0,
+              /*qsa_sparse_prefill=*/false, /*ragged_B=*/0,
+              nullptr, nullptr, -1, nullptr, nullptr, nullptr, /*loop_T_override=*/1);
+
+          strata::k_spec_verify_logits_batch<<<static_cast<unsigned>(S_run), 256, 0, eng->stream>>>(
+              eng->d_logits, eng->cfg.vocab, S_run, S_run,
+              nullptr, nullptr, eng->d_slot_spec_params,
+              eng->d_ver_row_draft_tok, eng->d_ver_row_draft_q,
+              (is_sampled ? eng->d_ver_row_q_ids : nullptr),
+              (is_sampled ? eng->d_ver_row_q_probs : nullptr),
+              eng->d_ver_accepted, eng->d_ver_corr_tok,
+              want_p_export ? eng->d_ver_p_ids : nullptr,
+              want_p_export ? eng->d_ver_p_probs : nullptr,
+              want_p_export ? eng->d_ver_p_nkeep : nullptr,
+              eng->d_ver_noeos_tok,
+              nullptr, 0, 0,
+              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+
+          CUDA_CHECK(cudaMemcpyAsync(eng->h_ver_accepted, eng->d_ver_accepted,
+                                     static_cast<size_t>(S_run) * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+          CUDA_CHECK(cudaMemcpyAsync(eng->h_ver_corr_tok, eng->d_ver_corr_tok,
+                                     static_cast<size_t>(S_run) * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+          if (eng->d_ver_noeos_tok && eng->h_ver_noeos_tok) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_ver_noeos_tok, eng->d_ver_noeos_tok,
+                                       static_cast<size_t>(S_run) * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+          }
+          if (want_p_export) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_ver_p_ids, eng->d_ver_p_ids,
+                                       static_cast<size_t>(S_run) * 128 * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_ver_p_probs, eng->d_ver_p_probs,
+                                       static_cast<size_t>(S_run) * 128 * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_ver_p_nkeep, eng->d_ver_p_nkeep,
+                                       static_cast<size_t>(S_run) * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+          }
+          CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+          int32_t emitted[64]{};
+          int32_t m_acc = 1;
+          if (!is_sampled) {
+            for (int32_t j = 0; j < K_wide; ++j) {
+              if (eng->h_ver_accepted[j] != 0) {
+                emitted[j] = best_ids[j];
+                m_acc = j + 2;
+              } else {
+                emitted[j] = eng->h_ver_corr_tok[j];
+                break;
+              }
+            }
+            if (m_acc == K_wide + 1) emitted[K_wide] = eng->h_ver_corr_tok[K_wide];
+          } else {
+            uint64_t req_seed = 0ULL;
+            if (slot_id >= 0 && slot_id < strata::kMaxBatchSlots) {
+              if (eng->slot_exp_race_seed[slot_id] == 0ULL) {
+                const uint64_t raw_seed = (sp_w.rng_seed != 0ULL)
+                    ? sp_w.rng_seed
+                    : (0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(slot_id + 1));
+                uint64_t mixed = neutr_spec::splitmix64_mix(raw_seed ^ 0x517cc1b727220a95ULL);
+                if (mixed == 0ULL) mixed = 0x517cc1b727220a95ULL;
+                eng->slot_exp_race_seed[slot_id] = mixed;
+              }
+              req_seed = eng->slot_exp_race_seed[slot_id];
+            } else {
+              req_seed = neutr_spec::splitmix64_mix(
+                  (sp_w.rng_seed ? sp_w.rng_seed : 0x9e3779b97f4a7c15ULL) ^ 0x517cc1b727220a95ULL);
+            }
+            auto draw_wide_er = [&](int32_t j, bool& used_er) -> int32_t {
+              if (want_p_export && eng->exp_race_spec_enabled() && eng->h_ver_p_nkeep[j] > 0) {
+                const int32_t* pids = eng->h_ver_p_ids + static_cast<size_t>(j) * 128;
+                const float*   pprs = eng->h_ver_p_probs + static_cast<size_t>(j) * 128;
+                const auto er = neutr_spec::exp_race_draw(
+                    pids, pprs, static_cast<size_t>(eng->h_ver_p_nkeep[j]),
+                    req_seed, static_cast<uint64_t>(pos0) + static_cast<uint64_t>(j));
+                if (er.token_id >= 0) {
+                  used_er = true;
+                  return er.token_id;
+                }
+              }
+              used_er = false;
+              return eng->h_ver_corr_tok[j];
+            };
+            for (int32_t j = 0; j < K_wide; ++j) {
+              bool er_ok = false;
+              const int32_t drawn = draw_wide_er(j, er_ok);
+              if (er_ok) {
+                if (drawn == best_ids[j]) {
+                  emitted[j] = drawn;
+                  m_acc = j + 2;
+                } else {
+                  emitted[j] = drawn;
+                  break;
+                }
+              } else {
+                if (eng->h_ver_accepted[j] != 0) {
+                  emitted[j] = best_ids[j];
+                  m_acc = j + 2;
+                } else {
+                  emitted[j] = eng->h_ver_corr_tok[j];
+                  break;
+                }
+              }
+            }
+            if (m_acc == K_wide + 1) {
+              bool er_ok = false;
+              emitted[K_wide] = draw_wide_er(K_wide, er_ok);
+            }
+          }
+
+          bool hit_eos = false;
+          for (int32_t j = 0; j < m_acc; ++j) {
+            const int32_t et = emitted[j];
+            if (!ignore_eos && is_stop_eos_tok(et)) {
+              m_acc = j + 1;
+              hit_eos = true;
+              break;
+            }
+            if (stop_on_think_close && et == strata::kTokThinkClose) {
+              m_acc = j + 1;
+              break;
+            }
+          }
+          int32_t eos_saves = 0;
+          if (hit_eos && !ignore_eos && block_premature_eos && eng->h_ver_noeos_tok != nullptr) {
+            int32_t alt = eng->h_ver_noeos_tok[m_acc - 1];
+            if (is_sampled && want_p_export && eng->h_ver_p_nkeep[m_acc - 1] > 0) {
+              const int32_t nk_l = eng->h_ver_p_nkeep[m_acc - 1];
+              const int32_t* pids_l = eng->h_ver_p_ids + static_cast<size_t>(m_acc - 1) * 128;
+              for (int32_t k = 0; k < nk_l; ++k) {
+                if (!is_stop_eos_tok(pids_l[k])) { alt = pids_l[k]; break; }
+              }
+            }
+            if (alt >= 0) {
+              emitted[m_acc - 1] = alt;
+              eos_saves = 1;
+            }
+          }
+          if (m_acc > token_budget) m_acc = token_budget;
+
+          eng->h_b_m_acc_pinned[0] = m_acc;
+          CUDA_CHECK(cudaMemcpyAsync(eng->d_b_m_acc, eng->h_b_m_acc_pinned, sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, eng->stream));
+          if (m_acc < S_run) {
+            eng->cuda_rollback_batch_seqs(1, S_run, false, 1, nullptr, nullptr, /*skip_deferred_gdn=*/false, S_run);
+          }
+          if (eng->gdn_defer_enabled && eng->d_b_gdn_pend_cnt && eng->d_b_gdn_pend_alt) {
+            strata::k_gdn_clear_pend_cnt<<<1, 32, 0, eng->stream>>>(
+                eng->d_b_gdn_pend_cnt, eng->d_b_gdn_pend_alt, eng->d_b_slot_ids, 1);
+          }
+          if (eng->d_b_gdn_S_buf_idx && eng->d_b_gdn_S_bak) {
+            strata::k_gdn_flip_accepted_buf_idx<<<1, 64, 0, eng->stream>>>(
+                eng->d_b_gdn_S_buf_idx, eng->d_b_slot_ids, eng->d_b_m_acc, 1, S_run, nullptr, nullptr);
+          }
+
+          const bool df2_was_synced = (eng->df2.loaded && eng->df2.enabled &&
+                                       static_cast<size_t>(slot_id) < eng->df2.slot_kv_len.size() &&
+                                       eng->df2.slot_kv_len[static_cast<size_t>(slot_id)] == pos0);
+          for (int32_t off = 0; off < m_acc; off += 16) {
+            const int32_t cnt = std::min<int32_t>(16, m_acc - off);
+            if (df2_was_synced) {
+              int32_t src_i[16], sid_i[16], pos_i[16];
+              for (int32_t j = 0; j < cnt; ++j) {
+                src_i[j] = off + j;
+                sid_i[j] = slot_id;
+                pos_i[j] = pos0 + off + j;
+              }
+              eng->df2.run_inject_accepted_batch_ragged(
+                  eng->cublas, cnt, src_i, sid_i, pos_i, eng->cfg.use_cuda_graph,
+                  eng->cfg.is_neutr, eng->d_tbl, eng->d_excess, eng->d_tail, eng->stream, false);
+              eng->df2_dyn_ctx_append_emitted_batch(1, &slot_id, emitted + off, 64, &cnt);
+            }
+            const int32_t chunk_cur = (off == 0) ? cur_tok : -1;
+            const int32_t chunk_pos = pos0 + off;
+            eng->sdl_hist_append_step_batch(1, &slot_id, &chunk_cur, &chunk_pos, emitted + off, 64, &cnt);
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+          }
+          if (df2_was_synced) {
+            eng->df2.slot_kv_len[static_cast<size_t>(slot_id)] = pos0 + m_acc;
+          }
+          if (static_cast<size_t>(slot_id) < eng->slot_mtp_kv_len.size()) {
+            eng->slot_mtp_kv_len[static_cast<size_t>(slot_id)] = -1;
+          }
+          if (static_cast<size_t>(slot_id) < eng->slot_tok_hists.size()) {
+            auto& sh = eng->slot_tok_hists[static_cast<size_t>(slot_id)];
+            sh.push_back(cur_tok);
+            for (int32_t j = 0; j < m_acc - 1; ++j) sh.push_back(emitted[j]);
+          }
+          if (static_cast<size_t>(slot_id) < eng->slot_suffix_caches.size()) {
+            auto& sc = eng->slot_suffix_caches[static_cast<size_t>(slot_id)];
+            if (cur_tok >= 0 && static_cast<int32_t>(sc.cur_toks.size()) == pos0) sc.push_token(cur_tok);
+            for (int32_t j = 0; j < m_acc - 1; ++j) sc.push_token(emitted[j]);
+          }
+          if (m_acc > 1) eng->shadow_observe_slot(slot_id, pos0 + 1, emitted, m_acc - 1);
+          std::memcpy(out_toks, emitted, static_cast<size_t>(m_acc) * sizeof(int32_t));
+          if (out_eos_guard_saves) *out_eos_guard_saves = eos_saves;
+          const auto tw1 = std::chrono::steady_clock::now();
+          eng->stats.spec_rounds += 1;
+          eng->stats.spec_drafts_offered += K_wide;
+          eng->stats.spec_drafts_accepted += (m_acc - 1);
+          eng->stats.spec_suffix_drafts_offered += K_wide;
+          eng->stats.spec_suffix_drafts_accepted += (m_acc - 1);
+          eng->stats.spec_verify_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+          return m_acc;
+        }
+      }
+    }
+
+    if (best_len > 0) {
+      const int32_t eff_ml = (best_ml > 0)
+          ? best_ml
+          : ((sp->temp > 0.0f) ? strata::sampled_suffix_min_match_len() : 6);
+      sdl->set_cpu_suffix_hints(slot_id, best_ids, std::min<int32_t>(best_len, 16), cur_tok, pos0, eff_ml, eng->stream);
     }
   }
   return sdl->run_burst(slot_id, cur_tok, pos0, draft_k, max_rounds, token_budget,
@@ -5095,6 +5578,122 @@ int32_t strata_qwen_orbital_disable(void* handle) {
   eng->orbital_c2c.destroy();
 #endif
   return 0;
+}
+
+// =============================================================================
+// Zero-Recapture VMM GPU Sleep & Wake + Full-Prompt-Hit Zero-Layer Resume
+// =============================================================================
+
+int32_t strata_sleep(void* handle, int32_t level) {
+  if (!handle || (level != 1 && level != 2)) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (eng->sleep_level != 0) return 0;
+#ifdef STRATA_GPU
+  if (eng->cfg.use_cuda) {
+    STRATA_SET_DEV(eng);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    eng->batch_async_tail_pending = false;
+
+    // 1. Release all VMM KV / MTP-KV / QSA / loop-pass physical pages (keep_pages = 0)
+    //    while keeping every reserved va_base & captured CUDA/HIP Graph intact!
+    eng->release_all_vmm_kv_for_sleep();
+
+    // 2. Release physical backing of read-only VMM weight slabs (keeping VA intact!)
+    //    Level 1 preserves host RAM backup (for fast wake); Level 2 discards (for weight reload).
+    const bool exp_preserve_l1 = (eng->cfg.exec_mode == 0);
+    bool bb_slept = false, exp_slept = false, mtp_slept = false;
+    if (eng->vmm_backbone_slab && eng->vmm_backbone_slab->active()) {
+      if (!eng->vmm_backbone_slab->sleep(level, true)) return -2;
+      bb_slept = true;
+    }
+    if (eng->vmm_experts_slab && eng->vmm_experts_slab->active()) {
+      if (!eng->vmm_experts_slab->sleep(level, exp_preserve_l1)) {
+        if (bb_slept) (void)eng->vmm_backbone_slab->wake(eng->stream, false);
+        return -2;
+      }
+      exp_slept = true;
+    }
+    if (eng->vmm_mtp_weights_slab && eng->vmm_mtp_weights_slab->active()) {
+      if (!eng->vmm_mtp_weights_slab->sleep(level, true)) {
+        if (exp_slept) (void)eng->vmm_experts_slab->wake(eng->stream, false);
+        if (bb_slept) (void)eng->vmm_backbone_slab->wake(eng->stream, false);
+        return -2;
+      }
+      mtp_slept = true;
+    }
+    (void)mtp_slept;
+
+    // In tiered-cache mode (exec_mode == 1), cold host arena still owns expert weights; reset cache directory.
+    if (eng->cfg.exec_mode != 0) {
+      for (auto& ec : eng->expert_caches) ec.reset();
+    }
+    eng->df2.kv_len = 0;
+    std::fill(eng->df2.slot_kv_len.begin(), eng->df2.slot_kv_len.end(), -1);
+    eng->reset_l2_pin_cache();
+  }
+#endif
+  eng->cur_pos = 0;
+  eng->mtp_kv_len = 0;
+  eng->tok_hist.clear();
+  eng->mtp_tok_hist.clear();
+  eng->suffix_cache.clear_all();
+  eng->single_last_argmax_tok = -1;
+  eng->single_last_res_hc_valid = false;
+  std::fill(eng->slot_mtp_kv_len.begin(), eng->slot_mtp_kv_len.end(), -1);
+  for (auto& sh : eng->slot_tok_hists) sh.clear();
+  for (auto& sc : eng->slot_suffix_caches) sc.clear_all();
+  for (int32_t s = 0; s < static_cast<int32_t>(eng->slot_shadow_drafters.size()); ++s) eng->shadow_reset_slot(s);
+  for (int32_t s = 0; s < strata::kMaxBatchSlots; ++s) eng->slot_exp_race_seed[s] = 0ULL;
+  eng->sleep_level = level;
+  return 0;
+}
+
+int32_t strata_wake_up(void* handle) {
+  if (!handle) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (eng->sleep_level == 0) return 0;
+#ifdef STRATA_GPU
+  if (eng->cfg.use_cuda) {
+    STRATA_SET_DEV(eng);
+    if (eng->vmm_backbone_slab && eng->vmm_backbone_slab->active()) {
+      if (!eng->vmm_backbone_slab->wake(eng->stream, false)) return -2;
+    }
+    if (eng->vmm_experts_slab && eng->vmm_experts_slab->active()) {
+      if (!eng->vmm_experts_slab->wake(eng->stream, false)) return -2;
+    }
+    if (eng->vmm_mtp_weights_slab && eng->vmm_mtp_weights_slab->active()) {
+      if (!eng->vmm_mtp_weights_slab->wake(eng->stream, false)) return -2;
+    }
+#ifdef STRATA_HIP_AMD
+    CUDA_CHECK(cudaDeviceSynchronize());
+#endif
+  }
+#endif
+  eng->sleep_level = 0;
+  return 0;
+}
+
+int32_t strata_is_sleeping(void* handle) {
+  if (!handle) return -1;
+  return static_cast<strata::Qwen38Engine*>(handle)->sleep_level;
+}
+
+int32_t strata_resume_lm_head(void* handle, float* out_last_logits) {
+  if (!handle) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (eng->sleep_level != 0) return -1;
+  STRATA_SET_DEV(eng);
+#ifdef STRATA_GPU
+  if (eng->cfg.use_cuda) return eng->cuda_resume_lm_head(out_last_logits);
+#endif
+  return eng->cpu_resume_lm_head(out_last_logits);
+}
+
+int32_t strata_get_cached_argmax(void* handle) {
+  if (!handle) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (eng->sleep_level != 0 || !eng->single_last_res_hc_valid) return -1;
+  return eng->single_last_argmax_tok;
 }
 
 // [end namespace strata::cabi_impl] }  // extern "C"

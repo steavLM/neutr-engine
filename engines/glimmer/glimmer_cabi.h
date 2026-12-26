@@ -508,6 +508,15 @@ GLIMMER_API int32_t glimmer_get_vision_cache_stats(
     const GlimmerHandle* h,
     GlimmerVisionCacheStats* out);
 
+/* Zero-recapture CUDA VMM Sleep & Wake (preserves reserved VAs & captured CUDA Graphs). */
+GLIMMER_API int32_t glimmer_sleep(GlimmerHandle* h, int32_t level);
+GLIMMER_API int32_t glimmer_wake_up(GlimmerHandle* h);
+GLIMMER_API int32_t glimmer_is_sleeping(const GlimmerHandle* h);
+
+/* Full-prompt-hit zero-layer Resume (runs only LM-Head on cached 13 KiB post-norm hidden state). */
+GLIMMER_API int32_t glimmer_slot_resume_lm_head(GlimmerHandle* h, int32_t slot_id, float* out_logits_or_null);
+GLIMMER_API int32_t glimmer_slot_cached_argmax(const GlimmerHandle* h, int32_t slot_id);
+
 /* ============================================================================
  * Compile-Time ABI Layout Assertions (binary parity with `strata_qwen38_flash.cu`)
  * ============================================================================ */

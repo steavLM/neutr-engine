@@ -1088,7 +1088,7 @@ static inline bool strata_cp2_fine_tile_enabled() {
 #endif
 }
 
-// Minimum token count M to enter STRATA_B32_MOE_TC (default 8 after 5090 A/B; testable override).
+// Minimum token count M to enter STRATA_B32_MOE_TC (default 4 on sm_120 when FUSE_SHEXP active, 8 elsewhere; testable override).
 static inline int32_t strata_moe_tc_min_m() {
   static const int32_t v = []() {
     const char* ev = getenv("STRATA_MOE_TC_MIN_M");
@@ -1096,6 +1096,15 @@ static inline int32_t strata_moe_tc_min_m() {
       const int32_t x = atoi(ev);
       if (x >= 2 && x <= 256) return x;
     }
+#ifndef STRATA_HIP_AMD
+    if (strata_cuda_cc_major_minor() == 120) {
+      const char* no_ev = getenv("STRATA_NO_B32_FUSE_SHEXP");
+      const bool no_fuse = (no_ev && no_ev[0] && atoi(no_ev) != 0);
+      const char* f_ev = getenv("STRATA_B32_FUSE_SHEXP");
+      const bool exp_off = (f_ev && f_ev[0] && atoi(f_ev) == 0);
+      if (!no_fuse && !exp_off) return 4;
+    }
+#endif
     return 8;
   }();
   return v;
