@@ -129,6 +129,9 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
             tests/common/test_vision_cache.cpp -o "$RUNNER_TEMP/test_vision_cache"
           "$RUNNER_TEMP/test_vision_cache"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_shadow_suffix.cpp -o "$RUNNER_TEMP/test_shadow_suffix"
+          "$RUNNER_TEMP/test_shadow_suffix"
 
   zig-server-and-tests:
     name: Zig 0.14.1 Server Build, Cross-Compile & Unit Tests
