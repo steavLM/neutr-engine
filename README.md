@@ -262,15 +262,15 @@ below.
 
 ```bash
 # Detects OS, arch, and GPU; checks CUDA 13 runtime; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.4.0
+sh install.sh --version v1.4.1
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.4.0 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.4.1 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.4.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.4.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -287,7 +287,7 @@ make zig-build && make zig-test
 # Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
 #   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
 #   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
-#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.4.0 .
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.4.1 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
