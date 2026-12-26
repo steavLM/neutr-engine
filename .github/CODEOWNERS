@@ -1,0 +1,18 @@
+# Default code owners for steavLM/neutr-engine
+# Reviews are automatically requested from repository maintainers on pull requests.
+
+* @nicholpt @pandapeezy
+
+# Security, governance, CI/CD, and release packaging
+/.github/ @nicholpt @pandapeezy
+/SECURITY.md @nicholpt @pandapeezy
+/LICENSE @nicholpt @pandapeezy
+/COMMERCIAL_LICENSE.md @nicholpt @pandapeezy
+/CONTRIBUTING.md @nicholpt @pandapeezy
+/install.sh @nicholpt @pandapeezy
+
+# Core engines, server, formal certificates, and research papers
+/engines/ @nicholpt @pandapeezy
+/zig/ @nicholpt @pandapeezy
+/formal/lean/ @nicholpt @pandapeezy
+/docs/papers/ @nicholpt @pandapeezy

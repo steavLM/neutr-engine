@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/steavLM/neutr-engine/security/advisories/new
+    about: Privately report security vulnerabilities via GitHub Private Vulnerability Reporting (or email nicholas@steav.io).
+  - name: Commercial Licensing Inquiries
+    url: https://github.com/steavLM/neutr-engine/blob/main/COMMERCIAL_LICENSE.md
+    about: Review commercial licensing terms for production, commercial, or enterprise use (PolyForm Noncommercial 1.0.0 applies to public releases).
+  - name: Questions, Benchmarks & Community Discussions
+    url: https://github.com/steavLM/neutr-engine/discussions
+    about: Ask usage questions, share benchmark receipts, or discuss engine architecture with the community.
