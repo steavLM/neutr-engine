@@ -239,10 +239,13 @@ python3 tools/pack_qwen38_nvfp4.py /models/Qwen3.8-Flash-Next-NVFP4
 
 ### Prebuilt Binary (Linux)
 
-Prebuilt release bundles cover `x86_64/sm_120a` built for **`x86_64_v3` (AVX2,
-no AVX-512)**, plus an `aarch64` Zig-only fallback until native `sm_121a`
-runners publish. For `sm_86`, `sm_89`, native `sm_121a`, AMD `gfx1151`, or
-pre-AVX2 CPUs (`ZIG_CPU=baseline`), build from source below.
+Prebuilt release bundles cover all five supported desktop GPUs — NVIDIA
+`x86_64` (`sm_120a`, `sm_89`, `sm_86`), NVIDIA DGX Spark `aarch64`
+(`sm_121a`, plus an `aarch64` Zig-only fallback), and AMD Strix Halo
+`x86_64` (`gfx1151` ROCm/HIP for Qwen) — with `x86_64` Zig binaries compiled
+for **`x86_64_v3` (AVX2, zero AVX-512)** and `aarch64` binaries compiled for
+`baseline`. For pre-AVX2 x86 CPUs (`ZIG_CPU=baseline`), build from source
+below.
 
 ```bash
 # Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local

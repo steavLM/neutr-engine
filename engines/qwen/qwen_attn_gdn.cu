@@ -3947,6 +3947,14 @@ static inline bool strata_gdn_defer_conv_enabled() {
   }();
   return on;
 }
+static inline bool strata_gdn_rollback_fuse() {
+  static const bool on = []() {
+    const char* ev = getenv("STRATA_GDN_ROLLBACK_FUSE");
+    if (ev && ev[0]) return atoi(ev) != 0;
+    return true;
+  }();
+  return on;
+}
 static inline bool strata_gdn_fuse_vconv_enabled() {
   static const bool on = []() {
     const char* ev = getenv("STRATA_GDN_FUSE_VCONV");

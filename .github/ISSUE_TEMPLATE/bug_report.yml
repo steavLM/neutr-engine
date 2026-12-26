@@ -1,0 +1,103 @@
+name: Bug Report
+description: Report a bug, crash, numerical divergence, or build issue in NeuTR Engine
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in NeuTR Engine.
+        For security vulnerabilities, please do not open a public issue; use [GitHub Private Vulnerability Reporting](https://github.com/steavLM/neutr-engine/security/advisories/new) or email `nicholas@steav.io`.
+
+  - type: dropdown
+    id: gpu_target
+    attributes:
+      label: GPU / Hardware Target
+      description: Which GPU architecture or platform are you running on?
+      options:
+        - "NVIDIA Blackwell Desktop (sm_120a / RTX 5090)"
+        - "NVIDIA Blackwell ARM64 (sm_121a / DGX Spark)"
+        - "NVIDIA Ada Lovelace (sm_89 / RTX 4090)"
+        - "NVIDIA Ampere (sm_86 / RTX 3090)"
+        - "AMD Strix Halo ROCm/HIP (gfx1151 / RDNA 3.5)"
+        - "CPU / Host-only (build, CLI, or tooling)"
+        - "Other"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Engine / Subsystem
+      description: Which part of NeuTR Engine is affected?
+      options:
+        - "Glimmer Engine (Muse Glimmer 1.5 30B)"
+        - "Qwen Engine (Qwen 3.8 / Qwen 4 MoE)"
+        - "Zig Server (HTTP/SSE, OpenAI/Anthropic API, Tokenizer, Tool Grammar)"
+        - "Build, Packaging, Docker, or install.sh"
+        - "Formal Verification (Lean 4) or Hygiene/Audit Tooling"
+        - "Documentation"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit SHA & Toolchain
+      description: Release tag or `git rev-parse --short HEAD`, plus OS, CPU architecture, driver, and CUDA/ROCm/Zig versions.
+      placeholder: "e.g., v1.3.1 (a823d14), Ubuntu 24.04 x86_64, CUDA 13.0, Driver 580.xx"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & Checkpoint Format
+      description: Model name/slug and quantization format (if applicable).
+      placeholder: "e.g., Qwen4-35B-A3B-NVFP4 or Muse-Glimmer-1.5-30B-NVFP4"
+    validations:
+      required: false
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Command Line & Environment Variables
+      description: Include the full invocation and any `STRATA_*` / `NEUTR_*` / `ZIG_CPU` environment variables.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps or API request payload required to trigger the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what happened instead (including KL divergence or token mismatch if numerical).
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Output
+      description: Paste relevant stderr/stdout, crash traces, or compiler diagnostics.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I have searched existing issues and discussions to avoid duplicates.
+          required: true
+        - label: I have redacted any private tokens, API keys, or local credentials from pasted logs.
+          required: true

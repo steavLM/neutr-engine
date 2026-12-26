@@ -4469,8 +4469,8 @@ void k_df2_attn_gqa4_split_fp16_batch(
   }
   float ex_s = 0.0f, tl_s = 0.0f;
 
-  __shared__ alignas(16) __half s_k[16][128];
-  __shared__ alignas(16) __half s_v[16][128];
+  alignas(16) __shared__ __half s_k[16][128];
+  alignas(16) __shared__ __half s_v[16][128];
   __shared__ float s_ex[8];
   __shared__ float s_tl[8];
 
@@ -7132,7 +7132,7 @@ void k_df2_selector_walk_batch_bf16(
   const int wid = tid >> 5, lane = tid & 31;
 
   // Keep 64B SlotSpecParams in __shared__ instead of 16 live regs across all loops (0B spill, 0.0 KL).
-  __shared__ alignas(16) SlotSpecParams s_sp;
+  alignas(16) __shared__ SlotSpecParams s_sp;
   if (tid == 0) {
     if (slot_params != nullptr) {
       s_sp = slot_params[b];
@@ -8617,7 +8617,7 @@ void k_df2_wcand_prep_bf16(
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
-  __shared__ alignas(16) float s_sh[256];
+  alignas(16) __shared__ float s_sh[256];
   reinterpret_cast<float2*>(s_sh)[tid] = __ldg(reinterpret_cast<const float2*>(sel_hid + static_cast<size_t>(row_p) * 256u) + tid);
   __syncthreads();
 
@@ -8968,7 +8968,7 @@ void k_df2_selector_walk_batch_bf16_fast(
   const int wid = tid >> 5, lane = tid & 31;
 
   strata_pdl_wait();
-  __shared__ alignas(16) SlotSpecParams s_sp;
+  alignas(16) __shared__ SlotSpecParams s_sp;
   if (tid == 0) {
     if (slot_params != nullptr) {
       s_sp = slot_params[b];

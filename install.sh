@@ -9,7 +9,7 @@
 #   NEUTR_REPO     GitHub repository (default: steavLM/neutr-engine)
 #   NEUTR_VERSION  Release tag or "latest" (default: v1.3.1)
 #   NEUTR_PREFIX   Install prefix (default: $HOME/.local)
-#   NEUTR_ARCH     Override backend target (sm_120a | sm_121a | zig-only)
+#   NEUTR_ARCH     Override backend target (sm_120a | sm_89 | sm_86 | sm_121a | gfx1151 | zig-only)
 #   GH_TOKEN       Optional GitHub token (used when gh CLI is installed)
 set -eu
 
@@ -26,7 +26,7 @@ Usage: install.sh [options]
 Options:
   --version TAG     Release tag to install (default: v1.3.1, or "latest")
   --prefix DIR      Install prefix (default: $HOME/.local)
-  --arch TARGET     Override backend target (sm_120a, sm_121a, zig-only)
+  --arch TARGET     Override backend target (sm_120a, sm_89, sm_86, sm_121a, gfx1151, zig-only)
   --repo OWNER/REPO GitHub repo (default: steavLM/neutr-engine)
   --dry-run         Print detected platform and asset without downloading
   -h, --help        Show this help
@@ -113,6 +113,15 @@ detect_cuda_arch() {
       *)     echo "unsupported:${cap}"; return 0 ;;
     esac
   fi
+  if command -v rocminfo >/dev/null 2>&1; then
+    if rocminfo 2>/dev/null | grep -q 'gfx1151'; then
+      echo "gfx1151"; return 0
+    fi
+  elif command -v amd-smi >/dev/null 2>&1; then
+    if amd-smi static 2>/dev/null | grep -qi 'gfx1151'; then
+      echo "gfx1151"; return 0
+    fi
+  fi
   if [ "$CPU_ARCH" = "aarch64" ]; then
     echo "zig-only"
   else
@@ -124,23 +133,19 @@ resolve_version
 BACKEND="$(detect_cuda_arch)"
 case "$CPU_ARCH:$BACKEND" in
   x86_64:sm_120a)   BUNDLE="neutr-${VERSION}-linux-x86_64-sm_120a" ;;
+  x86_64:sm_89)     BUNDLE="neutr-${VERSION}-linux-x86_64-sm_89" ;;
+  x86_64:sm_86)     BUNDLE="neutr-${VERSION}-linux-x86_64-sm_86" ;;
+  x86_64:gfx1151)   BUNDLE="neutr-${VERSION}-linux-x86_64-gfx1151" ;;
   aarch64:sm_121a)  BUNDLE="neutr-${VERSION}-linux-aarch64-sm_121a" ;;
   aarch64:zig-only) BUNDLE="neutr-${VERSION}-linux-aarch64-zig" ;;
-  x86_64:sm_86|x86_64:sm_89)
-    echo "error: prebuilt release bundles are not published for ${BACKEND} (prebuilt x86_64 covers sm_120a only)." >&2
-    echo "Build from source instead:" >&2
-    echo "  make zig-build && make glimmer-cuda CUDA_ARCH=${BACKEND} && make qwen-cuda CUDA_ARCH=${BACKEND}" >&2
-    exit 1 ;;
   x86_64:no-gpu|x86_64:unsupported:*)
-    echo "error: no compatible NVIDIA RTX 5090 (sm_120a / compute 12.0) GPU detected on x86_64 (detected: ${BACKEND})." >&2
-    echo "Refusing to install an incompatible sm_120a binary. Build from source instead:" >&2
-    echo "  NVIDIA sm_86/sm_89: make zig-build && make glimmer-cuda CUDA_ARCH=sm_89 && make qwen-cuda CUDA_ARCH=sm_89" >&2
-    echo "  AMD Strix Halo:     make zig-build && make qwen-hip HIP_ARCH=gfx1151" >&2
-    echo "  Override explicitly: sh install.sh --arch sm_120a" >&2
+    echo "error: no supported desktop GPU detected on x86_64 (detected: ${BACKEND})." >&2
+    echo "Supported prebuilt x86_64 targets: sm_120a (RTX 5090), sm_89 (RTX 4090), sm_86 (RTX 3090), gfx1151 (AMD Strix Halo)." >&2
+    echo "Override explicitly: sh install.sh --arch sm_120a|sm_89|sm_86|gfx1151" >&2
     exit 1 ;;
   *)
     echo "error: unsupported combo cpu=${CPU_ARCH} backend=${BACKEND}." >&2
-    echo "Valid prebuilt targets: x86_64:sm_120a, aarch64:sm_121a, aarch64:zig-only." >&2
+    echo "Valid prebuilt targets: x86_64:sm_120a, x86_64:sm_89, x86_64:sm_86, x86_64:gfx1151, aarch64:sm_121a, aarch64:zig-only." >&2
     exit 1 ;;
 esac
 

@@ -527,14 +527,6 @@ static inline bool strata_no_router_fuse_small() {
   static const bool off = (getenv("STRATA_NO_ROUTER_FUSE_SMALL") && atoi(getenv("STRATA_NO_ROUTER_FUSE_SMALL")) != 0);
   return off;
 }
-static inline bool strata_gdn_rollback_fuse() {
-  static const bool on = []() {
-    const char* ev = getenv("STRATA_GDN_ROLLBACK_FUSE");
-    if (ev && ev[0]) return atoi(ev) != 0;
-    return true;
-  }();
-  return on;
-}
 static inline bool strata_gdn_fuse_norm_gate() {
   static const bool on = []() {
     const char* ev = getenv("STRATA_GDN_FUSE_NORM_GATE");
@@ -847,7 +839,7 @@ void k_hc_up_gate_collapse_bf16_p5_fast(
     float* __restrict__ d_ex, float* __restrict__ d_tl,
     int32_t w_up_rows = 0, uint8_t p5_per_row = 0u, uint8_t p5_base_exp = 0u) {
   static_assert(HC_LR == 16 || HC_LR == 32, "HC_LR must be 16 or 32");
-  __shared__ alignas(16) float s_lo[BM * HC_LR];
+  alignas(16) __shared__ float s_lo[BM * HC_LR];
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
