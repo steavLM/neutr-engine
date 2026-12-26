@@ -538,6 +538,20 @@ fn handleConnection(ctx: *server_ctx.ServerCtx, conn: std.net.Server.Connection)
         body_pref,
     )) return;
 
+    if (admin_routes.tryHandlePrefillRoute(
+        allocator,
+        ctx,
+        conn,
+        writer,
+        method,
+        path,
+        auth_hdr,
+        x_admin_key_hdr,
+        content_len,
+        expect_continue,
+        body_pref,
+    )) return;
+
     if (std.mem.eql(u8, method, "GET")) {
         if (std.mem.eql(u8, path, "/health")) {
             const auth_required = (ctx.valid_keys.len > 0 or ctx.admin_keys.len > 0);
@@ -547,6 +561,24 @@ fn handleConnection(ctx: *server_ctx.ServerCtx, conn: std.net.Server.Connection)
             const h = admin_routes.formatHealthJsonEx(allocator, ctx, is_authed) catch return;
             defer allocator.free(h.json);
             server_ctx.sendJson(writer, if (h.ok) 200 else 503, h.json, "") catch {};
+            return;
+        }
+        if (std.mem.eql(u8, path, "/metrics")) {
+            const auth_required = (ctx.valid_keys.len > 0 or ctx.admin_keys.len > 0);
+            const is_authed = !auth_required or
+                (ctx.valid_keys.len > 0 and server_ctx.verifyBearerAuth(auth_hdr, ctx.valid_keys)) or
+                (ctx.admin_keys.len > 0 and json_util.verifyAdminAuth(auth_hdr, x_admin_key_hdr, ctx.admin_keys));
+            if (!is_authed) {
+                server_ctx.sendErrorJson(allocator, writer, 401, "Invalid or missing bearer API key", "authentication_error") catch {};
+                return;
+            }
+            const prom = admin_routes.formatMetricsPrometheus(allocator, ctx) catch return;
+            defer allocator.free(prom);
+            writer.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{prom.len},
+            ) catch return;
+            writer.writeAll(prom) catch {};
             return;
         }
         if (std.mem.eql(u8, path, "/v1/models")) {
@@ -580,11 +612,49 @@ fn handleConnection(ctx: *server_ctx.ServerCtx, conn: std.net.Server.Connection)
     const is_cmpl = std.mem.eql(u8, path, "/v1/completions");
     const is_tokenize = std.mem.eql(u8, path, "/v1/tokenize");
     const is_moe_admin = std.mem.eql(u8, path, "/v1/admin/moe_mode");
+    const is_sleep = std.mem.eql(u8, path, "/v1/sleep");
+    const is_wake_up = std.mem.eql(u8, path, "/v1/wake_up");
     const is_anth_msg = std.mem.eql(u8, path, "/v1/messages");
     const is_anth_cnt = std.mem.eql(u8, path, "/v1/messages/count_tokens");
     const is_anth = is_anth_msg or is_anth_cnt;
-    if (!is_chat and !is_cmpl and !is_tokenize and !is_moe_admin and !is_anth) {
+    if (!is_chat and !is_cmpl and !is_tokenize and !is_moe_admin and !is_sleep and !is_wake_up and !is_anth) {
         server_ctx.sendErrorJson(allocator, writer, 404, "Unknown path", "not_found_error") catch {};
+        return;
+    }
+    if (is_sleep or is_wake_up) {
+        switch (server_ctx.verifyAdminAuth(auth_hdr, ctx.admin_keys)) {
+            .ok => {},
+            .disabled => {
+                server_ctx.sendErrorJson(allocator, writer, 403, "Admin endpoints disabled: start server with --admin-key-file", "permission_error") catch {};
+                return;
+            },
+            .unauthorized => {
+                server_ctx.sendErrorJson(allocator, writer, 401, "Invalid or missing admin bearer API key", "authentication_error") catch {};
+                return;
+            },
+        }
+        if (content_len > 64 * 1024) {
+            server_ctx.sendErrorJson(allocator, writer, 400, "Request body too large", "invalid_request_error") catch {};
+            return;
+        }
+        var opt_body: ?[]u8 = null;
+        defer if (opt_body) |b| allocator.free(b);
+        if (content_len > 0) {
+            opt_body = http_common.readBoundedBody(
+                allocator,
+                conn.stream.reader(),
+                writer,
+                content_len,
+                expect_continue,
+                body_pref,
+                64 * 1024,
+            ) catch return;
+        }
+        if (is_sleep) {
+            admin_routes.handleSleepPost(allocator, ctx, writer, raw_target, opt_body orelse "");
+        } else {
+            admin_routes.handleWakeUpPost(allocator, ctx, writer);
+        }
         return;
     }
     if (is_moe_admin) {
@@ -1145,6 +1215,8 @@ fn runGlimmerBackend(
         .grace_corpus_dir = opts.grace_corpus_dir,
         .grace_corpus_max_mb = opts.grace_corpus_max_mb,
         .grace_corpus_mmap = opts.grace_corpus_mmap,
+        .sleep_on_idle_sec = opts.sleep_on_idle_sec,
+        .sleep_level = opts.sleep_level,
         .shutdown_flag = &g_shutdown_requested,
     });
 }
@@ -1461,6 +1533,8 @@ fn runQwenBackend(
             .reserve_interactive_slots = opts.reserve_interactive_slots,
             .orbital_c2c_armed = qwen_orb_c2c.armed,
             .orbital_tier_commit_hash = qwen_orb_c2c.tier_commit_hash,
+            .sleep_on_idle_sec = opts.sleep_on_idle_sec,
+            .sleep_level = opts.sleep_level,
         },
     );
     defer engine.deinit();

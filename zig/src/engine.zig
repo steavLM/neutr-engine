@@ -15,6 +15,8 @@ const hyperdrive = @import("hyperdrive.zig");
 const tool_shield = @import("tool_id_shield.zig");
 const agent_pb = @import("agent_park_branch.zig");
 const http_common = @import("server_http_common.zig");
+const shadow_mod = @import("shadow_suffix.zig");
+const engine_vtable = @import("engine_vtable.zig");
 
 fn envI32Clamped(name: [:0]const u8, fallback: i32, lo: i32, hi: i32) i32 {
     return @max(lo, @min(hi, http_common.envI32(name, fallback)));
@@ -337,6 +339,29 @@ const HotswapTask = struct {
     cond: std.Thread.Condition = .{},
 };
 
+pub const SleepWakeOp = enum {
+    sleep,
+    wake_up,
+};
+
+pub const SleepWakeResult = struct {
+    sleeping: bool,
+    sleep_level: i32,
+    elapsed_ms: f64,
+    sleep_count: u64,
+    already_in_state: bool = false,
+};
+
+const SleepWakeTask = struct {
+    op: SleepWakeOp,
+    level: i32 = 1,
+    done: bool = false,
+    rc: i32 = 0,
+    elapsed_ms: f64 = 0.0,
+    already_in_state: bool = false,
+    cond: std.Thread.Condition = .{},
+};
+
 pub fn effectiveTargetMode(
     desired: ?MoeMode,
     default_mode: MoeMode,
@@ -553,10 +578,14 @@ pub const SamplingParams = struct {
     photon_req_mode: PhotonReqMode = .inherit,
     tool_choice: tool_gram.ToolChoice = .none,
     tools_json: ?[]const std.json.Value = null,
+    allowed_tools: ?[]const []const u8 = null,
     parallel_tool_calls: bool = true,
     image_urls: []const []const u8 = &.{},
     media_items: []const vision.MediaItem = &.{},
     force_prefix_save: bool = false, // Tier 5C disagg-pd (X-Strata-Export-State: 1) / Wave 12 (#6a: X-Strata-Cache-Prefix: 1 or agent_id) forces RAM prefix checkpoint even on short turns
+    prefill_only: bool = false, // Agentic Zero-Decode Streaming Prefill (POST /v1/prefill or max_tokens == 0)
+    ephemeral_prefix: bool = false, // Evict ahead of non-ephemeral entries; skip NVMe offload
+    prefix_tag_hash: u64 = 0, // Optional 64-bit hash of prefix_id for DELETE /v1/prefill eviction
     domain_sig_override: ?u64 = null, // Lane H6: optional 64-bit cluster affinity override from AgentFeedBoard
     team_hash: u64 = 0, // Wave 12 (#6b): optional 64-bit team hash from X-Strata-Agent-Team or AgentFeedBoard
     session_id: ?[]const u8 = null, // GCPU Upgrade #2: optional agent session ID for pinned park/resume
@@ -899,6 +928,17 @@ const PrefixEntry = struct {
     loop_passes: u8 = 1,
     loop_cd_key: u16 = 0,
     vision_hash: [32]u8 = [_]u8{0} ** 32,
+    has_last_hidden: bool = false,
+    cached_argmax_tok: i32 = -1,
+    ephemeral: bool = false,
+    tag_hash: u64 = 0,
+};
+
+pub const PutPrefixOpts = struct {
+    has_last_hidden: bool = false,
+    cached_argmax_tok: i32 = -1,
+    ephemeral: bool = false,
+    tag_hash: u64 = 0,
 };
 
 pub const PrefixCache = struct {
@@ -1036,14 +1076,36 @@ pub const PrefixCache = struct {
         self.entries.deinit();
     }
 
-    const PrefixHit = struct { snap_id: i32, prefix_len: usize };
+    const PrefixHit = struct {
+        snap_id: i32,
+        prefix_len: usize,
+        is_exact: bool = false,
+        has_last_hidden: bool = false,
+        cached_argmax_tok: i32 = -1,
+    };
 
     fn findLongestStrictPrefix(self: *PrefixCache, tokens: []const i32, yarn_tier: u16, loop_passes: u8, loop_cd_key: u16) ?PrefixHit {
         return self.findLongestStrictPrefixVis(tokens, yarn_tier, loop_passes, loop_cd_key, &.{});
     }
 
     fn findLongestStrictPrefixVis(self: *PrefixCache, tokens: []const i32, yarn_tier: u16, loop_passes: u8, loop_cd_key: u16, vis_spans: []const vision.ImageSpanHash) ?PrefixHit {
-        if (self.max_entries == 0 or tokens.len < 2 or self.entries.items.len == 0) {
+        return self.findLongestPrefixVis(tokens, yarn_tier, loop_passes, loop_cd_key, vis_spans, false, false, false, false);
+    }
+
+    fn findLongestPrefixVis(
+        self: *PrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        allow_exact: bool,
+        for_prefill_only: bool,
+        can_resume_hidden: bool,
+        can_tier_a: bool,
+    ) ?PrefixHit {
+        const min_len: usize = if (allow_exact) 1 else 2;
+        if (self.max_entries == 0 or tokens.len < min_len or self.entries.items.len == 0) {
             self.misses += 1;
             return null;
         }
@@ -1052,7 +1114,14 @@ pub const PrefixCache = struct {
         for (self.entries.items, 0..) |e, idx| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
             const klen = e.tokens.len;
-            if (klen >= tokens.len or klen <= best_len) continue;
+            if (klen > tokens.len or klen <= best_len) continue;
+            if (klen == tokens.len) {
+                if (!allow_exact) continue;
+                if (!for_prefill_only) {
+                    const ok_exact = e.has_last_hidden and (can_resume_hidden or (can_tier_a and e.cached_argmax_tok >= 0));
+                    if (!ok_exact) continue;
+                }
+            }
             const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
             if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
@@ -1065,10 +1134,39 @@ pub const PrefixCache = struct {
             self.entries.append(entry) catch unreachable;
             self.hits += 1;
             self.saved_tokens += best_len;
-            return .{ .snap_id = entry.snap_id, .prefix_len = best_len };
+            return .{
+                .snap_id = entry.snap_id,
+                .prefix_len = best_len,
+                .is_exact = (best_len == tokens.len),
+                .has_last_hidden = entry.has_last_hidden,
+                .cached_argmax_tok = entry.cached_argmax_tok,
+            };
         }
         self.misses += 1;
         return null;
+    }
+
+    fn hasExactResumePrefixVis(
+        self: *const PrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        can_resume_hidden: bool,
+        can_tier_a: bool,
+    ) bool {
+        if (self.max_entries == 0 or tokens.len == 0 or self.entries.items.len == 0) return false;
+        const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        for (self.entries.items) |e| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            if (e.tokens.len != tokens.len) continue;
+            if (!e.has_last_hidden) continue;
+            if (!can_resume_hidden and !(can_tier_a and e.cached_argmax_tok >= 0)) continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (std.mem.eql(i32, tokens, e.tokens)) return true;
+        }
+        return false;
     }
 
     fn hasStrictPrefix(self: *const PrefixCache, tokens: []const i32, yarn_tier: u16, loop_passes: u8, loop_cd_key: u16) bool {
@@ -1118,11 +1216,74 @@ pub const PrefixCache = struct {
         return false;
     }
 
+    pub fn evictEntries(
+        self: *PrefixCache,
+        tokens_opt: ?[]const i32,
+        tag_hash: u64,
+        evict_children: bool,
+    ) engine_vtable.PrefixEvictResult {
+        var res = engine_vtable.PrefixEvictResult{};
+        if (tokens_opt == null and tag_hash == 0) return res;
+        var w: usize = 0;
+        for (self.entries.items) |e| {
+            var matched = false;
+            if (tag_hash != 0 and e.tag_hash == tag_hash) {
+                matched = true;
+            }
+            if (!matched) {
+                if (tokens_opt) |toks| {
+                    if (toks.len > 0) {
+                        if (evict_children) {
+                            if (e.tokens.len >= toks.len and std.mem.eql(i32, e.tokens[0..toks.len], toks)) {
+                                matched = true;
+                            }
+                        } else {
+                            if (e.tokens.len == toks.len and std.mem.eql(i32, e.tokens, toks)) {
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+            }
+            const active_branch_pinned: bool = if (e.snap_id >= 0)
+                (if (self.branch_mgr) |bm| bm.isSharedPrefixActive(@intCast(e.snap_id)) else false)
+            else
+                false;
+            if (matched and !active_branch_pinned) {
+                self.notifySnapEvicted(e.snap_id);
+                self.lib.strata_prefix_free(self.eng_handle, e.snap_id);
+                self.allocator.free(e.tokens);
+                self.total_bytes -|= e.est_bytes;
+                res.evicted += 1;
+                res.freed_bytes += e.est_bytes;
+            } else {
+                self.entries.items[w] = e;
+                w += 1;
+            }
+        }
+        self.entries.items.len = w;
+        return res;
+    }
+
     pub fn put(self: *PrefixCache, tokens: []const i32, snap_id: i32, is_sys_boundary: bool, yarn_tier: u16, loop_passes: u8, loop_cd_key: u16) bool {
         return self.putVis(tokens, snap_id, is_sys_boundary, yarn_tier, loop_passes, loop_cd_key, &.{});
     }
 
     fn putVis(self: *PrefixCache, tokens: []const i32, snap_id: i32, is_sys_boundary: bool, yarn_tier: u16, loop_passes: u8, loop_cd_key: u16, vis_spans: []const vision.ImageSpanHash) bool {
+        return self.putVisEx(tokens, snap_id, is_sys_boundary, yarn_tier, loop_passes, loop_cd_key, vis_spans, .{});
+    }
+
+    pub fn putVisEx(
+        self: *PrefixCache,
+        tokens: []const i32,
+        snap_id: i32,
+        is_sys_boundary: bool,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        opts: PutPrefixOpts,
+    ) bool {
         if (snap_id <= 0) return false;
         const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse {
             self.lib.strata_prefix_free(self.eng_handle, snap_id);
@@ -1207,6 +1368,10 @@ pub const PrefixCache = struct {
             .loop_passes = loop_passes,
             .loop_cd_key = loop_cd_key,
             .vision_hash = vh,
+            .has_last_hidden = opts.has_last_hidden,
+            .cached_argmax_tok = opts.cached_argmax_tok,
+            .ephemeral = opts.ephemeral,
+            .tag_hash = opts.tag_hash,
         }) catch {
             self.allocator.free(duped);
             self.lib.strata_prefix_free(self.eng_handle, snap_id);
@@ -1215,7 +1380,7 @@ pub const PrefixCache = struct {
         self.total_bytes += est_b;
         // Pin up to min(max_entries / 2, 4) system-prompt boundaries AND skip entries
         // pinned by AgentParkRegistry or active BranchGroupManager groups; enforce BOTH
-        // max_entries AND max_bytes!
+        // max_entries AND max_bytes! Prefer evicting `ephemeral == true` entries first!
         const pin_limit = @min(self.max_entries / 2, @as(usize, 4));
         while (self.entries.items.len > self.max_entries or
             (self.max_bytes > 0 and self.total_bytes > self.max_bytes and self.entries.items.len > 1))
@@ -1228,12 +1393,21 @@ pub const PrefixCache = struct {
             const last_idx = self.entries.items.len - 1;
             var victim_opt: ?usize = null;
 
-            // Pass 1: Prefer oldest non-sys (when sys_cnt <= pin_limit) and non-pinned entry
+            // Pass 0: Prefer oldest ephemeral (non-sys, unpinned) entry before any non-ephemeral entry
             for (self.entries.items[0..last_idx], 0..) |e, i| {
-                if (sys_cnt <= pin_limit and e.is_sys_boundary) continue;
-                if (self.isSnapPinned(e.snap_id)) continue;
-                victim_opt = i;
-                break;
+                if (e.ephemeral and !e.is_sys_boundary and !self.isSnapPinned(e.snap_id)) {
+                    victim_opt = i;
+                    break;
+                }
+            }
+            // Pass 1: Prefer oldest non-sys (when sys_cnt <= pin_limit) and non-pinned entry
+            if (victim_opt == null) {
+                for (self.entries.items[0..last_idx], 0..) |e, i| {
+                    if (sys_cnt <= pin_limit and e.is_sys_boundary) continue;
+                    if (self.isSnapPinned(e.snap_id)) continue;
+                    victim_opt = i;
+                    break;
+                }
             }
             // Pass 2: If all non-sys entries are pinned, evict oldest unpinned entry before touching pinned ones
             if (victim_opt == null) {
@@ -1373,6 +1547,12 @@ pub const GenRequest = struct {
     save_full_boundary: usize = 0,
     saved_prefix_snap_id: i32 = 0,
     force_prefix_save: bool = false,
+    prefill_only: bool = false,
+    ephemeral_prefix: bool = false,
+    prefix_tag_hash: u64 = 0,
+    exact_prefix_hit: bool = false,
+    exact_has_last_hidden: bool = false,
+    exact_cached_argmax: i32 = -1,
     decode_t0_ns: i128 = 0,
     spec_used: bool = false,
     batch_used: bool = false,
@@ -1395,7 +1575,22 @@ pub const GenRequest = struct {
     spec_round: u64 = 0,
     spec_seed: u64 = 0,
     ban_in_think_tok: i32 = -1,
+    ban_tool_call_always: bool = false,
     tool_grammar: ?tool_gram.ToolGrammarState = null,
+    // Lazy Shadow Suffix + wide cursor cache (100% dormant unless shadow cues fire)
+    shadow_prompt_utf8: ?[]u8 = null,
+    shadow_prompt_decoded: bool = false,
+    shadow_json_toks: ?[]i32 = null,
+    shadow_json_built: bool = false,
+    shadow_diff_plus_toks: ?[]i32 = null,
+    shadow_diff_minus_toks: ?[]i32 = null,
+    shadow_diff_built: bool = false,
+    shadow_strip_toks: ?[]i32 = null,
+    shadow_strip_built: bool = false,
+    shadow_cues: u32 = shadow_mod.ShadowCueFlags.NONE,
+    shadow_cursor_end: usize = 0,
+    shadow_cursor_gen_len: usize = 0,
+    shadow_cursor_active: bool = false,
     session_id: ?[]u8 = null,
     park_on_finish: bool = false,
     park_ttl_ms: u64 = 0,
@@ -1419,6 +1614,11 @@ pub const GenRequest = struct {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
             const alloc = self.allocator;
             if (self.tool_grammar) |*tg| tg.deinit();
+            if (self.shadow_prompt_utf8) |s| alloc.free(s);
+            if (self.shadow_json_toks) |s| alloc.free(s);
+            if (self.shadow_diff_plus_toks) |s| alloc.free(s);
+            if (self.shadow_diff_minus_toks) |s| alloc.free(s);
+            if (self.shadow_strip_toks) |s| alloc.free(s);
             if (self.session_id) |sid| alloc.free(sid);
             if (self.branch_group_id) |gid| alloc.free(gid);
             if (self.orbital_forced_blocks) |ob| alloc.free(ob);
@@ -1634,6 +1834,12 @@ pub const HealthSnapshot = struct {
     gcpu_os: GcpuOsHealthStats = .{},
     fern_dual_bank: FernDualBankHealthStats = .{},
     orbital_stats: cabi.StrataQwenOrbitalStats = .{},
+    sleeping: bool = false,
+    sleep_level: i32 = 0,
+    sleep_on_idle_sec: u64 = 0,
+    sleep_count: u64 = 0,
+    last_sleep_ms: f64 = 0.0,
+    last_wake_ms: f64 = 0.0,
 };
 
 pub const EngineConfig = struct {
@@ -1699,6 +1905,8 @@ pub const EngineConfig = struct {
     interactive_idle_window_ms: u64 = 15_000,
     orbital_c2c_armed: bool = false,
     orbital_tier_commit_hash: u64 = 0,
+    sleep_on_idle_sec: u64 = 0,
+    sleep_level: i32 = 1,
 };
 
 pub const PrefixDiskPruneStats = struct {
@@ -1953,6 +2161,13 @@ pub const NeuTRServingEngine = struct {
     nvfp4_prefix_max_bytes: usize = 6144 * 1024 * 1024,
     fast_prefix_max_bytes: usize = 12288 * 1024 * 1024,
 
+    // Zero-Recapture VMM GPU Sleep & Wake state
+    sleep_api_mu: std.Thread.Mutex = .{},
+    pending_sleep_wake: ?*SleepWakeTask = null,
+    is_sleeping: bool = false,
+    current_sleep_level: i32 = 0,
+    digit0_tok_id: i32 = -1,
+
     // Wave-22 Interactive Priority Scheduler + Idle-Aware Slot Reservation
     reserve_interactive_slots: usize = 0,
     interactive_idle_window_ms: u64 = 15_000,
@@ -1980,6 +2195,11 @@ pub const NeuTRServingEngine = struct {
     cached_last_hotswap_done_ns: i128 = 0,
     cached_cost_planner_stats: batch_affinity.CostPlannerStats = (batch_affinity.CostPlannedScheduler.init(.{})).snapshotStats(),
     cached_orbital_stats: cabi.StrataQwenOrbitalStats = .{},
+    cached_sleeping: bool = false,
+    cached_sleep_level: i32 = 0,
+    cached_sleep_count: u64 = 0,
+    cached_last_sleep_ms: f64 = 0.0,
+    cached_last_wake_ms: f64 = 0.0,
 
     free_slots: std.ArrayList(i32),
     batch_slot_owned: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS,
@@ -2559,6 +2779,7 @@ pub const NeuTRServingEngine = struct {
             .nvfp4_vmm_warm_mib = nvfp4_vmm_warm_mib,
             .nvfp4_prefix_max_bytes = nvfp4_pc_bytes,
             .fast_prefix_max_bytes = fast_pc_bytes,
+            .digit0_tok_id = detectContiguousDigit0(tokenizer),
             .reserve_interactive_slots = eff_reserve_interactive,
             .interactive_idle_window_ms = eff_idle_window_ms,
             .cached_stats = st,
@@ -2720,6 +2941,12 @@ pub const NeuTRServingEngine = struct {
                 ht.done = true;
                 ht.cond.broadcast();
                 self.pending_hotswap = null;
+            }
+            if (self.pending_sleep_wake) |sw| {
+                sw.rc = -3;
+                sw.done = true;
+                sw.cond.broadcast();
+                self.pending_sleep_wake = null;
             }
             self.cond.broadcast();
             self.cond_mu.unlock();
@@ -2965,6 +3192,12 @@ pub const NeuTRServingEngine = struct {
             },
             .fern_dual_bank = self.cached_fern_dual_bank,
             .orbital_stats = self.cached_orbital_stats,
+            .sleeping = self.cached_sleeping,
+            .sleep_level = self.cached_sleep_level,
+            .sleep_on_idle_sec = self.cfg.sleep_on_idle_sec,
+            .sleep_count = self.cached_sleep_count,
+            .last_sleep_ms = self.cached_last_sleep_ms,
+            .last_wake_ms = self.cached_last_wake_ms,
         };
     }
 
@@ -3198,11 +3431,186 @@ pub const NeuTRServingEngine = struct {
     }
 
     inline fn hasPendingAdminBarrierLocked(self: *const NeuTRServingEngine) bool {
-        return self.pending_hotswap != null;
+        return self.pending_hotswap != null or self.pending_sleep_wake != null;
     }
 
     inline fn updateAdminBarrierFlagLocked(self: *NeuTRServingEngine) void {
         self.admin_barrier_flag.store(self.hasPendingAdminBarrierLocked() or self.stop_flag.load(.acquire), .release);
+    }
+
+    pub fn requestSleep(self: *NeuTRServingEngine, level_in: i32) !SleepWakeResult {
+        if (level_in != 1 and level_in != 2) return error.InvalidSleepLevel;
+        if (self.lib.strata_sleep == null or self.lib.strata_wake_up == null) {
+            return error.SleepUnsupported;
+        }
+        self.sleep_api_mu.lock();
+        defer self.sleep_api_mu.unlock();
+
+        var task = SleepWakeTask{
+            .op = .sleep,
+            .level = level_in,
+        };
+        {
+            self.cond_mu.lock();
+            defer self.cond_mu.unlock();
+            if (self.stop_flag.load(.acquire)) return error.ServerShuttingDown;
+            self.pending_sleep_wake = &task;
+            self.waiting_flag.store(true, .release);
+            self.interactive_waiting_flag.store(true, .release);
+            self.admin_barrier_flag.store(true, .release);
+            self.cond.broadcast();
+            while (!task.done and !self.stop_flag.load(.acquire)) {
+                task.cond.wait(&self.cond_mu);
+            }
+            if (self.pending_sleep_wake == &task) self.pending_sleep_wake = null;
+            self.updateAdminBarrierFlagLocked();
+        }
+        if (task.rc < 0) return error.SleepFailed;
+        const h = self.healthSnapshot();
+        return .{
+            .sleeping = h.sleeping,
+            .sleep_level = h.sleep_level,
+            .elapsed_ms = task.elapsed_ms,
+            .sleep_count = h.sleep_count,
+            .already_in_state = task.already_in_state,
+        };
+    }
+
+    pub fn requestWakeUp(self: *NeuTRServingEngine) !SleepWakeResult {
+        if (self.lib.strata_wake_up == null) {
+            return error.SleepUnsupported;
+        }
+        self.sleep_api_mu.lock();
+        defer self.sleep_api_mu.unlock();
+
+        var task = SleepWakeTask{
+            .op = .wake_up,
+            .level = 0,
+        };
+        {
+            self.cond_mu.lock();
+            defer self.cond_mu.unlock();
+            if (self.stop_flag.load(.acquire)) return error.ServerShuttingDown;
+            self.pending_sleep_wake = &task;
+            self.waiting_flag.store(true, .release);
+            self.interactive_waiting_flag.store(true, .release);
+            self.admin_barrier_flag.store(true, .release);
+            self.cond.broadcast();
+            while (!task.done and !self.stop_flag.load(.acquire)) {
+                task.cond.wait(&self.cond_mu);
+            }
+            if (self.pending_sleep_wake == &task) self.pending_sleep_wake = null;
+            self.updateAdminBarrierFlagLocked();
+        }
+        if (task.rc < 0) return error.WakeUpFailed;
+        const h = self.healthSnapshot();
+        return .{
+            .sleeping = h.sleeping,
+            .sleep_level = h.sleep_level,
+            .elapsed_ms = task.elapsed_ms,
+            .sleep_count = h.sleep_count,
+            .already_in_state = task.already_in_state,
+        };
+    }
+
+    pub fn sleep(self: *NeuTRServingEngine, level: i32) engine_vtable.EngineError!void {
+        _ = self.requestSleep(level) catch |err| return switch (err) {
+            error.InvalidSleepLevel => error.InvalidParams,
+            error.SleepUnsupported => error.Unsupported,
+            else => error.BackendFailure,
+        };
+    }
+
+    pub fn wakeUp(self: *NeuTRServingEngine) engine_vtable.EngineError!void {
+        _ = self.requestWakeUp() catch |err| return switch (err) {
+            error.SleepUnsupported => error.Unsupported,
+            else => error.BackendFailure,
+        };
+    }
+
+    pub fn evictPrefixEntries(
+        self: *NeuTRServingEngine,
+        tokens_opt: ?[]const i32,
+        tag_hash: u64,
+        evict_children: bool,
+    ) engine_vtable.PrefixEvictResult {
+        self.gpu_access_mu.lock();
+        defer self.gpu_access_mu.unlock();
+        const res = self.prefix_cache.evictEntries(tokens_opt, tag_hash, evict_children);
+        self.status_mu.lock();
+        self.cached_pc_stats = self.prefix_cache.stats();
+        self.status_mu.unlock();
+        return res;
+    }
+
+    const SleepWakeExecResult = struct {
+        rc: i32,
+        elapsed_ms: f64,
+        already_in_state: bool,
+    };
+
+    fn executeSleepOnSched(self: *NeuTRServingEngine, level_in: i32) SleepWakeExecResult {
+        const level: i32 = if (level_in == 2) 2 else 1;
+        const sleep_fn = self.lib.strata_sleep orelse return .{ .rc = -1, .elapsed_ms = 0.0, .already_in_state = false };
+        if (self.is_sleeping and self.current_sleep_level == level) {
+            return .{ .rc = 0, .elapsed_ms = 0.0, .already_in_state = true };
+        }
+        const t0 = std.time.nanoTimestamp();
+        if (self.is_sleeping and self.current_sleep_level != level) {
+            if (self.lib.strata_wake_up) |wake_fn| {
+                const wrc = wake_fn(self.eng_handle);
+                if (wrc < 0) return .{ .rc = wrc, .elapsed_ms = 0.0, .already_in_state = false };
+                self.is_sleeping = false;
+                self.current_sleep_level = 0;
+            }
+        }
+        // Release idle single/slot KV mappings before VMM unmap
+        self.lib.strata_reset(self.eng_handle);
+        if (self.lib.strata_slot_release) |rel_fn| {
+            for (0..self.max_slots) |s| rel_fn(self.eng_handle, @intCast(s));
+        }
+        const rc = sleep_fn(self.eng_handle, level);
+        const dt_ms = @as(f64, @floatFromInt(std.time.nanoTimestamp() - t0)) / 1_000_000.0;
+        if (rc >= 0) {
+            self.is_sleeping = true;
+            self.current_sleep_level = level;
+            self.status_mu.lock();
+            self.cached_sleeping = true;
+            self.cached_sleep_level = level;
+            self.cached_sleep_count += 1;
+            self.cached_last_sleep_ms = dt_ms;
+            self.status_mu.unlock();
+            self.refreshVmmTelemetry();
+            std.log.info("[ZIG-STRATA] GPU entered sleep (level={d}) in {d:.1} ms", .{ level, dt_ms });
+        } else {
+            std.log.err("[ZIG-STRATA] strata_sleep(level={d}) failed (rc={d}, {d:.1} ms)", .{ level, rc, dt_ms });
+        }
+        return .{ .rc = rc, .elapsed_ms = dt_ms, .already_in_state = false };
+    }
+
+    fn executeWakeUpOnSched(self: *NeuTRServingEngine) SleepWakeExecResult {
+        const wake_fn = self.lib.strata_wake_up orelse return .{ .rc = -1, .elapsed_ms = 0.0, .already_in_state = false };
+        const c_sleeping: bool = if (self.lib.strata_is_sleeping) |is_fn| (is_fn(self.eng_handle) != 0) else self.is_sleeping;
+        if (!self.is_sleeping and !c_sleeping) {
+            return .{ .rc = 0, .elapsed_ms = 0.0, .already_in_state = true };
+        }
+        const t0 = std.time.nanoTimestamp();
+        const rc = wake_fn(self.eng_handle);
+        const dt_ms = @as(f64, @floatFromInt(std.time.nanoTimestamp() - t0)) / 1_000_000.0;
+        if (rc >= 0) {
+            self.is_sleeping = false;
+            self.current_sleep_level = 0;
+            self.status_mu.lock();
+            self.cached_sleeping = false;
+            self.cached_sleep_level = 0;
+            self.cached_last_wake_ms = dt_ms;
+            self.status_mu.unlock();
+            self.refreshVmmTelemetry();
+            std.log.info("[ZIG-STRATA] GPU woke from sleep in {d:.1} ms (zero CUDA graph recapture)", .{dt_ms});
+        } else {
+            std.log.err("[ZIG-STRATA] strata_wake_up failed (rc={d}, {d:.1} ms)", .{ rc, dt_ms });
+        }
+        return .{ .rc = rc, .elapsed_ms = dt_ms, .already_in_state = false };
     }
 
     pub fn requestHotswap(self: *NeuTRServingEngine, target: MoeMode, update_default: bool, force: bool) !MoeHotswapResult {
@@ -3389,8 +3797,26 @@ pub const NeuTRServingEngine = struct {
     }
 
     pub fn submit(self: *NeuTRServingEngine, prompt_text: []const u8, params: SamplingParams) !*GenRequest {
-        var prompt_tokens = try self.tokenizer.encode(self.allocator, prompt_text);
+        const prompt_tokens = try self.tokenizer.encode(self.allocator, prompt_text);
         errdefer self.allocator.free(prompt_tokens);
+        return self.submitOwnedTokens(prompt_tokens, prompt_text, params);
+    }
+
+    pub fn submitTokens(self: *NeuTRServingEngine, tokens_in: []const i32, params: SamplingParams) !*GenRequest {
+        if (tokens_in.len == 0) return error.EmptyPrompt;
+        const vocab_n = self.model_cfg.vocab;
+        for (tokens_in) |t| {
+            if (t < 0 or (vocab_n > 0 and t >= vocab_n)) return error.InvalidTokenId;
+        }
+        const prompt_tokens = try self.allocator.dupe(i32, tokens_in);
+        errdefer self.allocator.free(prompt_tokens);
+        return self.submitOwnedTokens(prompt_tokens, null, params);
+    }
+
+    fn submitOwnedTokens(self: *NeuTRServingEngine, prompt_tokens_in: []i32, prompt_text_opt: ?[]const u8, params: SamplingParams) !*GenRequest {
+        var prompt_tokens = prompt_tokens_in;
+        var owned_prompt_tokens = true;
+        errdefer if (owned_prompt_tokens) self.allocator.free(prompt_tokens);
         if (prompt_tokens.len == 0) return error.EmptyPrompt;
 
         var vis_images: []vision.ProcessedImage = &.{};
@@ -3470,8 +3896,11 @@ pub const NeuTRServingEngine = struct {
         const max_ctx: usize = @intCast(self.model_cfg.max_context);
         if (prompt_tokens.len + 2 >= max_ctx) return error.PromptTooLong;
 
-        const n_gen = @max(@as(usize, 1), @min(params.max_tokens, max_ctx - prompt_tokens.len - 1));
-        var need_ctx_u: usize = @min(max_ctx, prompt_tokens.len + n_gen);
+        const n_gen: usize = if (params.prefill_only)
+            0
+        else
+            @max(@as(usize, 1), @min(params.max_tokens, max_ctx - prompt_tokens.len - 1));
+        var need_ctx_u: usize = @min(max_ctx, prompt_tokens.len + @max(@as(usize, 1), n_gen));
         var yarn_tier = computeYarnTier(need_ctx_u, self.orig_max_pos, self.max_yarn_factor, self.dynamic_yarn_enabled);
         if (vis_spans.len > 0) {
             // Pin vision requests to YaRN tier 1 so YaRN never resizes mid-vision
@@ -3508,8 +3937,8 @@ pub const NeuTRServingEngine = struct {
         const has_v14_spec_ex = (self.lib.strata_slot_spec_step_batch_ex != null);
         const greedy_like = (max_req_temp <= self.cfg.spec_greedy_max_temp or params.top_k == 1) and params.repetition_penalty == 1.0;
         const sampled_spec_ok = has_v14_spec_ex and (self.model_cfg.has_mtp != 0 or self.cfg.has_dflash2) and (params.repetition_penalty == 1.0);
-        const want_spec = !params.disable_spec and self.cfg.draft_k > 0 and (self.model_cfg.has_mtp != 0 or self.model_cfg.suffix_lookup != 0 or self.cfg.has_dflash2) and (greedy_like or sampled_spec_ok);
-        const needs_sampling = !(max_req_temp <= 0.0 or params.top_k == 1) or params.repetition_penalty != 1.0;
+        const want_spec = !params.prefill_only and !params.disable_spec and self.cfg.draft_k > 0 and (self.model_cfg.has_mtp != 0 or self.model_cfg.suffix_lookup != 0 or self.cfg.has_dflash2) and (greedy_like or sampled_spec_ok);
+        const needs_sampling = !params.prefill_only and (!(max_req_temp <= 0.0 or params.top_k == 1) or params.repetition_penalty != 1.0);
 
         const seed_val: u64 = params.seed orelse @as(u64, @truncate(@as(u128, @bitCast(std.time.nanoTimestamp()))));
         var seen = std.AutoHashMap(i32, void).init(self.allocator);
@@ -3518,26 +3947,32 @@ pub const NeuTRServingEngine = struct {
             for (prompt_tokens) |t| try seen.put(t, {});
         }
 
-        const has_tools = (params.tools_json != null and params.tools_json.?.len > 0);
-        const ban_in_think_tok: i32 = if (params.tool_choice.wantsBanInThink(has_tools))
+        const has_tools = !params.prefill_only and (params.tools_json != null and params.tools_json.?.len > 0);
+        const is_empty_allowed = (params.allowed_tools != null and params.allowed_tools.?.len == 0);
+        const has_nonempty_allowed = (params.allowed_tools != null and params.allowed_tools.?.len > 0);
+        const ban_tool_call_always = has_tools and (params.tool_choice == .none or is_empty_allowed);
+        const ban_in_think_tok: i32 = if (ban_tool_call_always or params.tool_choice.wantsBanInThink(has_tools))
             self.vocab_grammar_idx.tok_tool_call_open
         else
             -1;
         var opt_grammar: ?tool_gram.ToolGrammarState = null;
         errdefer if (opt_grammar) |*tg| tg.deinit();
-        if (params.tool_choice.requiresGrammar() and has_tools) {
+        const want_tool_grammar = has_tools and !ban_tool_call_always and
+            (params.tool_choice.requiresGrammar() or (params.tool_choice == .auto and has_nonempty_allowed));
+        if (want_tool_grammar) {
             const schema_set = try tool_gram.ToolSchemaSet.fromJsonTools(
                 self.allocator,
                 params.tools_json.?,
                 params.tool_choice,
                 params.parallel_tool_calls,
+                params.allowed_tools,
             );
             // Activate immediately on token 0 when thinking is disabled;
             // when thinking is enabled, keep inactive until `commitThinkClose`!
             opt_grammar = tool_gram.ToolGrammarState.init(schema_set, !params.started_in_think);
         }
 
-        const domain_sig = params.domain_sig_override orelse batch_affinity.fingerprintCombined(prompt_tokens, prompt_text);
+        const domain_sig = params.domain_sig_override orelse batch_affinity.fingerprintCombined(prompt_tokens, prompt_text_opt orelse "");
 
         var owned_session_id: ?[]u8 = null;
         errdefer if (owned_session_id) |sid| self.allocator.free(sid);
@@ -3563,10 +3998,10 @@ pub const NeuTRServingEngine = struct {
         if (self.orbital_c2c_armed and params.orbital_forced_blocks.len > 0) {
             const n_ob = @min(params.orbital_forced_blocks.len, cabi.STRATA_QWEN_ORBITAL_MAX_FORCED);
             owned_orb_blks = try self.allocator.dupe(u32, params.orbital_forced_blocks[0..n_ob]);
-        } else if (self.orbital_c2c_armed and n_media == 0) {
+        } else if (self.orbital_c2c_armed and n_media == 0 and prompt_text_opt != null) {
             if (params.orbital_live_tail) |lt| {
                 // HTTP thread: exact offsets from the engine's own `prompt_tokens` (zero re-tokenize).
-                if (qwen_orbital_live.computeQwenForcedBlocks(self.allocator, self.tokenizer, prompt_text, prompt_tokens, lt)) |fr| {
+                if (qwen_orbital_live.computeQwenForcedBlocks(self.allocator, self.tokenizer, prompt_text_opt.?, prompt_tokens, lt)) |fr| {
                     orb_max_blk_hint = fr.n_blks_lim;
                     if (fr.blocks.len > 0) owned_orb_blks = fr.blocks else self.allocator.free(fr.blocks);
                 } else |_| {}
@@ -3581,6 +4016,7 @@ pub const NeuTRServingEngine = struct {
             self.cond_mu.lock();
             defer self.cond_mu.unlock();
             try self.waiting.ensureUnusedCapacity(1);
+            owned_prompt_tokens = false;
             req.* = .{
                 .allocator = self.allocator,
                 .ref_count = std.atomic.Value(u32).init(2), // 1 for HTTP handler, 1 for scheduler
@@ -3632,7 +4068,10 @@ pub const NeuTRServingEngine = struct {
                 .orbital_forced_blocks = owned_orb_blks,
                 .orbital_query_pos = params.orbital_query_pos,
                 .orbital_max_l1_blk_hint = orb_max_blk_hint,
-                .force_prefix_save = params.force_prefix_save or park_on_finish,
+                .force_prefix_save = params.force_prefix_save or park_on_finish or params.prefill_only,
+                .prefill_only = params.prefill_only,
+                .ephemeral_prefix = params.ephemeral_prefix,
+                .prefix_tag_hash = params.prefix_tag_hash,
                 .want_spec = want_spec,
                 .needs_sampling = needs_sampling,
                 .prng = std.Random.DefaultPrng.init(seed_val),
@@ -3648,6 +4087,7 @@ pub const NeuTRServingEngine = struct {
                 .served_moe_mode = self.currentMoeMode(),
                 .spec_seed = seed_val,
                 .ban_in_think_tok = ban_in_think_tok,
+                .ban_tool_call_always = ban_tool_call_always,
                 .tool_grammar = opt_grammar,
                 .session_id = owned_session_id,
                 .park_on_finish = park_on_finish,
@@ -3762,7 +4202,11 @@ pub const NeuTRServingEngine = struct {
             req.branch_attached = false;
             self.grace_suffix.resetSlot(released_sid);
             if (self.lib.strata_slot_set_cpu_suffix_hints) |hint_fn| {
-                _ = hint_fn(self.eng_handle, released_sid, null, 0);
+                if (self.lib.strata_slot_set_cpu_suffix_hints_ex) |hint_ex_fn| {
+                    _ = hint_ex_fn(self.eng_handle, released_sid, null, 0, 0, 0, 0, 16);
+                } else {
+                    _ = hint_fn(self.eng_handle, released_sid, null, 0);
+                }
             }
             if (self.orbital_c2c_armed) {
                 if (self.lib.strata_qwen_orbital_clear_slot) |orb_clr| {
@@ -3854,7 +4298,11 @@ pub const NeuTRServingEngine = struct {
     fn releaseSingleSeq(self: *NeuTRServingEngine) void {
         self.grace_suffix.resetSlot(-1);
         if (self.lib.strata_slot_set_cpu_suffix_hints) |hint_fn| {
-            _ = hint_fn(self.eng_handle, -1, null, 0);
+            if (self.lib.strata_slot_set_cpu_suffix_hints_ex) |hint_ex_fn| {
+                _ = hint_ex_fn(self.eng_handle, -1, null, 0, 0, 0, 0, 16);
+            } else {
+                _ = hint_fn(self.eng_handle, -1, null, 0);
+            }
         }
         if (self.orbital_c2c_armed and !self.isBatchSlotOwned(0)) {
             if (self.lib.strata_qwen_orbital_clear_slot) |orb_clr| {
@@ -3867,8 +4315,9 @@ pub const NeuTRServingEngine = struct {
         }
     }
 
-    /// Tier 5B: Try RAM prefix cache first; if NVMe disk cache holds a strictly longer
-    /// verified checkpoint (including on RAM miss after restart/eviction), restore it
+    /// Tier 5B + Exact-Hit Zero-Layer Resume: Try RAM prefix cache first (allowing exact
+    /// `klen == toks.len` hits when `req.prefill_only` OR `e.has_last_hidden` with Tier A/B
+    /// resume); if NVMe disk cache holds a strictly longer verified checkpoint, restore it
     /// bit-exact via `strata_slot_import_prefix_state`.
     fn tryRestorePrefixFromRamOrDisk(
         self: *NeuTRServingEngine,
@@ -3876,13 +4325,29 @@ pub const NeuTRServingEngine = struct {
         toks: []const i32,
         vis_spans: []const vision.ImageSpanHash,
     ) usize {
+        req.exact_prefix_hit = false;
+        req.exact_has_last_hidden = false;
+        req.exact_cached_argmax = -1;
         if (req.session_id) |sid| {
             _ = self.park_registry.resumeSession(sid, toks);
         }
-        const ram_hit = self.prefix_cache.findLongestStrictPrefixVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, vis_spans);
+        const can_tier_b = (self.lib.strata_resume_lm_head != null);
+        const can_tier_a = !needsHostGuardLogits(req);
+        const allow_exact = req.prefill_only or can_tier_b or can_tier_a;
+        const ram_hit = self.prefix_cache.findLongestPrefixVis(
+            toks,
+            req.yarn_tier,
+            req.loop_passes,
+            req.loop_cd_key,
+            vis_spans,
+            allow_exact,
+            req.prefill_only,
+            can_tier_b,
+            can_tier_a,
+        );
         const ram_len: usize = if (ram_hit) |h| h.prefix_len else 0;
 
-        {
+        if (ram_len < toks.len) {
             if (self.disk_prefix_cache) |dpc| {
                 if (self.lib.strata_slot_import_prefix_state) |imp_fn| {
                     if (dpc.findAndLoadLongestPrefixVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, vis_spans, false, ram_len)) |disk_hit_const| {
@@ -3911,6 +4376,9 @@ pub const NeuTRServingEngine = struct {
             req.prefix_cached_tokens = hit.prefix_len;
             req.prefix_seen_repeat = true;
             req.matched_prefix_snap_id = hit.snap_id;
+            req.exact_prefix_hit = hit.is_exact;
+            req.exact_has_last_hidden = hit.has_last_hidden;
+            req.exact_cached_argmax = hit.cached_argmax_tok;
             self.noteSessionSnap(req, hit.snap_id);
             return hit.prefix_len;
         }
@@ -3922,6 +4390,7 @@ pub const NeuTRServingEngine = struct {
 
     /// Tier 5B: Non-blocking export + async Grace CPU background NVMe checkpoint save.
     fn maybeEnqueueDiskPrefixSave(self: *NeuTRServingEngine, req: *const GenRequest, slot_id: i32, pos: usize) void {
+        if (req.ephemeral_prefix) return;
         const dpc = self.disk_prefix_cache orelse return;
         const bytes_fn = self.lib.strata_slot_prefix_state_bytes orelse return;
         const export_fn = self.lib.strata_slot_export_prefix_state orelse return;
@@ -3989,22 +4458,33 @@ pub const NeuTRServingEngine = struct {
         return cprop.len;
     }
 
-    /// Pure lossless exact-suffix fallback matcher over a request's full prompt + generated history
-    /// (covering system-prompt tool schemas and earlier turns far beyond the 4K GPU ring buffer).
-    /// Matches exact suffixes ending at the latest token (`ml >= max(4, min_match_len)`) with at least
-    /// `min_cont` continuation tokens (up to `SUFFIX_MAX_DRAFT_TOKENS = 15`).
-    /// For mega-prompts (>65536 tokens), scans both the head 16384 tokens (system prompt & tool schemas)
-    /// and the most recent 49152 tokens (recent turns + generated output) so CPU latency stays <20 us.
-    pub fn proposeFullHistorySuffix(
+    pub const WIDE_SUFFIX_MAX_HINTS: usize = 63;
+
+    pub fn detectContiguousDigit0(tokenizer: *const tok_mod.Tokenizer) i32 {
+        const d0_u = tokenizer.piece_to_id.get("0") orelse return -1;
+        var digit_buf: [1]u8 = undefined;
+        for (1..10) |d| {
+            digit_buf[0] = @intCast('0' + d);
+            const du = tokenizer.piece_to_id.get(&digit_buf) orelse return -1;
+            if (du != d0_u + @as(u32, @intCast(d))) return -1;
+        }
+        return @intCast(d0_u);
+    }
+
+    /// Generalized full-history exact-suffix matcher supporting wide continuations up to `out_hints.len` (<=63).
+    pub fn proposeFullHistorySuffixInto(
         prompt_tokens: []const i32,
         gen_ids: []const i32,
         expected_anchor: i32,
         min_match_len: usize,
         min_cont: usize,
-        out_hints: *[grace_soc.SUFFIX_MAX_DRAFT_TOKENS]i32,
+        out_hints: []i32,
+        out_match_end: ?*usize,
     ) grace_soc.SuffixProposal {
         const eff_min_ml: usize = @max(@as(usize, 4), min_match_len);
         const eff_min_cont: usize = @max(@as(usize, 1), min_cont);
+        const cap_hints: usize = @min(out_hints.len, WIDE_SUFFIX_MAX_HINTS);
+        if (cap_hints < eff_min_cont) return .{};
         const p_len = prompt_tokens.len;
         const g_len = gen_ids.len;
         const total = p_len + g_len;
@@ -4062,7 +4542,7 @@ pub const NeuTRServingEngine = struct {
                 }
                 if (ml >= eff_min_ml) {
                     const avail = q_end - e;
-                    const nv = @min(grace_soc.SUFFIX_MAX_DRAFT_TOKENS, avail);
+                    const nv = @min(cap_hints, avail);
                     if (nv >= eff_min_cont) {
                         if (ml > best_ml or
                             (ml == best_ml and nv > best_nv) or
@@ -4081,11 +4561,102 @@ pub const NeuTRServingEngine = struct {
         for (0..best_nv) |j| {
             out_hints[j] = tokAt(prompt_tokens, gen_ids, best_e + 1 + j);
         }
+        if (out_match_end) |me| me.* = best_e;
         return .{
             .len = best_nv,
             .match_len = best_ml,
             .match_distance = q_end - best_e,
         };
+    }
+
+    pub fn proposeFullHistorySuffix(
+        prompt_tokens: []const i32,
+        gen_ids: []const i32,
+        expected_anchor: i32,
+        min_match_len: usize,
+        min_cont: usize,
+        out_hints: *[grace_soc.SUFFIX_MAX_DRAFT_TOKENS]i32,
+    ) grace_soc.SuffixProposal {
+        return proposeFullHistorySuffixInto(prompt_tokens, gen_ids, expected_anchor, min_match_len, min_cont, out_hints, null);
+    }
+
+    /// Exact suffix lookup of the recent `prompt_tokens + gen_ids` tail inside a shadow-transformed token stream.
+    fn proposeAgainstShadowTokens(
+        shadow_toks: []const i32,
+        prompt_tokens: []const i32,
+        gen_ids: []const i32,
+        expected_anchor: i32,
+        min_match_len: usize,
+        min_cont: usize,
+        out_hints: []i32,
+    ) grace_soc.SuffixProposal {
+        const eff_min_ml: usize = @max(@as(usize, 4), min_match_len);
+        const eff_min_cont: usize = @max(@as(usize, 1), min_cont);
+        const cap_hints: usize = @min(out_hints.len, WIDE_SUFFIX_MAX_HINTS);
+        const total = prompt_tokens.len + gen_ids.len;
+        if (shadow_toks.len < eff_min_ml + eff_min_cont or total < eff_min_ml or cap_hints < eff_min_cont) return .{};
+
+        const tokAt = struct {
+            inline fn get(pt: []const i32, gi: []const i32, idx: usize) i32 {
+                return if (idx < pt.len) pt[idx] else gi[idx - pt.len];
+            }
+        }.get;
+
+        const q_end: usize = total - 1;
+        const q_last = tokAt(prompt_tokens, gen_ids, q_end);
+        if (expected_anchor >= 0 and q_last != expected_anchor) return .{};
+        const q_prev1 = tokAt(prompt_tokens, gen_ids, q_end - 1);
+        const max_q: usize = @min(@as(usize, 16), total);
+        const max_e: usize = shadow_toks.len - 1 - eff_min_cont;
+        const min_e: usize = eff_min_ml - 1;
+        if (min_e > max_e) return .{};
+
+        var best_ml: usize = 0;
+        var best_nv: usize = 0;
+        var best_e: usize = 0;
+        const scan_end: usize = @min(max_e, @as(usize, 65535));
+        var e: usize = min_e;
+        while (e <= scan_end) : (e += 1) {
+            if (shadow_toks[e] != q_last) continue;
+            if (shadow_toks[e - 1] != q_prev1) continue;
+            var ml: usize = 2;
+            const ml_lim = @min(max_q, e + 1);
+            while (ml < ml_lim and shadow_toks[e - ml] == tokAt(prompt_tokens, gen_ids, q_end - ml)) {
+                ml += 1;
+            }
+            if (ml >= eff_min_ml) {
+                const avail = (shadow_toks.len - 1) - e;
+                const nv = @min(cap_hints, avail);
+                if (nv >= eff_min_cont) {
+                    if (ml > best_ml or
+                        (ml == best_ml and nv > best_nv) or
+                        (ml == best_ml and nv == best_nv and e > best_e))
+                    {
+                        best_ml = ml;
+                        best_nv = nv;
+                        best_e = e;
+                    }
+                }
+            }
+        }
+        if (best_ml < eff_min_ml or best_nv < eff_min_cont) return .{};
+        @memcpy(out_hints[0..best_nv], shadow_toks[best_e + 1 .. best_e + 1 + best_nv]);
+        return .{
+            .len = best_nv,
+            .match_len = best_ml,
+            .match_distance = shadow_toks.len - best_e,
+        };
+    }
+
+    fn ensureShadowPromptUtf8(self: *NeuTRServingEngine, req: *GenRequest) ?[]const u8 {
+        if (req.shadow_prompt_decoded) return req.shadow_prompt_utf8;
+        req.shadow_prompt_decoded = true;
+        if (req.prompt_tokens.len == 0) return null;
+        // Bound prompt decode window to 32768 tokens so shadow build stays fast on mega-prompts
+        const n_dec = @min(req.prompt_tokens.len, @as(usize, 32768));
+        const slice = req.prompt_tokens[req.prompt_tokens.len - n_dec ..];
+        req.shadow_prompt_utf8 = self.tokenizer.decode(self.allocator, slice, true) catch null;
+        return req.shadow_prompt_utf8;
     }
 
     fn isToolXmlSuffixContext(self: *const NeuTRServingEngine, req: *const GenRequest) bool {
@@ -4133,68 +4704,244 @@ pub const NeuTRServingEngine = struct {
             std.mem.indexOf(u8, tail_txt, "</tool_call>") != null);
     }
 
-    /// Tier 2A+2B + Galaxy G2.4 + v17 Full-Prompt Agentic Suffix:
-    /// Query 262K-token Grace X925 L2+L3-resident suffix index (<5 us), falling back to:
-    ///   (1) the read-only shared external corpus index on Turn-1 cold misses (<30 us), and
-    ///   (2) for strictly greedy (`!needs_sampling`, 0.000000 KL) requests when 6-gram hash missed,
-    ///       a full-history exact suffix scan across prompt tool schemas + earlier turns (`ml >= 4`
-    ///       with `n_valid >= 4` in tool/XML context, `ml >= 5` otherwise),
-    /// publish up to 15 strictly-lossless continuation hints to CUDA (`strata_slot_set_cpu_suffix_hints`),
-    /// and asynchronously warm `ple.bin` rows for those candidate tokens on Grace CPU!
-    fn publishGraceSuffixHints(self: *NeuTRServingEngine, slot_id: i32, opt_req: ?*const GenRequest) void {
+    /// Tier 2A+2B + Galaxy G2.4 + Shadow Suffix + Polynomial Numeric Drafter + WideVerifyPolicy:
+    /// Lossless (0.000000 KL) suffix proposal for BOTH greedy (T=0) and sampled (T>0, exact
+    /// Exponential-Race verify on CUDA). Lazily activates JSON/Diff/Line-Strip shadow views
+    /// ONLY when `shadow_mod.detectShadowCues` fires (100% dormant on plain prose!), runs
+    /// polynomial numeric progression drafting over contiguous single-digit tokens, selects
+    /// adaptive verify width (16/32/64) via `WideVerifyPolicy`, and publishes up to 63 tokens
+    /// via `strata_slot_set_cpu_suffix_hints_ex` (falling back to 15-token legacy API if null).
+    fn publishGraceSuffixHints(self: *NeuTRServingEngine, slot_id: i32, opt_req: ?*GenRequest) void {
         if (!self.grace_suffix.enabled and opt_req == null) return;
-        var hints: [grace_soc.SUFFIX_MAX_DRAFT_TOKENS]i32 = undefined;
+        var best_hints: [WIDE_SUFFIX_MAX_HINTS]i32 = undefined;
+        var best_len: usize = 0;
+        var best_ml: usize = 0;
+        var best_from_cursor: bool = false;
+        var best_source_kind: i32 = 0; // 0=none, 1=raw_sam, 2=json_shadow, 3=diff_shadow, 4=line_strip_shadow, 5=numeric_prog
+
+        var grace_hints: [grace_soc.SUFFIX_MAX_DRAFT_TOKENS]i32 = undefined;
         var tail_ctx: [grace_corpus.CORPUS_MAX_MATCH_EXT]i32 = undefined;
         var tail_n: usize = 0;
-        var hint_len: usize = if (self.grace_suffix.enabled)
-            proposeGraceSlotOrCorpus(
+        if (self.grace_suffix.enabled) {
+            const gl = proposeGraceSlotOrCorpus(
                 &self.grace_suffix,
                 if (self.grace_corpus_idx) |p| p else null,
                 slot_id,
-                &hints,
+                &grace_hints,
                 &tail_ctx,
                 &tail_n,
                 &self.grace_corpus_lookups,
                 &self.grace_corpus_hits,
                 &self.grace_corpus_tokens_proposed,
-            )
-        else
-            0;
-        if (hint_len < 4) {
-            if (opt_req) |req| {
-                // Strictly greedy-only (`is_sampled == 0`) -> exact argmax verify (0.000000 KL!)
-                if (!req.needs_sampling) {
-                    var fb_hints: [grace_soc.SUFFIX_MAX_DRAFT_TOKENS]i32 = undefined;
-                    const min_ml: usize = if (self.isToolXmlSuffixContext(req)) 4 else 5;
-                    const fb = proposeFullHistorySuffix(
-                        req.prompt_tokens,
-                        req.gen_ids.items,
-                        req.cur_tok,
-                        min_ml,
-                        4,
-                        &fb_hints,
-                    );
-                    if (fb.len >= 4 and fb.len > hint_len) {
-                        @memcpy(hints[0..fb.len], fb_hints[0..fb.len]);
-                        hint_len = fb.len;
+            );
+            if (gl > 0) {
+                @memcpy(best_hints[0..gl], grace_hints[0..gl]);
+                best_len = gl;
+                best_ml = 6;
+                best_source_kind = 1;
+            }
+        }
+
+        if (opt_req) |req| {
+            const p_len = req.prompt_tokens.len;
+            const g_len = req.gen_ids.items.len;
+            const total = p_len + g_len;
+
+            // 1. O(1) Raw Cursor Continuation + Wide Raw Full-History Suffix Scan (up to 63 tokens, T=0 and T>0!)
+            var cursor_hit = false;
+            if (req.shadow_cursor_active and g_len > req.shadow_cursor_gen_len and total >= 6) {
+                const delta_g = g_len - req.shadow_cursor_gen_len;
+                const new_end = req.shadow_cursor_end + delta_g;
+                if (new_end + 1 < total) {
+                    var ok_cur = true;
+                    for (0..delta_g) |k| {
+                        const hist_idx = req.shadow_cursor_end + 1 + k;
+                        const hist_tok = if (hist_idx < p_len) req.prompt_tokens[hist_idx] else req.gen_ids.items[hist_idx - p_len];
+                        if (hist_tok != req.gen_ids.items[req.shadow_cursor_gen_len + k]) {
+                            ok_cur = false;
+                            break;
+                        }
+                    }
+                    if (ok_cur) {
+                        req.shadow_cursor_end = new_end;
+                        req.shadow_cursor_gen_len = g_len;
+                        const avail = (total - 1) - new_end;
+                        const nv = @min(WIDE_SUFFIX_MAX_HINTS, avail);
+                        if (nv >= 4 and nv >= best_len) {
+                            for (0..nv) |j| {
+                                const ci = new_end + 1 + j;
+                                best_hints[j] = if (ci < p_len) req.prompt_tokens[ci] else req.gen_ids.items[ci - p_len];
+                            }
+                            best_len = nv;
+                            best_ml = @max(best_ml, @min(@as(usize, 16), delta_g + 5));
+                            best_from_cursor = true;
+                            best_source_kind = 1;
+                            cursor_hit = true;
+                        }
+                    } else {
+                        req.shadow_cursor_active = false;
+                    }
+                } else {
+                    req.shadow_cursor_active = false;
+                }
+            }
+
+            if (!cursor_hit and best_len < WIDE_SUFFIX_MAX_HINTS) {
+                var fb_hints: [WIDE_SUFFIX_MAX_HINTS]i32 = undefined;
+                var fb_match_end: usize = 0;
+                const min_ml: usize = if (self.isToolXmlSuffixContext(req)) 4 else 5;
+                const fb = proposeFullHistorySuffixInto(
+                    req.prompt_tokens,
+                    req.gen_ids.items,
+                    req.cur_tok,
+                    min_ml,
+                    4,
+                    &fb_hints,
+                    &fb_match_end,
+                );
+                if (fb.len >= 4 and (fb.len > best_len or (fb.len == best_len and fb.match_len > best_ml))) {
+                    @memcpy(best_hints[0..fb.len], fb_hints[0..fb.len]);
+                    best_len = fb.len;
+                    best_ml = fb.match_len;
+                    best_from_cursor = false;
+                    best_source_kind = 1;
+                    req.shadow_cursor_end = fb_match_end;
+                    req.shadow_cursor_gen_len = g_len;
+                    req.shadow_cursor_active = true;
+                }
+            }
+
+            // 2. Lazy Shadow Suffix Views — 100% dormant on plain prose (only built if detectShadowCues fires!)
+            const dt = req.decoded_text.items;
+            const reply_tail = if (dt.len > 256) dt[dt.len - 256 ..] else dt;
+            req.shadow_cues |= shadow_mod.detectShadowCues(reply_tail);
+            if (req.shadow_cues != shadow_mod.ShadowCueFlags.NONE and best_len < WIDE_SUFFIX_MAX_HINTS) {
+                if (self.ensureShadowPromptUtf8(req)) |prompt_utf8| {
+                    var sh_hints: [WIDE_SUFFIX_MAX_HINTS]i32 = undefined;
+                    if ((req.shadow_cues & shadow_mod.ShadowCueFlags.JSON) != 0) {
+                        if (!req.shadow_json_built) {
+                            req.shadow_json_built = true;
+                            if (shadow_mod.shadowJsonEscape(self.allocator, prompt_utf8)) |esc| {
+                                defer self.allocator.free(esc);
+                                req.shadow_json_toks = self.tokenizer.encode(self.allocator, esc) catch null;
+                            } else |_| {}
+                        }
+                        if (req.shadow_json_toks) |stoks| {
+                            const sp = proposeAgainstShadowTokens(stoks, req.prompt_tokens, req.gen_ids.items, req.cur_tok, 4, 4, &sh_hints);
+                            if (sp.len >= 4 and (sp.len > best_len or (sp.len == best_len and sp.match_len > best_ml))) {
+                                @memcpy(best_hints[0..sp.len], sh_hints[0..sp.len]);
+                                best_len = sp.len;
+                                best_ml = sp.match_len;
+                                best_from_cursor = false;
+                                best_source_kind = 2;
+                            }
+                        }
+                    }
+                    if ((req.shadow_cues & shadow_mod.ShadowCueFlags.DIFF) != 0) {
+                        if (!req.shadow_diff_built) {
+                            req.shadow_diff_built = true;
+                            if (shadow_mod.shadowUnifiedDiff(self.allocator, prompt_utf8, '+')) |dp| {
+                                defer self.allocator.free(dp);
+                                req.shadow_diff_plus_toks = self.tokenizer.encode(self.allocator, dp) catch null;
+                            } else |_| {}
+                            if (shadow_mod.shadowUnifiedDiff(self.allocator, prompt_utf8, '-')) |dm| {
+                                defer self.allocator.free(dm);
+                                req.shadow_diff_minus_toks = self.tokenizer.encode(self.allocator, dm) catch null;
+                            } else |_| {}
+                        }
+                        inline for (.{ req.shadow_diff_plus_toks, req.shadow_diff_minus_toks }) |opt_dtoks| {
+                            if (opt_dtoks) |stoks| {
+                                const sp = proposeAgainstShadowTokens(stoks, req.prompt_tokens, req.gen_ids.items, req.cur_tok, 4, 4, &sh_hints);
+                                if (sp.len >= 4 and (sp.len > best_len or (sp.len == best_len and sp.match_len > best_ml))) {
+                                    @memcpy(best_hints[0..sp.len], sh_hints[0..sp.len]);
+                                    best_len = sp.len;
+                                    best_ml = sp.match_len;
+                                    best_from_cursor = false;
+                                    best_source_kind = 3;
+                                }
+                            }
+                        }
+                    }
+                    if ((req.shadow_cues & shadow_mod.ShadowCueFlags.LINE_STRIP) != 0) {
+                        if (!req.shadow_strip_built) {
+                            req.shadow_strip_built = true;
+                            if (shadow_mod.shadowStripLineNumbers(self.allocator, prompt_utf8)) |opt_stripped| {
+                                if (opt_stripped) |stripped| {
+                                    defer self.allocator.free(stripped);
+                                    req.shadow_strip_toks = self.tokenizer.encode(self.allocator, stripped) catch null;
+                                }
+                            } else |_| {}
+                        }
+                        if (req.shadow_strip_toks) |stoks| {
+                            const sp = proposeAgainstShadowTokens(stoks, req.prompt_tokens, req.gen_ids.items, req.cur_tok, 4, 4, &sh_hints);
+                            if (sp.len >= 4 and (sp.len > best_len or (sp.len == best_len and sp.match_len > best_ml))) {
+                                @memcpy(best_hints[0..sp.len], sh_hints[0..sp.len]);
+                                best_len = sp.len;
+                                best_ml = sp.match_len;
+                                best_from_cursor = false;
+                                best_source_kind = 4;
+                            }
+                        }
                     }
                 }
             }
+
+            // 3. Polynomial Numeric Progression Drafter over contiguous single-digit tokens ('0'..'9')
+            if (self.digit0_tok_id >= 0 and total >= 9 and best_len < WIDE_SUFFIX_MAX_HINTS) {
+                var hist_buf: [512]i32 = undefined;
+                const hn = @min(total, hist_buf.len);
+                const h_start = total - hn;
+                for (0..hn) |k| {
+                    const idx = h_start + k;
+                    hist_buf[k] = if (idx < p_len) req.prompt_tokens[idx] else req.gen_ids.items[idx - p_len];
+                }
+                var num_hints: [WIDE_SUFFIX_MAX_HINTS]i32 = undefined;
+                const num_len = shadow_mod.numericProgressionDraft(hist_buf[0..hn], self.digit0_tok_id, &num_hints);
+                if (num_len >= 4 and num_len > best_len) {
+                    @memcpy(best_hints[0..num_len], num_hints[0..num_len]);
+                    best_len = num_len;
+                    best_ml = @max(best_ml, @as(usize, 6));
+                    best_from_cursor = true;
+                    best_source_kind = 5;
+                }
+            }
         }
+
+        const policy = shadow_mod.WideVerifyPolicy{};
+        const rec_tier: i32 = if (best_len > 0)
+            @intFromEnum(policy.selectTier(@intCast(best_len), @intCast(best_ml), best_from_cursor))
+        else
+            @intFromEnum(shadow_mod.WideVerifyTier.wide_16);
+
         if (self.lib.strata_slot_set_cpu_suffix_hints) |hint_fn| {
-            _ = hint_fn(
-                self.eng_handle,
-                slot_id,
-                if (hint_len > 0) @as([*]const i32, &hints) else null,
-                @intCast(hint_len),
-            );
+            if (self.lib.strata_slot_set_cpu_suffix_hints_ex) |hint_ex_fn| {
+                _ = hint_ex_fn(
+                    self.eng_handle,
+                    slot_id,
+                    if (best_len > 0) @as([*]const i32, &best_hints) else null,
+                    @intCast(best_len),
+                    @intCast(best_ml),
+                    if (best_from_cursor) 1 else 0,
+                    best_source_kind,
+                    rec_tier,
+                );
+            } else {
+                const leg_len = @min(best_len, grace_soc.SUFFIX_MAX_DRAFT_TOKENS);
+                _ = hint_fn(
+                    self.eng_handle,
+                    slot_id,
+                    if (leg_len > 0) @as([*]const i32, &best_hints) else null,
+                    @intCast(leg_len),
+                );
+            }
         }
-        if (hint_len > 0 and self.grace_ple.active) {
+        if (best_len > 0 and self.grace_ple.active) {
             if (tail_n == 0 and self.grace_suffix.enabled) {
                 tail_n = self.grace_suffix.copySlotTail(slot_id, &tail_ctx);
             }
             if (tail_n > 0) {
-                self.grace_ple.submitDecodeCandidates(tail_ctx[0..tail_n], hints[0..hint_len], true);
+                const ple_len = @min(best_len, grace_soc.SUFFIX_MAX_DRAFT_TOKENS);
+                self.grace_ple.submitDecodeCandidates(tail_ctx[0..tail_n], best_hints[0..ple_len], true);
             }
         }
     }
@@ -4638,7 +5385,11 @@ pub const NeuTRServingEngine = struct {
 
     pub fn isInsideToolCall(req: *const GenRequest) bool {
         if (req.tool_grammar) |*g| {
-            if (g.isActive() and g.fsm.kind != .expect_tool_call_open and g.fsm.kind != .after_tool_call) {
+            if (g.isActive() and
+                g.fsm.kind != .expect_tool_call_open and
+                g.fsm.kind != .after_tool_call and
+                g.fsm.kind != .free_or_tool_call)
+            {
                 return true;
             }
         }
@@ -4993,10 +5744,11 @@ pub const NeuTRServingEngine = struct {
     }
 
     pub fn shouldBlockPrematureEos(req: *const GenRequest) bool {
-        // When XML tool grammar is active, its vocab bitmask is the authoritative EOS gate
-        // (masks EOS inside <tool_call>...</tool_call>, allows EOS strictly after </tool_call>).
+        // When XML tool grammar is active inside a tool call, its vocab bitmask is the authoritative
+        // EOS gate (masks EOS inside <tool_call>...</tool_call>, allows EOS strictly after </tool_call>).
+        // In `free_or_tool_call` (auto_subset), free prose retains the standard premature-EOS guard.
         if (req.tool_grammar) |*tg| {
-            if (tg.isActive()) return false;
+            if (tg.isActive() and tg.fsm.kind != .free_or_tool_call) return false;
         }
         if (!req.think_guard_enabled or req.ignore_eos) return false;
         if (req.in_thinking) return req.n_gen >= 32 and (req.gen_ids.items.len + 4 < req.n_gen);
@@ -5204,7 +5956,7 @@ pub const NeuTRServingEngine = struct {
     }
 
     fn reqRequiresUnifiedSlotSpec(req: *const GenRequest) bool {
-        return req.ban_in_think_tok >= 0 or req.tool_grammar != null;
+        return req.ban_in_think_tok >= 0 or req.ban_tool_call_always or req.tool_grammar != null;
     }
 
     fn applyHostThinkGuard(self: *NeuTRServingEngine, req: *GenRequest, logits: []f32) void {
@@ -5228,14 +5980,16 @@ pub const NeuTRServingEngine = struct {
                 for (248077..v_len) |vi| logits[vi] = -1.0e30;
             }
         }
-        // 3. Lane G: stateless ban_in_think + active XML tool grammar bitmask
+        // 3. Lane G + Grammar-Only Tool Subsetting: stateless ban_in_think / ban_tool_call_always + XML tool grammar bitmask
         const gram_active = if (req.tool_grammar) |*g| g.isActive() else false;
-        const td = tool_gram.computeSlotToolMaskDecision(
+        const td = tool_gram.computeSlotToolMaskDecisionV2(
             req.in_thinking,
             req.pending_think_close != .none,
             req.ban_in_think_tok,
+            req.ban_tool_call_always,
             req.tool_grammar != null,
             gram_active,
+            false,
         );
         if ((td.extra_flags & tool_gram.MASK_BIT_BAN_IN_THINK) != 0 and
             td.ban_tok_id >= 0 and @as(usize, @intCast(td.ban_tok_id)) < v_len)
@@ -5251,6 +6005,7 @@ pub const NeuTRServingEngine = struct {
 
     fn needsHostGuardLogits(req: *const GenRequest) bool {
         if (req.needs_sampling or (computeThinkGuard(req).flags != 0)) return true;
+        if (req.ban_tool_call_always and req.ban_in_think_tok >= 0) return true;
         if (req.in_thinking and req.ban_in_think_tok >= 0) return true;
         if (req.tool_grammar) |*g| {
             if (g.isActive()) return true;
@@ -5820,8 +6575,12 @@ pub const NeuTRServingEngine = struct {
                 }
             }
         }
-        const eff_pf: f64 = @floatFromInt(@max(@as(usize, 1), req.prompt_tokens.len - req.prefix_cached_tokens));
-        const dec_toks: f64 = @floatFromInt(@max(@as(usize, 1), if (n_comp > 1) n_comp - 1 else 1));
+        const eff_pf_u: usize = if (req.prompt_tokens.len > req.prefix_cached_tokens)
+            req.prompt_tokens.len - req.prefix_cached_tokens
+        else
+            0;
+        const eff_pf: f64 = @floatFromInt(eff_pf_u);
+        const dec_toks: f64 = @floatFromInt(if (n_comp > 1) n_comp - 1 else n_comp);
         const full_copy = self.allocator.dupe(u8, req.emitted_text.items) catch return;
         const tids_copy: ?[]i32 = if (req.return_token_ids or req.is_chat)
             (self.allocator.dupe(i32, req.gen_ids.items) catch null)
@@ -5836,8 +6595,8 @@ pub const NeuTRServingEngine = struct {
             .reasoning_tokens = @min(req.think_tokens, n_comp),
             .prefill_ms = req.prefill_ms,
             .decode_ms = dec_ms,
-            .prefill_tok_s = eff_pf * 1000.0 / @max(req.prefill_ms, 1e-3),
-            .decode_tok_s = dec_toks * 1000.0 / @max(dec_ms, 1e-3),
+            .prefill_tok_s = if (eff_pf_u > 0) eff_pf * 1000.0 / @max(req.prefill_ms, 1e-3) else 0.0,
+            .decode_tok_s = if (n_comp > 0) dec_toks * 1000.0 / @max(dec_ms, 1e-3) else 0.0,
             .unsafe_excess_total = unsafe_total,
             .spec_used = req.spec_used,
             .batch_used = req.batch_used,
@@ -5975,7 +6734,7 @@ pub const NeuTRServingEngine = struct {
     }
 
     fn computeFullPrefixSaveBoundary(self: *NeuTRServingEngine, req: *const GenRequest, start_pos: usize) usize {
-        if (req.cancelled.load(.acquire)) return 0;
+        if (req.prefill_only or req.cancelled.load(.acquire)) return 0;
         const toks = req.prompt_tokens;
         const target = findChatGenPromptPrefixEnd(toks) orelse return 0;
         if (!shouldComputeFullPrefixSaveBoundary(
@@ -5994,6 +6753,20 @@ pub const NeuTRServingEngine = struct {
         return target;
     }
 
+    fn buildSinglePrefixOpts(self: *const NeuTRServingEngine, req: *const GenRequest) PutPrefixOpts {
+        const cached_am: i32 = if (self.lib.strata_get_cached_argmax) |am_fn|
+            am_fn(self.eng_handle)
+        else
+            -1;
+        const has_lh: bool = (self.lib.strata_resume_lm_head != null) or (cached_am >= 0);
+        return .{
+            .has_last_hidden = has_lh,
+            .cached_argmax_tok = cached_am,
+            .ephemeral = req.ephemeral_prefix,
+            .tag_hash = req.prefix_tag_hash,
+        };
+    }
+
     fn savePrefixAtBoundary(self: *NeuTRServingEngine, req: *GenRequest, pos: usize) void {
         if (req.cancelled.load(.acquire)) return;
         const toks = req.prompt_tokens;
@@ -6001,9 +6774,42 @@ pub const NeuTRServingEngine = struct {
         self.maybeEnqueueDiskPrefixSave(req, -1, pos);
         if (self.prefix_cache.hasKeyVis(toks[0..pos], req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) return;
         const snap = self.lib.strata_prefix_save(self.eng_handle, @intCast(pos));
-        if (self.prefix_cache.putVis(toks[0..pos], snap, false, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) {
+        const popts = self.buildSinglePrefixOpts(req);
+        if (self.prefix_cache.putVisEx(toks[0..pos], snap, false, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans, popts)) {
             req.saved_prefix_snap_id = snap;
             self.noteSessionSnap(req, snap);
+        }
+    }
+
+    fn resumeExactHitFirstToken(self: *NeuTRServingEngine, req: *GenRequest, logits_buf: ?[]f32) ?i32 {
+        // Tier A: unconstrained greedy + cached argmax -> 0 transformer layers + 0 LM-head!
+        if (!needsHostGuardLogits(req) and req.exact_cached_argmax >= 0) {
+            return req.exact_cached_argmax;
+        }
+        // Tier B: 0 transformer layers + 1-row LM-head from cached d_single_last_res_hc!
+        if (self.lib.strata_resume_lm_head) |res_fn| {
+            const lptr: ?[*]f32 = if (logits_buf) |lb| lb.ptr else null;
+            const tok = res_fn(self.eng_handle, lptr);
+            if (tok >= 0) return tok;
+        }
+        return null;
+    }
+
+    fn finishPrefillOnly(self: *NeuTRServingEngine, req: *GenRequest, did_prefill: bool) void {
+        const unsafe_tot = self.auditTelemetry() catch |err| {
+            self.pushError(req, err);
+            return;
+        };
+        if (did_prefill and !req.cancelled.load(.acquire)) {
+            self.maybeSaveFullPrefix(req);
+        }
+        req.prefilling = false;
+        req.decode_t0_ns = 0;
+        req.finish_reason = "prefill_only";
+        req.done = true;
+        self.finishRequest(req, unsafe_tot);
+        if (req.slot_id >= 0) {
+            self.releaseSingleSeq();
         }
     }
 
@@ -6123,6 +6929,26 @@ pub const NeuTRServingEngine = struct {
         }
         self.publishOrbitalForSingleSeqIfSafe(req);
 
+        // Exact-hit Zero-Layer Resume (`start_pos == toks.len`):
+        if (start_pos == toks.len) {
+            if (req.prefill_only) {
+                const t1_hit = std.time.nanoTimestamp();
+                req.prefill_ms = @as(f64, @floatFromInt(t1_hit - t0)) / 1_000_000.0;
+                return 0;
+            }
+            if (self.resumeExactHitFirstToken(req, logits_buf)) |res_tok| {
+                _ = try self.auditTelemetry();
+                const t1_res = std.time.nanoTimestamp();
+                req.prefill_ms = @as(f64, @floatFromInt(t1_res - t0)) / 1_000_000.0;
+                return res_tok;
+            }
+            // Fallback if resume failed unexpectedly: reset single-seq and run normal prefill
+            self.lib.strata_reset(self.eng_handle);
+            req.prefix_cached_tokens = 0;
+            req.exact_prefix_hit = false;
+            start_pos = 0;
+        }
+
         if (start_pos == 0 and self.prefix_cache.max_entries >= 2) {
             if (self.findSystemPromptBoundary(toks)) |sys_end| {
                 const sys_has_img = blk: {
@@ -6160,11 +6986,12 @@ pub const NeuTRServingEngine = struct {
             start_pos = save_full;
         }
 
+        const eff_logits_buf: ?[]f32 = if (req.prefill_only) null else logits_buf;
         const first_tok = if (req.hasVision())
-            try self.prefillVisionRange(req, start_pos, toks.len, logits_buf)
+            try self.prefillVisionRange(req, start_pos, toks.len, eff_logits_buf)
         else blk: {
             const delta = toks[start_pos..];
-            const lptr: ?[*]f32 = if (logits_buf) |lb| lb.ptr else null;
+            const lptr: ?[*]f32 = if (eff_logits_buf) |lb| lb.ptr else null;
             break :blk self.lib.strata_prefill(
                 self.eng_handle,
                 delta.ptr,
@@ -6205,13 +7032,15 @@ pub const NeuTRServingEngine = struct {
         if (toks.len + 2 < max_ctx) {
             self.maybeEnqueueDiskPrefixSave(req, -1, toks.len);
         }
+        const min_need: usize = if (req.prefill_only) 1 else self.prefix_cache.min_prefix_tokens;
         if (self.prefix_cache.max_entries >= 1 and
-            toks.len >= self.prefix_cache.min_prefix_tokens and
+            toks.len >= min_need and
             toks.len + 2 < max_ctx and
             !self.prefix_cache.hasKeyVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans))
         {
             const snap = self.lib.strata_prefix_save(self.eng_handle, @intCast(toks.len));
-            if (self.prefix_cache.putVis(toks, snap, false, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) {
+            const popts = self.buildSinglePrefixOpts(req);
+            if (self.prefix_cache.putVisEx(toks, snap, false, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans, popts)) {
                 req.saved_prefix_snap_id = snap;
                 self.noteSessionSnap(req, snap);
             }
@@ -6237,7 +7066,10 @@ pub const NeuTRServingEngine = struct {
             !self.prefix_cache.hasKeyVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans))
         {
             const snap = save_fn(self.eng_handle, req.slot_id, @intCast(toks.len));
-            if (self.prefix_cache.putVis(toks, snap, false, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) {
+            if (self.prefix_cache.putVisEx(toks, snap, false, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans, .{
+                .ephemeral = req.ephemeral_prefix,
+                .tag_hash = req.prefix_tag_hash,
+            })) {
                 req.saved_prefix_snap_id = snap;
                 self.noteSessionSnap(req, snap);
             }
@@ -6353,8 +7185,18 @@ pub const NeuTRServingEngine = struct {
     fn isEligibleForBatchPrefill(self: *const NeuTRServingEngine, req: *const GenRequest) bool {
         const toks = req.prompt_tokens;
         if (toks.len == 0) return false;
+        if (req.prefill_only) return false;
         if (req.hasVision()) return false;
         if (self.prefix_cache.hasStrictPrefixVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) return false;
+        if (self.prefix_cache.hasExactResumePrefixVis(
+            toks,
+            req.yarn_tier,
+            req.loop_passes,
+            req.loop_cd_key,
+            req.vis_spans,
+            self.lib.strata_resume_lm_head != null,
+            !needsHostGuardLogits(req),
+        )) return false;
         {
             if (self.disk_prefix_cache) |dpc| {
                 if (self.lib.strata_slot_import_prefix_state != null and
@@ -6384,11 +7226,16 @@ pub const NeuTRServingEngine = struct {
     }
 
     fn admitRequest(self: *NeuTRServingEngine, req: *GenRequest, use_slot_pool: bool, scratch_logits: []f32) bool {
-        const lslice: ?[]f32 = if (needsHostGuardLogits(req)) scratch_logits else null;
+        const lslice: ?[]f32 = if (!req.prefill_only and needsHostGuardLogits(req)) scratch_logits else null;
         const first_tok = self.prefillWithPrefixCache(req, lslice) catch |err| {
             self.pushError(req, err);
             return false;
         };
+        if (req.prefill_only) {
+            const did_prefill = (req.prefix_cached_tokens < req.prompt_tokens.len);
+            self.finishPrefillOnly(req, did_prefill);
+            return false;
+        }
         return self.finalizeAdmittedPrefill(req, first_tok, use_slot_pool, scratch_logits);
     }
 
@@ -6400,11 +7247,16 @@ pub const NeuTRServingEngine = struct {
         scratch_logits: []f32,
     ) AdmitResult {
         if (req.hasVision()) {
-            const lslice: ?[]f32 = if (needsHostGuardLogits(req)) scratch_logits else null;
+            const lslice: ?[]f32 = if (!req.prefill_only and needsHostGuardLogits(req)) scratch_logits else null;
             const first_tok = self.prefillWithPrefixCache(req, lslice) catch |err| {
                 self.pushError(req, err);
                 return .finished;
             };
+            if (req.prefill_only) {
+                const did_prefill = (req.prefix_cached_tokens < req.prompt_tokens.len);
+                self.finishPrefillOnly(req, did_prefill);
+                return .finished;
+            }
             const keep_solo_df2 = (!has_active_decoders and req.branch_group_id == null and !self.waiting_flag.load(.acquire) and self.canUseUnconstrainedSoloDf2(req));
             const use_slot_pool = ((self.max_slots > 1) or (self.lib.strata_slot_spec_step_batch_ex != null)) and !keep_solo_df2;
             return if (self.finalizeAdmittedPrefill(req, first_tok, use_slot_pool, scratch_logits)) .decoding else .finished;
@@ -6423,6 +7275,28 @@ pub const NeuTRServingEngine = struct {
             _ = sy_fn(self.eng_handle, req.need_ctx);
         }
 
+        // Exact-hit Zero-Layer Resume (`start_pos == toks.len`):
+        if (start_pos == toks.len) {
+            if (req.prefill_only) {
+                const t1_hit = std.time.nanoTimestamp();
+                req.prefill_ms = @as(f64, @floatFromInt(t1_hit - req.prefill_t0_ns)) / 1_000_000.0;
+                self.finishPrefillOnly(req, false);
+                return .finished;
+            }
+            const lslice_res: ?[]f32 = if (needsHostGuardLogits(req)) scratch_logits else null;
+            if (self.resumeExactHitFirstToken(req, lslice_res)) |res_tok| {
+                const t1_res = std.time.nanoTimestamp();
+                req.prefill_ms = @as(f64, @floatFromInt(t1_res - req.prefill_t0_ns)) / 1_000_000.0;
+                const keep_solo_df2 = (!has_active_decoders and req.branch_group_id == null and !self.waiting_flag.load(.acquire) and self.canUseUnconstrainedSoloDf2(req));
+                const use_slot_pool = ((self.max_slots > 1) or (self.lib.strata_slot_spec_step_batch_ex != null)) and !keep_solo_df2;
+                return if (self.finalizeAdmittedPrefill(req, res_tok, use_slot_pool, scratch_logits)) .decoding else .finished;
+            }
+            self.lib.strata_reset(self.eng_handle);
+            req.prefix_cached_tokens = 0;
+            req.exact_prefix_hit = false;
+            start_pos = 0;
+        }
+
         req.save_sys_boundary = 0;
         if (start_pos == 0 and self.prefix_cache.max_entries >= 2) {
             if (self.findSystemPromptBoundary(toks)) |sys_end| {
@@ -6437,7 +7311,7 @@ pub const NeuTRServingEngine = struct {
         const rem = toks.len - start_pos;
         // Opt-In Post-L2 PHOTON v5 Fast-Path (prefix-cache hit + long uncached suffix >= photon_threshold):
         const ph_plan_hit = self.resolveRequestPhotonPlan(req);
-        if (ph_plan_hit.enabled and req.loop_passes == 1 and !req.hasVision() and rem >= self.photon_threshold and self.free_slots.items.len > 0 and
+        if (!req.prefill_only and ph_plan_hit.enabled and req.loop_passes == 1 and !req.hasVision() and rem >= self.photon_threshold and self.free_slots.items.len > 0 and
             (self.lib.strata_slot_prefill_photon_ex != null or self.lib.strata_slot_prefill_photon != null))
         {
             const sid = self.allocLowestFreeSlot();
@@ -6536,7 +7410,7 @@ pub const NeuTRServingEngine = struct {
                 req.save_full_boundary = 0;
             }
             const delta = toks[start_pos..];
-            const lptr: ?[*]f32 = if (needsHostGuardLogits(req)) scratch_logits.ptr else null;
+            const lptr: ?[*]f32 = if (!req.prefill_only and needsHostGuardLogits(req)) scratch_logits.ptr else null;
             var done_toks: i32 = 0;
             const first_tok = if (delta.len <= 8) blk_tail: {
                 done_toks = @intCast(delta.len);
@@ -6565,6 +7439,10 @@ pub const NeuTRServingEngine = struct {
                 const t1 = std.time.nanoTimestamp();
                 req.prefill_ms = @as(f64, @floatFromInt(t1 - req.prefill_t0_ns)) / 1_000_000.0;
                 self.recordCostPrefill(rem, req.prefill_ms * 1_000.0, req.loop_passes);
+                if (req.prefill_only) {
+                    self.finishPrefillOnly(req, true);
+                    return .finished;
+                }
                 const keep_solo_df2 = (!has_active_decoders and req.branch_group_id == null and !self.waiting_flag.load(.acquire) and self.canUseUnconstrainedSoloDf2(req));
                 const use_slot_pool = ((self.max_slots > 1) or (self.lib.strata_slot_spec_step_batch_ex != null)) and !keep_solo_df2;
                 return if (self.finalizeAdmittedPrefill(req, first_tok, use_slot_pool, scratch_logits)) .decoding else .finished;
@@ -6622,7 +7500,7 @@ pub const NeuTRServingEngine = struct {
                 req.save_full_boundary = 0;
             }
             const delta = toks[start_pos..];
-            const lptr: ?[*]f32 = if (needsHostGuardLogits(req)) scratch_logits.ptr else null;
+            const lptr: ?[*]f32 = if (!req.prefill_only and needsHostGuardLogits(req)) scratch_logits.ptr else null;
             const first_tok = self.lib.strata_prefill(
                 self.eng_handle,
                 delta.ptr,
@@ -6637,6 +7515,10 @@ pub const NeuTRServingEngine = struct {
             const t1 = std.time.nanoTimestamp();
             req.prefill_ms = @as(f64, @floatFromInt(t1 - req.prefill_t0_ns)) / 1_000_000.0;
             self.recordCostPrefill(rem, req.prefill_ms * 1_000.0, req.loop_passes);
+            if (req.prefill_only) {
+                self.finishPrefillOnly(req, true);
+                return .finished;
+            }
             const keep_solo_df2 = (!has_active_decoders and req.branch_group_id == null and !self.waiting_flag.load(.acquire) and self.canUseUnconstrainedSoloDf2(req));
             const use_slot_pool = ((self.max_slots > 1) or (self.lib.strata_slot_spec_step_batch_ex != null)) and !keep_solo_df2;
             return if (self.finalizeAdmittedPrefill(req, first_tok, use_slot_pool, scratch_logits)) .decoding else .finished;
@@ -6724,7 +7606,7 @@ pub const NeuTRServingEngine = struct {
         }
         self.prefetchPleNextChunk(toks, req.prefill_pos, chunk_len);
         const delta = toks[req.prefill_pos .. req.prefill_pos + chunk_len];
-        const lptr: ?[*]f32 = if (is_last and needsHostGuardLogits(req)) scratch_logits.ptr else null;
+        const lptr: ?[*]f32 = if (is_last and !req.prefill_only and needsHostGuardLogits(req)) scratch_logits.ptr else null;
         const t0_adv = std.time.nanoTimestamp();
         const first_tok = self.lib.strata_prefill(
             self.eng_handle,
@@ -6753,6 +7635,10 @@ pub const NeuTRServingEngine = struct {
         }
         const t1 = std.time.nanoTimestamp();
         req.prefill_ms = @as(f64, @floatFromInt(t1 - req.prefill_t0_ns)) / 1_000_000.0;
+        if (req.prefill_only) {
+            self.finishPrefillOnly(req, true);
+            return .finished;
+        }
         const use_pool = (self.max_slots > 1) or (self.lib.strata_slot_spec_step_batch_ex != null and reqRequiresUnifiedSlotSpec(req));
         return if (self.finalizeAdmittedPrefill(req, first_tok, use_pool, scratch_logits)) .decoding else .finished;
     }
@@ -6817,6 +7703,7 @@ pub const NeuTRServingEngine = struct {
 
         var batch_telem_steps: u32 = 0;
         var preemption_counted_for_drain: bool = false;
+        var idle_since_ns: i128 = 0;
 
         while (!self.stop_flag.load(.acquire)) {
             // 1. Reclaim cancelled active & prefilling requests
@@ -6880,13 +7767,25 @@ pub const NeuTRServingEngine = struct {
             }
             self.updatePriorityActiveCounters(active.items, prefilling.items);
 
-            // 2. Wait while completely idle
+            // 2. Wait while completely idle (with optional --sleep-on-idle auto-sleep)
             {
+                var trigger_idle_sleep = false;
                 self.cond_mu.lock();
                 while (active.items.len == 0 and prefilling.items.len == 0 and self.waiting.items.len == 0 and !self.hasPendingAdminBarrierLocked() and !self.stop_flag.load(.acquire)) {
                     self.waiting_flag.store(false, .release);
                     self.interactive_waiting_flag.store(false, .release);
                     self.admin_barrier_flag.store(false, .release);
+                    if (self.cfg.sleep_on_idle_sec > 0 and !self.is_sleeping and self.lib.strata_sleep != null) {
+                        const now_idle_ns = std.time.nanoTimestamp();
+                        if (idle_since_ns == 0) idle_since_ns = now_idle_ns;
+                        const idle_limit_ns: i128 = @as(i128, @intCast(self.cfg.sleep_on_idle_sec)) * std.time.ns_per_s;
+                        if (now_idle_ns - idle_since_ns >= idle_limit_ns) {
+                            trigger_idle_sleep = true;
+                            break;
+                        }
+                    } else {
+                        idle_since_ns = 0;
+                    }
                     self.cond.timedWait(&self.cond_mu, 500 * std.time.ns_per_ms) catch {};
                 }
                 const stop_now = self.stop_flag.load(.acquire);
@@ -6897,10 +7796,84 @@ pub const NeuTRServingEngine = struct {
                 }
                 self.cond_mu.unlock();
                 if (stop_now) break;
+                if (trigger_idle_sleep) {
+                    self.gpu_access_mu.lock();
+                    _ = self.executeSleepOnSched(self.cfg.sleep_level);
+                    self.gpu_access_mu.unlock();
+                    idle_since_ns = 0;
+                    continue;
+                }
+                idle_since_ns = 0;
+            }
+
+            // 2.2 Explicit Zero-Recapture VMM Sleep/Wake Admin Barrier (`POST /v1/sleep`, `POST /v1/wake_up`)
+            var drain_for_sleep = false;
+            {
+                var sw_task: ?*SleepWakeTask = null;
+                self.cond_mu.lock();
+                const has_in_flight_sw = (active.items.len > 0 or prefilling.items.len > 0);
+                if (self.pending_sleep_wake) |sw| {
+                    if (sw.op == .wake_up or !has_in_flight_sw) {
+                        sw_task = sw;
+                        self.pending_sleep_wake = null;
+                        self.updateAdminBarrierFlagLocked();
+                    } else {
+                        drain_for_sleep = true;
+                    }
+                }
+                self.cond_mu.unlock();
+
+                if (sw_task) |sw| {
+                    self.gpu_access_mu.lock();
+                    const res = switch (sw.op) {
+                        .sleep => self.executeSleepOnSched(sw.level),
+                        .wake_up => self.executeWakeUpOnSched(),
+                    };
+                    self.gpu_access_mu.unlock();
+                    self.cond_mu.lock();
+                    sw.rc = res.rc;
+                    sw.elapsed_ms = res.elapsed_ms;
+                    sw.already_in_state = res.already_in_state;
+                    sw.done = true;
+                    sw.cond.broadcast();
+                    self.cond_mu.unlock();
+                    continue;
+                }
+            }
+
+            // 2.3 Auto-Wake-on-Request BEFORE MoE hotswap, admission, prefill, or ViT vision encoding!
+            if (self.is_sleeping) {
+                var need_auto_wake = false;
+                self.cond_mu.lock();
+                _ = self.compactCancelledWaitingLocked(null);
+                need_auto_wake = (self.waiting.items.len > 0 or self.pending_hotswap != null);
+                self.cond_mu.unlock();
+
+                if (need_auto_wake) {
+                    self.gpu_access_mu.lock();
+                    const wres = self.executeWakeUpOnSched();
+                    self.gpu_access_mu.unlock();
+                    if (wres.rc < 0) {
+                        var failed_wake: [64]*GenRequest = undefined;
+                        var n_fw: usize = 0;
+                        self.cond_mu.lock();
+                        while (self.waiting.items.len > 0 and n_fw < failed_wake.len) {
+                            failed_wake[n_fw] = self.waiting.orderedRemove(0);
+                            n_fw += 1;
+                        }
+                        self.updatePriorityWaitingCountersLocked();
+                        self.cond_mu.unlock();
+                        for (0..n_fw) |fi| {
+                            self.pushError(failed_wake[fi], error.WakeUpFailed);
+                            failed_wake[fi].release();
+                        }
+                        continue;
+                    }
+                }
             }
 
             // 2.5 Zero-Restart MoE Hotswap Gate (mode-coalescing + cooldown + anti-starvation + swap accounting)
-            var drain_for_swap = false;
+            var drain_for_swap = drain_for_sleep;
             {
                 var admin_task: ?*HotswapTask = null;
                 var auto_target: ?MoeMode = null;
@@ -8054,10 +9027,11 @@ pub const NeuTRServingEngine = struct {
                             const tg = computeSpecThinkGuard(r);
                             const gram_active = if (r.tool_grammar) |*g| g.isActive() else false;
                             const use_gram_draft_cb = self.grammar_draft_cb_registered and self.grammar_spec_enabled;
-                            const td = tool_gram.computeSlotToolMaskDecisionEx(
+                            const td = tool_gram.computeSlotToolMaskDecisionV2(
                                 r.in_thinking,
                                 r.pending_think_close != .none,
                                 r.ban_in_think_tok,
+                                r.ban_tool_call_always,
                                 r.tool_grammar != null,
                                 gram_active,
                                 use_gram_draft_cb,
@@ -11608,6 +12582,12 @@ test "Qwen Orbital C2C: slot-0 preservation across finalizeAdmittedPrefill/relea
     lib.strata_qwen_orbital_clear_slot = Mock.orbClr;
     lib.strata_qwen_orbital_get_stats = Mock.orbStats;
     lib.strata_slot_set_cpu_suffix_hints = null;
+    lib.strata_slot_set_cpu_suffix_hints_ex = null;
+    lib.strata_get_cached_argmax = null;
+    lib.strata_resume_lm_head = null;
+    lib.strata_sleep = null;
+    lib.strata_wake_up = null;
+    lib.strata_is_sleeping = null;
     lib.strata_slot_release = null;
     lib.strata_get_vmm_stats = null;
     lib.strata_get_vmm_warm_cap = null;
@@ -11759,4 +12739,132 @@ test "Qwen Orbital C2C: slot-0 preservation across finalizeAdmittedPrefill/relea
     try std.testing.expectEqual(@as(i32, -1), req2.slot_id);
     try std.testing.expectEqual(sets_before_solo + 1, m.set_n);
     try std.testing.expectEqual(@as(i32, 0), m.set_slots[sets_before_solo]);
+}
+
+test "PrefixCache exact-hit resume, ephemeral-first eviction, and DELETE evictEntries" {
+    const alloc = std.testing.allocator;
+    const MockFns = struct {
+        var freed_snaps: [16]i32 = [_]i32{0} ** 16;
+        var freed_n: usize = 0;
+
+        fn destroyFn(_: *anyopaque) callconv(.c) void {}
+        fn resetFn(_: *anyopaque) callconv(.c) void {}
+        fn resetCacheFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn stepFn(_: *anyopaque, _: i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn prefillFn(_: *anyopaque, _: [*]const i32, _: i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn specFn(_: *anyopaque, _: i32, _: i32, _: i32, _: i32, _: f32, _: ?[*]const i32, _: i32, _: ?cabi.TokenCb, _: ?*anyopaque, _: [*]i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn slotPoolFn(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn singleSlotFn(_: *anyopaque, _: i32, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn slotStepBatchFn(_: *anyopaque, _: i32, _: [*]const i32, _: [*]const i32, _: [*]const i32, _: [*]i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn slotSpecBatchFn(_: *anyopaque, _: i32, _: [*]const i32, _: [*]const i32, _: [*]const i32, _: i32, _: [*]i32, _: [*]i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn prefixIdFn(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn freeFn(_: *anyopaque, snap: i32) callconv(.c) void {
+            if (freed_n < freed_snaps.len) {
+                freed_snaps[freed_n] = snap;
+                freed_n += 1;
+            }
+        }
+        fn createFn(_: *const cabi.Qwen38Config, _: [*]const cabi.LayerSpec, _: *const cabi.SplinePack, _: i32, _: ?[*]const [*:0]const u8, _: ?[*]const [*]const u8, _: ?[*]const i64) callconv(.c) ?*anyopaque {
+            return null;
+        }
+        fn telemFn(_: *anyopaque, ex: *[cabi.CH_COUNT]f32, tl: *[cabi.CH_COUNT]f32) callconv(.c) void {
+            @memset(ex, 0.0);
+            @memset(tl, 0.0);
+        }
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
+    };
+    MockFns.freed_n = 0;
+
+    var dummy_state: u8 = 0;
+    const mock_lib = cabi.StrataLib{
+        .handle = undefined,
+        .strata_create = &MockFns.createFn,
+        .strata_destroy = &MockFns.destroyFn,
+        .strata_reset = &MockFns.resetFn,
+        .strata_reset_cache_stats = &MockFns.resetCacheFn,
+        .strata_step = &MockFns.stepFn,
+        .strata_prefill = &MockFns.prefillFn,
+        .strata_spec_decode_stream = &MockFns.specFn,
+        .strata_slot_pool_init = &MockFns.slotPoolFn,
+        .strata_single_to_slot = &MockFns.singleSlotFn,
+        .strata_slot_to_single = &MockFns.singleSlotFn,
+        .strata_slot_step_batch = &MockFns.slotStepBatchFn,
+        .strata_slot_spec_step_batch = &MockFns.slotSpecBatchFn,
+        .strata_prefix_save = &MockFns.prefixIdFn,
+        .strata_prefix_restore = &MockFns.prefixIdFn,
+        .strata_prefix_free = &MockFns.freeFn,
+        .strata_get_telemetry = &MockFns.telemFn,
+        .strata_get_stats = &MockFns.statsFn,
+    };
+
+    var pc = PrefixCache.init(alloc, &mock_lib, @ptrCast(&dummy_state), 3, 2, 0, 100, 1000);
+    defer pc.deinit();
+
+    const p1 = [_]i32{ 10, 20, 30, 40 };
+    const p2 = [_]i32{ 10, 20, 30, 40, 50, 60 };
+    const p3 = [_]i32{ 70, 80, 90, 100 };
+    const p4 = [_]i32{ 110, 120, 130, 140 };
+
+    // Insert non-ephemeral p1 (no last_hidden), ephemeral p2 (with last_hidden + argmax + tag 0xAA), non-ephemeral p3 (tag 0xBB)
+    try std.testing.expect(pc.putVisEx(&p1, 1, false, 1, 1, 0, &.{}, .{ .has_last_hidden = false, .ephemeral = false, .tag_hash = 0x11 }));
+    try std.testing.expect(pc.putVisEx(&p2, 2, false, 1, 1, 0, &.{}, .{ .has_last_hidden = true, .cached_argmax_tok = 999, .ephemeral = true, .tag_hash = 0xAA }));
+    try std.testing.expect(pc.putVisEx(&p3, 3, false, 1, 1, 0, &.{}, .{ .has_last_hidden = true, .cached_argmax_tok = 777, .ephemeral = false, .tag_hash = 0xBB }));
+
+    // 1. Strict prefix rejects exact match on p2
+    const strict_hit = pc.findLongestStrictPrefixVis(&p2, 1, 1, 0, &.{});
+    try std.testing.expect(strict_hit != null);
+    try std.testing.expectEqual(@as(i32, 1), strict_hit.?.snap_id);
+    try std.testing.expect(!strict_hit.?.is_exact);
+
+    // 2. Exact match on p1 fails for generation (has_last_hidden=false), succeeds for prefill_only!
+    const exact_p1_gen = pc.findLongestPrefixVis(&p1, 1, 1, 0, &.{}, true, false, true, true);
+    try std.testing.expect(exact_p1_gen == null);
+    const exact_p1_po = pc.findLongestPrefixVis(&p1, 1, 1, 0, &.{}, true, true, false, false);
+    try std.testing.expect(exact_p1_po != null);
+    try std.testing.expect(exact_p1_po.?.is_exact);
+    try std.testing.expectEqual(@as(i32, 1), exact_p1_po.?.snap_id);
+
+    // 3. Exact match on p2 succeeds for Tier A (cached_argmax_tok=999, has_last_hidden=true)
+    const exact_p2 = pc.findLongestPrefixVis(&p2, 1, 1, 0, &.{}, true, false, false, true);
+    try std.testing.expect(exact_p2 != null);
+    try std.testing.expect(exact_p2.?.is_exact);
+    try std.testing.expectEqual(@as(i32, 2), exact_p2.?.snap_id);
+    try std.testing.expectEqual(@as(i32, 999), exact_p2.?.cached_argmax_tok);
+
+    // 4. Inserting 4th entry into max_entries=3 MUST evict ephemeral snap 2 FIRST (even though snap 3 is older in LRU!)
+    try std.testing.expect(pc.putVisEx(&p4, 4, false, 1, 1, 0, &.{}, .{ .has_last_hidden = true, .ephemeral = false, .tag_hash = 0xCC }));
+    try std.testing.expectEqual(@as(usize, 3), pc.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), MockFns.freed_n);
+    try std.testing.expectEqual(@as(i32, 2), MockFns.freed_snaps[0]);
+
+    // 5. Evict by tag_hash (0xBB -> snap 3)
+    const ev1 = pc.evictEntries(null, 0xBB, false);
+    try std.testing.expectEqual(@as(usize, 1), ev1.evicted);
+    try std.testing.expect(ev1.freed_bytes > 0);
+    try std.testing.expectEqual(@as(usize, 2), pc.entries.items.len);
+
+    // 6. Re-insert child p2 (extends p1), test evict_children=true on p1 evicts BOTH p1 and p2!
+    try std.testing.expect(pc.putVisEx(&p2, 5, false, 1, 1, 0, &.{}, .{ .ephemeral = false, .tag_hash = 0xDD }));
+    const ev2 = pc.evictEntries(&p1, 0, true);
+    try std.testing.expectEqual(@as(usize, 2), ev2.evicted);
+    try std.testing.expectEqual(@as(usize, 1), pc.entries.items.len);
+    try std.testing.expectEqual(@as(i32, 4), pc.entries.items[0].snap_id);
 }

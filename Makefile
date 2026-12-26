@@ -11,7 +11,7 @@ help:
 	@echo "  make preflight            Run full local gate (hygiene + audit + test-host + zig-test + zig-build)"
 	@echo "  make hygiene              Run SPDX, license, path, slang, link, secret, and syntax checks"
 	@echo "  make audit                Run env-var doc sync, arch-macro, and split-plan structural audits"
-	@echo "  make test-host            Build and run all 17 host C++20 unit tests + Python tooling/packer tests"
+	@echo "  make test-host            Build and run all 18 host C++20 unit tests + Python tooling/packer tests"
 	@echo "  make zig-build            Build native Zig server (ReleaseFast; override ISA with ZIG_CPU=x86_64_v3|baseline)"
 	@echo "  make zig-test             Run native Zig unit tests"
 	@echo "  make verify-lean          Verify all 6 Lean 4 formal certificates (-DwarningAsError=true)"
@@ -82,7 +82,8 @@ test-host:
 	run_cpp test_dist_group_orbital_tp -Wall -Wextra -Wpedantic -Werror -pthread -Iengines/common tests/common/test_dist_group_orbital_tp.cpp; \
 	run_cpp test_orbital_tp_sync -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen tests/common/test_orbital_tp_sync.cpp; \
 	run_cpp test_selective_kv_cert -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_selective_kv_cert.cpp; \
-	run_cpp test_vision_cache -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_vision_cache.cpp
+	run_cpp test_vision_cache -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_vision_cache.cpp; \
+	run_cpp test_shadow_suffix -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_shadow_suffix.cpp
 
 verify-lean:
 	@for cert in formal/lean/NeuTRGlimmer*Cert.lean; do \

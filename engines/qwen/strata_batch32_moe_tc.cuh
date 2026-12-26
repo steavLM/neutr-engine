@@ -451,10 +451,31 @@ static inline int32_t strata_b32_direct_nt2_mode() {
 #endif
 }
 
+// Fuse shared expert (expert 256) at virtual g=0 (+ shexp_gate_s dot in idle slot) inside r32/r32_m16 + s128/s128_m16.
+// Default ON on desktop Blackwell (sm_120) unless STRATA_B32_FUSE_SHEXP=0 or STRATA_NO_B32_FUSE_SHEXP=1;
+// opt-in via STRATA_B32_FUSE_SHEXP=1 on other CUDA arches.
+static inline bool strata_b32_fuse_shexp_enabled() {
+#ifndef STRATA_HIP_AMD
+  static const bool on = []() {
+    if (const char* no_ev = getenv("STRATA_NO_B32_FUSE_SHEXP"); no_ev && no_ev[0] && atoi(no_ev) != 0) {
+      return false;
+    }
+    if (const char* ev = getenv("STRATA_B32_FUSE_SHEXP"); ev && ev[0]) {
+      return atoi(ev) != 0;
+    }
+    return strata_cuda_cc_major_minor() == 120;
+  }();
+  return on;
+#else
+  return false;
+#endif
+}
+
 // V15.2: Revert GU-only r32_m16 (48.22 us) -> persistent gu_p6_tc (45.23 us) when FUSE_SHEXP=0 && GU_DONE_OVERLAP=0,
 // while keeping fast Down s128_m16 (21.36 vs 26.16 us). Automatically disabled if FUSE_SHEXP=1 or GU_DONE_OVERLAP=1.
 static inline bool strata_b32_gu_no_m16_enabled() {
 #ifndef STRATA_HIP_AMD
+  if (strata_b32_fuse_shexp_enabled()) return false;
   static const bool on = []() {
     const char* ev = getenv("STRATA_B32_GU_NO_M16");
     return (ev && ev[0]) ? (atoi(ev) != 0) : true;
@@ -472,20 +493,6 @@ static inline bool strata_b32_gu_done_overlap_enabled() {
 #ifndef STRATA_HIP_AMD
   static const bool on = []() {
     const char* ev = getenv("STRATA_B32_GU_DONE_OVERLAP");
-    return (ev && ev[0]) ? (atoi(ev) != 0) : false;
-  }();
-  return on;
-#else
-  return false;
-#endif
-}
-
-// Fuse shared expert (expert 256) at virtual g=0 (+ shexp_gate_s dot in idle slot) inside r32/r32_m16 + s128/s128_m16.
-// Default OFF until caller passes B32MoeShexpDesc via _ext launchers. Override STRATA_B32_FUSE_SHEXP=0|1.
-static inline bool strata_b32_fuse_shexp_enabled() {
-#ifndef STRATA_HIP_AMD
-  static const bool on = []() {
-    const char* ev = getenv("STRATA_B32_FUSE_SHEXP");
     return (ev && ev[0]) ? (atoi(ev) != 0) : false;
   }();
   return on;
@@ -4817,9 +4824,10 @@ void k_b32_moe_down_p6_tc_s128_m16(
 // =============================================================================
 // Direct-Grid Mode Helpers & Host Launchers (100% CUDA-Graph, PDL & ABI Safe)
 // =============================================================================
-static inline int32_t strata_b32_direct_kind(int32_t m_tok, int32_t max_groups, int32_t K_exp) {
+static inline int32_t strata_b32_direct_kind(
+    int32_t m_tok, int32_t max_groups, int32_t K_exp, bool has_mixed_p6 = false) {
   // Returns: 0 = persistent, 1 = direct r32/s128 (MAX_NT=1), 2 = direct r32_m16/s128_m16 (MAX_NT=2).
-  if (m_tok < 2 || !strata_b32_direct_m8_enabled()) return 0;
+  if (m_tok < (has_mixed_p6 ? 1 : 2) || !strata_b32_direct_m8_enabled()) return 0;
   const int32_t direct_max_m = strata_b32_direct_max_m();
   const int32_t nt2_mode = strata_b32_direct_nt2_mode();
   const int32_t k_grp = (K_exp > 8) ? K_exp : 8;
@@ -4834,8 +4842,9 @@ static inline int32_t strata_b32_direct_kind(int32_t m_tok, int32_t max_groups, 
   return 0;
 }
 
-static inline int32_t strata_b32_eff_direct_kind(int32_t m_tok, int32_t max_groups, int32_t K_exp) {
-  const int32_t dk_raw = strata_b32_direct_kind(m_tok, max_groups, K_exp);
+static inline int32_t strata_b32_eff_direct_kind(
+    int32_t m_tok, int32_t max_groups, int32_t K_exp, bool has_mixed_p6 = false) {
+  const int32_t dk_raw = strata_b32_direct_kind(m_tok, max_groups, K_exp, has_mixed_p6);
   const bool gu_no_m16 = strata_b32_gu_no_m16_enabled() &&
                          !strata_b32_fuse_shexp_enabled() &&
                          !strata_b32_gu_done_overlap_enabled();
@@ -4843,9 +4852,11 @@ static inline int32_t strata_b32_eff_direct_kind(int32_t m_tok, int32_t max_grou
 }
 
 static inline bool strata_b32_can_fuse_shexp(
-    int32_t m_tok, int32_t max_groups, int32_t K_exp, int32_t inter, int32_t hidden) {
-  if (!strata_b32_fuse_shexp_enabled() || m_tok < 2 || max_groups <= 0 || inter <= 0 || hidden <= 0) return false;
-  if (strata_b32_direct_kind(m_tok, max_groups, K_exp) == 0) return false;
+    int32_t m_tok, int32_t max_groups, int32_t K_exp, int32_t inter, int32_t hidden,
+    bool has_mixed_p6 = false) {
+  if (!strata_b32_fuse_shexp_enabled() || m_tok < (has_mixed_p6 ? 1 : 2) ||
+      max_groups <= 0 || inter <= 0 || hidden <= 0) return false;
+  if (strata_b32_direct_kind(m_tok, max_groups, K_exp, has_mixed_p6) == 0) return false;
   const int32_t p6_rb_h = nvfp4_p6_row_bytes(hidden);
   return hidden <= kB32Qwen4MaxCols && p6_rb_h <= kB32Qwen4MaxColdRb && (inter & 1) == 0 &&
          (hidden & 255) == 0 && inter <= kB32Qwen4MaxInter && (inter & 255) == 0 && (hidden & 15) == 0;
@@ -4923,7 +4934,7 @@ static inline bool strata_launch_b32_moe_gu_p6_tc_ext(
   const int32_t p6_rb_h = nvfp4_p6_row_bytes(hidden);
   const bool has_exp_off = (gate_exp_off != nullptr || up_exp_off != nullptr);
   int32_t direct_kind = mixed_p6
-      ? strata_b32_direct_kind(m_tok, max_groups, K_exp)
+      ? strata_b32_direct_kind(m_tok, max_groups, K_exp, /*has_mixed_p6=*/true)
       : strata_b32_eff_direct_kind(m_tok, max_groups, K_exp);
   if (direct_kind == 0 && has_exp_off) {
     direct_kind = (m_tok > 12) ? 2 : 1;
@@ -5093,7 +5104,7 @@ static inline bool strata_launch_b32_moe_down_p6_tc_ext(
   const uint8_t packed_ef = strata_b32_pack_moe_ef(moe_ef);
   const __half* const use_act_h = strata_b32_gu_act_f16_enabled() ? act_h : nullptr;
   const bool has_exp_off = (down_exp_off != nullptr);
-  int32_t direct_kind = strata_b32_direct_kind(m_tok, max_groups, K_exp);
+  int32_t direct_kind = strata_b32_direct_kind(m_tok, max_groups, K_exp, /*has_mixed_p6=*/mixed_p6);
   if (direct_kind == 0 && has_exp_off) {
     direct_kind = (m_tok > 12) ? 2 : 1;
   }

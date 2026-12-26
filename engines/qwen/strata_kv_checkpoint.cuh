@@ -1270,6 +1270,9 @@ static inline int32_t strata_slot_import_prefix_state_impl(
           if (t >= 0) sc.push_token(t);
         }
       }
+      eng->shadow_seed_slot(slot_id,
+                            hist_for_suffix.empty() ? nullptr : hist_for_suffix.data(),
+                            static_cast<int32_t>(hist_for_suffix.size()));
     } else if (static_cast<size_t>(slot_id) < eng->cpu_slots.size()) {
       eng->cpu_slots[static_cast<size_t>(slot_id)].tok_hist = tmp_tok_hist;
     }
@@ -1913,15 +1916,27 @@ static inline int32_t strata_slot_import_prefix_state_impl(
 }
 
 // =============================================================================
-// Tier 2: Grace 20-Core Cortex-X925 Coherent SoC Helpers
+// Tier 2: Grace 20-Core Cortex-X925 Coherent SoC & Shadow Suffix Hint Helpers
 // =============================================================================
 
-static constexpr int32_t kCpuSuffixHintMaxLen = 15;
+static constexpr int32_t kCpuSuffixHintMaxLen   = 15;
+static constexpr int32_t kCpuSuffixHintExMaxLen = 63;
 
 struct CpuSuffixHintSlot {
-  int32_t  len = 0;
-  int32_t  draft_ids[kCpuSuffixHintMaxLen]{};
-  uint64_t gen = 0;
+  int32_t  len              = 0;
+  int32_t  ids[64]{};
+  int32_t  matched_len      = 0;
+  int32_t  from_cursor      = 0;
+  int32_t  source_kind      = 0;
+  int32_t  recommended_tier = 16;  // 16, 32, or 64 (neutr_spec::WideVerifyTier)
+  uint64_t gen              = 0;
+};
+
+struct CpuSuffixHintExMeta {
+  int32_t matched_len      = 0;
+  int32_t from_cursor      = 0;
+  int32_t source_kind      = 0;
+  int32_t recommended_tier = 16;
 };
 
 struct CpuSuffixHintBank {
@@ -1944,13 +1959,54 @@ static inline int32_t strata_slot_set_cpu_suffix_hints_impl(
   if (idx < 0 || idx > kMaxBatchSlots) return -1;
   auto& sl = cpu_suffix_hint_bank().slots[idx];
   if (!draft_ids || len <= 0) {
-    sl.len = 0;
+    sl.len              = 0;
+    sl.matched_len      = 0;
+    sl.from_cursor      = 0;
+    sl.source_kind      = 0;
+    sl.recommended_tier = 16;
     ++sl.gen;
     return 0;
   }
   const int32_t n = std::min<int32_t>(len, kCpuSuffixHintMaxLen);
-  memcpy(sl.draft_ids, draft_ids, static_cast<size_t>(n) * sizeof(int32_t));
-  sl.len = n;
+  memcpy(sl.ids, draft_ids, static_cast<size_t>(n) * sizeof(int32_t));
+  sl.len              = n;
+  sl.matched_len      = 0;
+  sl.from_cursor      = 0;
+  sl.source_kind      = 0;
+  sl.recommended_tier = 16;
+  ++sl.gen;
+  return n;
+}
+
+static inline int32_t strata_slot_set_cpu_suffix_hints_ex_impl(
+    const Qwen38Engine* eng,
+    int32_t slot_id,
+    const int32_t* hint_ids,
+    int32_t hint_len,
+    int32_t matched_len,
+    int32_t from_cursor,
+    int32_t source_kind,
+    int32_t recommended_tier) {
+  (void)eng;
+  const int32_t idx = (slot_id < 0) ? kMaxBatchSlots : slot_id;
+  if (idx < 0 || idx > kMaxBatchSlots) return -1;
+  auto& sl = cpu_suffix_hint_bank().slots[idx];
+  if (!hint_ids || hint_len <= 0) {
+    sl.len              = 0;
+    sl.matched_len      = 0;
+    sl.from_cursor      = 0;
+    sl.source_kind      = 0;
+    sl.recommended_tier = 16;
+    ++sl.gen;
+    return 0;
+  }
+  const int32_t n = std::min<int32_t>(hint_len, kCpuSuffixHintExMaxLen);
+  memcpy(sl.ids, hint_ids, static_cast<size_t>(n) * sizeof(int32_t));
+  sl.len              = n;
+  sl.matched_len      = std::max<int32_t>(0, matched_len);
+  sl.from_cursor      = (from_cursor != 0) ? 1 : 0;
+  sl.source_kind      = source_kind;
+  sl.recommended_tier = (recommended_tier >= 64) ? 64 : ((recommended_tier >= 32) ? 32 : 16);
   ++sl.gen;
   return n;
 }
@@ -1964,7 +2020,29 @@ static inline int32_t strata_slot_consume_cpu_suffix_hints_impl(
   auto& sl = cpu_suffix_hint_bank().slots[idx];
   const int32_t n = std::min<int32_t>(sl.len, std::min<int32_t>(max_k, kCpuSuffixHintMaxLen));
   if (n <= 0) return 0;
-  memcpy(out_draft_ids, sl.draft_ids, static_cast<size_t>(n) * sizeof(int32_t));
+  memcpy(out_draft_ids, sl.ids, static_cast<size_t>(n) * sizeof(int32_t));
+  sl.len = 0;  // One-shot consume so stale hints are never reused across rounds!
+  return n;
+}
+
+static inline int32_t strata_slot_consume_cpu_suffix_hints_ex_impl(
+    int32_t slot_id,
+    int32_t max_k,
+    int32_t* out_draft_ids,
+    CpuSuffixHintExMeta* out_meta) {
+  if (out_meta) *out_meta = CpuSuffixHintExMeta{};
+  const int32_t idx = (slot_id < 0) ? kMaxBatchSlots : slot_id;
+  if (idx < 0 || idx > kMaxBatchSlots || !out_draft_ids || max_k <= 0) return 0;
+  auto& sl = cpu_suffix_hint_bank().slots[idx];
+  const int32_t n = std::min<int32_t>(sl.len, std::min<int32_t>(max_k, kCpuSuffixHintExMaxLen));
+  if (n <= 0) return 0;
+  memcpy(out_draft_ids, sl.ids, static_cast<size_t>(n) * sizeof(int32_t));
+  if (out_meta) {
+    out_meta->matched_len      = sl.matched_len;
+    out_meta->from_cursor      = sl.from_cursor;
+    out_meta->source_kind      = sl.source_kind;
+    out_meta->recommended_tier = sl.recommended_tier;
+  }
   sl.len = 0;  // One-shot consume so stale hints are never reused across rounds!
   return n;
 }

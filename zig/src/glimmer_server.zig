@@ -179,6 +179,8 @@ pub const Config = struct {
     grace_corpus_dir: []const u8 = "",
     grace_corpus_max_mb: usize = grace_spec.CORPUS_DEFAULT_MAX_MB,
     grace_corpus_mmap: []const u8 = "",
+    sleep_on_idle_sec: u64 = 0,
+    sleep_level: i32 = 1,
     shutdown_flag: ?*const std.atomic.Value(bool) = null,
 
     pub fn resolvedWave8Config(self: Config) wave8.Wave8Config {
@@ -1087,12 +1089,16 @@ pub fn resolveCertModeForConfig(
 }
 
 /// Returns safe remaining generation budget `min(max_tokens, max_context - prompt_len)`
-/// or `null` if `max_context <= 0`, `prompt_len == 0`, or `prompt_len >= max_context`
-/// (prevents `usize` underflow in all inference handlers!).
+/// or `null` if `max_context <= 0`, `prompt_len == 0`, or prompt exceeds `max_context`
+/// (prevents `usize` underflow in all inference handlers; allows `max_tokens == 0` for
+/// zero-decode `prefill_only` requests up to `prompt_len <= max_context`!).
 pub fn validatePromptBudget(prompt_len: usize, max_context: i32, max_tokens: usize) ?usize {
-    if (max_context <= 0) return null;
+    if (max_context <= 0 or prompt_len == 0) return null;
     const max_ctx: usize = @intCast(max_context);
-    if (prompt_len == 0 or prompt_len >= max_ctx) return null;
+    if (max_tokens == 0) {
+        return if (prompt_len <= max_ctx) 0 else null;
+    }
+    if (prompt_len >= max_ctx) return null;
     return @min(max_tokens, max_ctx - prompt_len);
 }
 
@@ -2061,10 +2067,34 @@ pub fn buildGlimmerNvmeIdentity(
     return buildGlimmerNvmeIdentityEx(model_cfg, flags, has_dflash, commit_hex, .{ .flags = flags });
 }
 
+pub fn hashPrefixTag(prefix_id: []const u8) u64 {
+    if (prefix_id.len == 0) return 0;
+    var h: u64 = 0xcbf29ce484222325;
+    for (prefix_id) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return if (h != 0) h else 1;
+}
+
 pub const PrefixCache = struct {
     pub const ResidencyPolicy = enum(u8) {
         pure_lru = 0,
         freq_value_sink = 1,
+    };
+
+    pub const SaveOpts = struct {
+        is_sys_boundary: bool = false,
+        scratch_slot: ?i32 = null,
+        allow_sync_host_fallback: bool = true,
+        force_save: bool = false,
+        ephemeral: bool = false,
+        tag_hash: u64 = 0,
+    };
+
+    pub const EvictStats = struct {
+        evicted: usize = 0,
+        freed_bytes: usize = 0,
     };
 
     pub const Entry = struct {
@@ -2075,6 +2105,10 @@ pub const PrefixCache = struct {
         host_snapshot: ?[]u8 = null,
         last_used: u64 = 0,
         hit_count: u64 = 0,
+        has_last_hidden: bool = false,
+        cached_argmax_tok: i32 = -1,
+        ephemeral: bool = false,
+        tag_hash: u64 = 0,
     };
 
     allocator: std.mem.Allocator,
@@ -2165,16 +2199,33 @@ pub const PrefixCache = struct {
     }
 
     pub fn findLongestStrictPrefix(self: *const PrefixCache, prompt: []const i32) ?usize {
-        if (prompt.len <= PREFIX_CACHE_MIN_HIT_TOKENS) return null;
+        return self.findLongestPrefixEx(prompt, false, false);
+    }
+
+    pub fn findLongestPrefixEx(
+        self: *const PrefixCache,
+        prompt: []const i32,
+        allow_exact: bool,
+        prefill_only: bool,
+    ) ?usize {
+        if (prompt.len == 0) return null;
+        if (!allow_exact and prompt.len <= PREFIX_CACHE_MIN_HIT_TOKENS) return null;
         // NEVER match KV across or past the first vision/media placeholder token!
         const media_lim = mediaBoundaryLen(prompt);
-        const max_match_len = @min(media_lim, prompt.len - 1);
-        if (max_match_len < PREFIX_CACHE_MIN_HIT_TOKENS) return null;
+        const max_match_len = if (allow_exact) @min(media_lim, prompt.len) else @min(media_lim, prompt.len - 1);
+        if (!allow_exact and max_match_len < PREFIX_CACHE_MIN_HIT_TOKENS) return null;
+        if (max_match_len == 0) return null;
 
         var best_idx: ?usize = null;
         var best_len: usize = 0;
         for (self.entries.items, 0..) |e, idx| {
-            if (e.tokens.len < PREFIX_CACHE_MIN_HIT_TOKENS) continue;
+            const is_exact = (e.tokens.len == prompt.len);
+            if (is_exact) {
+                if (!allow_exact) continue;
+                if (!prefill_only and !e.has_last_hidden) continue;
+            } else {
+                if (e.tokens.len < PREFIX_CACHE_MIN_HIT_TOKENS) continue;
+            }
             if (e.tokens.len > max_match_len) continue;
             if (e.tokens.len < best_len) continue;
             if (mediaBoundaryLen(e.tokens) < e.tokens.len) continue;
@@ -2218,6 +2269,20 @@ pub const PrefixCache = struct {
     }
 
     fn pickHostVictim(self: *const PrefixCache, allow_sys: bool) struct { idx: ?usize, score_guided: bool } {
+        // Prefer evicting ephemeral entries first under memory pressure!
+        var eph_idx: ?usize = null;
+        var eph_oldest: u64 = std.math.maxInt(u64);
+        for (self.entries.items, 0..) |e, idx| {
+            if (e.host_snapshot == null or !e.ephemeral) continue;
+            if (e.last_used < eph_oldest) {
+                eph_oldest = e.last_used;
+                eph_idx = idx;
+            }
+        }
+        if (eph_idx) |ei| {
+            return .{ .idx = ei, .score_guided = false };
+        }
+
         var lru_idx: ?usize = null;
         var oldest: u64 = std.math.maxInt(u64);
         var best_idx: ?usize = null;
@@ -2321,7 +2386,10 @@ pub const PrefixCache = struct {
         self.entries.items[idx_now].host_snapshot = buf;
         self.used_host_bytes += buf.len;
         self.demotions_to_host += 1;
-        self.enqueueNvmeAsync(self.entries.items[idx_now].tokens, buf);
+        // Skip NVMe demotion for ephemeral entries!
+        if (!self.entries.items[idx_now].ephemeral) {
+            self.enqueueNvmeAsync(self.entries.items[idx_now].tokens, buf);
+        }
     }
 
     fn countGpuSysEntries(self: *const PrefixCache, exclude_gs: ?i32) usize {
@@ -2367,7 +2435,20 @@ pub const PrefixCache = struct {
 
     /// P0-1: Caps protected `is_sys_boundary` GPU slots at `max_gpu_slots / 2` so system
     /// boundaries can NEVER lock non-system entries out of GPU Tier 1!
+    /// Prefers evicting `ephemeral == true` GPU entries FIRST under memory pressure.
     fn pickGpuVictim(self: *PrefixCache, allow_sys_evict: bool, exclude_gs: ?i32) ?usize {
+        var eph_idx: ?usize = null;
+        var eph_oldest: u64 = std.math.maxInt(u64);
+        for (self.entries.items, 0..) |e, idx| {
+            if (e.gpu_slot == null or !e.ephemeral) continue;
+            if (exclude_gs != null and e.gpu_slot.? == exclude_gs.?) continue;
+            if (e.last_used < eph_oldest) {
+                eph_oldest = e.last_used;
+                eph_idx = idx;
+            }
+        }
+        if (eph_idx) |ei| return ei;
+
         const sys_cap: usize = self.max_gpu_slots / 2;
         const sys_count = self.countGpuSysEntries(exclude_gs);
 
@@ -2487,6 +2568,76 @@ pub const PrefixCache = struct {
         return evicted;
     }
 
+    pub fn evictAllGpu(self: *PrefixCache, lib: *const cabi.GlimmerCabi, eng: *anyopaque) usize {
+        return self.evictAllGpuForOom(lib, eng);
+    }
+
+    /// Evicts all GPU and Host RAM prefix entries matching `tag_hash` and/or `tokens_prefix`
+    /// (plus descendant children when `evict_children == true`). Used by `DELETE /v1/prefill`.
+    pub fn evictMatching(
+        self: *PrefixCache,
+        lib: ?*const cabi.GlimmerCabi,
+        eng: ?*anyopaque,
+        tag_hash: ?u64,
+        tokens_prefix: ?[]const i32,
+        evict_children: bool,
+    ) EvictStats {
+        var stats = EvictStats{};
+        var i: usize = 0;
+        while (i < self.entries.items.len) {
+            const e = self.entries.items[i];
+            var matched = false;
+            if (tag_hash) |th| {
+                if (th != 0 and e.tag_hash == th) matched = true;
+            }
+            if (!matched) {
+                if (tokens_prefix) |pfx| {
+                    if (evict_children) {
+                        if (e.tokens.len >= pfx.len and std.mem.eql(i32, e.tokens[0..pfx.len], pfx)) {
+                            matched = true;
+                        }
+                    } else {
+                        if (e.tokens.len == pfx.len and std.mem.eql(i32, e.tokens, pfx)) {
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            if (!matched) {
+                i += 1;
+                continue;
+            }
+            if (e.gpu_slot) |gs| {
+                if (lib) |l| {
+                    if (eng) |eh| {
+                        if (l.glimmer_gpu_prefix_free) |free_fn| free_fn(eh, gs);
+                    }
+                }
+                stats.freed_bytes += e.gpu_bytes;
+                self.used_gpu_bytes -|= e.gpu_bytes;
+                if (gs >= 0 and @as(usize, @intCast(gs)) < MAX_GPU_PREFIX_SLOTS) {
+                    self.gpu_slot_used[@intCast(gs)] = false;
+                }
+            }
+            if (e.host_snapshot) |hs| {
+                stats.freed_bytes += hs.len;
+                self.used_host_bytes -|= hs.len;
+                self.allocator.free(hs);
+            }
+            self.allocator.free(e.tokens);
+            _ = self.entries.swapRemove(i);
+            stats.evicted += 1;
+        }
+        return stats;
+    }
+
+    pub fn updateEntryTag(self: *PrefixCache, tokens: []const i32, tag_hash: u64, ephemeral: bool) void {
+        if (self.findExact(tokens)) |idx| {
+            if (tag_hash != 0) self.entries.items[idx].tag_hash = tag_hash;
+            if (!ephemeral) self.entries.items[idx].ephemeral = false;
+        }
+    }
+
     pub const RestoreTier = enum(u8) {
         none = 0,
         gpu = 1,
@@ -2497,6 +2648,8 @@ pub const PrefixCache = struct {
     pub const RestoreResult = struct {
         tokens: usize = 0,
         tier: RestoreTier = .none,
+        exact_hit: bool = false,
+        cached_argmax_tok: i32 = -1,
     };
 
     pub fn tryRestore(
@@ -2516,69 +2669,92 @@ pub const PrefixCache = struct {
         slot_id: i32,
         prompt: []const i32,
     ) RestoreResult {
-        if (prompt.len <= PREFIX_CACHE_MIN_HIT_TOKENS) return .{};
-        const media_lim = mediaBoundaryLen(prompt);
-        const max_match_len = @min(media_lim, prompt.len - 1);
-        if (max_match_len < PREFIX_CACHE_MIN_HIT_TOKENS) return .{};
+        return self.tryRestoreWithOpts(lib, eng, slot_id, prompt, false, false);
+    }
 
-        const ram_idx = self.findLongestStrictPrefix(prompt);
+    pub fn tryRestoreWithOpts(
+        self: *PrefixCache,
+        lib: *const cabi.GlimmerCabi,
+        eng: *anyopaque,
+        slot_id: i32,
+        prompt: []const i32,
+        allow_exact: bool,
+        prefill_only: bool,
+    ) RestoreResult {
+        if (prompt.len == 0) return .{};
+        if (!allow_exact and prompt.len <= PREFIX_CACHE_MIN_HIT_TOKENS) return .{};
+        const media_lim = mediaBoundaryLen(prompt);
+        const max_match_len = if (allow_exact) @min(media_lim, prompt.len) else @min(media_lim, prompt.len - 1);
+        if (!allow_exact and max_match_len < PREFIX_CACHE_MIN_HIT_TOKENS) return .{};
+        if (max_match_len == 0) return .{};
+
+        const ram_idx = self.findLongestPrefixEx(prompt, allow_exact, prefill_only);
         const ram_len: usize = if (ram_idx) |ri| self.entries.items[ri].tokens.len else 0;
 
-        // Tier 3 (NVMe): check if NVMe has a STRICTLY LONGER checkpoint than GPU/Host RAM (prod slot 0 only)!
+        // Tier 3 (NVMe): check if NVMe has a STRICTLY LONGER checkpoint than GPU/Host RAM!
         // Strictly capped BEFORE the first vision/media placeholder token (`media_lim`).
+        // For exact hits (`n_tokens == prompt.len`), only allow NVMe exact hit on `prefill_only`
+        // (since NVMe snapshots don't carry GPU `d_slot_last_hidden`).
         {
             if (self.nvme) |nvme| {
                 if (lib.glimmer_host_prefix_load) |hload_fn| {
-                    const min_gt = @max(ram_len, PREFIX_CACHE_MIN_HIT_TOKENS -| 1);
-                    const nvme_query = if (media_lim < prompt.len) prompt[0..media_lim] else prompt;
-                    const nvme_allow_exact = (media_lim < prompt.len);
-                    if (nvme.findAndLoadLongestPrefixVis(
-                        nvme_query,
-                        0,
-                        self.nvme_tier_passes,
-                        self.nvme_tier_cd_key,
-                        &.{},
-                        nvme_allow_exact,
-                        min_gt,
-                    )) |hit_val| {
-                        var hit = hit_val;
-                        defer hit.deinit(self.allocator);
-                        if (hit.n_tokens <= max_match_len and
-                            mediaBoundaryLen(prompt[0..hit.n_tokens]) == hit.n_tokens and
-                            hload_fn(eng, slot_id, hit.payload.ptr, hit.payload.len) == cabi.GLIMMER_OK)
-                        {
-                            self.nvme_hits += 1;
-                            self.host_hits += 1;
-                            // Warm-promote into Host RAM tier when within budget
-                            if (self.max_host_entries > 0 and hit.payload.len <= self.max_host_bytes and
-                                self.findExact(prompt[0..hit.n_tokens]) == null)
+                    const nvme_max_len = if (prefill_only) @min(media_lim, prompt.len) else @min(media_lim, prompt.len -| 1);
+                    if (nvme_max_len >= PREFIX_CACHE_MIN_HIT_TOKENS and ram_len < nvme_max_len) {
+                        const min_gt = @max(ram_len, PREFIX_CACHE_MIN_HIT_TOKENS -| 1);
+                        const nvme_query = if (media_lim < prompt.len) prompt[0..media_lim] else prompt;
+                        const nvme_allow_exact = (media_lim < prompt.len) or prefill_only;
+                        if (nvme.findAndLoadLongestPrefixVis(
+                            nvme_query,
+                            0,
+                            self.nvme_tier_passes,
+                            self.nvme_tier_cd_key,
+                            &.{},
+                            nvme_allow_exact,
+                            min_gt,
+                        )) |hit_val| {
+                            var hit = hit_val;
+                            defer hit.deinit(self.allocator);
+                            if (hit.n_tokens <= nvme_max_len and
+                                mediaBoundaryLen(prompt[0..hit.n_tokens]) == hit.n_tokens and
+                                hload_fn(eng, slot_id, hit.payload.ptr, hit.payload.len) == cabi.GLIMMER_OK)
                             {
-                                self.clock +%= 1;
-                                self.evictHostIfNeeded(hit.payload.len, false);
-                                if (self.used_host_bytes + hit.payload.len <= self.max_host_bytes and self.hostEntryCount() < self.max_host_entries) {
-                                    if (self.allocator.dupe(u8, hit.payload)) |hcopy| {
-                                        if (self.allocator.dupe(i32, prompt[0..hit.n_tokens])) |tcopy| {
-                                            self.entries.append(.{
-                                                .tokens = tcopy,
-                                                .is_sys_boundary = false,
-                                                .gpu_slot = null,
-                                                .gpu_bytes = 0,
-                                                .host_snapshot = hcopy,
-                                                .last_used = self.clock,
-                                            }) catch {
-                                                self.allocator.free(tcopy);
+                                self.nvme_hits += 1;
+                                self.host_hits += 1;
+                                // Warm-promote into Host RAM tier when within budget
+                                if (self.max_host_entries > 0 and hit.payload.len <= self.max_host_bytes and
+                                    self.findExact(prompt[0..hit.n_tokens]) == null)
+                                {
+                                    self.clock +%= 1;
+                                    self.evictHostIfNeeded(hit.payload.len, false);
+                                    if (self.used_host_bytes + hit.payload.len <= self.max_host_bytes and self.hostEntryCount() < self.max_host_entries) {
+                                        if (self.allocator.dupe(u8, hit.payload)) |hcopy| {
+                                            if (self.allocator.dupe(i32, prompt[0..hit.n_tokens])) |tcopy| {
+                                                self.entries.append(.{
+                                                    .tokens = tcopy,
+                                                    .is_sys_boundary = false,
+                                                    .gpu_slot = null,
+                                                    .gpu_bytes = 0,
+                                                    .host_snapshot = hcopy,
+                                                    .last_used = self.clock,
+                                                }) catch {
+                                                    self.allocator.free(tcopy);
+                                                    self.allocator.free(hcopy);
+                                                };
+                                                if (self.entries.items.len > 0 and self.entries.items[self.entries.items.len - 1].host_snapshot != null and self.entries.items[self.entries.items.len - 1].host_snapshot.?.ptr == hcopy.ptr) {
+                                                    self.used_host_bytes += hcopy.len;
+                                                }
+                                            } else |_| {
                                                 self.allocator.free(hcopy);
-                                            };
-                                            if (self.entries.items.len > 0 and self.entries.items[self.entries.items.len - 1].host_snapshot != null and self.entries.items[self.entries.items.len - 1].host_snapshot.?.ptr == hcopy.ptr) {
-                                                self.used_host_bytes += hcopy.len;
                                             }
-                                        } else |_| {
-                                            self.allocator.free(hcopy);
-                                        }
-                                    } else |_| {}
+                                        } else |_| {}
+                                    }
                                 }
+                                return .{
+                                    .tokens = hit.n_tokens,
+                                    .tier = .nvme,
+                                    .exact_hit = (hit.n_tokens == prompt.len),
+                                };
                             }
-                            return .{ .tokens = hit.n_tokens, .tier = .nvme };
                         }
                     }
                 }
@@ -2593,11 +2769,18 @@ pub const PrefixCache = struct {
         var entry = &self.entries.items[idx];
         entry.last_used = self.clock;
         entry.hit_count +%= 1;
+        const is_exact = (entry.tokens.len == prompt.len);
+        const argmax_tok = entry.cached_argmax_tok;
         if (entry.gpu_slot) |gs| {
             if (lib.glimmer_gpu_prefix_load) |load_fn| {
                 if (load_fn(eng, slot_id, gs) == cabi.GLIMMER_OK) {
                     self.gpu_hits += 1;
-                    return .{ .tokens = entry.tokens.len, .tier = .gpu };
+                    return .{
+                        .tokens = entry.tokens.len,
+                        .tier = .gpu,
+                        .exact_hit = is_exact,
+                        .cached_argmax_tok = argmax_tok,
+                    };
                 }
             }
         }
@@ -2636,7 +2819,12 @@ pub const PrefixCache = struct {
                             }
                         }
                     }
-                    return .{ .tokens = hit_len, .tier = .host };
+                    return .{
+                        .tokens = hit_len,
+                        .tier = .host,
+                        .exact_hit = is_exact,
+                        .cached_argmax_tok = argmax_tok,
+                    };
                 }
             }
         }
@@ -2651,6 +2839,20 @@ pub const PrefixCache = struct {
         slot_id: i32,
         tokens: []const i32,
         is_sys_boundary: bool,
+    ) bool {
+        return self.saveSlotToHostTierEx(lib, eng, slot_id, tokens, is_sys_boundary, false, 0, -1);
+    }
+
+    fn saveSlotToHostTierEx(
+        self: *PrefixCache,
+        lib: *const cabi.GlimmerCabi,
+        eng: *anyopaque,
+        slot_id: i32,
+        tokens: []const i32,
+        is_sys_boundary: bool,
+        ephemeral: bool,
+        tag_hash: u64,
+        cached_argmax_tok: i32,
     ) bool {
         if (self.max_host_entries == 0 or self.max_host_bytes == 0) return false;
         if (mediaBoundaryLen(tokens) < tokens.len) return false;
@@ -2680,13 +2882,19 @@ pub const PrefixCache = struct {
             .gpu_bytes = 0,
             .host_snapshot = buf,
             .last_used = self.clock,
+            .has_last_hidden = true,
+            .cached_argmax_tok = cached_argmax_tok,
+            .ephemeral = ephemeral,
+            .tag_hash = tag_hash,
         }) catch {
             self.allocator.free(tok_copy);
             self.allocator.free(buf);
             return false;
         };
         self.used_host_bytes += buf.len;
-        self.enqueueNvmeAsync(tokens, buf);
+        if (!ephemeral) {
+            self.enqueueNvmeAsync(tokens, buf);
+        }
         return true;
     }
 
@@ -2715,16 +2923,37 @@ pub const PrefixCache = struct {
         scratch_slot: ?i32,
         allow_sync_host_fallback: bool,
     ) bool {
-        if (tokens.len < PREFIX_CACHE_MIN_SAVE_TOKENS) return false;
-        const eff_scratch: ?i32 = if (allow_sync_host_fallback) scratch_slot else null;
+        return self.trySaveWithOpts(lib, eng, slot_id, tokens, .{
+            .is_sys_boundary = is_sys_boundary,
+            .scratch_slot = scratch_slot,
+            .allow_sync_host_fallback = allow_sync_host_fallback,
+        });
+    }
+
+    pub fn trySaveWithOpts(
+        self: *PrefixCache,
+        lib: *const cabi.GlimmerCabi,
+        eng: *anyopaque,
+        slot_id: i32,
+        tokens: []const i32,
+        opts: SaveOpts,
+    ) bool {
+        if (tokens.len == 0) return false;
+        if (!opts.force_save and tokens.len < PREFIX_CACHE_MIN_SAVE_TOKENS) return false;
+        const eff_scratch: ?i32 = if (opts.allow_sync_host_fallback) opts.scratch_slot else null;
         // NEVER save KV across or past a vision/media placeholder token!
         if (mediaBoundaryLen(tokens) < tokens.len) return false;
+        const argmax_tok: i32 = if (lib.glimmer_slot_cached_argmax) |ca_fn| ca_fn(eng, slot_id) else -1;
         if (self.findExact(tokens)) |ex_idx| {
             // Bump LRU recency & frequency on repeated prompt-end retries and promote `is_sys_boundary` if needed
             self.clock +%= 1;
             self.entries.items[ex_idx].last_used = self.clock;
             self.entries.items[ex_idx].hit_count +%= 1;
-            if (is_sys_boundary) self.entries.items[ex_idx].is_sys_boundary = true;
+            self.entries.items[ex_idx].has_last_hidden = true;
+            if (argmax_tok >= 0) self.entries.items[ex_idx].cached_argmax_tok = argmax_tok;
+            if (opts.tag_hash != 0) self.entries.items[ex_idx].tag_hash = opts.tag_hash;
+            if (!opts.ephemeral) self.entries.items[ex_idx].ephemeral = false;
+            if (opts.is_sys_boundary) self.entries.items[ex_idx].is_sys_boundary = true;
             // If entry currently resides only in Host RAM, promote it back to GPU Tier 1!
             if (self.entries.items[ex_idx].gpu_slot == null) {
                 if (lib.glimmer_gpu_prefix_save) |gsave_fn| {
@@ -2753,7 +2982,7 @@ pub const PrefixCache = struct {
 
         // 1. Prefer GPU D2D prefix slot (~1 ms, zero host bounce), demoting evicted GPU entries to Host RAM when allowed!
         if (lib.glimmer_gpu_prefix_save) |gsave_fn| {
-            if (self.allocGpuSlot(lib, eng, is_sys_boundary, eff_scratch)) |gs| {
+            if (self.allocGpuSlot(lib, eng, opts.is_sys_boundary, eff_scratch)) |gs| {
                 var nbytes: usize = 0;
                 if (gsave_fn(eng, slot_id, gs, &nbytes) == cabi.GLIMMER_OK) {
                     const tok_copy = self.allocator.dupe(i32, tokens) catch {
@@ -2763,11 +2992,15 @@ pub const PrefixCache = struct {
                     };
                     self.entries.append(.{
                         .tokens = tok_copy,
-                        .is_sys_boundary = is_sys_boundary,
+                        .is_sys_boundary = opts.is_sys_boundary,
                         .gpu_slot = gs,
                         .gpu_bytes = nbytes,
                         .host_snapshot = null,
                         .last_used = self.clock,
+                        .has_last_hidden = true,
+                        .cached_argmax_tok = argmax_tok,
+                        .ephemeral = opts.ephemeral,
+                        .tag_hash = opts.tag_hash,
                     }) catch {
                         self.allocator.free(tok_copy);
                         if (lib.glimmer_gpu_prefix_free) |free_fn| free_fn(eng, gs);
@@ -2776,10 +3009,10 @@ pub const PrefixCache = struct {
                     };
                     self.used_gpu_bytes += nbytes;
                     // Enforce GPU byte budget (demoting excess LRU entries to Host RAM only when allowed)
-                    self.enforceGpuByteBudget(lib, eng, gs, is_sys_boundary, eff_scratch);
+                    self.enforceGpuByteBudget(lib, eng, gs, opts.is_sys_boundary, eff_scratch);
 
-                    // Persist long `prod` (slot 0) prefixes asynchronously to Tier 3 NVMe (skip sync host read on critical TTFT path!)
-                    if (allow_sync_host_fallback) {
+                    // Persist long `prod` (slot 0) prefixes asynchronously to Tier 3 NVMe (skip sync host read on critical TTFT path & skip ephemeral!)
+                    if (opts.allow_sync_host_fallback and !opts.ephemeral) {
                         if (self.nvme) |nvme| {
                             const ov_tag: u16 = 0;
                             if (tokens.len >= nvme.min_tokens and !nvme.hasKeyVis(tokens, ov_tag, self.nvme_tier_passes, self.nvme_tier_cd_key, &.{})) {
@@ -2812,8 +3045,8 @@ pub const PrefixCache = struct {
         }
 
         // 2. Host RAM snapshot fallback (SKIPPED on critical prefill TTFT path when `allow_sync_host_fallback == false`!)
-        if (!allow_sync_host_fallback) return false;
-        return self.saveSlotToHostTier(lib, eng, slot_id, tokens, is_sys_boundary);
+        if (!opts.allow_sync_host_fallback) return false;
+        return self.saveSlotToHostTierEx(lib, eng, slot_id, tokens, opts.is_sys_boundary, opts.ephemeral, opts.tag_hash, argmax_tok);
     }
 
     pub fn hostEntryCount(self: *const PrefixCache) usize {
@@ -4465,6 +4698,12 @@ pub const HealthSnapshot = struct {
     vision_cache: cabi.GlimmerVisionCacheStats = .{},
     selective_kv: cabi.GlimmerSelectiveKvTelemetry = .{},
     tier_commit_hash: u64 = 0,
+    sleeping: bool = false,
+    sleep_level: i32 = 0,
+    sleep_on_idle_sec: u64 = 0,
+    sleep_count: u64 = 0,
+    last_sleep_ms: f64 = 0.0,
+    last_wake_ms: f64 = 0.0,
 };
 
 pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
@@ -4668,7 +4907,8 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
     try w.print(
         "}},\"vision_cache\":{{\"enabled\":{s},\"entries\":{d},\"max_bytes\":{d},\"current_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d}}}," ++
             "\"selective_kv\":{{\"active\":{s},\"block_size\":{d},\"top_p_blocks\":{d},\"eta_summary\":{d},\"kl_budget\":{d:.4},\"max_observed_kl_bound\":{d:.6},\"steps_evaluated\":{d},\"steps_certified\":{d},\"steps_fallback_exact\":{d}}}," ++
-            "\"orbital_embedder_loaded\":{s},\"orbital_embedder_dim\":{d},\"orbital_persist_enabled\":{s},\"orbital_persisted_sessions\":{d},\"orbital_persist_rejected_corrupt\":{d},\"orbital_persist_rejected_owner\":{d},\"tier_commit_hash\":\"0x{x:0>16}\"}}",
+            "\"orbital_embedder_loaded\":{s},\"orbital_embedder_dim\":{d},\"orbital_persist_enabled\":{s},\"orbital_persisted_sessions\":{d},\"orbital_persist_rejected_corrupt\":{d},\"orbital_persist_rejected_owner\":{d},\"tier_commit_hash\":\"0x{x:0>16}\"," ++
+            "\"sleeping\":{s},\"sleep_level\":{d},\"sleep_on_idle_sec\":{d},\"sleep_count\":{d},\"last_sleep_ms\":{d:.3},\"last_wake_ms\":{d:.3}}}",
         .{
             if (h.vision_cache.enabled != 0) "true" else "false",
             h.vision_cache.entries,
@@ -4693,6 +4933,12 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
             h.orbital_persist_rejected_corrupt,
             h.orbital_persist_rejected_owner,
             h.tier_commit_hash,
+            if (h.sleeping) "true" else "false",
+            h.sleep_level,
+            h.sleep_on_idle_sec,
+            h.sleep_count,
+            json_util.sanitizeFloat(h.last_sleep_ms),
+            json_util.sanitizeFloat(h.last_wake_ms),
         },
     );
     return buf.toOwnedSlice();
@@ -5090,6 +5336,9 @@ const GlimmerJob = struct {
     sampling: cabi.GlimmerSamplingParams,
     temp_schedule: ?TemperatureSchedule = null,
     is_stream: bool = false,
+    prefill_only: bool = false,
+    ephemeral_prefix: bool = false,
+    prefix_tag_hash: u64 = 0,
     explicit_cache_control: bool = false,
     cache_control_on_last_turn: bool = false,
     cache_checkpoints: [4]usize = .{ 0, 0, 0, 0 },
@@ -5328,6 +5577,16 @@ const ServerState = struct {
 
     admin_mu: std.Thread.Mutex = .{},
 
+    // Zero-recapture VMM GPU Sleep/Wake & Prefix Evict commands (coordinated on GPU scheduler thread)
+    pending_sleep_cmd: ?*SleepCmd = null,
+    pending_evict_cmd: ?*PrefillEvictCmd = null,
+    sleep_done_cond: std.Thread.Condition = .{},
+    sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    active_sleep_level: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+    sleep_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    last_sleep_ms_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(@bitCast(@as(f64, 0.0))),
+    last_wake_ms_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(@bitCast(@as(f64, 0.0))),
+
     // Prefix cache (owned exclusively by scheduler thread)
     prefix_cache: PrefixCache,
     nvme_cache: ?*nvme_cache_mod.NvmePrefixCache = null,
@@ -5425,6 +5684,23 @@ const ServerState = struct {
     vlm_prefill_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     orbital_media_last_skipped_unreadable: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     orbital_media_last_skipped_video: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub const SleepCmdKind = enum(u8) { sleep, wake_up };
+    pub const SleepCmd = struct {
+        kind: SleepCmdKind,
+        level: i32 = 1,
+        done: bool = false,
+        rc: i32 = cabi.GLIMMER_OK,
+        elapsed_ms: f64 = 0.0,
+        applied_level: i32 = 0,
+    };
+    pub const PrefillEvictCmd = struct {
+        tag_hash: ?u64 = null,
+        tokens_prefix: ?[]const i32 = null,
+        evict_children: bool = false,
+        done: bool = false,
+        stats: PrefixCache.EvictStats = .{},
+    };
 
     fn tryRegisterWorker(self: *ServerState, fd: std.posix.socket_t) ?usize {
         self.worker_mu.lock();
@@ -5908,6 +6184,7 @@ const ServerState = struct {
     /// from the GPU scheduler thread), because `glimmer_telemetry()`
     /// reads audit state on `h->stream` without internal locking.
     fn refreshTelemetryOnGpuThread(self: *ServerState) void {
+        if (self.sleeping.load(.acquire)) return;
         var tel: cabi.GlimmerTelemetry = .{};
         _ = self.lib.glimmer_telemetry(self.eng, &tel);
         var w5_tel: cabi.GlimmerWave5Telemetry = .{};
@@ -6116,6 +6393,127 @@ const ServerState = struct {
         self.sched_cond.signal();
     }
 
+    const SleepExecResult = struct {
+        rc: i32 = cabi.GLIMMER_OK,
+        elapsed_ms: f64 = 0.0,
+        applied_level: i32 = 0,
+    };
+
+    /// Executes Zero-Recapture VMM GPU sleep strictly on the owning GPU scheduler thread.
+    /// Evicts all GPU prefix-cache handles first so stale handles are never reused after wake.
+    fn executeSleepOnGpuThread(self: *ServerState, level_in: i32) SleepExecResult {
+        const level: i32 = std.math.clamp(level_in, @as(i32, 1), @as(i32, 2));
+        if (self.sleeping.load(.acquire) and self.active_sleep_level.load(.acquire) == level) {
+            return .{ .rc = cabi.GLIMMER_OK, .elapsed_ms = 0.0, .applied_level = level };
+        }
+        const sleep_fn = self.lib.glimmer_sleep orelse {
+            return .{ .rc = cabi.GLIMMER_ERR_INVALID_ARG, .elapsed_ms = 0.0, .applied_level = self.active_sleep_level.load(.acquire) };
+        };
+        const t0 = std.time.nanoTimestamp();
+        _ = self.prefix_cache.evictAllGpu(self.lib, self.eng);
+        self.syncPrefixStats();
+        const rc = sleep_fn(self.eng, level);
+        const dt_ns = std.time.nanoTimestamp() - t0;
+        const ms: f64 = if (dt_ns > 0) @as(f64, @floatFromInt(dt_ns)) / 1.0e6 else 0.0;
+        if (rc == cabi.GLIMMER_OK) {
+            self.sleeping.store(true, .release);
+            self.active_sleep_level.store(level, .release);
+            _ = self.sleep_count.fetchAdd(1, .monotonic);
+            self.last_sleep_ms_bits.store(@bitCast(ms), .release);
+            return .{ .rc = cabi.GLIMMER_OK, .elapsed_ms = ms, .applied_level = level };
+        }
+        return .{ .rc = rc, .elapsed_ms = ms, .applied_level = self.active_sleep_level.load(.acquire) };
+    }
+
+    /// Executes Zero-Recapture VMM GPU wake strictly on the owning GPU scheduler thread.
+    fn executeWakeOnGpuThread(self: *ServerState) SleepExecResult {
+        const engine_sleeping = if (self.lib.glimmer_is_sleeping) |is_sl| (is_sl(self.eng) != 0) else false;
+        if (!self.sleeping.load(.acquire) and !engine_sleeping) {
+            return .{ .rc = cabi.GLIMMER_OK, .elapsed_ms = 0.0, .applied_level = 0 };
+        }
+        const wake_fn = self.lib.glimmer_wake_up orelse {
+            return .{ .rc = cabi.GLIMMER_ERR_INVALID_ARG, .elapsed_ms = 0.0, .applied_level = self.active_sleep_level.load(.acquire) };
+        };
+        const t0 = std.time.nanoTimestamp();
+        const rc = wake_fn(self.eng);
+        const dt_ns = std.time.nanoTimestamp() - t0;
+        const ms: f64 = if (dt_ns > 0) @as(f64, @floatFromInt(dt_ns)) / 1.0e6 else 0.0;
+        if (rc == cabi.GLIMMER_OK) {
+            self.sleeping.store(false, .release);
+            self.active_sleep_level.store(0, .release);
+            self.last_wake_ms_bits.store(@bitCast(ms), .release);
+            return .{ .rc = cabi.GLIMMER_OK, .elapsed_ms = ms, .applied_level = 0 };
+        }
+        return .{ .rc = rc, .elapsed_ms = ms, .applied_level = self.active_sleep_level.load(.acquire) };
+    }
+
+    /// Synchronously dispatches a `/v1/sleep` or `/v1/wake_up` command to the GPU scheduler thread
+    /// (or executes inline when `schedulerLoop` is not running, e.g. in unit tests).
+    fn submitSleepCmd(self: *ServerState, kind: SleepCmdKind, level: i32) !SleepCmd {
+        self.admin_mu.lock();
+        defer self.admin_mu.unlock();
+        if (!self.scheduler_running.load(.acquire)) {
+            const res = if (kind == .sleep) self.executeSleepOnGpuThread(level) else self.executeWakeOnGpuThread();
+            return .{
+                .kind = kind,
+                .level = level,
+                .done = true,
+                .rc = res.rc,
+                .elapsed_ms = res.elapsed_ms,
+                .applied_level = res.applied_level,
+            };
+        }
+        var cmd = SleepCmd{ .kind = kind, .level = level };
+        self.sched_mu.lock();
+        defer self.sched_mu.unlock();
+        if (self.stop_flag.load(.acquire)) return error.ServerShuttingDown;
+        self.pending_sleep_cmd = &cmd;
+        self.sched_cond.signal();
+        while (!cmd.done and !self.stop_flag.load(.acquire)) {
+            self.sleep_done_cond.timedWait(&self.sched_mu, 100 * std.time.ns_per_ms) catch {};
+        }
+        if (!cmd.done) {
+            if (self.pending_sleep_cmd == &cmd) self.pending_sleep_cmd = null;
+            return error.ServerShuttingDown;
+        }
+        return cmd;
+    }
+
+    /// Synchronously dispatches a `DELETE /v1/prefill` eviction command to the GPU scheduler thread
+    /// (or executes inline when `schedulerLoop` is not running, e.g. in unit tests).
+    fn submitEvictCmd(
+        self: *ServerState,
+        tag_hash: ?u64,
+        tokens_prefix: ?[]const i32,
+        evict_children: bool,
+    ) !PrefixCache.EvictStats {
+        self.admin_mu.lock();
+        defer self.admin_mu.unlock();
+        if (!self.scheduler_running.load(.acquire)) {
+            const stats = self.prefix_cache.evictMatching(self.lib, self.eng, tag_hash, tokens_prefix, evict_children);
+            self.syncPrefixStats();
+            return stats;
+        }
+        var cmd = PrefillEvictCmd{
+            .tag_hash = tag_hash,
+            .tokens_prefix = tokens_prefix,
+            .evict_children = evict_children,
+        };
+        self.sched_mu.lock();
+        defer self.sched_mu.unlock();
+        if (self.stop_flag.load(.acquire)) return error.ServerShuttingDown;
+        self.pending_evict_cmd = &cmd;
+        self.sched_cond.signal();
+        while (!cmd.done and !self.stop_flag.load(.acquire)) {
+            self.sleep_done_cond.timedWait(&self.sched_mu, 100 * std.time.ns_per_ms) catch {};
+        }
+        if (!cmd.done) {
+            if (self.pending_evict_cmd == &cmd) self.pending_evict_cmd = null;
+            return error.ServerShuttingDown;
+        }
+        return cmd.stats;
+    }
+
     fn collectHealthSnapshot(self: *ServerState) HealthSnapshot {
         self.syncWave5TelemetryFromCached();
         const tel = self.getCachedTelemetry();
@@ -6240,6 +6638,12 @@ const ServerState = struct {
             .vision_cache = vc_snap,
             .selective_kv = if (self.cfg.hyperdrive_tier == .superluminal and !self.cfg.deterministic and !self.cfg.no_graphs) skv_snap else .{},
             .tier_commit_hash = self.serverTierCommitHash(),
+            .sleeping = self.sleeping.load(.acquire),
+            .sleep_level = self.active_sleep_level.load(.acquire),
+            .sleep_on_idle_sec = self.cfg.sleep_on_idle_sec,
+            .sleep_count = self.sleep_count.load(.monotonic),
+            .last_sleep_ms = @bitCast(self.last_sleep_ms_bits.load(.acquire)),
+            .last_wake_ms = @bitCast(self.last_wake_ms_bits.load(.acquire)),
         };
     }
 };
@@ -7370,12 +7774,16 @@ fn schedulerLoop(st: *ServerState) void {
     // O(1) 64-slot dirty bitmask (1 scalar register, 0 SVE) eliminating redundant 4-GPU
     // `glimmer_slot_reset` (`sync_all_ranks()` + VMM unmap) on already-clean slots!
     var slot_dirty_mask: u64 = 0;
+    var idle_since_ns: i128 = std.time.nanoTimestamp();
 
     // Guaranteed shutdown cleanup on ANY exit path (normal break OR OOM early return):
     // closes EVERY waiting, prefilling, and active JobEventQueue BEFORE `sched_thread.join()` returns!
     defer {
         st.sched_mu.lock();
         st.scheduler_running.store(false, .release);
+        st.pending_sleep_cmd = null;
+        st.pending_evict_cmd = null;
+        st.sleep_done_cond.broadcast();
         if (st.grace_cancel) |gc| gc.setGlobalAbort();
         for (st.waiting.items) |j| {
             j.events.pushAndCloseBounded(.{ .err = "Server shutting down" }, &st.stop_flag, 200);
@@ -7385,6 +7793,9 @@ fn schedulerLoop(st: *ServerState) void {
         st.waiting_count.store(0, .release);
         st.sched_mu.unlock();
 
+        if (st.sleeping.load(.acquire)) {
+            _ = st.executeWakeOnGpuThread();
+        }
         for (0..st.max_slots) |s| {
             if (prefilling[s] != null) {
                 failPrefillingSlot(st, &prefilling, s, "Server shutting down");
@@ -7432,16 +7843,38 @@ fn schedulerLoop(st: *ServerState) void {
 
     while (true) {
         // Flush deferred telemetry before sleeping idle or honoring an explicit /metrics refresh.
-        if ((active_count == 0 and prefilling_count == 0 and st.telemetry_dirty.load(.acquire)) or
-            st.telemetry_force_refresh.load(.acquire))
+        // Skip telemetry GPU reads completely while VMM GPU sleep is active!
+        if (!st.sleeping.load(.acquire) and
+            ((active_count == 0 and prefilling_count == 0 and st.telemetry_dirty.load(.acquire)) or
+                st.telemetry_force_refresh.load(.acquire)))
         {
             st.refreshTelemetryOnGpuThread();
         }
+        if (active_count == 0 and prefilling_count == 0) {
+            if (idle_since_ns == 0) idle_since_ns = std.time.nanoTimestamp();
+        } else {
+            idle_since_ns = 0;
+        }
 
-        // 1. Check stop & admit new jobs
+        // 1. Check stop, service sleep/wake/evict commands, auto-sleep on idle, auto-wake on request & admit new jobs
         st.sched_mu.lock();
-        while (active_count == 0 and prefilling_count == 0 and st.waiting.items.len == 0 and !st.stop_flag.load(.acquire)) {
-            st.sched_cond.wait(&st.sched_mu);
+        while (active_count == 0 and prefilling_count == 0 and
+            st.waiting.items.len == 0 and
+            st.pending_sleep_cmd == null and
+            st.pending_evict_cmd == null and
+            !st.stop_flag.load(.acquire))
+        {
+            if (st.cfg.sleep_on_idle_sec > 0 and !st.sleeping.load(.acquire) and st.lib.glimmer_sleep != null) {
+                if (idle_since_ns == 0) idle_since_ns = std.time.nanoTimestamp();
+                const now_ns = std.time.nanoTimestamp();
+                const idle_thresh_ns: i128 = @as(i128, st.cfg.sleep_on_idle_sec) * std.time.ns_per_s;
+                if (now_ns - idle_since_ns >= idle_thresh_ns) {
+                    break;
+                }
+                st.sched_cond.timedWait(&st.sched_mu, 500 * std.time.ns_per_ms) catch {};
+            } else {
+                st.sched_cond.wait(&st.sched_mu);
+            }
         }
 
         if (st.stop_flag.load(.acquire)) {
@@ -7449,13 +7882,108 @@ fn schedulerLoop(st: *ServerState) void {
             break;
         }
 
+        // Service explicit prefix-cache eviction (`DELETE /v1/prefill`) on the owning GPU thread.
+        if (st.pending_evict_cmd) |ecmd| {
+            st.pending_evict_cmd = null;
+            st.sched_mu.unlock();
+            ecmd.stats = st.prefix_cache.evictMatching(st.lib, st.eng, ecmd.tag_hash, ecmd.tokens_prefix, ecmd.evict_children);
+            st.syncPrefixStats();
+            st.sched_mu.lock();
+            ecmd.done = true;
+            st.sleep_done_cond.broadcast();
+            if (st.stop_flag.load(.acquire)) {
+                st.sched_mu.unlock();
+                break;
+            }
+        }
+
+        // Service explicit `/v1/wake_up` immediately or `/v1/sleep` once active/prefilling slots drain cleanly.
+        if (st.pending_sleep_cmd) |scmd| {
+            if (scmd.kind == .wake_up) {
+                st.pending_sleep_cmd = null;
+                st.sched_mu.unlock();
+                const wres = st.executeWakeOnGpuThread();
+                idle_since_ns = std.time.nanoTimestamp();
+                st.sched_mu.lock();
+                scmd.rc = wres.rc;
+                scmd.elapsed_ms = wres.elapsed_ms;
+                scmd.applied_level = wres.applied_level;
+                scmd.done = true;
+                st.sleep_done_cond.broadcast();
+                if (st.stop_flag.load(.acquire)) {
+                    st.sched_mu.unlock();
+                    break;
+                }
+            } else if (scmd.kind == .sleep and active_count == 0 and prefilling_count == 0) {
+                st.pending_sleep_cmd = null;
+                st.sched_mu.unlock();
+                const sres = st.executeSleepOnGpuThread(scmd.level);
+                slot_dirty_mask = 0;
+                idle_since_ns = 0;
+                st.sched_mu.lock();
+                scmd.rc = sres.rc;
+                scmd.elapsed_ms = sres.elapsed_ms;
+                scmd.applied_level = sres.applied_level;
+                scmd.done = true;
+                st.sleep_done_cond.broadcast();
+                st.sched_mu.unlock();
+                continue;
+            }
+        }
+
+        // Auto-sleep on idle when `--sleep-on-idle > 0` and all slots + queue are empty.
+        if (st.cfg.sleep_on_idle_sec > 0 and
+            !st.sleeping.load(.acquire) and
+            st.lib.glimmer_sleep != null and
+            active_count == 0 and prefilling_count == 0 and
+            st.waiting.items.len == 0 and
+            st.pending_sleep_cmd == null and
+            idle_since_ns > 0)
+        {
+            const now_ns = std.time.nanoTimestamp();
+            const idle_thresh_ns: i128 = @as(i128, st.cfg.sleep_on_idle_sec) * std.time.ns_per_s;
+            if (now_ns - idle_since_ns >= idle_thresh_ns) {
+                const lvl = std.math.clamp(st.cfg.sleep_level, @as(i32, 1), @as(i32, 2));
+                st.sched_mu.unlock();
+                const sres = st.executeSleepOnGpuThread(lvl);
+                if (sres.rc == cabi.GLIMMER_OK) {
+                    slot_dirty_mask = 0;
+                    idle_since_ns = 0;
+                } else {
+                    idle_since_ns = std.time.nanoTimestamp();
+                }
+                continue;
+            }
+        }
+
+        // Auto-wake on incoming request BEFORE admitting/prefilling any waiting job!
+        const sleep_pending = (st.pending_sleep_cmd != null and st.pending_sleep_cmd.?.kind == .sleep);
+        if (!sleep_pending and st.waiting.items.len > 0 and st.sleeping.load(.acquire)) {
+            st.sched_mu.unlock();
+            const wres = st.executeWakeOnGpuThread();
+            idle_since_ns = std.time.nanoTimestamp();
+            st.sched_mu.lock();
+            if (st.stop_flag.load(.acquire)) {
+                st.sched_mu.unlock();
+                break;
+            }
+            if (wres.rc != cabi.GLIMMER_OK) {
+                for (st.waiting.items) |wj| {
+                    wj.events.pushAndCloseBounded(.{ .err = "GPU wake_up failed" }, &st.stop_flag, 200);
+                    wj.release(st.allocator);
+                }
+                st.waiting.clearRetainingCapacity();
+                st.waiting_count.store(0, .release);
+                st.sched_mu.unlock();
+                continue;
+            }
+        }
+
         // Admit waiting jobs into free slots.
 
-        // A3Z-P0-2: Gate new admissions while `oom_hold_ticks > 0` so Tier-2 OOM-preempted
-        // prefill slots are NOT immediately re-admitted on the very next tick! Clear/bypass
-        // hold whenever all slots are idle (`active_count == 0 and prefilling_count == 0`).
+        // A3Z-P0-2: Gate new admissions while `oom_hold_ticks > 0` or an explicit `/v1/sleep` drain is pending!
         if (active_count == 0 and prefilling_count == 0) oom_hold_ticks = 0;
-        const allow_admit = (oom_hold_ticks == 0);
+        const allow_admit = (oom_hold_ticks == 0) and !sleep_pending;
         if (allow_admit and (active_count + prefilling_count) < st.max_slots and st.waiting.items.len > 0) {
             // Reap cancelled waiting jobs first so priority admission sees clean queue state
             var ci: usize = 0;
@@ -7755,11 +8283,21 @@ fn schedulerLoop(st: *ServerState) void {
                             // PHOTON Stage-3b refresh!
                             const skip_prefix_for_prov = ((job.prov_spans != null and !job.orbital_delta_cache_safe) or
                                 job.orbital_extra_forced_blocks != null);
-                            const restore: PrefixCache.RestoreResult = if (skip_prefix_for_prov)
+                            const allow_exact_resume = job.prefill_only or
+                                (st.lib.glimmer_slot_resume_lm_head != null) or
+                                (st.lib.glimmer_slot_cached_argmax != null);
+                            var restore: PrefixCache.RestoreResult = if (skip_prefix_for_prov)
                                 .{}
                             else
-                                st.prefix_cache.tryRestoreEx(st.lib, st.eng, job.slot_id, job.prompt_tokens);
-                            const cached_toks = restore.tokens;
+                                st.prefix_cache.tryRestoreWithOpts(
+                                    st.lib,
+                                    st.eng,
+                                    job.slot_id,
+                                    job.prompt_tokens,
+                                    allow_exact_resume,
+                                    job.prefill_only,
+                                );
+                            var cached_toks = restore.tokens;
                             if (job.prov_spans) |psp| {
                                 if (st.lib.glimmer_slot_set_prov_spans) |set_ps| {
                                     const prc = set_ps(st.eng, job.slot_id, psp.ptr, @intCast(psp.len));
@@ -7783,27 +8321,133 @@ fn schedulerLoop(st: *ServerState) void {
                             job.cached_tokens = cached_toks;
                             job.prefill_pos = cached_toks;
                             job.prefill_inited = true;
-                            // Re-classify priority using actual uncached tokens (long prompt with warm prefix -> .interactive!)
-                            job.prefill_priority = chunked_sched.classifyPriorityTier(
-                                @intCast(@min(job.prompt_tokens.len, std.math.maxInt(u32))),
-                                @intCast(@min(cached_toks, std.math.maxInt(u32))),
-                                false,
-                            );
-                            const media_lim = mediaBoundaryLen(job.prompt_tokens);
-                            if (media_lim < job.prompt_tokens.len and media_lim >= PREFIX_CACHE_MIN_SAVE_TOKENS and media_lim > cached_toks) {
-                                job.prefill_media_end = media_lim;
+
+                            // Full-prompt-hit exact resume (`cached_toks == prompt_tokens.len`):
+                            //   - `prefill_only`: finish immediately with 0 prefill layers & 0 decode tokens!
+                            //   - Generation Tier A (unconstrained greedy + `cached_argmax_tok >= 0`): 0 layers + 0 LM-head!
+                            //   - Generation Tier B (`glimmer_slot_resume_lm_head`): 0 transformer layers + 1-row LM-head!
+                            //   - Fallback (older `.so` / missing last_hidden): back off cleanly to strict prefix!
+                            if (restore.exact_hit and cached_toks == job.prompt_tokens.len) {
+                                if (job.prefill_only) {
+                                    if (job.prefix_tag_hash != 0) {
+                                        st.prefix_cache.updateEntryTag(job.prompt_tokens, job.prefix_tag_hash, job.ephemeral_prefix);
+                                    }
+                                    prefilling[s_idx] = null;
+                                    prefilling_count -= 1;
+                                    job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                                    if (st.grace_worker) |gw| {
+                                        if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                                    }
+                                    if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                                    if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                                    _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                                    slot_dirty_mask &= ~s_bit;
+                                    _ = job.events.pushBounded(.{ .prefill_done = .{
+                                        .cached_tokens = job.cached_tokens,
+                                        .cache_creation_tokens = 0,
+                                    } }, &job.cancelled, &st.stop_flag, 5000);
+                                    job.events.pushAndCloseBounded(.{ .done = .{
+                                        .finish_reason = "prefill_only",
+                                        .gen_tokens = 0,
+                                        .reasoning_tokens = 0,
+                                    } }, &st.stop_flag, 5000);
+                                    job.release(st.allocator);
+                                    step2_tel_dirty = true;
+                                    break :prefill_step;
+                                } else {
+                                    if (!job.wave8_slot_bound) {
+                                        if (!st.bindWave8Slot(job)) {
+                                            failPrefillingSlot(st, &prefilling, s_idx, "Failed to bind Wave 8 GPU slot state (WarpPDA / penalties / logprobs)");
+                                            slot_dirty_mask &= ~s_bit;
+                                            prefilling_count -= 1;
+                                            break :prefill_step;
+                                        }
+                                    }
+                                    if (shouldPrepareOrbitalBeforeChunk(
+                                        st.wave5OrbitalActive(),
+                                        st.wave12_photon.loaded,
+                                        true,
+                                        job.orbital_ingested,
+                                        job.orbital_published,
+                                    )) {
+                                        st.prepareSlotOrbitalBeforeDecode(s_idx, job);
+                                    }
+                                    const has_penalties = if (job.wave8_sampling) |sp| !sp.isPenaltyNeutral() else false;
+                                    const can_tier_a = (!want_logits and
+                                        job.wave8_warp_pda == null and
+                                        job.wave8_logprobs == null and
+                                        !has_penalties and
+                                        restore.cached_argmax_tok >= 0 and
+                                        @as(usize, @intCast(restore.cached_argmax_tok)) < st.vocab_size);
+                                    if (can_tier_a) {
+                                        first_tok = restore.cached_argmax_tok;
+                                        chunk_tokens_ran = 0;
+                                        prefill_done = true;
+                                    } else if (st.lib.glimmer_slot_resume_lm_head) |resume_fn| {
+                                        const r_tok = resume_fn(st.eng, job.slot_id, out_logits_ptr);
+                                        if (r_tok >= 0) {
+                                            first_tok = r_tok;
+                                            chunk_tokens_ran = 0;
+                                            prefill_done = true;
+                                        }
+                                    }
+                                    if (!prefill_done) {
+                                        // Clean fallback: unbind Wave 8, reset slot, and restore strict prefix (< prompt.len)
+                                        st.unbindWave8Slot(job.slot_id, job);
+                                        _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                                        slot_dirty_mask &= ~s_bit;
+                                        restore = st.prefix_cache.tryRestoreWithOpts(
+                                            st.lib,
+                                            st.eng,
+                                            job.slot_id,
+                                            job.prompt_tokens,
+                                            false,
+                                            false,
+                                        );
+                                        cached_toks = restore.tokens;
+                                        if (job.prov_spans) |psp| {
+                                            if (st.lib.glimmer_slot_set_prov_spans) |set_ps| {
+                                                _ = set_ps(st.eng, job.slot_id, psp.ptr, @intCast(psp.len));
+                                            }
+                                        }
+                                        if (cached_toks > 0) {
+                                            slot_dirty_mask |= s_bit;
+                                            if (restore.tier != .gpu and job.slot_id == 0) {
+                                                if (st.lib.glimmer_sam_seed) |sam_fn| {
+                                                    sam_fn(st.eng, job.prompt_tokens.ptr, @intCast(cached_toks), 0);
+                                                }
+                                            }
+                                        }
+                                        st.syncPrefixStats();
+                                        job.cached_tokens = cached_toks;
+                                        job.prefill_pos = cached_toks;
+                                    }
+                                }
                             }
-                            if (findSystemBoundaryForPrefill(job.prompt_tokens)) |se| {
-                                if (se > cached_toks and se <= media_lim) job.prefill_sys_end = se;
-                            }
-                            while (job.next_checkpoint_idx < job.n_cache_checkpoints and
-                                (job.cache_checkpoints[job.next_checkpoint_idx] <= cached_toks or
-                                    job.cache_checkpoints[job.next_checkpoint_idx] > media_lim))
-                            {
-                                job.next_checkpoint_idx += 1;
+                            if (!prefill_done) {
+                                // Re-classify priority using actual uncached tokens (long prompt with warm prefix -> .interactive!)
+                                job.prefill_priority = chunked_sched.classifyPriorityTier(
+                                    @intCast(@min(job.prompt_tokens.len, std.math.maxInt(u32))),
+                                    @intCast(@min(cached_toks, std.math.maxInt(u32))),
+                                    false,
+                                );
+                                const media_lim = mediaBoundaryLen(job.prompt_tokens);
+                                if (media_lim < job.prompt_tokens.len and media_lim >= PREFIX_CACHE_MIN_SAVE_TOKENS and media_lim > cached_toks) {
+                                    job.prefill_media_end = media_lim;
+                                }
+                                if (findSystemBoundaryForPrefill(job.prompt_tokens)) |se| {
+                                    if (se > cached_toks and se <= media_lim) job.prefill_sys_end = se;
+                                }
+                                while (job.next_checkpoint_idx < job.n_cache_checkpoints and
+                                    (job.cache_checkpoints[job.next_checkpoint_idx] <= cached_toks or
+                                        job.cache_checkpoints[job.next_checkpoint_idx] > media_lim))
+                                {
+                                    job.next_checkpoint_idx += 1;
+                                }
                             }
                         }
 
+                        if (!prefill_done) {
                         // Determine next stop boundary (`sys_end`, explicit `cache_control` breakpoint,
                         // pre-media safe boundary, or full prompt)
                         const media_lim = mediaBoundaryLen(job.prompt_tokens);
@@ -7856,8 +8500,9 @@ fn schedulerLoop(st: *ServerState) void {
 
                         const is_final_chunk = (next_end >= job.prompt_tokens.len);
                         // Wave 9 Track 12 Fix #1: Bind Wave 8 per-slot GPU state (WarpPDA, penalties,
-                        // top_logprobs, cold-prose effort hint) ONLY immediately before `is_final_chunk`!
-                        if (is_final_chunk and !job.wave8_slot_bound) {
+                        // top_logprobs, cold-prose effort hint) ONLY immediately before `is_final_chunk`
+                        // and NEVER for `prefill_only` requests!
+                        if (is_final_chunk and !job.prefill_only and !job.wave8_slot_bound) {
                             if (!st.bindWave8Slot(job)) {
                                 failPrefillingSlot(st, &prefilling, s_idx, "Failed to bind Wave 8 GPU slot state (WarpPDA / penalties / logprobs)");
                                 slot_dirty_mask &= ~s_bit;
@@ -7865,7 +8510,7 @@ fn schedulerLoop(st: *ServerState) void {
                                 break :prefill_step;
                             }
                         }
-                        if (shouldPrepareOrbitalBeforeChunk(
+                        if (!job.prefill_only and shouldPrepareOrbitalBeforeChunk(
                             st.wave5OrbitalActive(),
                             st.wave12_photon.loaded,
                             is_final_chunk,
@@ -7878,6 +8523,9 @@ fn schedulerLoop(st: *ServerState) void {
                         if (job.prefill_start_ns == 0) job.prefill_start_ns = std.time.nanoTimestamp();
                         chunk_tokens_ran = slice.len;
                         slot_dirty_mask |= s_bit;
+                        // For `prefill_only`, pass `is_final_chunk = false` (0) to C++ so LM-head is
+                        // skipped while C++ still captures 13 KiB `d_slot_last_hidden` for future Resume!
+                        const engine_final_chunk = is_final_chunk and !job.prefill_only;
                         const more_after_this = (has_nosync_cabi and
                             job.prefill_priority == .interactive and
                             prefilling_count > 1 and
@@ -7891,7 +8539,7 @@ fn schedulerLoop(st: *ServerState) void {
                                 chunked_sched.DEFAULT_MAX_DEFER_TICKS,
                             ));
                         const can_nosync_slot = (has_nosync_cabi and
-                            is_final_chunk and
+                            engine_final_chunk and
                             !want_logits and
                             job.wave8_warp_pda == null and
                             job.wave8_logprobs == null and
@@ -7918,8 +8566,8 @@ fn schedulerLoop(st: *ServerState) void {
                                     job.slot_id,
                                     slice,
                                     job.prompt_tokens.len,
-                                    is_final_chunk,
-                                    if (is_final_chunk) out_logits_ptr else null,
+                                    engine_final_chunk,
+                                    if (engine_final_chunk) out_logits_ptr else null,
                                 );
                             }
                             break :blk_ns ns_rc;
@@ -7929,8 +8577,8 @@ fn schedulerLoop(st: *ServerState) void {
                             job.slot_id,
                             slice,
                             job.prompt_tokens.len,
-                            is_final_chunk,
-                            if (is_final_chunk) out_logits_ptr else null,
+                            engine_final_chunk,
+                            if (engine_final_chunk) out_logits_ptr else null,
                         );
                         if (rc_pf == cabi.GLIMMER_ERR_OOM) {
                             hit_oom = true;
@@ -7957,8 +8605,8 @@ fn schedulerLoop(st: *ServerState) void {
                                     job.slot_id,
                                     slice,
                                     job.prompt_tokens.len,
-                                    is_final_chunk,
-                                    if (is_final_chunk) out_logits_ptr else null,
+                                    engine_final_chunk,
+                                    if (engine_final_chunk) out_logits_ptr else null,
                                 );
                             }
                         }
@@ -8018,6 +8666,57 @@ fn schedulerLoop(st: *ServerState) void {
                             // GPU audit sync never runs more than ~4x/s; previously telemetry stayed frozen at
                             // its pre-prefill snapshot until the final chunk completed.
                             st.maybeRefreshTelemetryOnGpuThread(false);
+                        } else if (job.prefill_only) {
+                            // Zero-Decode Streaming Prefill complete: force-save full prompt_end into
+                            // prefix_cache (bypassing 256-tok floor, preserving ephemeral & tag_hash),
+                            // reset slot immediately, and complete with gen_tokens = 0!
+                            job.prefill_pos = job.prompt_tokens.len;
+                            if (media_lim == job.prompt_tokens.len) {
+                                const saved = st.prefix_cache.trySaveWithOpts(
+                                    st.lib,
+                                    st.eng,
+                                    job.slot_id,
+                                    job.prompt_tokens,
+                                    .{
+                                        .is_sys_boundary = false,
+                                        .scratch_slot = null,
+                                        .allow_sync_host_fallback = true,
+                                        .force_save = true,
+                                        .ephemeral = job.ephemeral_prefix,
+                                        .tag_hash = job.prefix_tag_hash,
+                                    },
+                                );
+                                if (saved) st.syncPrefixStats();
+                            }
+                            if (job.prefill_start_ns > 0) {
+                                const dt_ns = std.time.nanoTimestamp() - job.prefill_start_ns;
+                                if (dt_ns > 0) {
+                                    st.last_prefill_tokens.store(job.prompt_tokens.len -| job.cached_tokens, .monotonic);
+                                    st.last_prefill_wall_us.store(@intCast(@divTrunc(dt_ns, std.time.ns_per_us)), .monotonic);
+                                }
+                            }
+                            prefilling[s_idx] = null;
+                            prefilling_count -= 1;
+                            job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                            if (st.grace_worker) |gw| {
+                                if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                            }
+                            if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                            if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                            _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                            slot_dirty_mask &= ~s_bit;
+                            _ = job.events.pushBounded(.{ .prefill_done = .{
+                                .cached_tokens = job.cached_tokens,
+                                .cache_creation_tokens = job.prompt_tokens.len -| job.cached_tokens,
+                            } }, &job.cancelled, &st.stop_flag, 5000);
+                            job.events.pushAndCloseBounded(.{ .done = .{
+                                .finish_reason = "prefill_only",
+                                .gen_tokens = 0,
+                                .reasoning_tokens = 0,
+                            } }, &st.stop_flag, 5000);
+                            job.release(st.allocator);
+                            step2_tel_dirty = true;
+                            break :prefill_step;
                         } else {
                             if (logPrefillSplitEnabled()) {
                                 const t_pf_done_ns = std.time.nanoTimestamp();
@@ -8057,7 +8756,20 @@ fn schedulerLoop(st: *ServerState) void {
                                 job.prompt_tokens.len >= min_pe_toks and
                                 media_lim == job.prompt_tokens.len;
                             if (should_save_prompt_end) {
-                                const saved = st.prefix_cache.trySaveEx(st.lib, st.eng, job.slot_id, job.prompt_tokens, false, null, false);
+                                const saved = st.prefix_cache.trySaveWithOpts(
+                                    st.lib,
+                                    st.eng,
+                                    job.slot_id,
+                                    job.prompt_tokens,
+                                    .{
+                                        .is_sys_boundary = false,
+                                        .scratch_slot = null,
+                                        .allow_sync_host_fallback = false,
+                                        .force_save = false,
+                                        .ephemeral = job.ephemeral_prefix,
+                                        .tag_hash = job.prefix_tag_hash,
+                                    },
+                                );
                                 if (saved) {
                                     st.syncPrefixStats();
                                     // ONLY report cache_creation_input_tokens when Anthropic request explicitly requested cache_control!
@@ -8078,9 +8790,36 @@ fn schedulerLoop(st: *ServerState) void {
                                 break :prefill_step;
                             }
                         }
+                        }
                     }
 
                     if (prefill_done) {
+                        if (job.prefill_only) {
+                            // Multimodal / ORB2 splice prefill_only completes with 0 decode tokens.
+                            prefilling[s_idx] = null;
+                            prefilling_count -= 1;
+                            job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                            if (st.grace_worker) |gw| {
+                                if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                            }
+                            if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                            if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                            st.unbindWave8Slot(job.slot_id, job);
+                            _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                            slot_dirty_mask &= ~s_bit;
+                            _ = job.events.pushBounded(.{ .prefill_done = .{
+                                .cached_tokens = job.cached_tokens,
+                                .cache_creation_tokens = job.prompt_tokens.len -| job.cached_tokens,
+                            } }, &job.cancelled, &st.stop_flag, 5000);
+                            job.events.pushAndCloseBounded(.{ .done = .{
+                                .finish_reason = "prefill_only",
+                                .gen_tokens = 0,
+                                .reasoning_tokens = 0,
+                            } }, &st.stop_flag, 5000);
+                            job.release(st.allocator);
+                            step2_tel_dirty = true;
+                            break :prefill_step;
+                        }
                         prefilling[s_idx] = null;
                         prefilling_count -= 1;
                         const will_coalesce_more = (!hit_oom and !is_vlm_job and
@@ -9452,6 +10191,136 @@ pub fn applyToolChoiceFilter(
     };
 }
 
+pub const AllowedToolsError = error{
+    InvalidAllowedTools,
+    UnknownAllowedTool,
+    AllowedToolsConflictWithToolChoice,
+    OutOfMemory,
+};
+
+pub fn allowedToolsErrorMessage(err: AllowedToolsError) []const u8 {
+    return switch (err) {
+        error.InvalidAllowedTools => "Invalid 'allowed_tools': expected array of non-empty tool name strings",
+        error.UnknownAllowedTool => "'allowed_tools' contains a tool name not declared in 'tools'",
+        error.AllowedToolsConflictWithToolChoice => "'allowed_tools' conflicts with 'tool_choice'",
+        error.OutOfMemory => "Out of memory",
+    };
+}
+
+/// Parses and validates optional `allowed_tools` (top-level or inside `extra_body`).
+/// Fails closed if any entry isn't a non-empty string, doesn't exist in `tools`,
+/// conflicts with `tool_choice == .named(X)` (`X` not in `allowed_tools`), or
+/// `tool_choice == .required` with `allowed_tools == []`.
+pub fn parseAllowedTools(
+    allocator: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    tools_slice: ?[]const std.json.Value,
+    tool_choice: tool_gram.ToolChoice,
+) AllowedToolsError!?[]const []const u8 {
+    const raw_v = findJsonOptWithExtraBody(obj, "allowed_tools") orelse return null;
+    if (raw_v == .null) return null;
+    if (raw_v != .array) return error.InvalidAllowedTools;
+    const arr = raw_v.array.items;
+
+    const out = try allocator.alloc([]const u8, arr.len);
+    errdefer allocator.free(out);
+    for (arr, 0..) |el, i| {
+        if (el != .string or el.string.len == 0) return error.InvalidAllowedTools;
+        if (tools_slice == null or !tool_gram.toolsContainFunction(tools_slice, el.string)) {
+            return error.UnknownAllowedTool;
+        }
+        out[i] = el.string;
+    }
+
+    switch (tool_choice) {
+        .named => |nm| {
+            var found = false;
+            for (out) |a| {
+                if (std.mem.eql(u8, a, nm)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return error.AllowedToolsConflictWithToolChoice;
+        },
+        .required => {
+            if (out.len == 0) return error.AllowedToolsConflictWithToolChoice;
+        },
+        .auto, .none => {},
+    }
+    return out;
+}
+
+/// Maps `(tools, tool_choice, allowed_tools)` to a prefix-preserving GPU WarpPDA constraint:
+///   - `tool_choice=none` -> `.auto_subset(&.{})` (forbids `<atem:...>` without stripping `tools` from prompt!)
+///   - `tool_choice=named(X)` -> `.named(X)`
+///   - `tool_choice=required` + `allowed_tools` -> `.required_subset(allowed_tools)` (else `.required`)
+///   - `tool_choice=auto` + `allowed_tools` -> `.auto_subset(allowed_tools)` (else `null`)
+pub fn resolveToolWarpPdaConstraint(
+    tools_slice: ?[]const std.json.Value,
+    tool_choice: tool_gram.ToolChoice,
+    allowed_tools: ?[]const []const u8,
+) ?grammar_pda.ToolChoiceConstraint {
+    const ts = tools_slice orelse return null;
+    if (ts.len == 0) return null;
+    return switch (tool_choice) {
+        .none => .{ .auto_subset = &.{} },
+        .named => |nm| .{ .named = nm },
+        .required => if (allowed_tools) |alw| .{ .required_subset = alw } else .required,
+        .auto => if (allowed_tools) |alw| .{ .auto_subset = alw } else null,
+    };
+}
+
+/// Computes defense-in-depth `GlimmerStreamParser` `allowed_tools` filter so any disallowed
+/// tool call is cleanly dropped even if WarpPDA is unavailable or disabled.
+/// When `tools_slice == null` and `allowed_tools == null`, returns `null` to preserve
+/// backward-compatible undeclared-tool fallback parsing.
+pub fn effectiveParserAllowedTools(
+    tools_slice: ?[]const std.json.Value,
+    tool_choice: tool_gram.ToolChoice,
+    allowed_tools: ?[]const []const u8,
+    single_named_buf: *[1][]const u8,
+) ?[]const []const u8 {
+    if (tools_slice == null and allowed_tools == null) return null;
+    return switch (tool_choice) {
+        .none => &.{},
+        .named => |nm| blk: {
+            single_named_buf[0] = nm;
+            break :blk single_named_buf[0..1];
+        },
+        .auto, .required => allowed_tools,
+    };
+}
+
+pub const PrefillControlOpts = struct {
+    prefill_only: bool = false,
+    ephemeral: bool = false,
+    prefix_tag_hash: u64 = 0,
+};
+
+pub fn parsePrefillControlOpts(obj: std.json.ObjectMap) error{InvalidType}!PrefillControlOpts {
+    var out = PrefillControlOpts{};
+    if (findJsonOptWithExtraBody(obj, "prefill_only")) |v| {
+        if (v != .null) {
+            if (v != .bool) return error.InvalidType;
+            out.prefill_only = v.bool;
+        }
+    }
+    if (findJsonOptWithExtraBody(obj, "ephemeral")) |v| {
+        if (v != .null) {
+            if (v != .bool) return error.InvalidType;
+            out.ephemeral = v.bool;
+        }
+    }
+    if (findJsonOptWithExtraBody(obj, "prefix_id")) |v| {
+        if (v != .null) {
+            if (v != .string) return error.InvalidType;
+            if (v.string.len > 0) out.prefix_tag_hash = hashPrefixTag(v.string);
+        }
+    }
+    return out;
+}
+
 fn hasEphemeralCacheControl(obj: std.json.ObjectMap) bool {
     const cc = obj.get("cache_control") orelse return false;
     if (cc != .object) return false;
@@ -9647,7 +10516,11 @@ fn appendGlimmerPrometheusMetrics(w: anytype, snap: HealthSnapshot) !void {
             "# HELP neutr_requests_total Total HTTP inference requests accepted\n" ++
             "# TYPE neutr_requests_total counter\nneutr_requests_total {d}\n" ++
             "# HELP neutr_uptime_seconds Server uptime in seconds\n" ++
-            "# TYPE neutr_uptime_seconds gauge\nneutr_uptime_seconds {d:.3}\n",
+            "# TYPE neutr_uptime_seconds gauge\nneutr_uptime_seconds {d:.3}\n" ++
+            "# HELP neutr_gpu_sleeping 1 when the GPU engine is in zero-recapture VMM sleep, 0 when awake\n" ++
+            "# TYPE neutr_gpu_sleeping gauge\nneutr_gpu_sleeping {d}\n" ++
+            "# HELP neutr_gpu_sleep_total Total number of GPU VMM sleep transitions\n" ++
+            "# TYPE neutr_gpu_sleep_total counter\nneutr_gpu_sleep_total {d}\n",
         .{
             snap.tp_size,
             pref_tps,
@@ -9669,6 +10542,8 @@ fn appendGlimmerPrometheusMetrics(w: anytype, snap: HealthSnapshot) !void {
             unsafe_tot,
             snap.total_requests,
             uptime_sec,
+            @as(u8, if (snap.sleeping) 1 else 0),
+            snap.sleep_count,
         },
     );
     {
@@ -11518,6 +12393,18 @@ fn handleChatCompletionsOpts(
     var filtered_tools = try applyToolChoiceFilter(st.allocator, tools_slice, tool_choice);
     defer filtered_tools.deinit(st.allocator);
 
+    const allowed_tools = parseAllowedTools(st.allocator, obj, tools_slice, tool_choice) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        sendOpenAiErrorOpts(st.allocator, writer, 400, allowedToolsErrorMessage(err), "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    defer if (allowed_tools) |alw| st.allocator.free(alw);
+
+    const pf_opts = parsePrefillControlOpts(obj) catch {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'prefill_only', 'ephemeral', or 'prefix_id' parameter", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+
     const reasoning = resolveGlimmerReasoning(
         obj,
         st.cfg.default_enable_thinking,
@@ -11543,7 +12430,8 @@ fn handleChatCompletionsOpts(
         jsonInt(obj, "max_completion_tokens", @intCast(st.cfg.default_max_tokens))
     else
         jsonInt(obj, "max_tokens", @intCast(st.cfg.default_max_tokens));
-    const max_tokens: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, st.cfg.max_context), max_tokens_raw)));
+    const max_tokens: usize = @intCast(@max(@as(i64, 0), @min(@as(i64, st.cfg.max_context), max_tokens_raw)));
+    const is_prefill_only = pf_opts.prefill_only or (max_tokens == 0);
 
     const stops = parseStopSequences(st.allocator, obj.get("stop")) catch {
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'stop' parameter", "invalid_request_error", commit[0..], opts);
@@ -11567,7 +12455,7 @@ fn handleChatCompletionsOpts(
     };
 
     // Wave 8: Validate & compile `response_format` (`json_schema` / `json_object`) OR
-    // forced `tool_choice` (`required` / specific function) to GPU WarpPDA-ForcedSplice (ZERO prompt mutation!).
+    // prefix-preserving `tool_choice` / `allowed_tools` to GPU WarpPDA-ForcedSplice (ZERO prompt mutation!).
     var extracted_rf = wave8.extractChatResponseFormat(st.allocator, obj.get("response_format")) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
@@ -11578,46 +12466,43 @@ fn handleChatCompletionsOpts(
     var warp_pda_handle: ?grammar_pda.CompiledSchemaHandle = null;
     defer if (warp_pda_handle) |h| h.release();
 
-    if (st.wave8_rt) |w8| {
-        if (w8.warpPdaEnabled()) {
-            switch (extracted_rf) {
-                .none => {
-                    if (tools_slice != null and (tool_choice == .required or tool_choice == .named)) {
-                        var tools_buf = std.ArrayListUnmanaged(u8){};
-                        defer tools_buf.deinit(st.allocator);
-                        try std.json.stringify(obj.get("tools").?, .{}, tools_buf.writer(st.allocator));
-                        const tc_constraint: grammar_pda.ToolChoiceConstraint = switch (tool_choice) {
-                            .required => .required,
-                            .named => |nm| .{ .named = nm },
-                            else => unreachable,
-                        };
-                        warp_pda_handle = w8.compileWarpPda(.{
-                            .atem_tools = .{
-                                .tools_json = tools_buf.items,
-                                .tool_choice = tc_constraint,
-                                .format = .atem_function_calls_xml,
-                            },
-                        }) catch |err| {
+    if (!is_prefill_only) {
+        if (st.wave8_rt) |w8| {
+            if (w8.warpPdaEnabled()) {
+                switch (extracted_rf) {
+                    .none => {
+                        if (resolveToolWarpPdaConstraint(tools_slice, tool_choice, allowed_tools)) |tc_constraint| {
+                            var tools_buf = std.ArrayListUnmanaged(u8){};
+                            defer tools_buf.deinit(st.allocator);
+                            try std.json.stringify(obj.get("tools").?, .{}, tools_buf.writer(st.allocator));
+                            warp_pda_handle = w8.compileWarpPda(.{
+                                .atem_tools = .{
+                                    .tools_json = tools_buf.items,
+                                    .tool_choice = tc_constraint,
+                                    .format = .atem_function_calls_xml,
+                                },
+                            }) catch |err| {
+                                if (err == error.OutOfMemory) return error.OutOfMemory;
+                                sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
+                                return opts.keep_alive;
+                            };
+                        }
+                    },
+                    .json_object => {
+                        warp_pda_handle = w8.compileWarpPda(.json_object) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
                             return opts.keep_alive;
                         };
-                    }
-                },
-                .json_object => {
-                    warp_pda_handle = w8.compileWarpPda(.json_object) catch |err| {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
-                        return opts.keep_alive;
-                    };
-                },
-                .json_schema => |sj| {
-                    warp_pda_handle = w8.compileWarpPda(.{ .json_schema = sj }) catch |err| {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
-                        return opts.keep_alive;
-                    };
-                },
+                    },
+                    .json_schema => |sj| {
+                        warp_pda_handle = w8.compileWarpPda(.{ .json_schema = sj }) catch |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
+                            return opts.keep_alive;
+                        };
+                    },
+                }
             }
         }
     }
@@ -11781,12 +12666,18 @@ fn handleChatCompletionsOpts(
     // ZERO prompt mutation when WarpPDA-ForcedSplice handles response_format!
     // Orbital requests record each rendered message part's byte range for provenance spans
     // and/or dense-assisted PHOTON Stage-3b live-tail block mapping.
+    // Prefix-preserving tool rendering: pass UNFILTERED `tools_slice` whenever `allowed_tools`
+    // is active OR GPU WarpPDA enforces `tool_choice`, so token-0 KV prefix cache NEVER busts!
+    const chat_render_tools = if (tools_slice != null and (allowed_tools != null or warp_pda_handle != null or is_prefill_only))
+        tools_slice
+    else
+        filtered_tools.tools;
     const want_tail_dense = st.wave5OrbitalActive() and hasOrbitalTailDenseInputs(obj, render_msgs);
     var render_segments = std.ArrayList(glimmer_tpl.RenderedSegment).init(st.allocator);
     defer render_segments.deinit();
     const rendered = glimmer_tpl.renderChatPrompt(st.allocator, render_msgs, .{
         .segments = if (orb_rw != null or want_tail_dense) &render_segments else null,
-        .tools = filtered_tools.tools,
+        .tools = chat_render_tools,
         .response_format = if (warp_pda_handle != null) null else obj.get("response_format"),
         .reasoning_effort = reasoning.effort.asStr(),
         .enable_thinking = reasoning.enable_thinking,
@@ -12059,7 +12950,7 @@ fn handleChatCompletionsOpts(
     }
 
     const prompt_len = prompt_toks.len;
-    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, max_tokens) orelse {
+    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, if (is_prefill_only) 0 else max_tokens) orelse {
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Prompt exceeds max_context", "invalid_request_error", commit[0..], opts);
         return opts.keep_alive;
     };
@@ -12082,10 +12973,13 @@ fn handleChatCompletionsOpts(
         st.allocator,
         prompt_toks,
         job_media,
-        @max(@as(usize, 1), max_gen),
+        if (is_prefill_only) 0 else @max(@as(usize, 1), max_gen),
         sampling,
         req_seed,
     );
+    job.prefill_only = is_prefill_only;
+    job.ephemeral_prefix = pf_opts.ephemeral;
+    job.prefix_tag_hash = pf_opts.prefix_tag_hash;
     job.orb2_splice = orb2_splice_opt;
     orb2_splice_opt = null;
     job.temp_schedule = temp_schedule;
@@ -12136,30 +13030,31 @@ fn handleChatCompletionsOpts(
     }
 
     // Wave 8: Attach WarpPDA handle, GPU penalties/logprobs, and [F5-3] Adaptive K* hint!
-    const somatic_can_capture_lp = somatic_enabled and
+    // Skip Wave 8 slot bindings completely on `prefill_only` requests.
+    const somatic_can_capture_lp = !is_prefill_only and somatic_enabled and
         st.lib.glimmer_wave8_set_slot_logprobs != null and
         st.lib.glimmer_wave8_get_slot_top_logprobs != null;
-    const capture_gpu_lp = sampling_v2.logprobs or somatic_can_capture_lp;
+    const capture_gpu_lp = !is_prefill_only and (sampling_v2.logprobs or somatic_can_capture_lp);
     const capture_top_k: u8 = if (somatic_can_capture_lp)
         @max(sampling_v2.top_logprobs, j3_somatic.DEFAULT_SOMATIC_TOP_K)
     else
         sampling_v2.top_logprobs;
 
-    job.wave8_warp_pda = warp_pda_handle;
-    warp_pda_handle = null;
-    if (!sampling_v2.isPenaltyNeutral() or capture_gpu_lp or !sampling_v2.parallel_tool_calls) {
-        const sp = try st.allocator.create(api_v2.SamplingControlsV2);
-        sp.* = sampling_v2;
-        if (somatic_can_capture_lp) {
-            sp.logprobs = true;
-            sp.top_logprobs = capture_top_k;
+    if (!is_prefill_only) {
+        job.wave8_warp_pda = warp_pda_handle;
+        warp_pda_handle = null;
+        if (!sampling_v2.isPenaltyNeutral() or capture_gpu_lp or !sampling_v2.parallel_tool_calls) {
+            const sp = try st.allocator.create(api_v2.SamplingControlsV2);
+            sp.* = sampling_v2;
+            if (somatic_can_capture_lp) {
+                sp.logprobs = true;
+                sp.top_logprobs = capture_top_k;
+            }
+            job.wave8_sampling = sp;
         }
-        job.wave8_sampling = sp;
-    }
-    if (capture_gpu_lp) {
-        job.wave8_logprobs = try wave8.LogprobsPacketBuffer.create(st.allocator);
-    }
-    {
+        if (capture_gpu_lp) {
+            job.wave8_logprobs = try wave8.LogprobsPacketBuffer.create(st.allocator);
+        }
         const w8_effort_str: []const u8 = if (!reasoning.enable_thinking) "none" else reasoning.effort.asStr();
         const adaptive_k_on = if (st.wave8_rt) |w8| w8.adaptiveKStarEnabled() else true;
         const kh = wave8.resolveAdaptiveKStarHint(w8_effort_str, adaptive_k_on);
@@ -12206,11 +13101,13 @@ fn handleChatCompletionsOpts(
     defer cb.deinit();
 
     const warp_forced_atem_tool = (job.wave8_warp_pda != null and tools_slice != null and (tool_choice == .required or tool_choice == .named));
+    var single_named_buf: [1][]const u8 = undefined;
     var parser = glimmer_tpl.GlimmerStreamParser.init(st.allocator, .{
         .req_tag = req_tag,
         .prefilled_user = if (continue_final_msg) !cont_is_self else (if (warp_forced_atem_tool) false else !reasoning.enable_thinking),
         .prefilled_self = continue_final_msg and cont_is_self,
-        .tools = filtered_tools.tools,
+        .tools = chat_render_tools,
+        .allowed_tools = effectiveParserAllowedTools(tools_slice, tool_choice, allowed_tools, &single_named_buf),
     });
     defer parser.deinit();
 
@@ -12492,15 +13389,20 @@ fn handleResponsesOpts(
     opts: HttpSendOpts,
 ) !bool {
     const commit = st.getCommitHex();
-    if (std.mem.indexOf(u8, req_body, "orbital_session_id") != null or
-        std.mem.indexOf(u8, req_body, "orb2_splice_blob_id") != null or
-        std.mem.indexOf(u8, req_body, "orb2_system_prefix_end") != null or
-        std.mem.indexOf(u8, req_body, "\\u") != null)
-    {
-        if (grammar_pda.validateJsonNestingDepth(req_body, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
-            if (std.json.parseFromSlice(std.json.Value, st.allocator, req_body, .{})) |p_chk| {
-                defer p_chk.deinit();
-                if (p_chk.value == .object and orbital_routes.hasOrbitalSessionField(p_chk.value.object)) {
+    var pre_parsed_opt: ?std.json.Parsed(std.json.Value) = null;
+    defer if (pre_parsed_opt) |*pp| pp.deinit();
+    var pf_opts = PrefillControlOpts{};
+    var max_output_zero = false;
+    var sanitized_body = std.ArrayListUnmanaged(u8){};
+    defer sanitized_body.deinit(st.allocator);
+    var parse_body: []const u8 = req_body;
+
+    if (grammar_pda.validateJsonNestingDepth(req_body, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+        if (std.json.parseFromSlice(std.json.Value, st.allocator, req_body, .{})) |p_chk| {
+            pre_parsed_opt = p_chk;
+            if (pre_parsed_opt.?.value == .object) {
+                const pre_obj = pre_parsed_opt.?.value.object;
+                if (orbital_routes.hasOrbitalSessionField(pre_obj)) {
                     if (!st.cfg.hyperdrive_tier.isLossy() or st.orbital_session_mgr == null) {
                         sendOpenAiErrorOpts(st.allocator, writer, 403, "orbital_session_id requires --hyperdrive superluminal and --orbital-lazy-prefill (:8086 only; forbidden on :8085 lossless)", "permission_error", commit[0..], opts);
                     } else {
@@ -12508,15 +13410,33 @@ fn handleResponsesOpts(
                     }
                     return opts.keep_alive;
                 }
-            } else |_| {}
-        }
+                pf_opts = parsePrefillControlOpts(pre_obj) catch {
+                    sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'prefill_only', 'ephemeral', or 'prefix_id' parameter", "invalid_request_error", commit[0..], opts);
+                    return opts.keep_alive;
+                };
+                if (pre_obj.get("max_output_tokens")) |mot_v| {
+                    if (mot_v == .integer and mot_v.integer == 0) {
+                        max_output_zero = true;
+                        var cloned = std.json.ObjectMap.init(st.allocator);
+                        defer cloned.deinit();
+                        var it = pre_obj.iterator();
+                        while (it.next()) |ent| {
+                            if (std.mem.eql(u8, ent.key_ptr.*, "max_output_tokens")) continue;
+                            try cloned.put(ent.key_ptr.*, ent.value_ptr.*);
+                        }
+                        try std.json.stringify(std.json.Value{ .object = cloned }, .{}, sanitized_body.writer(st.allocator));
+                        parse_body = sanitized_body.items;
+                    }
+                }
+            }
+        } else |_| {}
     }
     const chain_store: ?*api_v2.ResponseChainStore = if (st.wave8_rt) |w8| &w8.response_store else null;
 
     // P1-5: Pass `st.served_models` so chained `previous_response_id` matches across served-model aliases!
     var resp_req = api_v2.parseResponsesRequestEx(
         st.allocator,
-        req_body,
+        parse_body,
         @intCast(st.vocab_size),
         chain_store,
         st.served_models,
@@ -12528,7 +13448,9 @@ fn handleResponsesOpts(
     };
     defer resp_req.deinit();
 
-    if (resp_req.sampling.logprobs) {
+    const is_prefill_only = pf_opts.prefill_only or max_output_zero;
+
+    if (resp_req.sampling.logprobs and !is_prefill_only) {
         if (st.lib.glimmer_wave8_set_slot_logprobs == null or st.lib.glimmer_wave8_get_slot_top_logprobs == null) {
             sendOpenAiErrorOpts(
                 st.allocator,
@@ -12551,40 +13473,69 @@ fn handleResponsesOpts(
     const eff_instructions: ?[]const u8 = resp_req.instructions orelse
         (if (resp_req.radix_resume) |rr| rr.inherited_instructions else null);
 
-    // Wave 8: Compile `text.format` (`json_schema`/`json_object`) or forced `tool_choice`
-    // (`required` / named) to GPU WarpPDA-ForcedSplice BEFORE rendering (ZERO prompt mutation!).
+    var parsed_tools_opt: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed_tools_opt) |*pt| pt.deinit();
+    var tools_slice: ?[]const std.json.Value = null;
+    if (resp_req.tools_json) |tj| {
+        parsed_tools_opt = std.json.parseFromSlice(std.json.Value, st.allocator, tj, .{}) catch {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'tools' array", "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        };
+        if (parsed_tools_opt.?.value == .array and parsed_tools_opt.?.value.array.items.len > 0) {
+            tools_slice = parsed_tools_opt.?.value.array.items;
+        }
+    }
+
+    const mapped_tc: tool_gram.ToolChoice = switch (resp_req.tool_choice) {
+        .auto => .auto,
+        .none => .none,
+        .required => .required,
+        .named => |nm| .{ .named = nm },
+    };
+    const allowed_tools: ?[]const []const u8 = if (pre_parsed_opt) |pp| blk_alw: {
+        if (pp.value != .object) break :blk_alw null;
+        break :blk_alw parseAllowedTools(st.allocator, pp.value.object, tools_slice, mapped_tc) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            sendOpenAiErrorOpts(st.allocator, writer, 400, allowedToolsErrorMessage(err), "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        };
+    } else null;
+    defer if (allowed_tools) |alw| st.allocator.free(alw);
+
+    // Wave 8: Compile `text.format` (`json_schema`/`json_object`) or prefix-preserving
+    // `tool_choice` / `allowed_tools` to GPU WarpPDA-ForcedSplice BEFORE rendering (ZERO prompt mutation!).
     var warp_pda_handle: ?grammar_pda.CompiledSchemaHandle = null;
     defer if (warp_pda_handle) |h| h.release();
 
-    if (st.wave8_rt) |w8| {
-        if (w8.warpPdaEnabled()) {
-            switch (resp_req.text_format.kind) {
-                .json_object => {
-                    warp_pda_handle = w8.compileWarpPda(.json_object) catch |err| {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
-                        return opts.keep_alive;
-                    };
-                },
-                .json_schema => {
-                    const sj = resp_req.text_format.schema_json orelse {
-                        sendOpenAiErrorOpts(st.allocator, writer, 400, "Missing schema in text.format", "invalid_request_error", commit[0..], opts);
-                        return opts.keep_alive;
-                    };
-                    warp_pda_handle = w8.compileWarpPda(.{ .json_schema = sj }) catch |err| {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
-                        return opts.keep_alive;
-                    };
-                },
-                .text => {
-                    if (resp_req.tools_json) |tj| {
-                        switch (resp_req.tool_choice) {
-                            .required => {
+    if (!is_prefill_only) {
+        if (st.wave8_rt) |w8| {
+            if (w8.warpPdaEnabled()) {
+                switch (resp_req.text_format.kind) {
+                    .json_object => {
+                        warp_pda_handle = w8.compileWarpPda(.json_object) catch |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
+                            return opts.keep_alive;
+                        };
+                    },
+                    .json_schema => {
+                        const sj = resp_req.text_format.schema_json orelse {
+                            sendOpenAiErrorOpts(st.allocator, writer, 400, "Missing schema in text.format", "invalid_request_error", commit[0..], opts);
+                            return opts.keep_alive;
+                        };
+                        warp_pda_handle = w8.compileWarpPda(.{ .json_schema = sj }) catch |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
+                            return opts.keep_alive;
+                        };
+                    },
+                    .text => {
+                        if (resp_req.tools_json) |tj| {
+                            if (resolveToolWarpPdaConstraint(tools_slice, mapped_tc, allowed_tools)) |tc_constraint| {
                                 warp_pda_handle = w8.compileWarpPda(.{
                                     .atem_tools = .{
                                         .tools_json = tj,
-                                        .tool_choice = .required,
+                                        .tool_choice = tc_constraint,
                                         .format = .atem_function_calls_xml,
                                     },
                                 }) catch |err| {
@@ -12592,24 +13543,10 @@ fn handleResponsesOpts(
                                     sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
                                     return opts.keep_alive;
                                 };
-                            },
-                            .named => |nm| {
-                                warp_pda_handle = w8.compileWarpPda(.{
-                                    .atem_tools = .{
-                                        .tools_json = tj,
-                                        .tool_choice = .{ .named = nm },
-                                        .format = .atem_function_calls_xml,
-                                    },
-                                }) catch |err| {
-                                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                                    sendOpenAiErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
-                                    return opts.keep_alive;
-                                };
-                            },
-                            else => {},
+                            }
                         }
-                    }
-                },
+                    },
+                }
             }
         }
     }
@@ -12677,27 +13614,12 @@ fn handleResponsesOpts(
     };
     defer parsed_msgs.deinit();
 
-    var parsed_tools_opt: ?std.json.Parsed(std.json.Value) = null;
-    defer if (parsed_tools_opt) |*pt| pt.deinit();
-    var tools_slice: ?[]const std.json.Value = null;
-    if (resp_req.tools_json) |tj| {
-        parsed_tools_opt = std.json.parseFromSlice(std.json.Value, st.allocator, tj, .{}) catch {
-            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'tools' array", "invalid_request_error", commit[0..], opts);
-            return opts.keep_alive;
-        };
-        if (parsed_tools_opt.?.value == .array and parsed_tools_opt.?.value.array.items.len > 0) {
-            tools_slice = parsed_tools_opt.?.value.array.items;
-        }
-    }
-
-    const mapped_tc: tool_gram.ToolChoice = switch (resp_req.tool_choice) {
-        .auto => .auto,
-        .none => .none,
-        .required => .required,
-        .named => |nm| .{ .named = nm },
-    };
     var filtered_tools = try applyToolChoiceFilter(st.allocator, tools_slice, mapped_tc);
     defer filtered_tools.deinit(st.allocator);
+    const resp_render_tools = if (tools_slice != null and (allowed_tools != null or warp_pda_handle != null or is_prefill_only))
+        tools_slice
+    else
+        filtered_tools.tools;
 
     const enable_thinking = resp_req.reasoning_effort.enablesThinking();
     const tpl_effort: glimmer_tpl.ReasoningEffort = switch (resp_req.reasoning_effort) {
@@ -12734,7 +13656,7 @@ fn handleResponsesOpts(
     }
 
     const rendered = glimmer_tpl.renderChatPrompt(st.allocator, parsed_msgs.value.array.items, .{
-        .tools = filtered_tools.tools,
+        .tools = resp_render_tools,
         .response_format = fallback_rf_val,
         .reasoning_effort = tpl_effort.asStr(),
         .enable_thinking = enable_thinking,
@@ -12752,11 +13674,13 @@ fn handleResponsesOpts(
     defer if (prompt_owned) st.allocator.free(prompt_toks);
 
     const prompt_len = prompt_toks.len;
-    const req_max_tokens: usize = if (resp_req.max_output_tokens) |mot|
+    const req_max_tokens: usize = if (is_prefill_only)
+        0
+    else if (resp_req.max_output_tokens) |mot|
         @min(@as(usize, mot), @as(usize, @intCast(st.cfg.max_context)))
     else
         st.cfg.default_max_tokens;
-    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, @max(@as(usize, 1), req_max_tokens)) orelse {
+    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, if (is_prefill_only) 0 else @max(@as(usize, 1), req_max_tokens)) orelse {
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Prompt exceeds max_context", "invalid_request_error", commit[0..], opts);
         return opts.keep_alive;
     };
@@ -12794,10 +13718,13 @@ fn handleResponsesOpts(
         st.allocator,
         prompt_toks,
         null,
-        @max(@as(usize, 1), max_gen),
+        if (is_prefill_only) 0 else @max(@as(usize, 1), max_gen),
         sampling,
         req_seed,
     );
+    job.prefill_only = is_prefill_only;
+    job.ephemeral_prefix = pf_opts.ephemeral;
+    job.prefix_tag_hash = pf_opts.prefix_tag_hash;
     job.temp_schedule = resp_req.temperature_schedule;
     job.is_stream = resp_req.stream;
     job.seg_state = if (enable_thinking) .expect_header else .in_other;
@@ -12814,17 +13741,17 @@ fn handleResponsesOpts(
     }
 
     // Wave 8: Attach WarpPDA handle, penalties/logprobs, and [F5-3] Adaptive K* hint!
-    job.wave8_warp_pda = warp_pda_handle;
-    warp_pda_handle = null;
-    if (!resp_req.sampling.isPenaltyNeutral() or resp_req.sampling.logprobs or !resp_req.sampling.parallel_tool_calls) {
-        const sp = try st.allocator.create(api_v2.SamplingControlsV2);
-        sp.* = resp_req.sampling;
-        job.wave8_sampling = sp;
-    }
-    if (resp_req.sampling.logprobs) {
-        job.wave8_logprobs = try wave8.LogprobsPacketBuffer.create(st.allocator);
-    }
-    {
+    if (!is_prefill_only) {
+        job.wave8_warp_pda = warp_pda_handle;
+        warp_pda_handle = null;
+        if (!resp_req.sampling.isPenaltyNeutral() or resp_req.sampling.logprobs or !resp_req.sampling.parallel_tool_calls) {
+            const sp = try st.allocator.create(api_v2.SamplingControlsV2);
+            sp.* = resp_req.sampling;
+            job.wave8_sampling = sp;
+        }
+        if (resp_req.sampling.logprobs) {
+            job.wave8_logprobs = try wave8.LogprobsPacketBuffer.create(st.allocator);
+        }
         const adaptive_k_on = if (st.wave8_rt) |w8| w8.adaptiveKStarEnabled() else true;
         const kh = wave8.resolveAdaptiveKStarHint(resp_req.reasoning_effort.asStr(), adaptive_k_on);
         job.wave8_effort_level = kh.effort_level;
@@ -12850,12 +13777,13 @@ fn handleResponsesOpts(
         msg_item_id,
         resp_req.sampling.parallel_tool_calls,
     );
-    cb.logprobs_enabled = resp_req.sampling.logprobs;
+    cb.logprobs_enabled = !is_prefill_only and resp_req.sampling.logprobs;
     cb.top_logprobs_k = resp_req.sampling.top_logprobs;
     cb.logprobs_buf = job.wave8_logprobs;
     cb.logprobs_resolver = tok_resolver;
     defer cb.deinit();
 
+    var single_named_buf: [1][]const u8 = undefined;
     var parser = glimmer_tpl.GlimmerStreamParser.init(st.allocator, .{
         .req_tag = req_tag,
         .prefilled_user = resolveResponsesPrefilledUser(
@@ -12864,7 +13792,8 @@ fn handleResponsesOpts(
             mapped_tc,
             enable_thinking,
         ),
-        .tools = filtered_tools.tools,
+        .tools = resp_render_tools,
+        .allowed_tools = effectiveParserAllowedTools(tools_slice, mapped_tc, allowed_tools, &single_named_buf),
     });
     defer parser.deinit();
 
@@ -12875,7 +13804,7 @@ fn handleResponsesOpts(
         .status = "in_progress",
         .instructions = eff_instructions,
         .previous_response_id = resp_req.previous_response_id,
-        .max_output_tokens = resp_req.max_output_tokens,
+        .max_output_tokens = if (max_output_zero) 0 else resp_req.max_output_tokens,
         .temperature = resp_req.temperature,
         .top_p = resp_req.top_p,
         .parallel_tool_calls = resp_req.sampling.parallel_tool_calls,
@@ -13248,7 +14177,15 @@ fn handleCompletionsOpts(
         },
     }
 
-    if (validatePromptBudget(prompt_toks.len, st.cfg.max_context, 1) == null) {
+    const pf_opts = parsePrefillControlOpts(obj) catch {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'prefill_only', 'ephemeral', or 'prefix_id' parameter", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    const max_tokens_raw = jsonInt(obj, "max_tokens", @intCast(@min(st.cfg.default_max_tokens, @as(usize, 256))));
+    const max_tokens: usize = @intCast(@max(@as(i64, 0), @min(@as(i64, st.cfg.max_context), max_tokens_raw)));
+    const is_prefill_only = pf_opts.prefill_only or (max_tokens == 0);
+
+    if (validatePromptBudget(prompt_toks.len, st.cfg.max_context, if (is_prefill_only) 0 else max_tokens) == null) {
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Prompt exceeds max_context", "invalid_request_error", commit[0..], opts);
         return opts.keep_alive;
     }
@@ -13276,7 +14213,7 @@ fn handleCompletionsOpts(
         return opts.keep_alive;
     };
     // Fail closed with HTTP 501 (matching /v1/responses guard) if loaded CUDA .so lacks Wave 8 logprobs.
-    if (cmpl_logprobs_k > 0 and
+    if (!is_prefill_only and cmpl_logprobs_k > 0 and
         (st.lib.glimmer_wave8_set_slot_logprobs == null or st.lib.glimmer_wave8_get_slot_top_logprobs == null))
     {
         sendOpenAiErrorOpts(
@@ -13290,8 +14227,6 @@ fn handleCompletionsOpts(
         );
         return opts.keep_alive;
     }
-    const max_tokens_raw = jsonInt(obj, "max_tokens", @intCast(@min(st.cfg.default_max_tokens, @as(usize, 256))));
-    const max_tokens: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, st.cfg.max_context), max_tokens_raw)));
 
     const stops = parseStopSequences(st.allocator, obj.get("stop")) catch {
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'stop' parameter", "invalid_request_error", commit[0..], opts);
@@ -13318,7 +14253,7 @@ fn handleCompletionsOpts(
     const sampling = parseSamplingFromJson(obj, req_seed);
     const cert_temp = if (temp_schedule) |ts| @max(ts.start, ts.end) else sampling.temperature;
     const cert_mode = resolveCertModeForConfig(cert_temp, st.cfg, st.has_dflash);
-    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, max_tokens) orelse {
+    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, if (is_prefill_only) 0 else max_tokens) orelse {
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Prompt exceeds max_context", "invalid_request_error", commit[0..], opts);
         return opts.keep_alive;
     };
@@ -13327,13 +14262,16 @@ fn handleCompletionsOpts(
         st.allocator,
         prompt_toks,
         null,
-        @max(@as(usize, 1), max_gen),
+        if (is_prefill_only) 0 else @max(@as(usize, 1), max_gen),
         sampling,
         req_seed,
     );
+    job.prefill_only = is_prefill_only;
+    job.ephemeral_prefix = pf_opts.ephemeral;
+    job.prefix_tag_hash = pf_opts.prefix_tag_hash;
     job.temp_schedule = temp_schedule;
     job.is_stream = is_stream;
-    {
+    if (!is_prefill_only) {
         const adaptive_k_on = if (st.wave8_rt) |w8| w8.adaptiveKStarEnabled() else true;
         const kh = wave8.resolveAdaptiveKStarHint("none", adaptive_k_on);
         job.wave8_effort_level = kh.effort_level;
@@ -13349,7 +14287,7 @@ fn handleCompletionsOpts(
         job.events.close();
         job.release(st.allocator);
     }
-    if (cmpl_logprobs_k > 0) {
+    if (!is_prefill_only and cmpl_logprobs_k > 0) {
         const sp = try st.allocator.create(api_v2.SamplingControlsV2);
         sp.* = .{
             .logprobs = true,
@@ -13795,6 +14733,47 @@ fn handleAnthropicMessagesOpts(
     var filtered_tools = try applyToolChoiceFilter(st.allocator, tr.tools, tr.tool_choice);
     defer filtered_tools.deinit(st.allocator);
 
+    const allowed_tools = parseAllowedTools(st.allocator, obj, tr.tools, tr.tool_choice) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        sendAnthropicErrorOpts(st.allocator, writer, 400, allowedToolsErrorMessage(err), "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    defer if (allowed_tools) |alw| st.allocator.free(alw);
+
+    const pf_opts = parsePrefillControlOpts(obj) catch {
+        sendAnthropicErrorOpts(st.allocator, writer, 400, "Invalid 'prefill_only', 'ephemeral', or 'prefix_id' parameter", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    const max_tokens_raw = jsonInt(obj, "max_tokens", @intCast(st.cfg.default_max_tokens));
+    const max_tokens: usize = @intCast(@max(@as(i64, 0), @min(@as(i64, st.cfg.max_context), max_tokens_raw)));
+    const is_prefill_only = !is_count_tokens and (pf_opts.prefill_only or (max_tokens == 0));
+
+    // Wave 8: Compile prefix-preserving WarpPDA grammar for Anthropic `tool_choice` / `allowed_tools`!
+    var warp_pda_handle: ?grammar_pda.CompiledSchemaHandle = null;
+    defer if (warp_pda_handle) |h| h.release();
+    if (!is_count_tokens and !is_prefill_only) {
+        if (st.wave8_rt) |w8| {
+            if (w8.warpPdaEnabled()) {
+                if (resolveToolWarpPdaConstraint(tr.tools, tr.tool_choice, allowed_tools)) |tc_constraint| {
+                    var tools_buf = std.ArrayListUnmanaged(u8){};
+                    defer tools_buf.deinit(st.allocator);
+                    try std.json.stringify(tr.tools.?, .{}, tools_buf.writer(st.allocator));
+                    warp_pda_handle = w8.compileWarpPda(.{
+                        .atem_tools = .{
+                            .tools_json = tools_buf.items,
+                            .tool_choice = tc_constraint,
+                            .format = .atem_function_calls_xml,
+                        },
+                    }) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        sendAnthropicErrorOpts(st.allocator, writer, 400, compileErrorMessage(err), "invalid_request_error", commit[0..], opts);
+                        return opts.keep_alive;
+                    };
+                }
+            }
+        }
+    }
+
     // Resolve Muse Glimmer 1.5's exact 4-tier reasoning effort (low|medium|high|xhigh) + reasoning_strength alias
     const reasoning = resolveGlimmerReasoning(
         obj,
@@ -13832,8 +14811,12 @@ fn handleAnthropicMessagesOpts(
         };
     }
 
+    const anth_render_tools = if (tr.tools != null and (allowed_tools != null or warp_pda_handle != null or is_prefill_only))
+        tr.tools
+    else
+        filtered_tools.tools;
     const rendered = glimmer_tpl.renderChatPrompt(st.allocator, tr.messages, .{
-        .tools = filtered_tools.tools,
+        .tools = anth_render_tools,
         .reasoning_effort = reasoning.effort.asStr(),
         .enable_thinking = reasoning.enable_thinking,
         .add_generation_prompt = true,
@@ -13865,15 +14848,13 @@ fn handleAnthropicMessagesOpts(
         return opts.keep_alive;
     }
 
-    if (validatePromptBudget(prompt_len, st.cfg.max_context, 1) == null) {
+    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, if (is_prefill_only) 0 else max_tokens) orelse {
         sendAnthropicErrorOpts(st.allocator, writer, 400, "Prompt exceeds max_context", "invalid_request_error", commit[0..], opts);
         return opts.keep_alive;
-    }
+    };
 
     const req_model = resolveResponseModelName(st.served_models, jsonStr(obj, "model"));
     const is_stream = jsonBool(obj, "stream", false);
-    const max_tokens_raw = jsonInt(obj, "max_tokens", @intCast(st.cfg.default_max_tokens));
-    const max_tokens: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, st.cfg.max_context), max_tokens_raw)));
 
     const stops = parseStopSequences(st.allocator, obj.get("stop_sequences") orelse obj.get("stop")) catch {
         sendAnthropicErrorOpts(st.allocator, writer, 400, "Invalid stop_sequences", "invalid_request_error", commit[0..], opts);
@@ -13902,20 +14883,19 @@ fn handleAnthropicMessagesOpts(
     const sampling = parseSamplingFromJson(obj, req_seed);
     const cert_temp = if (temp_schedule) |ts| @max(ts.start, ts.end) else sampling.temperature;
     const cert_mode = resolveCertModeForConfig(cert_temp, st.cfg, st.has_dflash);
-    const max_gen = validatePromptBudget(prompt_len, st.cfg.max_context, max_tokens) orelse {
-        sendAnthropicErrorOpts(st.allocator, writer, 400, "Prompt exceeds max_context", "invalid_request_error", commit[0..], opts);
-        return opts.keep_alive;
-    };
 
     const job_media: ?GlimmerPackedMedia = if (packed_media.n_media > 0) packed_media else null;
     const job = try GlimmerJob.create(
         st.allocator,
         prompt_toks,
         job_media,
-        @max(@as(usize, 1), max_gen),
+        if (is_prefill_only) 0 else @max(@as(usize, 1), max_gen),
         sampling,
         req_seed,
     );
+    job.prefill_only = is_prefill_only;
+    job.ephemeral_prefix = pf_opts.ephemeral;
+    job.prefix_tag_hash = pf_opts.prefix_tag_hash;
     job.temp_schedule = temp_schedule;
     job.is_stream = is_stream;
     job.thinking_budget_tokens = reasoning.budget_tokens;
@@ -13924,7 +14904,9 @@ fn handleAnthropicMessagesOpts(
     job.cache_control_on_last_turn = cc_plan.on_last_turn;
     job.cache_checkpoints = cc_plan.checkpoints;
     job.n_cache_checkpoints = cc_plan.n_checkpoints;
-    {
+    if (!is_prefill_only) {
+        job.wave8_warp_pda = warp_pda_handle;
+        warp_pda_handle = null;
         const w8_effort_str: []const u8 = if (!reasoning.enable_thinking) "none" else reasoning.effort.asStr();
         const adaptive_k_on = if (st.wave8_rt) |w8| w8.adaptiveKStarEnabled() else true;
         const kh = wave8.resolveAdaptiveKStarHint(w8_effort_str, adaptive_k_on);
@@ -13957,10 +14939,13 @@ fn handleAnthropicMessagesOpts(
     var stop_filter = StopStreamFilter.init(st.allocator, stops);
     defer stop_filter.deinit();
 
+    const warp_forced_atem_tool = (job.wave8_warp_pda != null and tr.tools != null and (tr.tool_choice == .required or tr.tool_choice == .named));
+    var single_named_buf: [1][]const u8 = undefined;
     var parser = glimmer_tpl.GlimmerStreamParser.init(st.allocator, .{
         .req_tag = req_tag,
-        .prefilled_user = !reasoning.enable_thinking,
-        .tools = filtered_tools.tools,
+        .prefilled_user = if (warp_forced_atem_tool) false else !reasoning.enable_thinking,
+        .tools = anth_render_tools,
+        .allowed_tools = effectiveParserAllowedTools(tr.tools, tr.tool_choice, allowed_tools, &single_named_buf),
     });
     defer parser.deinit();
 
@@ -14239,6 +15224,486 @@ fn handleAnthropicMessages(
     _ = try handleAnthropicMessagesOpts(st, req_body, x_neutr_seed, is_count_tokens, writer, .{});
 }
 
+fn findQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
+    if (query.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
+            if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+        } else if (std.mem.eql(u8, pair, key)) {
+            return "";
+        }
+    }
+    return null;
+}
+
+fn parseQueryBool(val: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(val, "false") or std.mem.eql(u8, val, "0")) return false;
+    return null;
+}
+
+/// Detects the token ID for ASCII `'0'` ONLY when `'0'..'9'` encode as 10 single contiguous
+/// token IDs (`digit0 + 0..9`). Returns `-1` otherwise so the polynomial numeric progression
+/// drafter stays safely disabled on non-contiguous tokenizers.
+pub fn detectContiguousDigit0Token(allocator: std.mem.Allocator, tok: *const tok_mod.Tokenizer) i32 {
+    var base: i32 = -1;
+    var ch: u8 = '0';
+    while (ch <= '9') : (ch += 1) {
+        const s = [_]u8{ch};
+        const ids = glimmer_tok.encodeNoBos(tok, allocator, &s) catch return -1;
+        defer allocator.free(ids);
+        if (ids.len != 1 or ids[0] < 0) return -1;
+        if (ch == '0') {
+            base = ids[0];
+        } else if (ids[0] != base + @as(i32, @intCast(ch - '0'))) {
+            return -1;
+        }
+    }
+    return base;
+}
+
+fn graceDecodeTokens(ctx_raw: ?*anyopaque, allocator: std.mem.Allocator, ids: []const i32) anyerror![]u8 {
+    const tok: *const tok_mod.Tokenizer = @ptrCast(@alignCast(ctx_raw orelse return error.MissingTokenizer));
+    return glimmer_tok.decode(tok, allocator, ids, false);
+}
+
+fn graceEncodeText(ctx_raw: ?*anyopaque, allocator: std.mem.Allocator, utf8: []const u8) anyerror![]i32 {
+    const tok: *const tok_mod.Tokenizer = @ptrCast(@alignCast(ctx_raw orelse return error.MissingTokenizer));
+    return glimmer_tok.encodeNoBos(tok, allocator, utf8);
+}
+
+fn handleSleepOpts(
+    st: *ServerState,
+    req: *const ParsedHttpReq,
+    writer: anytype,
+    opts: HttpSendOpts,
+) !void {
+    const commit = st.getCommitHex();
+    if (st.cfg.admin_keys.len > 0 and !json_util.verifyAdminAuth(req.auth, req.x_admin_key, st.cfg.admin_keys)) {
+        sendOpenAiErrorOpts(st.allocator, writer, 401, "Invalid or missing admin API key for /v1/sleep", "authentication_error", commit[0..], opts);
+        return;
+    }
+
+    var level: i32 = 1;
+    if (findQueryParam(req.query, "level")) |lv_s| {
+        const parsed_lv = std.fmt.parseInt(i32, std.mem.trim(u8, lv_s, " \t\r\n"), 10) catch {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'level' query parameter (expected 1 or 2)", "invalid_request_error", commit[0..], opts);
+            return;
+        };
+        if (parsed_lv != 1 and parsed_lv != 2) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'level' query parameter (expected 1 or 2)", "invalid_request_error", commit[0..], opts);
+            return;
+        }
+        level = parsed_lv;
+    }
+
+    const trimmed_body = std.mem.trim(u8, req.body, " \t\r\n");
+    if (trimmed_body.len > 0) {
+        if (!grammar_pda.validateJsonNestingDepth(trimmed_body, 16)) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "JSON body exceeds maximum nesting depth", "invalid_request_error", commit[0..], opts);
+            return;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, st.allocator, trimmed_body, .{}) catch {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid JSON body", "invalid_request_error", commit[0..], opts);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Request body must be a JSON object", "invalid_request_error", commit[0..], opts);
+            return;
+        }
+        if (parsed.value.object.get("level")) |lv_v| {
+            if (lv_v != .null) {
+                if (lv_v != .integer or (lv_v.integer != 1 and lv_v.integer != 2)) {
+                    sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'level' (expected 1 or 2)", "invalid_request_error", commit[0..], opts);
+                    return;
+                }
+                level = @intCast(lv_v.integer);
+            }
+        }
+    }
+
+    if (st.lib.glimmer_sleep == null) {
+        sendOpenAiErrorOpts(st.allocator, writer, 501, "Loaded CUDA library lacks glimmer_sleep", "not_implemented_error", commit[0..], opts);
+        return;
+    }
+
+    const res = st.submitSleepCmd(.sleep, level) catch |err| {
+        const status: u16 = if (err == error.ServerShuttingDown) 503 else 500;
+        sendOpenAiErrorOpts(st.allocator, writer, status, "Failed to dispatch /v1/sleep", "server_error", commit[0..], opts);
+        return;
+    };
+    if (res.rc != cabi.GLIMMER_OK) {
+        sendOpenAiErrorOpts(st.allocator, writer, 500, "glimmer_sleep failed", "server_error", commit[0..], opts);
+        return;
+    }
+
+    var jbuf: [192]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &jbuf,
+        "{{\"status\":\"sleeping\",\"sleep_level\":{d},\"elapsed_ms\":{d:.3}}}",
+        .{ res.applied_level, json_util.sanitizeFloat(res.elapsed_ms) },
+    ) catch "{\"status\":\"sleeping\",\"sleep_level\":1,\"elapsed_ms\":0.000}";
+    try sendJsonWithCommitOpts(writer, 200, body, commit[0..], opts);
+}
+
+fn handleWakeUpOpts(
+    st: *ServerState,
+    req: *const ParsedHttpReq,
+    writer: anytype,
+    opts: HttpSendOpts,
+) !void {
+    const commit = st.getCommitHex();
+    if (st.cfg.admin_keys.len > 0 and !json_util.verifyAdminAuth(req.auth, req.x_admin_key, st.cfg.admin_keys)) {
+        sendOpenAiErrorOpts(st.allocator, writer, 401, "Invalid or missing admin API key for /v1/wake_up", "authentication_error", commit[0..], opts);
+        return;
+    }
+
+    if (st.lib.glimmer_wake_up == null) {
+        sendOpenAiErrorOpts(st.allocator, writer, 501, "Loaded CUDA library lacks glimmer_wake_up", "not_implemented_error", commit[0..], opts);
+        return;
+    }
+
+    const res = st.submitSleepCmd(.wake_up, 0) catch |err| {
+        const status: u16 = if (err == error.ServerShuttingDown) 503 else 500;
+        sendOpenAiErrorOpts(st.allocator, writer, status, "Failed to dispatch /v1/wake_up", "server_error", commit[0..], opts);
+        return;
+    };
+    if (res.rc != cabi.GLIMMER_OK) {
+        sendOpenAiErrorOpts(st.allocator, writer, 500, "glimmer_wake_up failed", "server_error", commit[0..], opts);
+        return;
+    }
+
+    var jbuf: [192]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &jbuf,
+        "{{\"status\":\"awake\",\"sleep_level\":0,\"elapsed_ms\":{d:.3}}}",
+        .{json_util.sanitizeFloat(res.elapsed_ms)},
+    ) catch "{\"status\":\"awake\",\"sleep_level\":0,\"elapsed_ms\":0.000}";
+    try sendJsonWithCommitOpts(writer, 200, body, commit[0..], opts);
+}
+
+const PrefillPromptResolveError = error{
+    InvalidMessages,
+    InvalidPrompt,
+    InvalidTokens,
+    InvalidReasoning,
+    InvalidTemplateKwargs,
+    InvalidBoolParam,
+    RenderFailed,
+    OutOfMemory,
+};
+
+fn resolvePrefillPromptTokens(
+    st: *ServerState,
+    obj: std.json.ObjectMap,
+) !?[]i32 {
+    if (obj.get("messages")) |mv| {
+        if (mv != .array or mv.array.items.len == 0) return error.InvalidMessages;
+        var tools_slice: ?[]const std.json.Value = null;
+        if (obj.get("tools")) |tv| {
+            if (tv == .array and tv.array.items.len > 0) tools_slice = tv.array.items;
+        }
+        const reasoning = resolveGlimmerReasoning(
+            obj,
+            st.cfg.default_enable_thinking,
+            st.cfg.default_reasoning_effort,
+        ) catch return error.InvalidReasoning;
+        const ct_kwargs = parseChatTemplateKwargs(obj) catch return error.InvalidTemplateKwargs;
+        const add_gen_prompt = parseOptionalBoolStrict(obj, "add_generation_prompt", true) catch return error.InvalidBoolParam;
+        const continue_final_msg = parseOptionalBoolStrict(obj, "continue_final_message", false) catch return error.InvalidBoolParam;
+        const rendered = glimmer_tpl.renderChatPrompt(st.allocator, mv.array.items, .{
+            .tools = tools_slice,
+            .reasoning_effort = reasoning.effort.asStr(),
+            .enable_thinking = reasoning.enable_thinking,
+            .add_generation_prompt = add_gen_prompt and !continue_final_msg,
+            .continue_final_message = continue_final_msg,
+            .cutoff_date = ct_kwargs.cutoff_date,
+            .current_date = ct_kwargs.current_date,
+            .deferred_render_mode = ct_kwargs.deferred_render_mode,
+            .tokenizer = st.tokenizer,
+            .strict_meta_jinja_esc = GLIMMER_CHAT_STRICT_META_ESC,
+        }) catch return error.RenderFailed;
+        defer st.allocator.free(rendered);
+        return try st.segment_cache.encodeNoBos(st.tokenizer, st.allocator, rendered);
+    }
+
+    if (obj.get("tokens")) |tv| {
+        if (tv != .array or tv.array.items.len == 0) return error.InvalidTokens;
+        const out = try st.allocator.alloc(i32, tv.array.items.len);
+        errdefer st.allocator.free(out);
+        const max_vid: i64 = @intCast(st.vocab_size);
+        for (tv.array.items, 0..) |el, idx| {
+            if (el != .integer or el.integer < 0 or el.integer >= max_vid) return error.InvalidTokens;
+            out[idx] = @intCast(el.integer);
+        }
+        return out;
+    }
+
+    if (obj.get("prompt")) |pv| {
+        switch (pv) {
+            .string => |s| {
+                return try st.segment_cache.encodeEnsureBos(st.tokenizer, st.allocator, s);
+            },
+            .array => |arr| {
+                if (arr.items.len == 0) return error.InvalidPrompt;
+                if (arr.items[0] == .integer) {
+                    const out = try st.allocator.alloc(i32, arr.items.len);
+                    errdefer st.allocator.free(out);
+                    const max_vid: i64 = @intCast(st.vocab_size);
+                    for (arr.items, 0..) |el, idx| {
+                        if (el != .integer or el.integer < 0 or el.integer >= max_vid) return error.InvalidTokens;
+                        out[idx] = @intCast(el.integer);
+                    }
+                    return out;
+                } else if (arr.items[0] == .string) {
+                    return try st.segment_cache.encodeEnsureBos(st.tokenizer, st.allocator, arr.items[0].string);
+                }
+                return error.InvalidPrompt;
+            },
+            else => return error.InvalidPrompt,
+        }
+    }
+
+    return null;
+}
+
+fn handlePrefillPostOpts(
+    st: *ServerState,
+    req_body: []const u8,
+    writer: anytype,
+    opts: HttpSendOpts,
+) !bool {
+    const commit = st.getCommitHex();
+    if (!grammar_pda.validateJsonNestingDepth(req_body, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "JSON body exceeds maximum nesting depth", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    }
+    var parsed = std.json.parseFromSlice(std.json.Value, st.allocator, req_body, .{}) catch {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid JSON body", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "Request body must be a JSON object", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    }
+    const obj = parsed.value.object;
+
+    const pf_opts = parsePrefillControlOpts(obj) catch {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'ephemeral' or 'prefix_id' parameter", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    const prefix_id_str: ?[]const u8 = if (findJsonOptWithExtraBody(obj, "prefix_id")) |v|
+        (if (v == .string and v.string.len > 0) v.string else null)
+    else
+        null;
+
+    const prompt_toks_opt = resolvePrefillPromptTokens(st, obj) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = switch (err) {
+            error.InvalidMessages => "'messages' must be a non-empty array",
+            error.InvalidTokens => "Invalid or out-of-range token ID in 'tokens'/'prompt'",
+            error.InvalidPrompt => "'prompt' must be a string or non-empty array",
+            error.InvalidReasoning => "Invalid reasoning_effort / reasoning_strength",
+            error.InvalidTemplateKwargs => "Invalid chat_template_kwargs",
+            error.InvalidBoolParam => "Invalid boolean template option",
+            error.RenderFailed => "Failed to render prefill chat prompt",
+            else => "Failed to tokenize prefill prompt",
+        };
+        sendOpenAiErrorOpts(st.allocator, writer, 400, msg, "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    const prompt_toks = prompt_toks_opt orelse {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "POST /v1/prefill requires 'messages', 'prompt', or 'tokens'", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    };
+    var prompt_owned = true;
+    defer if (prompt_owned) st.allocator.free(prompt_toks);
+
+    const prompt_len = prompt_toks.len;
+    if (prompt_len == 0 or validatePromptBudget(prompt_len, st.cfg.max_context, 0) == null) {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "Prompt is empty or exceeds max_context", "invalid_request_error", commit[0..], opts);
+        return opts.keep_alive;
+    }
+
+    const req_model = resolveResponseModelName(st.served_models, jsonStr(obj, "model"));
+    const req_id_num = st.req_counter.fetchAdd(1, .monotonic) + 1;
+    _ = st.total_requests.fetchAdd(1, .monotonic);
+    const req_seed = resolveRequestSeed(obj, null, req_id_num, prompt_toks);
+    const cert_mode = resolveCertModeForConfig(0.0, st.cfg, st.has_dflash);
+
+    const job = try GlimmerJob.create(
+        st.allocator,
+        prompt_toks,
+        null,
+        0,
+        .{ .seed = req_seed },
+        req_seed,
+    );
+    job.prefill_only = true;
+    job.ephemeral_prefix = pf_opts.ephemeral;
+    job.prefix_tag_hash = pf_opts.prefix_tag_hash;
+    prompt_owned = false;
+    defer {
+        st.cancelJob(job);
+        job.events.close();
+        job.release(st.allocator);
+    }
+
+    const t0 = std.time.nanoTimestamp();
+    st.enqueueJob(job) catch |err| {
+        if (err == error.QueueFull) {
+            var q_opts = opts;
+            q_opts.retry_after_sec = 1;
+            sendOpenAiErrorOpts(st.allocator, writer, 429, "Server queue is full; please retry shortly", "rate_limit_error", commit[0..], q_opts);
+            return opts.keep_alive;
+        }
+        sendOpenAiErrorOpts(st.allocator, writer, 503, "Server shutting down", "server_error", commit[0..], opts);
+        return false;
+    };
+
+    var cached_tokens: usize = 0;
+    var err_msg: ?[]const u8 = null;
+    var client_disconnected = false;
+    var ev_batch: [16]JobEvent = undefined;
+    while (true) {
+        const pop = job.events.popBatchTimed(&ev_batch, 250);
+        if (pop.timed_out) {
+            if (opts.client_fd) |cfd| {
+                if (isClientDisconnected(cfd)) {
+                    client_disconnected = true;
+                    st.cancelJob(job);
+                    break;
+                }
+            }
+            continue;
+        }
+        if (pop.count == 0 and pop.closed) break;
+        for (ev_batch[0..pop.count]) |ev| {
+            switch (ev) {
+                .prefill_done => |pd| cached_tokens = pd.cached_tokens,
+                .err => |em| err_msg = em,
+                else => {},
+            }
+        }
+        if (pop.closed) break;
+    }
+    if (client_disconnected) return false;
+    if (err_msg) |em| {
+        sendOpenAiErrorOpts(st.allocator, writer, 500, em, "server_error", commit[0..], opts);
+        return opts.keep_alive;
+    }
+
+    const dt_ns = std.time.nanoTimestamp() - t0;
+    const elapsed_ms: f64 = if (dt_ns > 0) @as(f64, @floatFromInt(dt_ns)) / 1.0e6 else 0.0;
+    const prefilled_tokens = prompt_len -| cached_tokens;
+
+    var out = std.ArrayList(u8).init(st.allocator);
+    defer out.deinit();
+    const w = out.writer();
+    try w.writeAll("{\"object\":\"prefill\",\"model\":");
+    try std.json.stringify(req_model, .{}, w);
+    if (prefix_id_str) |pid| {
+        try w.writeAll(",\"prefix_id\":");
+        try std.json.stringify(pid, .{}, w);
+    }
+    try w.print(
+        ",\"prompt_tokens\":{d},\"cached_tokens\":{d},\"prefilled_tokens\":{d},\"ephemeral\":{},\"finish_reason\":\"prefill_only\",\"elapsed_ms\":{d:.3}}}",
+        .{ prompt_len, cached_tokens, prefilled_tokens, pf_opts.ephemeral, json_util.sanitizeFloat(elapsed_ms) },
+    );
+    var pbuf: [64]u8 = undefined;
+    const prov = st.buildProvenance(&pbuf, cert_mode, req_seed);
+    try sendJsonEx(writer, 200, out.items, prov, opts);
+    return opts.keep_alive;
+}
+
+fn handlePrefillDeleteOpts(
+    st: *ServerState,
+    req: *const ParsedHttpReq,
+    writer: anytype,
+    opts: HttpSendOpts,
+) !void {
+    const commit = st.getCommitHex();
+    var tag_hash: ?u64 = null;
+    var evict_children = false;
+
+    if (findQueryParam(req.query, "prefix_id")) |pid| {
+        if (pid.len > 0) tag_hash = hashPrefixTag(pid);
+    }
+    if (findQueryParam(req.query, "evict_children")) |ec_s| {
+        evict_children = parseQueryBool(ec_s) orelse {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'evict_children' query parameter (expected boolean)", "invalid_request_error", commit[0..], opts);
+            return;
+        };
+    }
+
+    var tokens_opt: ?[]i32 = null;
+    defer if (tokens_opt) |t| st.allocator.free(t);
+
+    const trimmed_body = std.mem.trim(u8, req.body, " \t\r\n");
+    if (trimmed_body.len > 0) {
+        if (!grammar_pda.validateJsonNestingDepth(trimmed_body, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "JSON body exceeds maximum nesting depth", "invalid_request_error", commit[0..], opts);
+            return;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, st.allocator, trimmed_body, .{}) catch {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid JSON body", "invalid_request_error", commit[0..], opts);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Request body must be a JSON object", "invalid_request_error", commit[0..], opts);
+            return;
+        }
+        const obj = parsed.value.object;
+        if (findJsonOptWithExtraBody(obj, "prefix_id")) |v| {
+            if (v != .null) {
+                if (v != .string) {
+                    sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'prefix_id' (expected string)", "invalid_request_error", commit[0..], opts);
+                    return;
+                }
+                if (v.string.len > 0) tag_hash = hashPrefixTag(v.string);
+            }
+        }
+        if (findJsonOptWithExtraBody(obj, "evict_children")) |v| {
+            if (v != .null) {
+                if (v != .bool) {
+                    sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'evict_children' (expected boolean)", "invalid_request_error", commit[0..], opts);
+                    return;
+                }
+                evict_children = v.bool;
+            }
+        }
+        tokens_opt = resolvePrefillPromptTokens(st, obj) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid 'messages', 'prompt', or 'tokens' in DELETE /v1/prefill", "invalid_request_error", commit[0..], opts);
+            return;
+        };
+    }
+
+    if (tag_hash == null and tokens_opt == null) {
+        sendOpenAiErrorOpts(st.allocator, writer, 400, "DELETE /v1/prefill requires 'prefix_id', 'messages', 'prompt', or 'tokens'", "invalid_request_error", commit[0..], opts);
+        return;
+    }
+
+    const stats = st.submitEvictCmd(tag_hash, tokens_opt, evict_children) catch |err| {
+        const status: u16 = if (err == error.ServerShuttingDown) 503 else 500;
+        sendOpenAiErrorOpts(st.allocator, writer, status, "Failed to evict prefix cache entries", "server_error", commit[0..], opts);
+        return;
+    };
+
+    var jbuf: [160]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &jbuf,
+        "{{\"evicted\":{d},\"freed_bytes\":{d}}}",
+        .{ stats.evicted, stats.freed_bytes },
+    ) catch "{\"evicted\":0,\"freed_bytes\":0}";
+    try sendJsonWithCommitOpts(writer, 200, body, commit[0..], opts);
+}
+
 // =============================================================================
 // =============================================================================
 
@@ -14250,7 +15715,7 @@ pub fn writeOptionsResponse(writer: anytype, path: []const u8, commit_hex: []con
             "HTTP/1.1 204 No Content\r\n" ++
                 "X-NeuTR-Model-Commit: {s}\r\n" ++
                 "Access-Control-Allow-Origin: *\r\n" ++
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+                "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" ++
                 "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, X-NeuTR-Seed, Anthropic-Version\r\n" ++
                 "Content-Length: 0\r\n" ++
                 "Connection: {s}\r\n\r\n",
@@ -14365,6 +15830,53 @@ fn handleConnNoClose(st: *ServerState, conn: std.net.Server.Connection) void {
             continue;
         }
 
+        if (std.mem.eql(u8, req.path, "/v1/sleep")) {
+            if (!std.mem.eql(u8, req.method, "POST")) {
+                sendOpenAiErrorOpts(st.allocator, writer, 405, "Method not allowed", "invalid_request_error", commit[0..], pub_opts);
+                if (!keep_alive) return;
+                continue;
+            }
+            handleSleepOpts(st, &req, writer, pub_opts) catch |err| {
+                std.log.err("[GLIMMER] /v1/sleep error: {}", .{err});
+                return;
+            };
+            if (!keep_alive) return;
+            continue;
+        }
+        if (std.mem.eql(u8, req.path, "/v1/wake_up")) {
+            if (!std.mem.eql(u8, req.method, "POST")) {
+                sendOpenAiErrorOpts(st.allocator, writer, 405, "Method not allowed", "invalid_request_error", commit[0..], pub_opts);
+                if (!keep_alive) return;
+                continue;
+            }
+            handleWakeUpOpts(st, &req, writer, pub_opts) catch |err| {
+                std.log.err("[GLIMMER] /v1/wake_up error: {}", .{err});
+                return;
+            };
+            if (!keep_alive) return;
+            continue;
+        }
+        if (std.mem.eql(u8, req.path, "/v1/prefill")) {
+            if (std.mem.eql(u8, req.method, "POST")) {
+                const ka_ok = handlePrefillPostOpts(st, req.body, writer, pub_opts) catch |err| {
+                    std.log.err("[GLIMMER] POST /v1/prefill error: {}", .{err});
+                    return;
+                };
+                if (!ka_ok) return;
+                continue;
+            }
+            if (std.mem.eql(u8, req.method, "DELETE")) {
+                handlePrefillDeleteOpts(st, &req, writer, pub_opts) catch |err| {
+                    std.log.err("[GLIMMER] DELETE /v1/prefill error: {}", .{err});
+                    return;
+                };
+                if (!keep_alive) return;
+                continue;
+            }
+            sendOpenAiErrorOpts(st.allocator, writer, 405, "Method not allowed", "invalid_request_error", commit[0..], pub_opts);
+            if (!keep_alive) return;
+            continue;
+        }
         if (std.mem.eql(u8, req.path, "/v1/models")) {
             handleModelsOpts(st, writer, pub_opts) catch return;
             if (!keep_alive) return;
@@ -14847,16 +16359,22 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
                         .{ effective_slots, grace_spec.MAX_SLOTS, grace_spec.MAX_SLOTS, effective_slots - 1 },
                     );
                 }
+                const digit0_tok = detectContiguousDigit0Token(allocator, &tokenizer);
                 const wcfg = grace_spec.GraceWorkerConfig{
                     .max_slots = @min(@as(usize, @intCast(effective_slots)), grace_spec.MAX_SLOTS),
                     .enable_corpus = (grace_corpus != null and grace_corpus.?.isReady()),
+                    .digit0_tok = digit0_tok,
+                    .decode_fn = graceDecodeTokens,
+                    .encode_fn = graceEncodeText,
+                    .codec_ctx = @ptrCast(&tokenizer),
                 };
                 if (grace_spec.GlimmerGraceWorker.init(allocator, wcfg, mb, av, grace_corpus)) |gw| {
                     if (gw.start()) |_| {
                         grace_worker_opt = gw;
-                        std.log.info("[GLIMMER-ZIG] Wave 4-N5 Grace coherent worker active (alpha_vocab={}, corpus_files={d}, cancel_mask={})", .{
+                        std.log.info("[GLIMMER-ZIG] Wave 4-N5 Grace coherent worker active (alpha_vocab={}, corpus_files={d}, digit0_tok={d}, cancel_mask={})", .{
                             av.vocab_loaded,
                             if (grace_corpus) |gc| gc.fileCount() else 0,
+                            digit0_tok,
                             grace_cancel_ptr != null,
                         });
                     } else |err| {
@@ -25481,4 +26999,740 @@ test "initSelectiveKvForEngine enforces hard :8085 lossless firewall and configu
     try std.testing.expect(skv_obj.get("active").?.bool);
     try std.testing.expectEqual(@as(i64, 9), skv_obj.get("steps_certified").?.integer);
     try std.testing.expectEqual(@as(i64, 1), skv_obj.get("steps_fallback_exact").?.integer);
+}
+
+test "PrefixCache: exact-hit Resume, cached_argmax, ephemeral priority eviction & evictMatching" {
+    const alloc = std.testing.allocator;
+    const MockPc = struct {
+        gpu_saves: usize = 0,
+        gpu_loads: usize = 0,
+        gpu_frees: usize = 0,
+        host_saves: usize = 0,
+        host_loads: usize = 0,
+        next_argmax: i32 = 4242,
+
+        fn dummyCreate(_: [*:0]const u8, _: ?[*:0]const u8, _: ?*const cabi.GlimmerSplinePack, _: i32, _: i32, _: u32) callconv(.c) ?*anyopaque {
+            return null;
+        }
+        fn dummyDestroy(_: *anyopaque) callconv(.c) void {}
+        fn dummyReset(_: *anyopaque) callconv(.c) void {}
+        fn slotReset(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return cabi.GLIMMER_OK;
+        }
+        fn seqLen(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn slotSeqLen(_: *const anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn vocabSize(_: *const anyopaque) callconv(.c) i32 {
+            return 202048;
+        }
+        fn hasDflash(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn hasVit(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn getConfig(_: *const anyopaque, out: *cabi.GlimmerConfig) callconv(.c) i32 {
+            out.* = .{};
+            return cabi.GLIMMER_OK;
+        }
+        fn prefill(_: *anyopaque, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn slotPrefill(_: *anyopaque, _: i32, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn decodeStep(_: *anyopaque, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn telemetry(_: *const anyopaque, out: *cabi.GlimmerTelemetry) callconv(.c) i32 {
+            out.* = .{};
+            return cabi.GLIMMER_OK;
+        }
+        fn resetTelemetry(_: *anyopaque) callconv(.c) void {}
+        fn gpuSave(raw: *anyopaque, _: i32, _: i32, out_bytes: ?*usize) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.gpu_saves += 1;
+            if (out_bytes) |ob| ob.* = 4096;
+            return cabi.GLIMMER_OK;
+        }
+        fn gpuLoad(raw: *anyopaque, _: i32, _: i32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.gpu_loads += 1;
+            return cabi.GLIMMER_OK;
+        }
+        fn gpuFree(raw: *anyopaque, _: i32) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.gpu_frees += 1;
+        }
+        fn hostSave(raw: *const anyopaque, _: i32, dst: ?*anyopaque, cap: usize, out_written: *usize) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            out_written.* = 1024;
+            if (dst == null or cap < 1024) return cabi.GLIMMER_ERR_BUFFER_SMALL;
+            const bytes: [*]u8 = @ptrCast(dst.?);
+            @memset(bytes[0..1024], 0x5A);
+            self.host_saves += 1;
+            return cabi.GLIMMER_OK;
+        }
+        fn hostLoad(raw: *anyopaque, _: i32, _: *const anyopaque, _: usize) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.host_loads += 1;
+            return cabi.GLIMMER_OK;
+        }
+        fn cachedArgmax(raw: *const anyopaque, _: i32) callconv(.c) i32 {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.next_argmax;
+        }
+    };
+
+    var mock = MockPc{};
+    var lib = cabi.GlimmerCabi{
+        .handle = undefined,
+        .glimmer_create = &MockPc.dummyCreate,
+        .glimmer_destroy = &MockPc.dummyDestroy,
+        .glimmer_reset = &MockPc.dummyReset,
+        .glimmer_slot_reset = &MockPc.slotReset,
+        .glimmer_seq_len = &MockPc.seqLen,
+        .glimmer_slot_seq_len = &MockPc.slotSeqLen,
+        .glimmer_vocab_size = &MockPc.vocabSize,
+        .glimmer_has_dflash = &MockPc.hasDflash,
+        .glimmer_has_vit = &MockPc.hasVit,
+        .glimmer_get_config = &MockPc.getConfig,
+        .glimmer_prefill = &MockPc.prefill,
+        .glimmer_slot_prefill = &MockPc.slotPrefill,
+        .glimmer_decode_step = &MockPc.decodeStep,
+        .glimmer_telemetry = &MockPc.telemetry,
+        .glimmer_reset_telemetry = &MockPc.resetTelemetry,
+        .glimmer_gpu_prefix_save = &MockPc.gpuSave,
+        .glimmer_gpu_prefix_load = &MockPc.gpuLoad,
+        .glimmer_gpu_prefix_free = &MockPc.gpuFree,
+        .glimmer_host_prefix_save = &MockPc.hostSave,
+        .glimmer_host_prefix_load = &MockPc.hostLoad,
+        .glimmer_slot_cached_argmax = &MockPc.cachedArgmax,
+    };
+
+    // 2 GPU slots max so inserting a 3rd entry forces victim selection!
+    var pc = PrefixCache.initWithBudgets(alloc, 4, 4, 2, 16, null);
+    defer pc.deinit(&lib, @ptrCast(&mock));
+
+    var p_perm: [40]i32 = undefined;
+    var p_eph: [40]i32 = undefined;
+    var p_child: [48]i32 = undefined;
+    for (0..40) |i| {
+        p_perm[i] = @intCast(100 + i);
+        p_eph[i] = @intCast(500 + i);
+        p_child[i] = p_perm[i];
+    }
+    for (40..48) |i| p_child[i] = @intCast(900 + i);
+
+    const tag_perm = hashPrefixTag("agent-root");
+    const tag_eph = hashPrefixTag("speculative-branch");
+
+    // 1. Save permanent entry (older) then ephemeral entry (newer!)
+    mock.next_argmax = 777;
+    try std.testing.expect(pc.trySaveWithOpts(&lib, @ptrCast(&mock), 0, &p_perm, .{
+        .force_save = true,
+        .ephemeral = false,
+        .tag_hash = tag_perm,
+    }));
+    mock.next_argmax = 888;
+    try std.testing.expect(pc.trySaveWithOpts(&lib, @ptrCast(&mock), 0, &p_eph, .{
+        .force_save = true,
+        .ephemeral = true,
+        .tag_hash = tag_eph,
+    }));
+
+    // 2. Strict prefix restore (`allow_exact = false`) MUST NOT return exact length!
+    const strict_res = pc.tryRestoreWithOpts(&lib, @ptrCast(&mock), 0, &p_perm, false, false);
+    try std.testing.expectEqual(@as(usize, 0), strict_res.tokens);
+    try std.testing.expect(!strict_res.exact_hit);
+
+    // 3. Exact-hit Resume (`allow_exact = true`) hits all 40 tokens and returns cached_argmax_tok == 777!
+    const exact_res = pc.tryRestoreWithOpts(&lib, @ptrCast(&mock), 0, &p_perm, true, false);
+    try std.testing.expectEqual(@as(usize, 40), exact_res.tokens);
+    try std.testing.expect(exact_res.exact_hit);
+    try std.testing.expectEqual(@as(i32, 777), exact_res.cached_argmax_tok);
+
+    // 4. Inserting a 3rd entry into a 2-slot GPU cache MUST evict the NEWER `ephemeral == true`
+    //    entry BEFORE the older permanent entry!
+    mock.next_argmax = 999;
+    try std.testing.expect(pc.trySaveWithOpts(&lib, @ptrCast(&mock), 0, &p_child, .{
+        .force_save = true,
+        .ephemeral = false,
+        .tag_hash = hashPrefixTag("agent-child"),
+    }));
+    try std.testing.expect(pc.findExact(&p_eph) == null);
+    try std.testing.expect(pc.findExact(&p_perm) != null);
+    try std.testing.expect(pc.findExact(&p_child) != null);
+
+    // 5. `evictMatching` with `evict_children = false` evicts ONLY exact `p_perm` (leaving `p_child`)!
+    const ev1 = pc.evictMatching(&lib, @ptrCast(&mock), null, &p_perm, false);
+    try std.testing.expectEqual(@as(usize, 1), ev1.evicted);
+    try std.testing.expectEqual(@as(usize, 4096), ev1.freed_bytes);
+    try std.testing.expect(pc.findExact(&p_perm) == null);
+    try std.testing.expect(pc.findExact(&p_child) != null);
+
+    // 6. Re-add `p_perm`, then `evictMatching(..., evict_children = true)` evicts BOTH parent + child!
+    try std.testing.expect(pc.trySaveWithOpts(&lib, @ptrCast(&mock), 0, &p_perm, .{
+        .force_save = true,
+        .ephemeral = false,
+        .tag_hash = tag_perm,
+    }));
+    const ev2 = pc.evictMatching(&lib, @ptrCast(&mock), null, &p_perm, true);
+    try std.testing.expectEqual(@as(usize, 2), ev2.evicted);
+    try std.testing.expectEqual(@as(usize, 8192), ev2.freed_bytes);
+    try std.testing.expectEqual(@as(usize, 0), pc.entries.items.len);
+}
+
+test "allowed_tools validation, prefix-preserving tool_choice, max_tokens=0 & detectContiguousDigit0Token" {
+    const alloc = std.testing.allocator;
+
+    // 1. validatePromptBudget allows max_tokens == 0 at exact max_context, rejects > max_context
+    try std.testing.expectEqual(@as(?usize, 0), validatePromptBudget(4096, 4096, 0));
+    try std.testing.expectEqual(@as(?usize, null), validatePromptBudget(4097, 4096, 0));
+    try std.testing.expectEqual(@as(?usize, null), validatePromptBudget(4096, 4096, 1));
+
+    // 2. parseAllowedTools fail-closed validation
+    const tools_json =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}},
+        \\ {"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}]
+    ;
+    var pt = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
+    defer pt.deinit();
+    const tools_slice = pt.value.array.items;
+
+    // Valid top-level subset
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"allowed_tools\":[\"read_file\"]}", .{});
+        defer p.deinit();
+        const alw = (try parseAllowedTools(alloc, p.value.object, tools_slice, .auto)).?;
+        defer alloc.free(alw);
+        try std.testing.expectEqual(@as(usize, 1), alw.len);
+        try std.testing.expectEqualStrings("read_file", alw[0]);
+    }
+    // Valid nested inside extra_body + empty subset allowed under tool_choice=auto
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extra_body\":{\"allowed_tools\":[]}}", .{});
+        defer p.deinit();
+        const alw = (try parseAllowedTools(alloc, p.value.object, tools_slice, .auto)).?;
+        defer alloc.free(alw);
+        try std.testing.expectEqual(@as(usize, 0), alw.len);
+    }
+    // Reject non-string entry
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"allowed_tools\":[123]}", .{});
+        defer p.deinit();
+        try std.testing.expectError(error.InvalidAllowedTools, parseAllowedTools(alloc, p.value.object, tools_slice, .auto));
+    }
+    // Reject undeclared tool
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"allowed_tools\":[\"delete_db\"]}", .{});
+        defer p.deinit();
+        try std.testing.expectError(error.UnknownAllowedTool, parseAllowedTools(alloc, p.value.object, tools_slice, .auto));
+    }
+    // Reject conflict with tool_choice=.named(X) where X not in allowed_tools
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"allowed_tools\":[\"read_file\"]}", .{});
+        defer p.deinit();
+        try std.testing.expectError(error.AllowedToolsConflictWithToolChoice, parseAllowedTools(alloc, p.value.object, tools_slice, .{ .named = "write_file" }));
+    }
+    // Reject conflict with tool_choice=.required and allowed_tools=[]
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"allowed_tools\":[]}", .{});
+        defer p.deinit();
+        try std.testing.expectError(error.AllowedToolsConflictWithToolChoice, parseAllowedTools(alloc, p.value.object, tools_slice, .required));
+    }
+
+    // 3. resolveToolWarpPdaConstraint maps tool_choice + allowed_tools cleanly
+    const sub = [_][]const u8{"read_file"};
+    switch (resolveToolWarpPdaConstraint(tools_slice, .none, null).?) {
+        .auto_subset => |s| try std.testing.expectEqual(@as(usize, 0), s.len),
+        else => return error.UnexpectedConstraint,
+    }
+    switch (resolveToolWarpPdaConstraint(tools_slice, .required, &sub).?) {
+        .required_subset => |s| try std.testing.expectEqual(@as(usize, 1), s.len),
+        else => return error.UnexpectedConstraint,
+    }
+    switch (resolveToolWarpPdaConstraint(tools_slice, .auto, &sub).?) {
+        .auto_subset => |s| try std.testing.expectEqual(@as(usize, 1), s.len),
+        else => return error.UnexpectedConstraint,
+    }
+
+    // 4. detectContiguousDigit0Token on synthetic byte-level tokenizer (ASCII '0'..'9' == 48..57)
+    var tj = std.ArrayList(u8).init(alloc);
+    defer tj.deinit();
+    const tw = tj.writer();
+    try tw.writeAll("{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    const bl_table: [256]u21 = comptime blk: {
+        var used = [_]bool{false} ** 256;
+        var fwd = [_]u21{0} ** 256;
+        var c: usize = 33;
+        while (c <= 126) : (c += 1) {
+            used[c] = true;
+            fwd[c] = @intCast(c);
+        }
+        c = 161;
+        while (c <= 172) : (c += 1) {
+            used[c] = true;
+            fwd[c] = @intCast(c);
+        }
+        c = 174;
+        while (c <= 255) : (c += 1) {
+            used[c] = true;
+            fwd[c] = @intCast(c);
+        }
+        var n: u21 = 0;
+        for (0..256) |b| {
+            if (!used[b]) {
+                fwd[b] = 256 + n;
+                n += 1;
+            }
+        }
+        break :blk fwd;
+    };
+    for (0..256) |b| {
+        if (b > 0) try tw.writeByte(',');
+        var u8buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(bl_table[b], &u8buf) catch unreachable;
+        try std.json.stringify(u8buf[0..len], .{}, tw);
+        try tw.print(":{d}", .{b});
+    }
+    try tw.writeAll("},\"merges\":[]},\"added_tokens\":[]}");
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tj.items);
+    defer tok.deinit();
+    try std.testing.expectEqual(@as(i32, '0'), detectContiguousDigit0Token(alloc, &tok));
+}
+
+test "glimmer_server: VMM sleep/wake, auto-wake, POST/DELETE /v1/prefill & Zero-Layer Exact-Hit Resume" {
+    const alloc = std.testing.allocator;
+
+    // Build synthetic byte-level tokenizer
+    var tj = std.ArrayList(u8).init(alloc);
+    defer tj.deinit();
+    const tw = tj.writer();
+    try tw.writeAll("{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    const bl_table: [256]u21 = comptime blk: {
+        var used = [_]bool{false} ** 256;
+        var fwd = [_]u21{0} ** 256;
+        var c: usize = 33;
+        while (c <= 126) : (c += 1) {
+            used[c] = true;
+            fwd[c] = @intCast(c);
+        }
+        c = 161;
+        while (c <= 172) : (c += 1) {
+            used[c] = true;
+            fwd[c] = @intCast(c);
+        }
+        c = 174;
+        while (c <= 255) : (c += 1) {
+            used[c] = true;
+            fwd[c] = @intCast(c);
+        }
+        var n: u21 = 0;
+        for (0..256) |b| {
+            if (!used[b]) {
+                fwd[b] = 256 + n;
+                n += 1;
+            }
+        }
+        break :blk fwd;
+    };
+    for (0..256) |b| {
+        if (b > 0) try tw.writeByte(',');
+        var u8buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(bl_table[b], &u8buf) catch unreachable;
+        try std.json.stringify(u8buf[0..len], .{}, tw);
+        try tw.print(":{d}", .{b});
+    }
+    try tw.writeAll("},\"merges\":[]},\"added_tokens\":[");
+    const specials = [_]struct { text: []const u8, id: i32 }{
+        .{ .text = glimmer_tok.BOS_TOKEN, .id = glimmer_tok.BOS_ID },
+        .{ .text = glimmer_tok.EOS_TOKEN, .id = glimmer_tok.EOS_ID },
+        .{ .text = glimmer_tok.EOM_TOKEN, .id = glimmer_tok.EOM_ID },
+        .{ .text = glimmer_tok.EOT_TOKEN, .id = glimmer_tok.EOT_ID },
+        .{ .text = glimmer_tok.START_TOKEN, .id = glimmer_tok.START_ID },
+        .{ .text = glimmer_tok.MESSAGE_TOKEN, .id = glimmer_tok.MESSAGE_ID },
+    };
+    for (specials, 0..) |sp, i| {
+        if (i > 0) try tw.writeByte(',');
+        try tw.print("{{\"id\":{d},\"content\":", .{sp.id});
+        try std.json.stringify(sp.text, .{}, tw);
+        try tw.writeAll(",\"special\":true}");
+    }
+    try tw.writeAll("]}");
+
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tj.items);
+    defer tok.deinit();
+
+    const MockSrv = struct {
+        sleeping: bool = false,
+        sleep_calls: usize = 0,
+        last_sleep_level: i32 = 0,
+        wake_calls: usize = 0,
+        prefill_chunk_calls: usize = 0,
+        prefill_chunk_final_calls: usize = 0,
+        resume_lm_head_calls: usize = 0,
+        gpu_prefix_saves: usize = 0,
+        gpu_prefix_loads: usize = 0,
+        gpu_prefix_frees: usize = 0,
+        telemetry_while_sleeping: usize = 0,
+
+        fn dummyCreate(_: [*:0]const u8, _: ?[*:0]const u8, _: ?*const cabi.GlimmerSplinePack, _: i32, _: i32, _: u32) callconv(.c) ?*anyopaque {
+            return null;
+        }
+        fn dummyDestroy(_: *anyopaque) callconv(.c) void {}
+        fn dummyReset(_: *anyopaque) callconv(.c) void {}
+        fn slotReset(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return cabi.GLIMMER_OK;
+        }
+        fn seqLen(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn slotSeqLen(_: *const anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn vocabSize(_: *const anyopaque) callconv(.c) i32 {
+            return @intCast(glimmer_tok.VOCAB_SIZE);
+        }
+        fn hasDflash(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn hasVit(_: *const anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+        fn getConfig(_: *const anyopaque, out: *cabi.GlimmerConfig) callconv(.c) i32 {
+            out.* = .{};
+            return cabi.GLIMMER_OK;
+        }
+        fn prefill(_: *anyopaque, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 'A';
+        }
+        fn slotPrefill(_: *anyopaque, _: i32, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 'A';
+        }
+        fn slotPrefillChunk(raw: *anyopaque, _: i32, _: [*]const i32, _: i32, _: i32, is_final: i32, _: ?[*]f32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.prefill_chunk_calls += 1;
+            if (is_final != 0) {
+                self.prefill_chunk_final_calls += 1;
+                return 'A';
+            }
+            return cabi.GLIMMER_OK;
+        }
+        fn decodeStep(_: *anyopaque, _: i32, out_logits: ?[*]f32) callconv(.c) i32 {
+            if (out_logits) |lg| {
+                @memset(lg[0..glimmer_tok.VOCAB_SIZE], -10.0);
+                lg[@intCast(glimmer_tok.EOT_ID)] = 50.0;
+            }
+            return glimmer_tok.EOT_ID;
+        }
+        fn gpuPrefixSave(raw: *anyopaque, _: i32, _: i32, out_bytes: ?*usize) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.gpu_prefix_saves += 1;
+            if (out_bytes) |ob| ob.* = 8192;
+            return cabi.GLIMMER_OK;
+        }
+        fn gpuPrefixLoad(raw: *anyopaque, _: i32, _: i32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.gpu_prefix_loads += 1;
+            return cabi.GLIMMER_OK;
+        }
+        fn gpuPrefixFree(raw: *anyopaque, _: i32) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.gpu_prefix_frees += 1;
+        }
+        fn sleepFn(raw: *anyopaque, level: i32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sleeping = true;
+            self.sleep_calls += 1;
+            self.last_sleep_level = level;
+            return cabi.GLIMMER_OK;
+        }
+        fn wakeFn(raw: *anyopaque) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sleeping = false;
+            self.wake_calls += 1;
+            return cabi.GLIMMER_OK;
+        }
+        fn isSleepingFn(raw: *const anyopaque) callconv(.c) i32 {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return if (self.sleeping) 1 else 0;
+        }
+        fn resumeLmHead(raw: *anyopaque, _: i32, out_logits: ?[*]f32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.resume_lm_head_calls += 1;
+            if (out_logits) |lg| {
+                @memset(lg[0..glimmer_tok.VOCAB_SIZE], -10.0);
+                lg['Z'] = 50.0;
+            }
+            return 'Z';
+        }
+        fn cachedArgmax(_: *const anyopaque, _: i32) callconv(.c) i32 {
+            return 'K';
+        }
+        fn telemetry(raw: *const anyopaque, out: *cabi.GlimmerTelemetry) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.sleeping) self.telemetry_while_sleeping += 1;
+            out.* = .{ .unsafe_excess_total = 0.0 };
+            return cabi.GLIMMER_OK;
+        }
+        fn resetTelemetry(_: *anyopaque) callconv(.c) void {}
+    };
+
+    var mock = MockSrv{};
+    var mock_lib = cabi.GlimmerCabi{
+        .handle = undefined,
+        .glimmer_create = &MockSrv.dummyCreate,
+        .glimmer_destroy = &MockSrv.dummyDestroy,
+        .glimmer_reset = &MockSrv.dummyReset,
+        .glimmer_slot_reset = &MockSrv.slotReset,
+        .glimmer_seq_len = &MockSrv.seqLen,
+        .glimmer_slot_seq_len = &MockSrv.slotSeqLen,
+        .glimmer_vocab_size = &MockSrv.vocabSize,
+        .glimmer_has_dflash = &MockSrv.hasDflash,
+        .glimmer_has_vit = &MockSrv.hasVit,
+        .glimmer_get_config = &MockSrv.getConfig,
+        .glimmer_prefill = &MockSrv.prefill,
+        .glimmer_slot_prefill = &MockSrv.slotPrefill,
+        .glimmer_slot_prefill_chunk = &MockSrv.slotPrefillChunk,
+        .glimmer_decode_step = &MockSrv.decodeStep,
+        .glimmer_gpu_prefix_save = &MockSrv.gpuPrefixSave,
+        .glimmer_gpu_prefix_load = &MockSrv.gpuPrefixLoad,
+        .glimmer_gpu_prefix_free = &MockSrv.gpuPrefixFree,
+        .glimmer_sleep = &MockSrv.sleepFn,
+        .glimmer_wake_up = &MockSrv.wakeFn,
+        .glimmer_is_sleeping = &MockSrv.isSleepingFn,
+        .glimmer_slot_resume_lm_head = &MockSrv.resumeLmHead,
+        .glimmer_slot_cached_argmax = &MockSrv.cachedArgmax,
+        .glimmer_telemetry = &MockSrv.telemetry,
+        .glimmer_reset_telemetry = &MockSrv.resetTelemetry,
+    };
+
+    const served = [_][]const u8{"muse-glimmer-1.5-30b-neutr"};
+    const admin_keys = [_][]const u8{"adm-secret"};
+    var state = ServerState{
+        .allocator = alloc,
+        .cfg = .{
+            .model_dir = "/tmp",
+            .max_context = 4096,
+            .max_slots = 4,
+            .hyperdrive_tier = .lossless,
+            .admin_keys = &admin_keys,
+            .sleep_on_idle_sec = 0,
+            .sleep_level = 1,
+        },
+        .flags = cabi.GLIMMER_FLAG_NVFP4_GLOBAL_KV | cabi.GLIMMER_FLAG_NEUTR_SPLINES,
+        .lib = &mock_lib,
+        .eng = @ptrCast(&mock),
+        .model_cfg = .{},
+        .tokenizer = &tok,
+        .served_models = &served,
+        .has_dflash = false,
+        .has_vit = false,
+        .max_slots = 4,
+        .vocab_size = glimmer_tok.VOCAB_SIZE,
+        .waiting = std.ArrayList(*GlimmerJob).init(alloc),
+        .prefix_cache = PrefixCache.init(alloc, 4, 32, 4),
+        .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(alloc, .{ .max_bytes = 2 * 1024 * 1024 }),
+        .model_commit_sha256 = [_]u8{'d'} ** 64,
+    };
+    defer {
+        for (state.waiting.items) |j| j.release(alloc);
+        state.waiting.deinit();
+        state.prefix_cache.deinit(&mock_lib, @ptrCast(&mock));
+        state.segment_cache.deinit();
+    }
+
+    const sched_thread = try std.Thread.spawn(.{}, schedulerLoop, .{&state});
+    defer {
+        state.sched_mu.lock();
+        state.stop_flag.store(true, .release);
+        state.sched_cond.broadcast();
+        state.sched_mu.unlock();
+        sched_thread.join();
+    }
+    while (!state.scheduler_running.load(.acquire)) std.Thread.sleep(1 * std.time.ns_per_ms);
+
+    // 1. /v1/sleep rejects missing admin key with 401
+    {
+        var unauth_buf = std.ArrayList(u8).init(alloc);
+        defer unauth_buf.deinit();
+        const req = ParsedHttpReq{ .method = "POST", .path = "/v1/sleep", .query = "", .body = "", .raw = "" };
+        try handleSleepOpts(&state, &req, unauth_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, unauth_buf.items, "HTTP/1.1 401 "));
+    }
+
+    // 2. POST /v1/sleep?level=2 with empty body & valid admin key succeeds and updates /health & /metrics!
+    {
+        var sl_buf = std.ArrayList(u8).init(alloc);
+        defer sl_buf.deinit();
+        const req = ParsedHttpReq{
+            .method = "POST",
+            .path = "/v1/sleep",
+            .query = "level=2",
+            .x_admin_key = "adm-secret",
+            .body = "",
+            .raw = "",
+        };
+        try handleSleepOpts(&state, &req, sl_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, sl_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, sl_buf.items, "\"status\":\"sleeping\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sl_buf.items, "\"sleep_level\":2") != null);
+        try std.testing.expectEqual(@as(usize, 1), mock.sleep_calls);
+        try std.testing.expectEqual(@as(i32, 2), mock.last_sleep_level);
+
+        const snap = state.collectHealthSnapshot();
+        try std.testing.expect(snap.sleeping);
+        try std.testing.expectEqual(@as(i32, 2), snap.sleep_level);
+        try std.testing.expectEqual(@as(u64, 1), snap.sleep_count);
+        const hjson = try formatHealthJson(alloc, snap);
+        defer alloc.free(hjson);
+        try std.testing.expect(std.mem.indexOf(u8, hjson, "\"sleeping\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hjson, "\"sleep_level\":2") != null);
+
+        var prom = std.ArrayList(u8).init(alloc);
+        defer prom.deinit();
+        try appendGlimmerPrometheusMetrics(prom.writer(), snap);
+        try std.testing.expect(std.mem.indexOf(u8, prom.items, "neutr_gpu_sleeping 1\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prom.items, "neutr_gpu_sleep_total 1\n") != null);
+    }
+
+    // 3. POST /v1/prefill while sleeping -> AUTO-WAKES GPU, runs is_final_chunk=0 (0 LM-head!),
+    //    force-saves short (<256 tok) prompt with ephemeral=true & prefix_id="turn_0"!
+    const prefill_body =
+        "{\"model\":\"muse-glimmer-1.5-30b-neutr\",\"ephemeral\":true,\"prefix_id\":\"turn_0\"," ++
+        "\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hello zero-decode prefill!\"}]}";
+    {
+        var pf_buf = std.ArrayList(u8).init(alloc);
+        defer pf_buf.deinit();
+        _ = try handlePrefillPostOpts(&state, prefill_body, pf_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, pf_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(@as(usize, 1), mock.wake_calls);
+        try std.testing.expect(!state.sleeping.load(.acquire));
+        try std.testing.expect(mock.prefill_chunk_calls >= 1);
+        try std.testing.expectEqual(@as(usize, 0), mock.prefill_chunk_final_calls);
+        try std.testing.expect(mock.gpu_prefix_saves >= 1);
+        try std.testing.expect(std.mem.indexOf(u8, pf_buf.items, "\"finish_reason\":\"prefill_only\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pf_buf.items, "\"cached_tokens\":0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pf_buf.items, "\"ephemeral\":true") != null);
+    }
+
+    // 4. Second identical POST /v1/prefill hits EXACT cache (0 additional prefill chunks)!
+    {
+        const before_pf = mock.prefill_chunk_calls;
+        var pf2_buf = std.ArrayList(u8).init(alloc);
+        defer pf2_buf.deinit();
+        _ = try handlePrefillPostOpts(&state, prefill_body, pf2_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, pf2_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(before_pf, mock.prefill_chunk_calls);
+        try std.testing.expect(std.mem.indexOf(u8, pf2_buf.items, "\"prefilled_tokens\":0") != null);
+    }
+
+    // 5. Follow-up /v1/chat/completions with the exact same prompt hits Zero-Layer Resume Tier A
+    //    (0 prefill chunks + 0 LM-head calls, emitting cached_argmax 'K' directly)!
+    {
+        const before_pf = mock.prefill_chunk_calls;
+        const before_lm = mock.resume_lm_head_calls;
+        const chat_body =
+            "{\"model\":\"muse-glimmer-1.5-30b-neutr\",\"temperature\":0.0,\"max_tokens\":8," ++
+            "\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hello zero-decode prefill!\"}]}";
+        var ch_buf = std.ArrayList(u8).init(alloc);
+        defer ch_buf.deinit();
+        try handleChatCompletions(&state, chat_body, null, ch_buf.writer());
+        try std.testing.expect(std.mem.startsWith(u8, ch_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(before_pf, mock.prefill_chunk_calls);
+        try std.testing.expectEqual(before_lm, mock.resume_lm_head_calls);
+        try std.testing.expect(std.mem.indexOf(u8, ch_buf.items, "\"content\":\"K\"") != null);
+    }
+
+    // 6. Same prompt with temperature > 0 triggers Zero-Layer Resume Tier B (`glimmer_slot_resume_lm_head`, 0 prefill chunks)!
+    {
+        const before_pf = mock.prefill_chunk_calls;
+        const chat_body_t =
+            "{\"model\":\"muse-glimmer-1.5-30b-neutr\",\"temperature\":0.7,\"max_tokens\":8," ++
+            "\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hello zero-decode prefill!\"}]}";
+        var ch_buf = std.ArrayList(u8).init(alloc);
+        defer ch_buf.deinit();
+        try handleChatCompletions(&state, chat_body_t, null, ch_buf.writer());
+        try std.testing.expect(std.mem.startsWith(u8, ch_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(before_pf, mock.prefill_chunk_calls);
+        try std.testing.expectEqual(@as(usize, 1), mock.resume_lm_head_calls);
+        try std.testing.expect(std.mem.indexOf(u8, ch_buf.items, "\"content\":\"Z\"") != null);
+    }
+
+    // 7. DELETE /v1/prefill?prefix_id=turn_0 evicts the tagged prefix cleanly!
+    {
+        var del_buf = std.ArrayList(u8).init(alloc);
+        defer del_buf.deinit();
+        const del_req = ParsedHttpReq{
+            .method = "DELETE",
+            .path = "/v1/prefill",
+            .query = "prefix_id=turn_0",
+            .body = "",
+            .raw = "",
+        };
+        try handlePrefillDeleteOpts(&state, &del_req, del_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, del_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, del_buf.items, "\"evicted\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, del_buf.items, "\"freed_bytes\":8192") != null);
+    }
+
+    // 8. POST /v1/wake_up (idempotent when already awake) returns 200 {"status":"awake","sleep_level":0,...}
+    {
+        var wk_buf = std.ArrayList(u8).init(alloc);
+        defer wk_buf.deinit();
+        const wk_req = ParsedHttpReq{
+            .method = "POST",
+            .path = "/v1/wake_up",
+            .query = "",
+            .x_admin_key = "adm-secret",
+            .body = "",
+            .raw = "",
+        };
+        try handleWakeUpOpts(&state, &wk_req, wk_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, wk_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, wk_buf.items, "\"status\":\"awake\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, wk_buf.items, "\"sleep_level\":0") != null);
+    }
+
+    // 9. /v1/chat/completions with `max_tokens: 0` runs zero-decode prefill_only cleanly!
+    {
+        const before_final = mock.prefill_chunk_final_calls;
+        const chat_mt0 =
+            "{\"model\":\"muse-glimmer-1.5-30b-neutr\",\"max_tokens\":0," ++
+            "\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Warm max_tokens zero!\"}]}";
+        var mt0_buf = std.ArrayList(u8).init(alloc);
+        defer mt0_buf.deinit();
+        try handleChatCompletions(&state, chat_mt0, null, mt0_buf.writer());
+        try std.testing.expect(std.mem.startsWith(u8, mt0_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(before_final, mock.prefill_chunk_final_calls);
+        try std.testing.expect(std.mem.indexOf(u8, mt0_buf.items, "\"finish_reason\":\"prefill_only\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mt0_buf.items, "\"completion_tokens\":0") != null);
+    }
+
+    // 10. Short (<256 tok) raw `tokens` POST /v1/prefill force-saves into prefix_cache (bypassing 256-tok floor)
+    //     and hits exact cache on repeat!
+    {
+        const short_pf_body = "{\"tokens\":[10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25],\"prefix_id\":\"short16\"}";
+        const saves_before = mock.gpu_prefix_saves;
+        var s1_buf = std.ArrayList(u8).init(alloc);
+        defer s1_buf.deinit();
+        _ = try handlePrefillPostOpts(&state, short_pf_body, s1_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, s1_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(saves_before + 1, mock.gpu_prefix_saves);
+        try std.testing.expect(std.mem.indexOf(u8, s1_buf.items, "\"prompt_tokens\":16") != null);
+
+        const pf_before = mock.prefill_chunk_calls;
+        var s2_buf = std.ArrayList(u8).init(alloc);
+        defer s2_buf.deinit();
+        _ = try handlePrefillPostOpts(&state, short_pf_body, s2_buf.writer(), .{});
+        try std.testing.expect(std.mem.startsWith(u8, s2_buf.items, "HTTP/1.1 200 "));
+        try std.testing.expectEqual(pf_before, mock.prefill_chunk_calls);
+        try std.testing.expect(std.mem.indexOf(u8, s2_buf.items, "\"cached_tokens\":16") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s2_buf.items, "\"prefilled_tokens\":0") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), mock.telemetry_while_sleeping);
 }

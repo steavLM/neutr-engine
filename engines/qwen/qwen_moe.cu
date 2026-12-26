@@ -4326,15 +4326,16 @@ static __global__ void k_moe_reduce_hits_add_cpu(
            L.ffn_up_exps.row_bytes <= kB32Qwen4MaxColdRb &&
            (has_mixed_p6_gu_l || L.ffn_gate_exps.row_bytes >= ((L.ffn_gate_exps.cols >> 1) + (L.ffn_gate_exps.cols >> 4) + 4)) &&
            d_b32_all_raw_bo != nullptr && cfg.n_experts <= 512);
+      const bool has_mixed_p6_any = (has_mixed_p6_gu_l || has_mixed_p6_dn_l);
       const bool b32_plan_pair_ok =
           (!hd_skip_routed_moe && !use_mix1_moe && !use_sbm_moe && !cd_active && !is_w3_moe_layer &&
            cfg.exec_mode == 0 && ep_size <= 1 && !ffn_mixed_is_bf16 &&
            (b32_plan_p6_gu_dn || b32_plan_raw_gu_p6_dn) && b32_plan_mode < 2 &&
            !(has_blackwell_fp4_tc && moe_hybrid_fp4 && b32_plan_mode == 1) &&
            strata_b32_moe_tc_enabled() && (b32_plan_allow || strata_b32_moe_tc_prefill()) &&
-           M >= 2 && M >= strata_moe_tc_min_m() &&
+           ((M >= 2 && M >= strata_moe_tc_min_m()) || (M == 1 && has_mixed_p6_any)) &&
            d_moe_act_f32 != nullptr &&
-           strata_b32_direct_kind(M, b32_plan_max_tiles, K_exp) > 0 &&
+           strata_b32_direct_kind(M, b32_plan_max_tiles, K_exp, has_mixed_p6_any) > 0 &&
            L.ffn_gate_exps.cols <= kB32Qwen4MaxCols &&
            nvfp4_p6_row_bytes(L.ffn_gate_exps.cols) <= kB32Qwen4MaxColdRb &&
            (L.ffn_gate_exps.rows & 1) == 0 && (L.ffn_gate_exps.cols & 255) == 0 &&
@@ -4355,7 +4356,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
            d_shexp_g != nullptr && d_shexp_out != nullptr &&
            (ffn_shexp_gate_done || (L.ffn_gate_inp_shexp != nullptr && d_shexp_gate_s != nullptr)) &&
            (d_mixed != nullptr || (ffn_mixed_h_ready && ffn_mixed_h_ptr != nullptr)) &&
-           strata_b32_can_fuse_shexp(M, b32_plan_max_tiles, K_exp, L.ffn_gate_exps.rows, L.ffn_gate_exps.cols));
+           strata_b32_can_fuse_shexp(M, b32_plan_max_tiles, K_exp, L.ffn_gate_exps.rows, L.ffn_gate_exps.cols, has_mixed_p6_any));
       const bool overlap_shexp =
           (!hd_skip_routed_moe && !w8_m1_fused_moe_shexp && !cd_active && !b32_plan_shexp_ok &&
 #ifdef STRATA_GPU
@@ -5627,8 +5628,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               (b32_plan_pair_ok && !is_q3_nv_tc && moe_prefill_mode < 2 &&
                moe_nv_ac.q == nullptr && moe_q_ac.q == nullptr &&
                max_tiles > 0 &&
-               ((has_mixed_p6_gu_l ? strata_b32_direct_kind(M, max_tiles, K_exp)
-                                   : strata_b32_eff_direct_kind(M, max_tiles, K_exp)) > 0));
+               ((has_mixed_p6_any ? strata_b32_direct_kind(M, max_tiles, K_exp, true)
+                                  : strata_b32_eff_direct_kind(M, max_tiles, K_exp)) > 0));
           __half* const b32_routed_act_h =
               (strata_b32_gu_act_f16_enabled() && b32_pair_rt_ok &&
                moe_hess_d_dn == nullptr && d_moe_act_f32 != nullptr &&
@@ -5636,7 +5637,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                   ? reinterpret_cast<__half*>(d_moe_act_f32) : nullptr;
           const bool b32_use_shexp_now =
               (b32_pair_rt_ok && b32_plan_shexp_ok &&
-               strata_b32_can_fuse_shexp(M, max_tiles, K_exp, L.ffn_gate_exps.rows, L.ffn_gate_exps.cols));
+               strata_b32_can_fuse_shexp(M, max_tiles, K_exp, L.ffn_gate_exps.rows, L.ffn_gate_exps.cols, has_mixed_p6_any));
           const int32_t b32_eff_groups_rt = max_tiles + (b32_use_shexp_now ? 1 : 0);
           uint32_t* const b32_gu_done_ptr =
               (b32_pair_rt_ok && d_b32_gu_done != nullptr && b32_eff_groups_rt <= b32_gu_done_stride &&

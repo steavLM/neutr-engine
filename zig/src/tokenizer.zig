@@ -2863,6 +2863,42 @@ fn stripSingleTrailingNewline(s: []const u8) []const u8 {
     return s;
 }
 
+pub fn isToolNameAllowed(allowed_tools: ?[]const []const u8, name: []const u8) bool {
+    const allowed = allowed_tools orelse return true;
+    for (allowed) |a| {
+        if (std.mem.eql(u8, a, name)) return true;
+    }
+    return false;
+}
+
+/// Defense-in-depth post-parse filter: removes any tool calls whose function name
+/// is not in `allowed_tools` (when non-null), freeing their owned strings.
+pub fn filterParsedAssistantAllowedTools(pa: *ParsedAssistant, allowed_tools: ?[]const []const u8) void {
+    const allowed = allowed_tools orelse return;
+    if (pa.tool_calls.len == 0) return;
+    var keep: usize = 0;
+    for (pa.tool_calls) |tc| {
+        if (isToolNameAllowed(allowed, tc.name)) {
+            pa.tool_calls[keep] = tc;
+            keep += 1;
+        } else {
+            pa.allocator.free(tc.id);
+            pa.allocator.free(tc.name);
+            pa.allocator.free(tc.arguments_json);
+        }
+    }
+    if (keep < pa.tool_calls.len) {
+        if (keep == 0) {
+            pa.allocator.free(pa.tool_calls);
+            pa.tool_calls = &.{};
+        } else if (pa.allocator.realloc(pa.tool_calls, keep)) |shrunk| {
+            pa.tool_calls = shrunk;
+        } else |_| {
+            pa.tool_calls.len = keep;
+        }
+    }
+}
+
 pub const StreamChatParser = struct {
     pub const State = enum {
         in_think,
@@ -2871,11 +2907,13 @@ pub const StreamChatParser = struct {
         in_tool_xml_body,
         in_tool_xml_str_val,
         in_tool_xml_raw_val,
+        in_disallowed_tool,
     };
 
     allocator: std.mem.Allocator,
     allow_tools: bool,
     tools: ?[]const std.json.Value,
+    allowed_tools: ?[]const []const u8 = null,
     req_rand_hex: []const u8,
     state: State,
     buf: std.ArrayList(u8),
@@ -3029,6 +3067,11 @@ pub const StreamChatParser = struct {
                 self.spoof_tail_len = 0;
                 self.state = .in_tool_call;
             },
+            .in_disallowed_tool => {
+                self.buf.clearRetainingCapacity();
+                self.spoof_tail_len = 0;
+                self.state = .in_tool_call;
+            },
         }
     }
 
@@ -3074,8 +3117,10 @@ pub const StreamChatParser = struct {
                         self.allocator.free(tc.name);
                         self.allocator.free(tc.arguments_json);
                     }
-                    try cb.onToolCall(self.tool_idx, tc);
-                    self.tool_idx += 1;
+                    if (isToolNameAllowed(self.allowed_tools, tc.name)) {
+                        try cb.onToolCall(self.tool_idx, tc);
+                        self.tool_idx += 1;
+                    }
                 } else if (self.buf.items.len > 0) {
                     try cb.onContent(self.buf.items);
                     self.emitted_any_content = true;
@@ -3089,6 +3134,13 @@ pub const StreamChatParser = struct {
                 if (can_stream_tool) {
                     try self.closeStreamedXmlToolCall(cb);
                 }
+                self.buf.clearRetainingCapacity();
+                self.spoof_tail_len = 0;
+                self.state = .content;
+                self.skip_leading_nl = true;
+            },
+            .in_disallowed_tool => {
+                self.resetXmlToolState();
                 self.buf.clearRetainingCapacity();
                 self.spoof_tail_len = 0;
                 self.state = .content;
@@ -3265,6 +3317,11 @@ pub const StreamChatParser = struct {
                                     const fname = trimAsciiWs(rem["<function=".len..gt]);
                                     if (fname.len > 0) {
                                         self.resetXmlToolState();
+                                        if (!isToolNameAllowed(self.allowed_tools, fname)) {
+                                            self.consume(ws + gt + 1);
+                                            self.state = .in_disallowed_tool;
+                                            continue;
+                                        }
                                         self.cur_tool_name = try self.allocator.dupe(u8, fname);
                                         self.cur_tool_first_param = true;
                                         const cid = try std.fmt.allocPrint(self.allocator, "call_{s}_{d}", .{ self.req_rand_hex, self.tool_idx });
@@ -3291,8 +3348,10 @@ pub const StreamChatParser = struct {
                                     self.allocator.free(tc.name);
                                     self.allocator.free(tc.arguments_json);
                                 }
-                                try cb.onToolCall(self.tool_idx, tc);
-                                self.tool_idx += 1;
+                                if (isToolNameAllowed(self.allowed_tools, tc.name)) {
+                                    try cb.onToolCall(self.tool_idx, tc);
+                                    self.tool_idx += 1;
+                                }
                             } else {
                                 // Unparseable block: surface verbatim rather than dropping text
                                 try cb.onContent("<tool_call>");
@@ -3305,6 +3364,21 @@ pub const StreamChatParser = struct {
                             self.skip_leading_nl = true;
                             continue;
                         }
+                    }
+                    break;
+                },
+                .in_disallowed_tool => {
+                    if (!self.token_id_tool) {
+                        if (std.mem.indexOf(u8, self.buf.items, "</tool_call>")) |pos| {
+                            self.consume(pos + "</tool_call>".len);
+                            self.state = .content;
+                            self.skip_leading_nl = true;
+                            continue;
+                        }
+                        const hold = partialTagSuffixLen(self.buf.items, "</tool_call>");
+                        if (self.buf.items.len > hold) self.consume(self.buf.items.len - hold);
+                    } else {
+                        self.buf.clearRetainingCapacity();
                     }
                     break;
                 },
@@ -3470,13 +3544,18 @@ pub const StreamChatParser = struct {
                             self.allocator.free(tc.name);
                             self.allocator.free(tc.arguments_json);
                         }
-                        try cb.onToolCall(self.tool_idx, tc);
-                        self.tool_idx += 1;
+                        if (isToolNameAllowed(self.allowed_tools, tc.name)) {
+                            try cb.onToolCall(self.tool_idx, tc);
+                            self.tool_idx += 1;
+                        }
                     } else {
                         try cb.onContent("<tool_call>");
                         try cb.onContent(self.buf.items);
                     }
                 }
+            },
+            .in_disallowed_tool => {
+                self.resetXmlToolState();
             },
             .in_tool_xml_body => {
                 if (can_stream_tool) {
@@ -3530,7 +3609,7 @@ pub fn parseAssistantOutputWithTools(
     tools: ?[]const std.json.Value,
     req_rand_hex: []const u8,
 ) !ParsedAssistant {
-    return parseAssistantOutputEx(allocator, raw_text, allow_tools, tools, req_rand_hex, false);
+    return parseAssistantOutputEx(allocator, raw_text, allow_tools, tools, req_rand_hex, false, null);
 }
 
 pub fn parseAssistantOutputEx(
@@ -3540,6 +3619,7 @@ pub fn parseAssistantOutputEx(
     tools: ?[]const std.json.Value,
     req_rand_hex: []const u8,
     started_in_think: bool,
+    allowed_tools: ?[]const []const u8,
 ) !ParsedAssistant {
     var reasoning: ?[]u8 = null;
     errdefer if (reasoning) |r| allocator.free(r);
@@ -3589,12 +3669,18 @@ pub fn parseAssistantOutputEx(
             try stripped.appendSlice(work.items[cur..cs]);
             const payload = work.items[cs + 11 .. ce];
             if (try parseSingleToolCall(allocator, payload, tools, req_rand_hex, calls.items.len)) |tc| {
-                try calls.append(tc);
+                if (isToolNameAllowed(allowed_tools, tc.name)) {
+                    try calls.append(tc);
+                } else {
+                    allocator.free(tc.id);
+                    allocator.free(tc.name);
+                    allocator.free(tc.arguments_json);
+                }
             }
             cur = ce + 12;
         }
         try stripped.appendSlice(work.items[cur..]);
-        if (calls.items.len > 0) {
+        if (calls.items.len > 0 or allowed_tools != null) {
             const final_c = try allocator.dupe(u8, trimAsciiWs(stripped.items));
             return .{
                 .allocator = allocator,
@@ -3626,6 +3712,7 @@ pub fn parseAssistantOutputByToken(
     started_in_think: bool,
     think_open_byte_pos: ?usize,
     think_close_byte_pos: ?usize,
+    allowed_tools: ?[]const []const u8,
 ) !ParsedAssistant {
     var reasoning: ?[]u8 = null;
     errdefer if (reasoning) |r| allocator.free(r);
@@ -3679,12 +3766,18 @@ pub fn parseAssistantOutputByToken(
             try stripped.appendSlice(work.items[cur..cs]);
             const payload = work.items[cs + 11 .. ce];
             if (try parseSingleToolCall(allocator, payload, tools, req_rand_hex, calls.items.len)) |tc| {
-                try calls.append(tc);
+                if (isToolNameAllowed(allowed_tools, tc.name)) {
+                    try calls.append(tc);
+                } else {
+                    allocator.free(tc.id);
+                    allocator.free(tc.name);
+                    allocator.free(tc.arguments_json);
+                }
             }
             cur = ce + 12;
         }
         try stripped.appendSlice(work.items[cur..]);
-        if (calls.items.len > 0) {
+        if (calls.items.len > 0 or allowed_tools != null) {
             const final_c = try allocator.dupe(u8, trimAsciiWs(stripped.items));
             return .{
                 .allocator = allocator,
@@ -3821,14 +3914,14 @@ test "Issue #10 token-ID think parser preserves literal </think> in reasoning an
     // Case 1: thinking enabled, reasoning quotes literal "</think>", then real token 248069 closes think, then content answers
     const raw1 = "Let me mention </think> literally inside thought.\n\nFinal answer: </think> works!";
     const close_pos1 = std.mem.indexOf(u8, raw1, "\n\nFinal").?;
-    var p1 = try parseAssistantOutputByToken(allocator, raw1, false, null, "112233445566", true, null, close_pos1);
+    var p1 = try parseAssistantOutputByToken(allocator, raw1, false, null, "112233445566", true, null, close_pos1, null);
     defer p1.deinit();
     try std.testing.expectEqualStrings("Let me mention </think> literally inside thought.", p1.reasoning.?);
     try std.testing.expectEqualStrings("Final answer: </think> works!", p1.content);
 
     // Case 2: thinking disabled, content echoes literal "</think>" -> never split into reasoning
     const raw2 = "Here is the tag: </think> verbatim.";
-    var p2 = try parseAssistantOutputByToken(allocator, raw2, false, null, "112233445566", false, null, null);
+    var p2 = try parseAssistantOutputByToken(allocator, raw2, false, null, "112233445566", false, null, null, null);
     defer p2.deinit();
     try std.testing.expect(p2.reasoning == null);
     try std.testing.expectEqualStrings("Here is the tag: </think> verbatim.", p2.content);
@@ -5172,6 +5265,51 @@ test "SieveTok L2 sieve soundness + added-token edge cases" {
     }
     try std.testing.expectEqual(@as(usize, 1), eot_cnt);
     try std.testing.expectEqual(@as(usize, 1), bos_cnt);
+}
+
+test "allowed_tools post-parse defense-in-depth filtering in parseAssistantOutput and StreamChatParser" {
+    const allocator = std.testing.allocator;
+    const raw =
+        "Preface " ++
+        "<tool_call>\n<function=allowed_fn>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n" ++
+        "<tool_call>\n<function=blocked_fn>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call>";
+    const allowed = [_][]const u8{"allowed_fn"};
+
+    var pa = try parseAssistantOutputByToken(allocator, raw, true, null, "abcdef012345", false, null, null, &allowed);
+    defer pa.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pa.tool_calls.len);
+    try std.testing.expectEqualStrings("allowed_fn", pa.tool_calls[0].name);
+
+    var pa_empty = try parseAssistantOutputEx(allocator, raw, true, null, "abcdef012345", false, &.{});
+    defer pa_empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), pa_empty.tool_calls.len);
+
+    // Streaming parser defense-in-depth: skips blocked_fn and emits only allowed_fn
+    const Collector = struct {
+        alloc: std.mem.Allocator,
+        names: std.ArrayList([]u8),
+        pub fn onReasoning(_: *@This(), _: []const u8) !void {}
+        pub fn onContent(_: *@This(), _: []const u8) !void {}
+        pub fn onToolCallStart(self: *@This(), _: usize, _: []const u8, name: []const u8) !void {
+            try self.names.append(try self.alloc.dupe(u8, name));
+        }
+        pub fn onToolCallArgsDelta(_: *@This(), _: usize, _: []const u8) !void {}
+        pub fn onToolCall(self: *@This(), _: usize, tc: ParsedToolCall) !void {
+            try self.names.append(try self.alloc.dupe(u8, tc.name));
+        }
+    };
+    var col = Collector{ .alloc = allocator, .names = std.ArrayList([]u8).init(allocator) };
+    defer {
+        for (col.names.items) |n| allocator.free(n);
+        col.names.deinit();
+    }
+    var sp = StreamChatParser.init(allocator, false, true, null, "cafebabe0002");
+    sp.allowed_tools = &allowed;
+    defer sp.deinit();
+    try sp.feed(raw, &col);
+    try sp.finish(&col);
+    try std.testing.expectEqual(@as(usize, 1), col.names.items.len);
+    try std.testing.expectEqualStrings("allowed_fn", col.names.items[0]);
 }
 
 test {

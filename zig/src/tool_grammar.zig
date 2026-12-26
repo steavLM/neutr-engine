@@ -145,6 +145,66 @@ pub const ToolChoiceError = error{
     UnknownToolChoiceFunction,
 };
 
+pub const AllowedToolsError = error{
+    InvalidAllowedTools,
+    UnknownAllowedTool,
+    AllowedToolsConflictWithNamedChoice,
+    RequiredToolChoiceWithEmptyAllowedTools,
+    OutOfMemory,
+};
+
+pub fn sliceContainsStr(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+/// Parses and validates optional `allowed_tools: []const []const u8` (grammar-only tool subsetting).
+/// Fails closed if:
+///   - `val_opt` is not an array or contains a non-string / empty string
+///   - any tool name is not present in `tools`
+///   - `choice` is `.named` and the named tool is not in `allowed_tools`
+///   - `choice` is `.required` and `allowed_tools` is empty
+/// Returned slice borrows string slices from the parsed JSON AST; caller frees only the outer slice.
+pub fn parseAllowedTools(
+    allocator: std.mem.Allocator,
+    val_opt: ?std.json.Value,
+    tools: ?[]const std.json.Value,
+    choice: ToolChoice,
+) AllowedToolsError!?[]const []const u8 {
+    const v = val_opt orelse return null;
+    if (v == .null) return null;
+    if (v != .array) return error.InvalidAllowedTools;
+
+    var out = std.ArrayList([]const u8).init(allocator);
+    errdefer out.deinit();
+
+    for (v.array.items) |item| {
+        if (item != .string or item.string.len == 0) return error.InvalidAllowedTools;
+        if (!toolsContainFunction(tools, item.string)) return error.UnknownAllowedTool;
+        if (!sliceContainsStr(out.items, item.string)) {
+            try out.append(item.string);
+        }
+    }
+
+    switch (choice) {
+        .named => |n| {
+            if (!sliceContainsStr(out.items, n)) {
+                return error.AllowedToolsConflictWithNamedChoice;
+            }
+        },
+        .required => {
+            if (out.items.len == 0) {
+                return error.RequiredToolChoiceWithEmptyAllowedTools;
+            }
+        },
+        .auto, .none => {},
+    }
+
+    return try out.toOwnedSlice();
+}
+
 fn extractToolJsonName(tool_val: std.json.Value) ?[]const u8 {
     if (tool_val != .object) return null;
     const obj = tool_val.object;
@@ -256,6 +316,7 @@ pub const ToolSchemaSet = struct {
     tools: []ToolDef,
     all_tools_mask: Bitset256,
     parallel_tool_calls: bool,
+    auto_subset: bool = false,
 
     pub fn deinit(self: *ToolSchemaSet) void {
         for (self.tools) |*t| t.deinit(self.allocator);
@@ -390,17 +451,24 @@ pub const ToolSchemaSet = struct {
     }
 
     /// Compiles OpenAI `tools` JSON array into a self-owning `ToolSchemaSet`,
-    /// filtered to the target function when `choice == .named`.
+    /// filtered to the target function when `choice == .named` and/or restricted
+    /// to `allowed_tools` when non-null (grammar-only tool subsetting).
     pub fn fromJsonTools(
         allocator: std.mem.Allocator,
         tools_json: []const std.json.Value,
         choice: ToolChoice,
         parallel_tool_calls: bool,
+        allowed_tools: ?[]const []const u8,
     ) !ToolSchemaSet {
         const named_filter: ?[]const u8 = switch (choice) {
             .named => |n| n,
             else => null,
         };
+        if (named_filter) |nf| {
+            if (allowed_tools) |at| {
+                if (!sliceContainsStr(at, nf)) return error.UnknownToolChoiceFunction;
+            }
+        }
 
         var defs = std.ArrayList(ToolDef).init(allocator);
         errdefer {
@@ -419,6 +487,9 @@ pub const ToolSchemaSet = struct {
             if (name_v != .string or name_v.string.len == 0) continue;
             if (named_filter) |nf| {
                 if (!std.mem.eql(u8, name_v.string, nf)) continue;
+            }
+            if (allowed_tools) |at| {
+                if (!sliceContainsStr(at, name_v.string)) continue;
             }
             // Deduplicate tool names
             var dup_tool = false;
@@ -509,6 +580,7 @@ pub const ToolSchemaSet = struct {
             .tools = owned_tools,
             .all_tools_mask = Bitset256.fromCount(owned_tools.len),
             .parallel_tool_calls = parallel_tool_calls,
+            .auto_subset = (choice == .auto and allowed_tools != null and owned_tools.len > 0),
         };
     }
 };
@@ -593,6 +665,7 @@ pub const VocabGrammarIndex = struct {
     fb_tok_ids: []u32,
 
     // Precomputed ~31 KB fast token-class bitsets (size == bitmap_words)
+    all_text_mask: []u32, // all regular text tokens (`tok_is_text[tid] == true`) for O(1) free_or_tool_call mask
     base_string_safe: []u32, // non-special/non-added, no NUL, no '<', no '\n'
     base_json_str_safe: []u32, // non-special/non-added, all bytes >= 0x20, no '"', '\', '<'
     digits_only_mask: []u32,
@@ -663,6 +736,10 @@ pub const VocabGrammarIndex = struct {
         errdefer arena.deinit();
         try arena.ensureTotalCapacity(tok_count * 6);
 
+        const all_text_mask = try allocator.alloc(u32, bitmap_words);
+        errdefer allocator.free(all_text_mask);
+        @memset(all_text_mask, 0);
+
         const base_string_safe = try allocator.alloc(u32, bitmap_words);
         errdefer allocator.free(base_string_safe);
         @memset(base_string_safe, 0);
@@ -731,6 +808,7 @@ pub const VocabGrammarIndex = struct {
             tok_off[tid] = @intCast(arena.items.len);
             tok_len[tid] = @intCast(raw.len);
             tok_is_text[tid] = true;
+            setMaskBit(all_text_mask, tid);
             try arena.appendSlice(raw);
             fb_counts[raw[0]] += 1;
 
@@ -824,6 +902,7 @@ pub const VocabGrammarIndex = struct {
             .tok_is_text = tok_is_text,
             .fb_offsets = fb_offsets,
             .fb_tok_ids = fb_tok_ids,
+            .all_text_mask = all_text_mask,
             .base_string_safe = base_string_safe,
             .base_json_str_safe = base_json_str_safe,
             .digits_only_mask = digits_only_mask,
@@ -844,6 +923,7 @@ pub const VocabGrammarIndex = struct {
         self.allocator.free(self.tok_len);
         self.allocator.free(self.tok_is_text);
         self.allocator.free(self.fb_tok_ids);
+        self.allocator.free(self.all_text_mask);
         self.allocator.free(self.base_string_safe);
         self.allocator.free(self.base_json_str_safe);
         self.allocator.free(self.digits_only_mask);
@@ -967,6 +1047,7 @@ inline fn resetJsonStrForbids(js: *JsonState) void {
 }
 
 pub const FsmKind = enum(u8) {
+    free_or_tool_call,
     expect_tool_call_open,
     func_open_lit,
     func_name,
@@ -1788,6 +1869,22 @@ fn stepParamValByte(spec: *const ToolSchemaSet, st: *FsmState, ch: u8) bool {
 
 pub fn stepByte(spec: *const ToolSchemaSet, st: *FsmState, ch: u8, has_special_tool_toks: bool) bool {
     switch (st.kind) {
+        .free_or_tool_call => {
+            if (!has_special_tool_toks) {
+                if (ch == LIT_TOOL_CALL_OPEN_BYTES[st.lit_pos]) {
+                    st.lit_pos += 1;
+                    if (st.lit_pos == LIT_TOOL_CALL_OPEN_BYTES.len) {
+                        st.kind = .func_open_lit;
+                        st.lit_pos = 0;
+                    }
+                } else if (ch == LIT_TOOL_CALL_OPEN_BYTES[0]) {
+                    st.lit_pos = 1;
+                } else {
+                    st.lit_pos = 0;
+                }
+            }
+            return true;
+        },
         .expect_tool_call_open => {
             if (st.leading_nl_rem > 0 and ch == '\n') {
                 st.leading_nl_rem -= 1;
@@ -1944,7 +2041,7 @@ pub fn stepByte(spec: *const ToolSchemaSet, st: *FsmState, ch: u8, has_special_t
                 if (ch == LIT_TOOL_CALL_CLOSE_BYTES[st.lit_pos]) {
                     st.lit_pos += 1;
                     if (st.lit_pos == LIT_TOOL_CALL_CLOSE_BYTES.len) {
-                        st.kind = .after_tool_call;
+                        st.kind = if (spec.auto_subset and spec.parallel_tool_calls) .free_or_tool_call else .after_tool_call;
                         st.lit_pos = 0;
                     }
                     return true;
@@ -2001,6 +2098,23 @@ pub fn stepToken(
     const has_sp = (idx.tok_tool_call_open >= 0 and idx.tok_tool_call_close >= 0);
 
     // Handle special tokens explicitly
+    if (state.kind == .free_or_tool_call) {
+        if (idx.isEosToken(tok_id)) return .finished;
+        if (has_sp and tok_id == idx.tok_tool_call_open) {
+            var next = state;
+            next.kind = .func_open_lit;
+            next.leading_nl_rem = 0;
+            next.lit_pos = 0;
+            return .{ .next = next };
+        }
+        const uid: usize = @intCast(tok_id);
+        if (uid >= idx.tok_count or !idx.tok_is_text[uid]) return .invalid;
+        if (has_sp) return .{ .next = state };
+        if (stepBytes(spec, state, idx.tokenBytes(uid), has_sp)) |ns| {
+            return .{ .next = ns };
+        }
+        return .invalid;
+    }
     if (state.kind == .expect_tool_call_open and has_sp and tok_id == idx.tok_tool_call_open) {
         var next = state;
         next.kind = .func_open_lit;
@@ -2010,7 +2124,7 @@ pub fn stepToken(
     }
     if (state.kind == .expect_tool_call_close and has_sp and tok_id == idx.tok_tool_call_close) {
         var next = state;
-        next.kind = .after_tool_call;
+        next.kind = if (spec.auto_subset and spec.parallel_tool_calls) .free_or_tool_call else .after_tool_call;
         next.lit_pos = 0;
         return .{ .next = next };
     }
@@ -2244,6 +2358,15 @@ pub fn fillStateBitmask(
     const has_sp = (idx.tok_tool_call_open >= 0 and idx.tok_tool_call_close >= 0);
 
     switch (state.kind) {
+        .free_or_tool_call => {
+            @memcpy(words, idx.all_text_mask);
+            for (0..idx.bitmap_words) |wi| {
+                words[wi] |= idx.eos_mask[wi];
+            }
+            if (has_sp) {
+                setMaskBit(words, @intCast(idx.tok_tool_call_open));
+            }
+        },
         .expect_tool_call_open => {
             @memset(words, 0);
             if (has_sp) {
@@ -2530,9 +2653,10 @@ pub const ToolGrammarState = struct {
     deadlocked: bool = false,
 
     pub fn init(spec: ToolSchemaSet, start_active: bool) ToolGrammarState {
+        const init_kind: FsmKind = if (spec.auto_subset) .free_or_tool_call else .expect_tool_call_open;
         return .{
             .spec = spec,
-            .fsm = .{ .kind = .expect_tool_call_open, .leading_nl_rem = 0 },
+            .fsm = .{ .kind = init_kind, .leading_nl_rem = 0 },
             .active = start_active,
             .finished = false,
             .deadlocked = false,
@@ -2549,8 +2673,8 @@ pub const ToolGrammarState = struct {
     pub fn activate(self: *ToolGrammarState, leading_nl_rem: u8) void {
         if (self.active or self.finished or self.deadlocked) return;
         self.fsm = .{
-            .kind = .expect_tool_call_open,
-            .leading_nl_rem = leading_nl_rem,
+            .kind = if (self.spec.auto_subset) .free_or_tool_call else .expect_tool_call_open,
+            .leading_nl_rem = if (self.spec.auto_subset) 0 else leading_nl_rem,
         };
         self.active = true;
     }
@@ -2636,10 +2760,11 @@ pub const ToolGrammarState = struct {
 ///     * If `grammar_active`: sets `MASK_BIT_GRAMMAR_BITMAP` (`1 << 5`), `needs_grammar_bitmap = true`,
 ///       and `slot_max_k = 0` when `has_draft_cb` (Option A1 post-draft FSM validation), else `-1`
 ///       (1-token constrained verify while unconstrained slots keep full K=7).
-pub fn computeSlotToolMaskDecisionEx(
+pub fn computeSlotToolMaskDecisionV2(
     in_thinking: bool,
     pending_think_close: bool,
     ban_in_think_tok: i32,
+    ban_tool_call_always: bool,
     has_grammar: bool,
     grammar_active: bool,
     has_draft_cb: bool,
@@ -2657,6 +2782,14 @@ pub fn computeSlotToolMaskDecisionEx(
         }
         return d;
     }
+    if (ban_tool_call_always and ban_in_think_tok >= 0) {
+        return .{
+            .extra_flags = MASK_BIT_BAN_IN_THINK,
+            .ban_tok_id = ban_in_think_tok,
+            .needs_grammar_bitmap = false,
+            .slot_max_k = 0,
+        };
+    }
     if (grammar_active) {
         return .{
             .extra_flags = MASK_BIT_GRAMMAR_BITMAP,
@@ -2666,6 +2799,25 @@ pub fn computeSlotToolMaskDecisionEx(
         };
     }
     return .{};
+}
+
+pub fn computeSlotToolMaskDecisionEx(
+    in_thinking: bool,
+    pending_think_close: bool,
+    ban_in_think_tok: i32,
+    has_grammar: bool,
+    grammar_active: bool,
+    has_draft_cb: bool,
+) SlotMaskDecision {
+    return computeSlotToolMaskDecisionV2(
+        in_thinking,
+        pending_think_close,
+        ban_in_think_tok,
+        false,
+        has_grammar,
+        grammar_active,
+        has_draft_cb,
+    );
 }
 
 pub fn computeSlotToolMaskDecision(
@@ -3131,7 +3283,7 @@ test "Full XML Tool Grammar FSM + exact bit-for-bit oracle parity across all 7 s
     var pt = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
     defer pt.deinit();
 
-    const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, true);
+    const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, true, null);
     var grammar = ToolGrammarState.init(spec, false);
     defer grammar.deinit();
 
@@ -3273,6 +3425,7 @@ test "Full XML Tool Grammar FSM + exact bit-for-bit oracle parity across all 7 s
         false,
         null,
         null,
+        null,
     );
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), parsed.tool_calls.len);
@@ -3313,7 +3466,7 @@ test "Named tool_choice + prefix-overlapping tool names + parallel_tool_calls=fa
 
     // 1. Named choice "read_file" with parallel_tool_calls=false -> MUST NOT allow "read>\n" or second <tool_call>!
     {
-        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .{ .named = "read_file" }, false);
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .{ .named = "read_file" }, false, null);
         var g = ToolGrammarState.init(spec, true);
         defer g.deinit();
 
@@ -3344,7 +3497,7 @@ test "Named tool_choice + prefix-overlapping tool names + parallel_tool_calls=fa
 
     // 2. Required choice with BOTH "read" and "read_file": after "read", BOTH ">\n" AND "_" are allowed!
     {
-        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, true);
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, true, null);
         var g = ToolGrammarState.init(spec, true);
         defer g.deinit();
 
@@ -3378,7 +3531,7 @@ test "fillLiteralPrefixMask and host logits masking enforce exact allowed token 
     const tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"no_args\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
     var pt = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
     defer pt.deinit();
-    const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false);
+    const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false, null);
     var g = ToolGrammarState.init(spec, true);
     defer g.deinit();
 
@@ -3428,7 +3581,7 @@ test "Nullable schemas, empty string parameter, JSON escapes, and deadlock fallb
 
     // 1. Empty string value + nullable integer=null + JSON object with \u0041 & \" escapes
     {
-        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false);
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false, null);
         var g = ToolGrammarState.init(spec, true);
         defer g.deinit();
 
@@ -3477,7 +3630,7 @@ test "Nullable schemas, empty string parameter, JSON escapes, and deadlock fallb
 
     // 2. Defensive safeguard: unexpected token disables grammar cleanly instead of crashing
     {
-        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false);
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false, null);
         var g = ToolGrammarState.init(spec, true);
         defer g.deinit();
 
@@ -3525,13 +3678,13 @@ test "validateAndFillDraftBitmasks handles .next, .invalid truncation, .finished
     const t_bad = findTokenByRaw(&vidx, "Paris");
 
     // Slot 0: valid prefix [t_open, t_fn, t_name] then INVALID [t_bad, t_close_fn]
-    const spec0 = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false);
+    const spec0 = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false, null);
     var g0 = ToolGrammarState.init(spec0, true);
     defer g0.deinit();
     const g0_init_kind = g0.fsm.kind;
 
     // Slot 2: starts at after_tool_call (right before EOS) -> [t_eos, t_bad] tests .finished EOS row copy
-    const spec2 = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false);
+    const spec2 = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false, null);
     var g2 = ToolGrammarState.init(spec2, true);
     defer g2.deinit();
     for ([_]i32{ t_open, t_fn, t_name, t_close_fn, t_close_tc }) |tid| {
@@ -3676,7 +3829,7 @@ test "stepJsonByte and fillJsonParamMask forbid XML tool tags inside JSON string
     ;
     var pt = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
     defer pt.deinit();
-    var spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false);
+    var spec = try ToolSchemaSet.fromJsonTools(alloc, pt.value.array.items, .required, false, null);
     defer spec.deinit();
 
     const words = try alloc.alloc(u32, vidx.bitmap_words);
@@ -3691,6 +3844,180 @@ test "stepJsonByte and fillJsonParamMask forbid XML tool tags inside JSON string
         fillJsonParamMask(&spec, &vidx, st, false, true, words);
         const is_allowed = (words[gt_tid >> 5] & (@as(u32, 1) << @as(u5, @intCast(gt_tid & 31)))) != 0;
         try std.testing.expect(!is_allowed);
+    }
+}
+
+test "allowed_tools validation, auto_subset free_or_tool_call FSM, lookahead truncation, and permanent ban" {
+    const alloc = std.testing.allocator;
+    var tok = try buildSyntheticTestTokenizer(alloc);
+    defer tok.deinit();
+    var vidx = try VocabGrammarIndex.init(alloc, &tok, 248320);
+    defer vidx.deinit();
+
+    const tools_json =
+        \\[
+        \\  {"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        \\  {"type":"function","function":{"name":"search_docs","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+        \\  {"type":"function","function":{"name":"no_args","parameters":{"type":"object","properties":{}}}}
+        \\]
+    ;
+    var pt = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
+    defer pt.deinit();
+    const tools = pt.value.array.items;
+
+    // 1. parseAllowedTools fail-closed validation
+    {
+        try std.testing.expectEqual(@as(?[]const []const u8, null), try parseAllowedTools(alloc, null, tools, .auto));
+
+        var p_ok = try std.json.parseFromSlice(std.json.Value, alloc, "[\"get_weather\",\"no_args\",\"get_weather\"]", .{});
+        defer p_ok.deinit();
+        const at = (try parseAllowedTools(alloc, p_ok.value, tools, .auto)).?;
+        defer alloc.free(at);
+        try std.testing.expectEqual(@as(usize, 2), at.len);
+        try std.testing.expectEqualStrings("get_weather", at[0]);
+        try std.testing.expectEqualStrings("no_args", at[1]);
+
+        var p_empty = try std.json.parseFromSlice(std.json.Value, alloc, "[]", .{});
+        defer p_empty.deinit();
+        const at_empty = (try parseAllowedTools(alloc, p_empty.value, tools, .auto)).?;
+        defer alloc.free(at_empty);
+        try std.testing.expectEqual(@as(usize, 0), at_empty.len);
+        try std.testing.expectError(error.RequiredToolChoiceWithEmptyAllowedTools, parseAllowedTools(alloc, p_empty.value, tools, .required));
+        try std.testing.expectError(error.AllowedToolsConflictWithNamedChoice, parseAllowedTools(alloc, p_empty.value, tools, .{ .named = "get_weather" }));
+
+        var p_conflict = try std.json.parseFromSlice(std.json.Value, alloc, "[\"no_args\"]", .{});
+        defer p_conflict.deinit();
+        try std.testing.expectError(error.AllowedToolsConflictWithNamedChoice, parseAllowedTools(alloc, p_conflict.value, tools, .{ .named = "get_weather" }));
+
+        var p_unknown = try std.json.parseFromSlice(std.json.Value, alloc, "[\"does_not_exist\"]", .{});
+        defer p_unknown.deinit();
+        try std.testing.expectError(error.UnknownAllowedTool, parseAllowedTools(alloc, p_unknown.value, tools, .auto));
+
+        var p_non_str = try std.json.parseFromSlice(std.json.Value, alloc, "[123]", .{});
+        defer p_non_str.deinit();
+        try std.testing.expectError(error.InvalidAllowedTools, parseAllowedTools(alloc, p_non_str.value, tools, .auto));
+
+        var p_not_arr = try std.json.parseFromSlice(std.json.Value, alloc, "\"get_weather\"", .{});
+        defer p_not_arr.deinit();
+        try std.testing.expectError(error.InvalidAllowedTools, parseAllowedTools(alloc, p_not_arr.value, tools, .auto));
+    }
+
+    // 2. Permanent ban decision for empty allowed_tools / tool_choice=none (0 prompt mutation, full K=7!)
+    {
+        const d_ban = computeSlotToolMaskDecisionV2(false, false, DEFAULT_TOK_TOOL_CALL_OPEN, true, false, false, true);
+        try std.testing.expectEqual(MASK_BIT_BAN_IN_THINK, d_ban.extra_flags);
+        try std.testing.expectEqual(DEFAULT_TOK_TOOL_CALL_OPEN, d_ban.ban_tok_id);
+        try std.testing.expect(!d_ban.needs_grammar_bitmap);
+        try std.testing.expectEqual(@as(i32, 0), d_ban.slot_max_k);
+    }
+
+    // 3. auto_subset (`tool_choice = .auto`, `allowed_tools = ["no_args"]`):
+    //    - Free prose unrestricted in `free_or_tool_call` (bit-for-bit oracle parity!)
+    //    - Emitting `<tool_call>` transitions into restricted schema (blocks `get_weather` & `search_docs`, allows `no_args`)
+    //    - `</tool_call>` returns to `free_or_tool_call` when `parallel_tool_calls = true`, or `.after_tool_call` when `false`
+    const fast_buf = try alloc.alloc(u32, vidx.bitmap_words);
+    defer alloc.free(fast_buf);
+    const oracle_buf = try alloc.alloc(u32, vidx.bitmap_words);
+    defer alloc.free(oracle_buf);
+    const allowed_subset = [_][]const u8{"no_args"};
+
+    {
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, tools, .auto, true, &allowed_subset);
+        try std.testing.expect(spec.auto_subset);
+        try std.testing.expectEqual(@as(usize, 1), spec.tools.len);
+        var g = ToolGrammarState.init(spec, true);
+        defer g.deinit();
+        try std.testing.expectEqual(FsmKind.free_or_tool_call, g.fsm.kind);
+
+        // Free prose before tool call: exact oracle parity, allows text + EOS + <tool_call>
+        _ = try expectFastMaskMatchesOracle(&g, &vidx, fast_buf, oracle_buf);
+        try std.testing.expect(getMaskBit(fast_buf, @intCast(findTokenByRaw(&vidx, "hello"))));
+        try std.testing.expect(getMaskBit(fast_buf, DEFAULT_TOK_TOOL_CALL_OPEN));
+        try std.testing.expect(getMaskBit(fast_buf, DEFAULT_TOK_IM_END));
+        try std.testing.expect(g.advanceToken(&vidx, findTokenByRaw(&vidx, "hello")));
+        try std.testing.expect(g.advanceToken(&vidx, findTokenByRaw(&vidx, " world")));
+        try std.testing.expectEqual(FsmKind.free_or_tool_call, g.fsm.kind);
+
+        // Transition into tool call -> restricted to ONLY "no_args"
+        try std.testing.expect(g.advanceToken(&vidx, DEFAULT_TOK_TOOL_CALL_OPEN));
+        try std.testing.expectEqual(FsmKind.func_open_lit, g.fsm.kind);
+        try std.testing.expect(g.advanceToken(&vidx, findTokenByRaw(&vidx, "\n<function=")));
+        _ = try expectFastMaskMatchesOracle(&g, &vidx, fast_buf, oracle_buf);
+        try std.testing.expect(getMaskBit(fast_buf, @intCast(findTokenByRaw(&vidx, "no_args"))));
+        try std.testing.expect(!getMaskBit(fast_buf, @intCast(findTokenByRaw(&vidx, "get_weather"))));
+        try std.testing.expect(!getMaskBit(fast_buf, @intCast(findTokenByRaw(&vidx, "search_docs"))));
+
+        try std.testing.expect(g.advanceToken(&vidx, findTokenByRaw(&vidx, "no_args")));
+        try std.testing.expect(g.advanceToken(&vidx, findTokenByRaw(&vidx, ">\n</function>\n")));
+        try std.testing.expect(g.advanceToken(&vidx, DEFAULT_TOK_TOOL_CALL_CLOSE));
+        // parallel_tool_calls = true -> returns cleanly to free_or_tool_call!
+        try std.testing.expectEqual(FsmKind.free_or_tool_call, g.fsm.kind);
+        try std.testing.expect(g.advanceToken(&vidx, findTokenByRaw(&vidx, "hello")));
+        try std.testing.expect(g.advanceToken(&vidx, DEFAULT_TOK_IM_END));
+        try std.testing.expect(g.finished);
+    }
+
+    // 4. parallel_tool_calls = false in auto_subset -> after </tool_call>, only EOS is allowed
+    {
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, tools, .auto, false, &allowed_subset);
+        var g = ToolGrammarState.init(spec, true);
+        defer g.deinit();
+        for ([_]i32{
+            DEFAULT_TOK_TOOL_CALL_OPEN,
+            findTokenByRaw(&vidx, "\n<function="),
+            findTokenByRaw(&vidx, "no_args"),
+            findTokenByRaw(&vidx, ">\n</function>\n"),
+            DEFAULT_TOK_TOOL_CALL_CLOSE,
+        }) |tid| {
+            try std.testing.expect(g.advanceToken(&vidx, tid));
+        }
+        try std.testing.expectEqual(FsmKind.after_tool_call, g.fsm.kind);
+        const cnt = try expectFastMaskMatchesOracle(&g, &vidx, fast_buf, oracle_buf);
+        try std.testing.expectEqual(@as(usize, 2), cnt);
+        try std.testing.expect(!getMaskBit(fast_buf, DEFAULT_TOK_TOOL_CALL_OPEN));
+    }
+
+    // 5. Speculative batch grammar lookahead (`validateAndFillDraftBitmasks`) with `free_or_tool_call`:
+    //    Drafts: ["hello", "<tool_call>", "\n<function=", "get_weather"(DISALLOWED!), "no_args"]
+    //    Must accept first 3 drafts and truncate right before disallowed "get_weather"!
+    {
+        const spec = try ToolSchemaSet.fromJsonTools(alloc, tools, .auto, true, &allowed_subset);
+        var g = ToolGrammarState.init(spec, true);
+        defer g.deinit();
+
+        const words = vidx.bitmap_words;
+        const host_bm = try alloc.alloc(u32, (MAX_GRAM_K + 1) * words);
+        defer alloc.free(host_bm);
+
+        var drafts = [_]i32{0} ** DRAFT_STRIDE;
+        drafts[0] = findTokenByRaw(&vidx, "hello");
+        drafts[1] = DEFAULT_TOK_TOOL_CALL_OPEN;
+        drafts[2] = findTokenByRaw(&vidx, "\n<function=");
+        drafts[3] = findTokenByRaw(&vidx, "get_weather"); // disallowed!
+        drafts[4] = findTokenByRaw(&vidx, ">\n");
+
+        const opt_g = [_]?*const ToolGrammarState{&g};
+        var slot_k = [_]i32{5};
+        const active_arr = [_]i32{1};
+        var row_base = [_]i32{-1};
+
+        const n_rows = try validateAndFillDraftBitmasks(
+            &vidx,
+            1,
+            &opt_g,
+            &drafts,
+            &slot_k,
+            &active_arr,
+            &row_base,
+            host_bm,
+        );
+        try std.testing.expectEqual(@as(i32, 0), row_base[0]);
+        try std.testing.expectEqual(@as(i32, 3), slot_k[0]); // truncated at disallowed tool!
+        try std.testing.expectEqual(@as(usize, 4), n_rows);
+        // Row 3 (at func_name) must allow "no_args" and block "get_weather"
+        const row3 = host_bm[3 * words .. 4 * words];
+        try std.testing.expect(getMaskBit(row3, @intCast(findTokenByRaw(&vidx, "no_args"))));
+        try std.testing.expect(!getMaskBit(row3, @intCast(findTokenByRaw(&vidx, "get_weather"))));
     }
 }
 

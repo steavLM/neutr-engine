@@ -82,9 +82,17 @@ pub fn build(b: *std.Build) void {
     orbital_router_main_tests.linkLibC();
     const run_orbital_router_main_tests = b.addRunArtifact(orbital_router_main_tests);
 
+    const shadow_suffix_tests = b.addTest(.{
+        .root_source_file = b.path("src/shadow_suffix.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_shadow_suffix_tests = b.addRunArtifact(shadow_suffix_tests);
+
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_http_common_tests.step);
     test_step.dependOn(&run_engine_vtable_tests.step);
     test_step.dependOn(&run_orbital_router_main_tests.step);
+    test_step.dependOn(&run_shadow_suffix_tests.step);
 }

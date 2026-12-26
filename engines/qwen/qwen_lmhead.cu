@@ -251,6 +251,34 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                                  cudaMemcpyDeviceToDevice, stream));
     }
 
+    // Full-Prompt-Hit Zero-Layer Resume: cache final hidden row [hc_dim] (~64 KiB)
+    // on EVERY single-seq or slot-0 prefill chunk (BEFORE lm_mode == 2 early return; 100% graph-safe!).
+    if (d_single_last_res_hc != nullptr && M >= 1) {
+      if (!batch_seqs) {
+        CUDA_CHECK(cudaMemcpyAsync(d_single_last_res_hc,
+                                   d_res_hc + static_cast<size_t>(M - 1) * hc_dim,
+                                   static_cast<size_t>(hc_dim) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+        single_last_res_hc_valid = true;
+        if (lm_mode == 2) single_last_argmax_tok = -1;
+      } else if (is_any_batch_prefill && h_bp_slot_ids != nullptr && h_bp_tok_off != nullptr) {
+        for (int32_t bi = 0; bi < B_seqs; ++bi) {
+          if (h_bp_slot_ids[bi] == 0) {
+            const int32_t last_row = h_bp_tok_off[bi + 1] - 1;
+            if (last_row >= 0 && last_row < M) {
+              CUDA_CHECK(cudaMemcpyAsync(d_single_last_res_hc,
+                                         d_res_hc + static_cast<size_t>(last_row) * hc_dim,
+                                         static_cast<size_t>(hc_dim) * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, stream));
+              single_last_res_hc_valid = true;
+              if (lm_mode == 2) single_last_argmax_tok = -1;
+            }
+            break;
+          }
+        }
+      }
+    }
+
     if (lm_mode == 2) {
       if (df2_ovl_launched) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_df2_ovl_done, 0));

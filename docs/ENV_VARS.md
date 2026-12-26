@@ -578,7 +578,7 @@ Total: **15** variable(s).
 | Env Var | Default | Safety Class | Refs | First Definition Site |
 |---|---|---|---:|---|
 | `NEUTR_CASCADE_TELEMETRY` | `1 (on)` | `debug` | 1 | `engines/glimmer/spec_devloop/spec_devloop_runner.cuh:1000` |
-| `NEUTR_FORCE_GRACE_POLL` *(helper)* | `0 (false)` | `debug` | 2 | `engines/glimmer/glimmer_flash_cabi_lifecycle.cuh:600` |
+| `NEUTR_DISABLE_GRACE_POLL` *(helper)* | `0 (false)` | `lossless` | 2 | `engines/glimmer/glimmer_flash_cabi_lifecycle.cuh:513` |
 | `NEUTR_LOG_PREFILL_SPLIT` | `unset` | `debug` | 1 | `zig/src/glimmer_server.zig:4922` |
 | `NEUTR_ORB_DEBUG` | `unset` | `debug` | 3 | `zig/src/glimmer_orbital_sessions.zig:978` |
 | `NEUTR_PARITY_STRICT` | `0 (off)` | `debug` | 5 | `engines/glimmer/glimmer_flash_handle_state.cuh:2307` |
@@ -714,7 +714,7 @@ Total: **131** variable(s) synced with `tools/audit_env_vars.py --check-docs doc
 | `STRATA_B32_DN_CAP` | `0` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:348` |
 | `STRATA_B32_DN_VEC4` | `1 (on)` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:379` |
 | `STRATA_B32_EF_FIX` | `1 (on)` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:421` |
-| `STRATA_B32_FUSE_SHEXP` | `0 (off)` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:490` |
+| `STRATA_B32_FUSE_SHEXP` | `1 on sm_120 (0 elsewhere)` | `lossless` | 2 | `engines/qwen/strata_batch32_moe_tc.cuh:456` |
 | `STRATA_B32_GU_ACT_F16` | `1 (on)` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:533` |
 | `STRATA_B32_GU_CAP` | `0` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:340` |
 | `STRATA_B32_GU_DONE_OVERLAP` | `0 (off)` | `perf-tuning` | 1 | `engines/qwen/strata_batch32_moe_tc.cuh:476` |
@@ -884,6 +884,11 @@ Total: **28** variable(s).
 | `NEUTR_SM86_WAVE_OPT` | `1` (`sm_86`) | `lossless` | 1 | `engines/glimmer/strata_glimmer_sm8x_peak.cuh:2520` | Glimmer `sm_86` wave-balanced `O`-proj `m16` kernel (regressive `qkvg` variant removed) |
 | `NEUTR_SM86_DF2_F16ACC_SEL` | `0` | `perf-tuning` | 2 | `engines/glimmer/dflash2/dflash2_engine.cuh:735` | Opt-in FP16-accum DF2 selector on `sm_86` (default OFF to preserve exact acceptance) |
 | `NEUTR_VISION_CACHE_MB` | `0` (`0..16384`) | `lossless` | 1 | `zig/src/cli_config.zig:795` | Opt-in host-RAM SHA-256 VisionCache cap in MiB (`0` disables; `0 B` persistent GPU VRAM; bit-exact BF16 reuse on `:8085` and `:8086`) |
+| `STRATA_NO_B32_FUSE_SHEXP` | `0` | `lossless` | 2 | `engines/qwen/strata_batch32_moe_tc.cuh:457` | Kill-switch disabling `sm_120` default-ON 9th-route NVFP4 shared-expert fusion (`NVFP4_SH9`) and reverting `strata_moe_tc_min_m()` default back to `8` |
+| `STRATA_EXP_RACE_SPEC` | `1` | `lossless` | 1 | `engines/qwen/qwen_engine_state.cuh:2681` | Exact SplitMix64 Exponential-Race (`exp_race_draw`) lossless `T > 0` speculative verification (`0.000000 KL`) |
+| `STRATA_WIDE_VERIFY` | `1` | `lossless` | 1 | `engines/qwen/qwen_engine_state.cuh:2686` | Host-orchestrated `B = 1` wide target verify (`W = 32 / 64`) when `WideVerifyPolicy` authorizes escalation on long Shadow Suffix continuations |
+| `NEUTR_SLEEP_ON_IDLE_SEC` | `0` | `lossless` | 1 | `zig/src/cli_config.zig:812` | Auto-sleep idle timeout in seconds (`0` disables; overridden by `--sleep-on-idle <sec>`) for zero-recapture VMM GPU sleep |
+| `NEUTR_SLEEP_LEVEL` | `1` (`1..2`) | `lossless` | 1 | `zig/src/cli_config.zig:820` | Default VMM GPU sleep level (`1` = host RAM weight backup + instant wake; `2` = discard backing; overridden by `--sleep-level <1|2>`) |
 
 ## Indirect / Table-Driven Keys (Not Literal in `getenv`)
 

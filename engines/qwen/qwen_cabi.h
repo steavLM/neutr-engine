@@ -4,9 +4,9 @@
  *               (and `libstrata_qwen38_hip.so`)
  *
  * Extracted verbatim from all `extern "C"` definitions inside:
- *   - engines/qwen/qwen_runtime.cu (128 exported functions)
+ *   - engines/qwen/qwen_runtime.cu (134 exported functions)
  *   - engines/qwen/strata_ondevice_loop.cuh (8 exported functions)
- * Total: 136 exported C ABI symbols.
+ * Total: 142 exported C ABI symbols.
  *
  * Zero CUDA/HIP/device types; uses only standard `<stddef.h>` and `<stdint.h>`.
  * Struct layouts match `namespace strata` definitions and `zig/src/cabi.zig`
@@ -517,6 +517,16 @@ STRATA_API int32_t strata_slot_set_cpu_suffix_hints(
     const int32_t* ids,
     int32_t len);
 
+STRATA_API int32_t strata_slot_set_cpu_suffix_hints_ex(
+    void* handle,
+    int32_t slot_id,
+    const int32_t* hint_ids,
+    int32_t hint_len,
+    int32_t matched_len,
+    int32_t from_cursor,
+    int32_t source_kind,
+    int32_t recommended_tier);
+
 /* ============================================================================
  * 4. Prefix Cache & Persistent Checkpoints
  * ============================================================================ */
@@ -525,6 +535,8 @@ STRATA_API int32_t strata_prefix_save(void* handle, int32_t kv_len);
 STRATA_API int32_t strata_slot_prefix_save(void* handle, int32_t slot_id, int32_t kv_len);
 STRATA_API int32_t strata_prefix_restore(void* handle, int32_t snap_id);
 STRATA_API void    strata_prefix_free(void* handle, int32_t snap_id);
+STRATA_API int32_t strata_resume_lm_head(void* handle, float* out_last_logits);
+STRATA_API int32_t strata_get_cached_argmax(void* handle);
 
 STRATA_API int64_t strata_slot_prefix_state_bytes(void* h, int32_t sid, int32_t kv_len);
 STRATA_API int64_t strata_slot_export_prefix_state(
@@ -582,6 +594,10 @@ STRATA_API int32_t strata_hotswap_moe(
     int32_t max_k,
     int64_t vmm_cap_mib,
     int64_t vmm_warm_mib);
+
+STRATA_API int32_t strata_sleep(void* handle, int32_t level);
+STRATA_API int32_t strata_wake_up(void* handle);
+STRATA_API int32_t strata_is_sleeping(void* handle);
 
 STRATA_API void    strata_set_batch_spec_params(void* handle, float min_p, int32_t min_k);
 STRATA_API void    strata_clear_suffix_cache(void* handle);

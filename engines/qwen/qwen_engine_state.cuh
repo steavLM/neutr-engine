@@ -104,6 +104,7 @@ static inline int32_t strata_gqa8_nvfp4_splitk(int32_t M, int32_t Hkv = 0, bool 
 #include "strata_lossless_kernels.cuh"
 #endif
 #include "qwen_config.h"
+#include "../common/neutr_shadow_suffix.h"
 #include "strata_vision_vit.cuh"
 #include "strata_qwen_orbital_c2c.cuh"
 #if STRATA_ENABLE_DENSE_INT8_ENABLED
@@ -203,6 +204,13 @@ struct Qwen38Engine {
   // Per-slot sampled acceptance EMA for calibrated compute_sampled_p_min (0.0 KL)
   float   slot_spec_ema_acc[kMaxBatchSlots]{};
   int32_t slot_spec_last_pos[kMaxBatchSlots]{};
+  // Immutable per-request seed for exact T>0 Exponential-Race speculative verification
+  uint64_t slot_exp_race_seed[kMaxBatchSlots]{};
+  // Zero-Recapture VMM GPU Sleep state (0 = awake, 1 = L1 host-backed, 2 = L2 discard)
+  int32_t sleep_level = 0;
+  // Full-Prompt-Hit Zero-Layer Resume state (valid after single-seq/slot-0 prefill or prefix_restore)
+  bool    single_last_res_hc_valid = false;
+  int32_t single_last_argmax_tok = -1;
   std::vector<LayerSpec> layer_specs;
   std::vector<ResolvedLayer> layers;
   std::vector<MappedShard> shards;
@@ -406,6 +414,7 @@ struct Qwen38Engine {
 #endif
 
   uint8_t* d_backbone = nullptr;
+  std::unique_ptr<StrataVmmSlab> vmm_backbone_slab;
   uint8_t* d_hc_up_soa = nullptr;
   uint8_t* d_hc_down_mma = nullptr;
   uint8_t* d_hc_up_mma = nullptr;
@@ -420,13 +429,44 @@ struct Qwen38Engine {
   size_t d_hip_router_i4h_bytes = 0;
 #endif
   uint8_t* d_experts = nullptr;        // full experts in mode 0, OR Strata cache pool in mode 1
+  std::unique_ptr<StrataVmmSlab> vmm_experts_slab;
   uint8_t* d_experts_p6_meta = nullptr; // Wave 2E: per-expert Planar-P6 (s2, base_off) metadata (~160 KiB)
   uint8_t* d_bypass_pool = nullptr;    // mode 1 cold-bypass scratch pool [kMaxBypassSlots * max_slot_stride]
   uint8_t* d_mtp_weights = nullptr;    // MTP layer 48 weights (when has_mtp == 1)
+  std::unique_ptr<StrataVmmSlab> vmm_mtp_weights_slab;
+  float*   d_single_last_res_hc = nullptr;  // [hc_dim] (~64 KiB) cached final hidden state for zero-layer resume
   size_t d_backbone_bytes = 0;
   size_t d_experts_bytes = 0;
   size_t d_bypass_bytes = 0;
   size_t d_mtp_bytes = 0;
+
+  bool alloc_vmm_weight_slab(std::unique_ptr<StrataVmmSlab>& slab, uint8_t*& ptr, size_t bytes, cudaStream_t s = nullptr) {
+    free_vmm_weight_slab(slab, ptr);
+    if (bytes == 0) return true;
+    int dev = (dist_device_id >= 0) ? dist_device_id : 0;
+    if (dist_device_id < 0) (void)cudaGetDevice(&dev);
+    auto cand = std::make_unique<StrataVmmSlab>();
+    if (cand->init(dev, bytes, s)) {
+      ptr = cand->ptr<uint8_t>();
+      slab = std::move(cand);
+      return true;
+    }
+    return (cudaMalloc(&ptr, bytes) == cudaSuccess && ptr != nullptr);
+  }
+
+  static void free_vmm_weight_slab(std::unique_ptr<StrataVmmSlab>& slab, uint8_t*& ptr) {
+    if (slab && slab->active()) {
+      slab->destroy();
+      slab.reset();
+      ptr = nullptr;
+    } else {
+      slab.reset();
+      if (ptr) {
+        cudaFree(ptr);
+        ptr = nullptr;
+      }
+    }
+  }
 
   FastSplineMeta* d_spline_meta = nullptr;
   uint8_t* d_spline_buf = nullptr;
@@ -1701,6 +1741,10 @@ struct Qwen38Engine {
       }
       sc_rel.clear_all();
     }
+    shadow_reset_slot(slot_id);
+    if (slot_id >= 0 && slot_id < kMaxBatchSlots) {
+      slot_exp_race_seed[slot_id] = 0ULL;
+    }
     const float def_yf = dynamic_yarn_enabled ? 1.0f : yarn_factor;
     if (static_cast<size_t>(slot_id) < slot_yarn_factors.size()) slot_yarn_factors[static_cast<size_t>(slot_id)] = def_yf;
     if (static_cast<size_t>(slot_id) < slot_loop_passes.size()) {
@@ -1780,6 +1824,69 @@ struct Qwen38Engine {
       if (lb.vmm_b_qsa_blk_k_f8.active()) lb.vmm_b_qsa_blk_k_f8.release_slot(slot_id);  // [LANE-D]
     }
     reset_pending_gdn_slot(slot_id);
+  }
+
+  // Release ALL VMM KV physical pages across single-seq, batch slots, and extra loop passes (keep_pages = 0)
+  // while keeping every reserved va_base & captured CUDA/HIP Graph intact! Caller must have synced GPU.
+  void release_all_vmm_kv_for_sleep() {
+    if (!vmm_kv_enabled) return;
+    if (vmm_kv_k.active())         vmm_kv_k.release_slot(0, 0);
+    if (vmm_kv_v.active())         vmm_kv_v.release_slot(0, 0);
+    if (vmm_kv_ksc.active())       vmm_kv_ksc.release_slot(0, 0);
+    if (vmm_kv_vsc.active())       vmm_kv_vsc.release_slot(0, 0);
+    if (vmm_kv_ks.active())        vmm_kv_ks.release_slot(0, 0);
+    if (vmm_kv_vs.active())        vmm_kv_vs.release_slot(0, 0);
+    if (vmm_mtp_kv_k.active())     vmm_mtp_kv_k.release_slot(0, 0);
+    if (vmm_mtp_kv_v.active())     vmm_mtp_kv_v.release_slot(0, 0);
+    if (vmm_mtp_kv_ksc.active())   vmm_mtp_kv_ksc.release_slot(0, 0);
+    if (vmm_mtp_kv_vsc.active())   vmm_mtp_kv_vsc.release_slot(0, 0);
+    if (vmm_mtp_kv_ks.active())    vmm_mtp_kv_ks.release_slot(0, 0);
+    if (vmm_mtp_kv_vs.active())    vmm_mtp_kv_vs.release_slot(0, 0);
+    if (vmm_qsa_blk_k.active())    vmm_qsa_blk_k.release_slot(0, 0);
+    if (vmm_qsa_blk_k_l2.active()) vmm_qsa_blk_k_l2.release_slot(0, 0);
+    for (int32_t ep = 0; ep < kMaxLoopExtraPasses; ++ep) {
+      auto& ls = loop_single_state[ep];
+      if (!ls.ready) continue;
+      if (ls.vmm_kv_k.active())         ls.vmm_kv_k.release_slot(0, 0);
+      if (ls.vmm_kv_v.active())         ls.vmm_kv_v.release_slot(0, 0);
+      if (ls.vmm_kv_ksc.active())       ls.vmm_kv_ksc.release_slot(0, 0);
+      if (ls.vmm_kv_vsc.active())       ls.vmm_kv_vsc.release_slot(0, 0);
+      if (ls.vmm_kv_ks.active())        ls.vmm_kv_ks.release_slot(0, 0);
+      if (ls.vmm_kv_vs.active())        ls.vmm_kv_vs.release_slot(0, 0);
+      if (ls.vmm_qsa_blk_k.active())    ls.vmm_qsa_blk_k.release_slot(0, 0);
+      if (ls.vmm_qsa_blk_k_l2.active()) ls.vmm_qsa_blk_k_l2.release_slot(0, 0);
+    }
+    for (int32_t s = 0; s < batch_pool_cap; ++s) {
+      if (vmm_b_kv_k.active())         vmm_b_kv_k.release_slot(s, 0);
+      if (vmm_b_kv_v.active())         vmm_b_kv_v.release_slot(s, 0);
+      if (vmm_b_kv_ksc.active())       vmm_b_kv_ksc.release_slot(s, 0);
+      if (vmm_b_kv_vsc.active())       vmm_b_kv_vsc.release_slot(s, 0);
+      if (vmm_b_kv_ks.active())        vmm_b_kv_ks.release_slot(s, 0);
+      if (vmm_b_kv_vs.active())        vmm_b_kv_vs.release_slot(s, 0);
+      if (vmm_b_mtp_kv_k.active())     vmm_b_mtp_kv_k.release_slot(s, 0);
+      if (vmm_b_mtp_kv_v.active())     vmm_b_mtp_kv_v.release_slot(s, 0);
+      if (vmm_b_mtp_kv_ksc.active())   vmm_b_mtp_kv_ksc.release_slot(s, 0);
+      if (vmm_b_mtp_kv_vsc.active())   vmm_b_mtp_kv_vsc.release_slot(s, 0);
+      if (vmm_b_mtp_kv_ks.active())    vmm_b_mtp_kv_ks.release_slot(s, 0);
+      if (vmm_b_mtp_kv_vs.active())    vmm_b_mtp_kv_vs.release_slot(s, 0);
+      if (vmm_b_qsa_blk_k.active())    vmm_b_qsa_blk_k.release_slot(s, 0);
+      if (vmm_b_qsa_blk_k_l2.active()) vmm_b_qsa_blk_k_l2.release_slot(s, 0);
+      if (vmm_b_qsa_blk_k_f8.active()) vmm_b_qsa_blk_k_f8.release_slot(s, 0);
+      for (int32_t ep = 0; ep < kMaxLoopExtraPasses; ++ep) {
+        auto& lb = loop_batch_state[ep];
+        if (!lb.ready || s >= lb.cap) continue;
+        if (lb.vmm_b_kv_k.active())         lb.vmm_b_kv_k.release_slot(s, 0);
+        if (lb.vmm_b_kv_v.active())         lb.vmm_b_kv_v.release_slot(s, 0);
+        if (lb.vmm_b_kv_ksc.active())       lb.vmm_b_kv_ksc.release_slot(s, 0);
+        if (lb.vmm_b_kv_vsc.active())       lb.vmm_b_kv_vsc.release_slot(s, 0);
+        if (lb.vmm_b_kv_ks.active())        lb.vmm_b_kv_ks.release_slot(s, 0);
+        if (lb.vmm_b_kv_vs.active())        lb.vmm_b_kv_vs.release_slot(s, 0);
+        if (lb.vmm_b_qsa_blk_k.active())    lb.vmm_b_qsa_blk_k.release_slot(s, 0);
+        if (lb.vmm_b_qsa_blk_k_l2.active()) lb.vmm_b_qsa_blk_k_l2.release_slot(s, 0);
+        if (lb.vmm_b_qsa_blk_k_f8.active()) lb.vmm_b_qsa_blk_k_f8.release_slot(s, 0);
+      }
+    }
+    vmm_pool.trim_free_cache();
   }
 
   void destroy_vmm_batch_sets() {
@@ -2535,6 +2642,9 @@ struct Qwen38Engine {
     UninitBuf<float> mtp_kv_ks_f8;
     UninitBuf<float> mtp_kv_vs_f8;
     UninitBuf<float> mtp_rin_tail;
+    // Full-Prompt-Hit Zero-Layer Resume snapshot (64 KiB final hidden state + greedy argmax)
+    UninitBuf<float> last_res_hc;
+    int32_t last_argmax_tok = -1;
     bool has_qsa = false;
     int32_t qsa_blks = 0;
     UninitBuf<uint16_t> qsa_blk_k;
@@ -2561,6 +2671,8 @@ struct Qwen38Engine {
   std::vector<std::vector<int32_t>> slot_tok_hists;
   std::vector<int32_t> slot_mtp_kv_len;
   std::vector<SuffixAutomatonCache> slot_suffix_caches;
+  std::vector<neutr_spec::ShadowSuffixDrafter> slot_shadow_drafters;
+  std::vector<int32_t> slot_shadow_pos;
   SuffixAutomatonCache shared_suffix_cache;  // Cross-turn / tool-schema shared SAM (0 B GPU VRAM!)
   static inline bool shared_sam_enabled() {
     static const bool en = []() {
@@ -2568,6 +2680,51 @@ struct Qwen38Engine {
       return !(ev && atoi(ev) == 0);
     }();
     return en;
+  }
+  static inline bool exp_race_spec_enabled() {
+    static const bool en = strata_env_bool("STRATA_EXP_RACE_SPEC", true);
+    return en;
+  }
+  static inline bool wide_verify_enabled() {
+    static const bool en = strata_env_bool("STRATA_WIDE_VERIFY", true);
+    return en;
+  }
+  inline void shadow_ensure_slots(int32_t cap) {
+    if (cap <= 0) return;
+    const size_t need = static_cast<size_t>(cap);
+    if (slot_shadow_drafters.size() < need) slot_shadow_drafters.resize(need);
+    if (slot_shadow_pos.size() < need) slot_shadow_pos.resize(need, 0);
+  }
+  inline void shadow_reset_slot(int32_t sid) {
+    if (sid < 0) return;
+    const size_t u = static_cast<size_t>(sid);
+    if (u < slot_shadow_drafters.size()) slot_shadow_drafters[u].reset();
+    if (u < slot_shadow_pos.size()) slot_shadow_pos[u] = 0;
+  }
+  inline void shadow_seed_slot(int32_t sid, const int32_t* ids, int32_t len) {
+    if (sid < 0) return;
+    const size_t u = static_cast<size_t>(sid);
+    if (u >= slot_shadow_drafters.size()) return;
+    if (!ids || len <= 0) {
+      slot_shadow_drafters[u].reset();
+      if (u < slot_shadow_pos.size()) slot_shadow_pos[u] = 0;
+      return;
+    }
+    slot_shadow_drafters[u].seed_prompt(ids, static_cast<size_t>(len));
+    if (u < slot_shadow_pos.size()) slot_shadow_pos[u] = len;
+  }
+  inline void shadow_observe_slot(int32_t sid, int32_t pos, const int32_t* ids, int32_t len) {
+    if (sid < 0 || !ids || len <= 0) return;
+    const size_t u = static_cast<size_t>(sid);
+    if (u >= slot_shadow_drafters.size() || u >= slot_shadow_pos.size()) return;
+    if (pos == slot_shadow_pos[u]) {
+      slot_shadow_drafters[u].observe_reply_tokens(ids, static_cast<size_t>(len));
+      slot_shadow_pos[u] += len;
+    } else if (pos < slot_shadow_pos[u] && pos + len > slot_shadow_pos[u]) {
+      const int32_t skip = slot_shadow_pos[u] - pos;
+      slot_shadow_drafters[u].observe_reply_tokens(ids + skip, static_cast<size_t>(len - skip));
+      slot_shadow_pos[u] = pos + len;
+    }
   }
   int32_t cpu_slot_cap = 0;
   struct CpuSlotState {

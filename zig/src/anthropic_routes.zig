@@ -12,6 +12,8 @@ const http_common = @import("server_http_common.zig");
 const server_ctx = @import("server_ctx.zig");
 const eng_mod = @import("engine.zig");
 const tok_mod = @import("tokenizer.zig");
+const tool_gram = @import("tool_grammar.zig");
+const admin_routes = @import("admin_routes.zig");
 const vision_mod = @import("vision.zig");
 const anthropic = @import("anthropic.zig");
 const tool_shield = @import("tool_id_shield.zig");
@@ -96,7 +98,7 @@ pub fn handleCountTokens(
     };
     defer tr.deinit();
 
-    const eff_tools: ?[]const std.json.Value = if (tr.tool_choice == .none) null else tr.tools;
+    const render_tools: ?[]const std.json.Value = tr.tools;
     var media = vision_mod.extractMediaFromMessages(allocator, tr.messages) catch {
         sendAnthropicErrorJson(allocator, writer, 400, "Failed to extract image/video blocks", "invalid_request_error") catch {};
         return;
@@ -114,7 +116,7 @@ pub fn handleCountTokens(
         allocator,
         ctx.chat_template,
         render_cnt_msgs,
-        eff_tools,
+        render_tools,
         tr.enable_thinking,
         tr.reasoning_effort,
         true,
@@ -194,10 +196,22 @@ pub fn handleMessages(
 
     const stream = server_ctx.jsonBool(obj, "stream", false);
     const max_tokens_i64 = server_ctx.jsonInt(obj, "max_tokens", @intCast(ctx.engine.cfg.default_max_tokens));
-    if (max_tokens_i64 <= 0) {
-        sendAnthropicErrorJson(allocator, writer, 400, "max_tokens must be positive", "invalid_request_error") catch {};
+    if (max_tokens_i64 < 0) {
+        sendAnthropicErrorJson(allocator, writer, 400, "max_tokens must be non-negative", "invalid_request_error") catch {};
         return;
     }
+    var req_prefill_only = server_ctx.jsonBool(obj, "prefill_only", false);
+    var req_ephemeral_prefix = server_ctx.jsonBool(obj, "ephemeral", false);
+    var req_prefix_id: ?[]const u8 = server_ctx.jsonNonEmptyStr(obj, "prefix_id");
+    if (obj.get("metadata")) |mv_meta| {
+        if (mv_meta == .object) {
+            if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(mv_meta.object, "prefill_only", false);
+            if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(mv_meta.object, "ephemeral", false);
+            if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(mv_meta.object, "prefix_id");
+        }
+    }
+    const prefill_only = req_prefill_only or (max_tokens_i64 == 0);
+    const prefix_tag_hash = admin_routes.hashPrefixId(req_prefix_id);
 
     const temperature = server_ctx.jsonFloat(obj, "temperature", 0.0);
     const top_p = server_ctx.jsonFloat(obj, "top_p", 1.0);
@@ -265,7 +279,32 @@ pub fn handleMessages(
     defer if (orb_rw) |*rw| rw.deinit();
     const eff_anth_msgs = if (orb_rw) |rw| rw.messages else tr.messages;
 
-    const eff_tools: ?[]const std.json.Value = if (tr.tool_choice == .none) null else tr.tools;
+    const raw_allowed_tools: ?std.json.Value = obj.get("allowed_tools");
+    const allowed_tools_owned: ?[]const []const u8 = tool_gram.parseAllowedTools(
+        allocator,
+        raw_allowed_tools,
+        tr.tools,
+        tr.tool_choice,
+    ) catch |err| {
+        const msg = switch (err) {
+            error.InvalidAllowedTools => "Invalid allowed_tools: expected an array of non-empty tool name strings",
+            error.UnknownAllowedTool => "allowed_tools contains a tool name not present in tools",
+            error.AllowedToolsConflictWithNamedChoice => "allowed_tools conflicts with named tool_choice",
+            error.RequiredToolChoiceWithEmptyAllowedTools => "allowed_tools cannot be empty when tool_choice is 'any'",
+            error.OutOfMemory => "Out of memory",
+        };
+        sendAnthropicErrorJson(allocator, writer, if (err == error.OutOfMemory) 500 else 400, msg, if (err == error.OutOfMemory) "api_error" else "invalid_request_error") catch {};
+        return;
+    };
+    defer if (allowed_tools_owned) |at| allocator.free(at);
+    const allowed_tools_slice: ?[]const []const u8 = allowed_tools_owned;
+
+    // Prefix-preserving: ALWAYS render full unfiltered `tr.tools` so token-0 KV prefix stays 100% reusable!
+    const render_tools: ?[]const std.json.Value = tr.tools;
+    const parse_tools_enabled = (tr.tools != null) and
+        (tr.tool_choice != .none) and
+        !(allowed_tools_slice != null and allowed_tools_slice.?.len == 0);
+    const eff_tools: ?[]const std.json.Value = if (parse_tools_enabled) tr.tools else null;
     var media = vision_mod.extractMediaFromMessages(allocator, eff_anth_msgs) catch {
         sendAnthropicErrorJson(allocator, writer, 400, "Failed to extract image/video blocks from messages", "invalid_request_error") catch {};
         return;
@@ -289,7 +328,7 @@ pub fn handleMessages(
         allocator,
         ctx.chat_template,
         render_anth_msgs,
-        eff_tools,
+        render_tools,
         tr.enable_thinking,
         tr.reasoning_effort,
         true,
@@ -344,10 +383,14 @@ pub fn handleMessages(
         .disable_spec = disable_spec,
         .photon_req_mode = tr.photon_req_mode,
         .tool_choice = tr.tool_choice,
-        .tools_json = eff_tools,
+        .tools_json = render_tools,
+        .allowed_tools = allowed_tools_slice,
         .parallel_tool_calls = tr.parallel_tool_calls,
         .media_items = media.items,
-        .force_prefix_save = agent_meta.force_prefix_save,
+        .force_prefix_save = agent_meta.force_prefix_save or prefill_only,
+        .prefill_only = prefill_only,
+        .ephemeral_prefix = req_ephemeral_prefix,
+        .prefix_tag_hash = prefix_tag_hash,
         .team_hash = agent_meta.team_hash,
         .session_id = anth_session_id,
         .park = anth_park,
@@ -423,8 +466,12 @@ pub fn handleMessages(
             ds.started_in_think,
             ds.think_open_byte_pos,
             ds.think_close_byte_pos,
+            allowed_tools_slice,
         ) catch return;
         defer pa.deinit();
+        if (use_token_id_shield) {
+            tok_mod.filterParsedAssistantAllowedTools(&pa, allowed_tools_slice);
+        }
 
         const resp_json = anthropic.formatMessageResponse(
             allocator,
@@ -498,6 +545,7 @@ pub fn handleMessages(
         hex_id[0..12],
         ctx.engine.tool_ids.hasToolCallTokens(),
     );
+    stream_parser.allowed_tools = allowed_tools_slice;
     defer stream_parser.deinit();
 
     var done_stats: ?eng_mod.DoneStats = null;

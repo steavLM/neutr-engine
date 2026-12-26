@@ -354,6 +354,12 @@ pub const StrataLib = struct {
     strata_get_yarn_info: ?*const fn (*anyopaque, ?*f32, ?*f32, ?*i32) callconv(.c) i32 = null,
     strata_get_moe_info: ?*const fn (*anyopaque, ?*i32, ?*f32, ?*i32, ?*i32, ?*i64) callconv(.c) i32 = null,
     strata_hotswap_moe: ?*const fn (*anyopaque, i32, f32, i32, i32, i64, i64) callconv(.c) i32 = null,
+    strata_sleep: ?*const fn (*anyopaque, i32) callconv(.c) i32 = null,
+    strata_wake_up: ?*const fn (*anyopaque) callconv(.c) i32 = null,
+    strata_is_sleeping: ?*const fn (*anyopaque) callconv(.c) i32 = null,
+    strata_resume_lm_head: ?*const fn (*anyopaque, ?[*]f32) callconv(.c) i32 = null,
+    strata_get_cached_argmax: ?*const fn (*anyopaque) callconv(.c) i32 = null,
+    strata_slot_set_cpu_suffix_hints_ex: ?*const fn (*anyopaque, i32, ?[*]const i32, i32, i32, i32, i32, i32) callconv(.c) i32 = null,
     strata_devloop_create: ?*const fn (*anyopaque, i32, ?[*]u8, i32) callconv(.c) ?*anyopaque = null,
     strata_devloop_destroy: ?*const fn (*anyopaque) callconv(.c) void = null,
     strata_devloop_last_error: ?*const fn (*anyopaque) callconv(.c) [*:0]const u8 = null,
@@ -689,6 +695,12 @@ pub const StrataLib = struct {
             .strata_get_yarn_info = lib.lookup(*const fn (*anyopaque, ?*f32, ?*f32, ?*i32) callconv(.c) i32, "strata_get_yarn_info"),
             .strata_get_moe_info = lib.lookup(*const fn (*anyopaque, ?*i32, ?*f32, ?*i32, ?*i32, ?*i64) callconv(.c) i32, "strata_get_moe_info"),
             .strata_hotswap_moe = lib.lookup(*const fn (*anyopaque, i32, f32, i32, i32, i64, i64) callconv(.c) i32, "strata_hotswap_moe"),
+            .strata_sleep = lib.lookup(*const fn (*anyopaque, i32) callconv(.c) i32, "strata_sleep"),
+            .strata_wake_up = lib.lookup(*const fn (*anyopaque) callconv(.c) i32, "strata_wake_up"),
+            .strata_is_sleeping = lib.lookup(*const fn (*anyopaque) callconv(.c) i32, "strata_is_sleeping"),
+            .strata_resume_lm_head = lib.lookup(*const fn (*anyopaque, ?[*]f32) callconv(.c) i32, "strata_resume_lm_head"),
+            .strata_get_cached_argmax = lib.lookup(*const fn (*anyopaque) callconv(.c) i32, "strata_get_cached_argmax"),
+            .strata_slot_set_cpu_suffix_hints_ex = lib.lookup(*const fn (*anyopaque, i32, ?[*]const i32, i32, i32, i32, i32, i32) callconv(.c) i32, "strata_slot_set_cpu_suffix_hints_ex"),
             .strata_devloop_create = lib.lookup(*const fn (*anyopaque, i32, ?[*]u8, i32) callconv(.c) ?*anyopaque, "strata_devloop_create"),
             .strata_devloop_destroy = lib.lookup(*const fn (*anyopaque) callconv(.c) void, "strata_devloop_destroy"),
             .strata_devloop_last_error = lib.lookup(*const fn (*anyopaque) callconv(.c) [*:0]const u8, "strata_devloop_last_error"),
@@ -1725,6 +1737,12 @@ pub const GlimmerCabi = struct {
     glimmer_get_vision_cache_stats: ?*const fn (*const anyopaque, *GlimmerVisionCacheStats) callconv(.c) i32 = null,
     glimmer_selective_kv_configure: ?*const fn (*anyopaque, *const GlimmerSelectiveKvConfig) callconv(.c) i32 = null,
     glimmer_selective_kv_get_telemetry: ?*const fn (*const anyopaque, *GlimmerSelectiveKvTelemetry) callconv(.c) i32 = null,
+    // 14. Zero-recapture VMM Sleep/Wake & Full-Prompt-Hit Zero-Layer Resume
+    glimmer_sleep: ?*const fn (*anyopaque, i32) callconv(.c) i32 = null,
+    glimmer_wake_up: ?*const fn (*anyopaque) callconv(.c) i32 = null,
+    glimmer_is_sleeping: ?*const fn (*const anyopaque) callconv(.c) i32 = null,
+    glimmer_slot_resume_lm_head: ?*const fn (*anyopaque, i32, ?[*]f32) callconv(.c) i32 = null,
+    glimmer_slot_cached_argmax: ?*const fn (*const anyopaque, i32) callconv(.c) i32 = null,
 
     pub fn open(path: []const u8) !GlimmerCabi {
         if (builtin.os.tag == .linux) {
@@ -1812,6 +1830,11 @@ pub const GlimmerCabi = struct {
             .glimmer_get_vision_cache_stats = lib.lookup(*const fn (*const anyopaque, *GlimmerVisionCacheStats) callconv(.c) i32, "glimmer_get_vision_cache_stats"),
             .glimmer_selective_kv_configure = lib.lookup(*const fn (*anyopaque, *const GlimmerSelectiveKvConfig) callconv(.c) i32, "glimmer_selective_kv_configure"),
             .glimmer_selective_kv_get_telemetry = lib.lookup(*const fn (*const anyopaque, *GlimmerSelectiveKvTelemetry) callconv(.c) i32, "glimmer_selective_kv_get_telemetry"),
+            .glimmer_sleep = lib.lookup(*const fn (*anyopaque, i32) callconv(.c) i32, "glimmer_sleep"),
+            .glimmer_wake_up = lib.lookup(*const fn (*anyopaque) callconv(.c) i32, "glimmer_wake_up"),
+            .glimmer_is_sleeping = lib.lookup(*const fn (*const anyopaque) callconv(.c) i32, "glimmer_is_sleeping"),
+            .glimmer_slot_resume_lm_head = lib.lookup(*const fn (*anyopaque, i32, ?[*]f32) callconv(.c) i32, "glimmer_slot_resume_lm_head"),
+            .glimmer_slot_cached_argmax = lib.lookup(*const fn (*const anyopaque, i32) callconv(.c) i32, "glimmer_slot_cached_argmax"),
         };
     }
 

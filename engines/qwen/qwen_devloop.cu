@@ -3286,6 +3286,7 @@ void k_sdl_hist_append_step_batch(
     slot_tok_hists.resize(static_cast<size_t>(cap));
     slot_mtp_kv_len.assign(static_cast<size_t>(cap), -1);
     slot_suffix_caches.resize(static_cast<size_t>(cap));
+    shadow_ensure_slots(cap);
     {
       const float def_yf = dynamic_yarn_enabled ? 1.0f : yarn_factor;
       slot_yarn_factors.assign(static_cast<size_t>(cap), def_yf);
@@ -3443,6 +3444,8 @@ void k_sdl_hist_append_step_batch(
       if (cfg.suffix_lookup && shared_sam_enabled() && lim >= 4) {
         shared_suffix_cache.ingest_span(src_h.data(), lim);
       }
+      shadow_seed_slot(slot_id, src_h.data(), lim);
+      if (slot_id >= 0 && slot_id < kMaxBatchSlots) slot_exp_race_seed[slot_id] = 0ULL;
     }
     if (cfg.ple_layer_id >= 0 && d_ple_conv_state) {
       CUDA_CHECK(cudaMemcpyAsync(d_b_ple_conv + static_cast<size_t>(slot_id) * ple_seq, d_ple_conv_state,
@@ -4023,6 +4026,7 @@ void k_sdl_hist_append_step_batch(
           static_cast<int32_t>(slot_suffix_caches[static_cast<size_t>(sid)].cur_toks.size()) == positions[b]) {
         slot_suffix_caches[static_cast<size_t>(sid)].push_token(toks[b]);
       }
+      if (toks[b] >= 0) shadow_observe_slot(sid, positions[b], &toks[b], 1);
       h_step_toks_pinned[b] = toks[b];
       h_b_pos_pinned[b] = positions[b];
       h_b_slot_ids_pinned[b] = sid;
@@ -4477,6 +4481,7 @@ void k_sdl_hist_append_step_batch(
         if (cur_toks[b] >= 0 && static_cast<int32_t>(sc.cur_toks.size()) == positions[b]) {
           sc.push_token(cur_toks[b]);
         }
+        if (cur_toks[b] >= 0) shadow_observe_slot(sid, positions[b], &cur_toks[b], 1);
         // Wave 3 Fix: allow SAM on ALL chat requests (ignore bit-8/bit-1/bit-2/bit-4 think flags & filter banned tokens!)
         // AND allow sampled T > 0 on high-confidence >=6-token verbatim matches (100% lossless exact Leviathan delta q=1.0)!
         const bool has_gram = (eff_params[b].grammar_row_base >= 0);
@@ -5418,7 +5423,7 @@ void k_sdl_hist_append_step_batch(
     }
 
     if (use_spec_ex) {
-      const bool want_blk_export = (block_verify_enabled && any_sampled &&
+      const bool want_blk_export = ((block_verify_enabled || exp_race_spec_enabled()) && any_sampled &&
                                     d_ver_p_ids != nullptr && d_ver_p_probs != nullptr && d_ver_p_nkeep != nullptr);
       if (ver_lm_mode != 5 && (ver_lm_mode != 7 || hd_lenient_on)) {
 #ifdef STRATA_GPU
@@ -5526,6 +5531,88 @@ void k_sdl_hist_append_step_batch(
       const int32_t sb = kb + 1;
       int32_t m_acc = 1;
       if (use_spec_ex) {
+        // Exact SplitMix64 Exponential-Race Verification (T > 0, accept_soft <= 0):
+        // Deterministic per-(seed, abs_pos) competing-exponentials draw preserves exact target
+        // marginal probabilities (0.000000 KL) and keeps speculative drafting lossless at T > 0.
+        const bool use_exp_race =
+            (exp_race_spec_enabled() && any_sampled &&
+             eff_params[b].temp > 0.0f && eff_params[b].accept_soft <= 0.0f &&
+             h_ver_p_ids != nullptr && h_ver_p_probs != nullptr && h_ver_p_nkeep != nullptr);
+        if (use_exp_race) {
+          uint64_t req_seed = 0ULL;
+          if (sid >= 0 && sid < kMaxBatchSlots) {
+            if (slot_exp_race_seed[sid] == 0ULL) {
+              const uint64_t raw_seed = (eff_params[b].rng_seed != 0ULL)
+                  ? eff_params[b].rng_seed
+                  : (0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(sid + 1));
+              uint64_t mixed = neutr_spec::splitmix64_mix(raw_seed ^ 0x517cc1b727220a95ULL);
+              if (mixed == 0ULL) mixed = 0x517cc1b727220a95ULL;
+              slot_exp_race_seed[sid] = mixed;
+            }
+            req_seed = slot_exp_race_seed[sid];
+          } else {
+            req_seed = neutr_spec::splitmix64_mix(
+                (eff_params[b].rng_seed ? eff_params[b].rng_seed : 0x9e3779b97f4a7c15ULL) ^ 0x517cc1b727220a95ULL);
+          }
+          auto draw_row_exp_race = [&](int32_t mr, int64_t abs_pos, bool& used_er) -> int32_t {
+            const int32_t nk = h_ver_p_nkeep[mr];
+            if (nk > 0) {
+              const int32_t* pids = h_ver_p_ids + static_cast<size_t>(mr) * 128;
+              const float*   pprs = h_ver_p_probs + static_cast<size_t>(mr) * 128;
+              const auto er = neutr_spec::exp_race_draw(
+                  pids, pprs, static_cast<size_t>(nk), req_seed, static_cast<uint64_t>(abs_pos));
+              if (er.token_id >= 0) {
+                used_er = true;
+                return er.token_id;
+              }
+            }
+            used_er = false;
+            return h_ver_corr_tok[mr];
+          };
+          for (int32_t j = 0; j < kb; ++j) {
+            bool er_ok = false;
+            const int32_t drawn = draw_row_exp_race(m0 + j, static_cast<int64_t>(positions[b]) + j, er_ok);
+            if (er_ok) {
+              if (drawn == slot_drafts[b][j]) {
+                out_emitted[b * out_stride + j] = drawn;
+                m_acc = j + 2;
+              } else {
+                out_emitted[b * out_stride + j] = drawn;
+                break;
+              }
+            } else {
+              if (h_ver_accepted[m0 + j] != 0) {
+                out_emitted[b * out_stride + j] = slot_drafts[b][j];
+                m_acc = j + 2;
+              } else {
+                out_emitted[b * out_stride + j] = h_ver_corr_tok[m0 + j];
+                break;
+              }
+            }
+          }
+          if (m_acc == kb + 1) {
+            bool er_ok = false;
+            out_emitted[b * out_stride + kb] = draw_row_exp_race(
+                m0 + kb, static_cast<int64_t>(positions[b]) + kb, er_ok);
+          } else if (b == 0 && batch_tree_alt_start > 0 && m_acc == (batch_tree_alt_parent + 1) &&
+                     out_emitted[batch_tree_alt_parent] == batch_tree_alt_toks[0]) {
+            tree_alt_won = true;
+            const int32_t ap = batch_tree_alt_parent;
+            m_acc = ap + 2;
+            bool er_ok0 = false;
+            const int32_t d0 = draw_row_exp_race(
+                batch_tree_alt_start, static_cast<int64_t>(positions[b]) + ap + 1, er_ok0);
+            out_emitted[ap + 1] = d0;
+            if (batch_tree_alt_k >= 2 &&
+                ((er_ok0 && d0 == batch_tree_alt_toks[1]) || (!er_ok0 && h_ver_accepted[batch_tree_alt_start] != 0))) {
+              out_emitted[ap + 1] = batch_tree_alt_toks[1];
+              bool er_ok1 = false;
+              out_emitted[ap + 2] = draw_row_exp_race(
+                  batch_tree_alt_start + 1, static_cast<int64_t>(positions[b]) + ap + 2, er_ok1);
+              m_acc = ap + 3;
+            }
+          }
+        } else {
         // V14.5/V14.6: Full-K Block Verification (Sun et al., ICLR 2025 Alg. 2):
         // - Exact (accept_soft <= 0): soft_boost = 1.0 (L1 < 1e-15 lossless!)
         // - Fast  (accept_soft >  0): soft_boost = exp(min(accept_soft, 0.45)) stacking Block Verify + soft relaxation!
@@ -5677,6 +5764,7 @@ void k_sdl_hist_append_step_batch(
             }
           }
         }
+        }
         if (eff_params[b].think_mask_flags != 0) {
           // Ensure EOS (248044/248046) — and `</think>` (248069) when `ban_in_think` is armed —
           // is ALWAYS the final un-forwarded token (j == m_acc - 1) so KV/GDN rolls back cleanly
@@ -5694,7 +5782,7 @@ void k_sdl_hist_append_step_batch(
                 ? (batch_tree_alt_start + (m_acc - (batch_tree_alt_parent + 2)))
                 : (m0 + (m_acc - 1));
             int32_t alt = h_ver_noeos_tok[mr_last];
-            if (block_verify_enabled && any_sampled && h_ver_p_nkeep != nullptr &&
+            if ((block_verify_enabled || exp_race_spec_enabled()) && any_sampled && h_ver_p_nkeep != nullptr &&
                 eff_params[b].temp > 0.0f && h_ver_p_nkeep[mr_last] > 0) {
               const int32_t nk_l = h_ver_p_nkeep[mr_last];
               const int32_t* pids_l = h_ver_p_ids + static_cast<size_t>(mr_last) * 128;
@@ -5821,6 +5909,9 @@ void k_sdl_hist_append_step_batch(
         for (int32_t s = 0; s < m_acc - 1; ++s) {
           sc.push_token(out_emitted[b * out_stride + s]);
         }
+      }
+      if (m_acc > 1) {
+        shadow_observe_slot(sid, positions[b] + 1, out_emitted + b * out_stride, m_acc - 1);
       }
       if (sid >= 0 && sid < kMaxBatchSlots) {
         const bool cont = (slot_spec_last_pos[sid] == positions[b] && positions[b] > 0);
@@ -6242,6 +6333,8 @@ void k_sdl_hist_append_step_batch(
           slot_suffix_caches[static_cast<size_t>(sid)].clear_all();
           slot_suffix_caches[static_cast<size_t>(sid)].begin_request();
         }
+        shadow_reset_slot(sid);
+        if (sid >= 0 && sid < kMaxBatchSlots) slot_exp_race_seed[sid] = 0ULL;
         slot_mtp_kv_len[static_cast<size_t>(sid)] = -1;
         if (df2.loaded && static_cast<size_t>(sid) < df2.slot_kv_len.size()) {
           df2.slot_kv_len[static_cast<size_t>(sid)] = 0;
@@ -6290,6 +6383,11 @@ void k_sdl_hist_append_step_batch(
       }
       df2_dyn_ctx_ingest_prefill(sid, toks_flat + off_b, len_b, start_positions[b]);  // [W6-A]
       sdl_hist_ingest_prefill(sid, toks_flat + off_b, len_b, start_positions[b]);     // [W7-A]
+      if (start_positions[b] == 0) {
+        shadow_seed_slot(sid, toks_flat + off_b, len_b);
+      } else {
+        shadow_observe_slot(sid, start_positions[b], toks_flat + off_b, len_b);
+      }
     }
     if (cfg.ple_layer_id >= 0) {
       lookup_ple_batch_slots_ragged(B, h_b_tok_off_pinned, slot_ids, h_step_toks_pinned, h_ple_emb_pinned);
@@ -6398,7 +6496,12 @@ void k_sdl_hist_append_step_batch(
     CUDA_CHECK(cudaStreamSynchronize(stream));
     batch_async_tail_pending = false;
     if (out_first_toks) {
-      for (int32_t b = 0; b < B; ++b) out_first_toks[b] = h_next_toks_pinned[b];
+      for (int32_t b = 0; b < B; ++b) {
+        out_first_toks[b] = h_next_toks_pinned[b];
+        if (slot_ids[b] == 0) {
+          single_last_argmax_tok = h_next_toks_pinned[b];
+        }
+      }
     }
     return B;
   }
@@ -8236,6 +8339,7 @@ void k_sdl_hist_append_step_batch(
       cpu_slots.resize(static_cast<size_t>(cap));
       slot_tok_hists.resize(static_cast<size_t>(cap));
       slot_mtp_kv_len.resize(static_cast<size_t>(cap), -1);
+      shadow_ensure_slots(cap);
       cpu_slot_cap = cap;
     }
     return cpu_slot_cap;
@@ -8746,6 +8850,12 @@ void k_sdl_hist_append_step_batch(
           }
         }
       }
+      if (single_last_res_hc_valid && d_single_last_res_hc) {
+        snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+        CUDA_CHECK(cudaMemcpyAsync(snap.last_res_hc.data(), d_single_last_res_hc,
+                                   static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        snap.last_argmax_tok = single_last_argmax_tok;
+      }
       CUDA_CHECK(cudaStreamSynchronize(stream));
     } else
 #endif
@@ -8769,6 +8879,11 @@ void k_sdl_hist_append_step_batch(
                    cpu_mtp_rin_hist[static_cast<size_t>(p)].data(), static_cast<size_t>(hc_dim) * sizeof(float));
           }
         }
+      }
+      if (single_last_res_hc_valid && static_cast<int>(cpu_last_res_hc.size()) == hc_dim) {
+        snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+        memcpy(snap.last_res_hc.data(), cpu_last_res_hc.data(), static_cast<size_t>(hc_dim) * sizeof(float));
+        snap.last_argmax_tok = single_last_argmax_tok;
       }
     }
 
@@ -9048,6 +9163,14 @@ void k_sdl_hist_append_step_batch(
           }
         }
       }
+      if (static_cast<int>(snap.last_res_hc.size()) == hc_dim && d_single_last_res_hc) {
+        h2d_restore(d_single_last_res_hc, snap.last_res_hc.data(), static_cast<size_t>(hc_dim) * sizeof(float));
+        single_last_res_hc_valid = true;
+        single_last_argmax_tok = snap.last_argmax_tok;
+      } else {
+        single_last_res_hc_valid = false;
+        single_last_argmax_tok = -1;
+      }
       invalidate_single_mtp_qsa();
       CUDA_CHECK(cudaStreamSynchronize(stream));
     } else
@@ -9073,6 +9196,14 @@ void k_sdl_hist_append_step_batch(
                 snap.mtp_rin_tail.data() + static_cast<size_t>(r + 1) * hc_dim);
           }
         }
+      }
+      if (static_cast<int>(snap.last_res_hc.size()) == hc_dim) {
+        cpu_last_res_hc.assign(snap.last_res_hc.data(), snap.last_res_hc.data() + hc_dim);
+        single_last_res_hc_valid = true;
+        single_last_argmax_tok = snap.last_argmax_tok;
+      } else {
+        single_last_res_hc_valid = false;
+        single_last_argmax_tok = -1;
       }
     }
     return klen;
@@ -9405,6 +9536,17 @@ void k_sdl_hist_append_step_batch(
             }
           }
         }
+      }
+      if (slot_id == 0 && single_last_res_hc_valid && d_single_last_res_hc) {
+        snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+        CUDA_CHECK(cudaMemcpyAsync(snap.last_res_hc.data(), d_single_last_res_hc,
+                                   static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        snap.last_argmax_tok = single_last_argmax_tok;
+      } else if (mtp_ok && d_b_mtp_rin_last) {
+        snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+        CUDA_CHECK(cudaMemcpyAsync(snap.last_res_hc.data(), d_b_mtp_rin_last + static_cast<size_t>(slot_id) * hc_dim,
+                                   static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        snap.last_argmax_tok = -1;
       }
       CUDA_CHECK(cudaStreamSynchronize(stream));
       const int32_t id = next_snap_id++;

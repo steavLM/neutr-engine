@@ -1930,6 +1930,7 @@ const DeferredBulkEdge = struct {
     kind: BulkKind,
     op: u8 = PDA_OP_NOP,
     aux: u8 = 0,
+    exclude_cls: u8 = CLS_INVALID,
 };
 
 const PdaBuilder = struct {
@@ -2117,6 +2118,15 @@ const PdaBuilder = struct {
         });
     }
 
+    fn addBulkExcluding(self: *PdaBuilder, from: u8, to: u8, kind: BulkKind, exclude_cls: u8) CompileError!void {
+        try self.deferred_bulk.append(self.allocator, .{
+            .from_state = from,
+            .to_state = to,
+            .kind = kind,
+            .exclude_cls = exclude_cls,
+        });
+    }
+
     fn emitTokenChain(self: *PdaBuilder, start_s: u8, end_s: u8, toks: []const i32) CompileError!void {
         std.debug.assert(toks.len >= 1);
         var cur = start_s;
@@ -2143,6 +2153,7 @@ const PdaBuilder = struct {
         for (self.deferred_bulk.items) |be| {
             const entry = encodePdaEntry(be.to_state, be.op, be.aux);
             for (1..nc) |c| {
+                if (be.exclude_cls != CLS_INVALID and c == be.exclude_cls) continue;
                 if ((self.table.trans[be.from_state][c] & 0xFF) != INVALID_STATE) continue;
                 const ob = self.cls_orig_bulk[c];
                 const matches = switch (be.kind) {
@@ -3534,25 +3545,63 @@ pub const ToolChoiceConstraint = union(enum) {
     required,
     /// Model must call the specific named tool (every token of tool name is FORCED!).
     named: []const u8,
+    /// Model must call one of the tools in this non-empty subset (grammar-only subsetting).
+    required_subset: []const []const u8,
+    /// Model may emit prose/thinking OR invoke ONLY tools in this subset.
+    /// When empty (`len == 0`), ALL `<atem:...>` tool invocations are strictly forbidden!
+    auto_subset: []const []const u8,
 };
 
-const ParsedTool = struct {
-    name: []const u8,
-    parameters: std.json.Value,
-};
+fn sliceContainsStr(list: []const []const u8, needle: []const u8) bool {
+    for (list) |s| {
+        if (std.mem.eql(u8, s, needle)) return true;
+    }
+    return false;
+}
 
-/// Compiles OpenAI `tools` JSON array + `tool_choice` (`required` or named tool)
-/// into a ready-to-upload `CompiledWarpPda` with ForcedSplice boilerplate jumps!
-pub fn compileAtemToolSchema(
+fn hashSortedSubsetNames(
     allocator: std.mem.Allocator,
-    pre: *const VocabPreclassifier,
+    hasher: *std.crypto.hash.sha2.Sha256,
+    names: []const []const u8,
+) CompileError!void {
+    var stack_buf: [64][]const u8 = undefined;
+    var heap_buf: ?[][]const u8 = null;
+    defer if (heap_buf) |hb| allocator.free(hb);
+
+    const sorted: [][]const u8 = if (names.len <= stack_buf.len)
+        stack_buf[0..names.len]
+    else blk: {
+        const hb = try allocator.alloc([]const u8, names.len);
+        heap_buf = hb;
+        break :blk hb;
+    };
+    @memcpy(sorted, names);
+    std.mem.sort([]const u8, sorted, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+
+    var prev: ?[]const u8 = null;
+    for (sorted) |nm| {
+        if (prev) |p| {
+            if (std.mem.eql(u8, p, nm)) continue;
+        }
+        prev = nm;
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(@min(nm.len, std.math.maxInt(u32))), .little);
+        hasher.update(&len_le);
+        hasher.update(nm);
+        hasher.update("\x00");
+    }
+}
+
+fn computeAtemToolsCacheKey(
+    allocator: std.mem.Allocator,
     tools_json: []const u8,
     tool_choice: ToolChoiceConstraint,
     format: AtemToolFormat,
-) CompileError!CompiledWarpPda {
-    if (tools_json.len == 0 or tools_json.len > MAX_TOOLS_JSON_BYTES) return error.InvalidSchema;
-    if (!validateJsonNestingDepth(tools_json, MAX_JSON_NESTING_DEPTH)) return error.MaxDepthExceeded;
-    const t0 = std.time.nanoTimestamp();
+) CompileError![32]u8 {
     var sha: [32]u8 = undefined;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("glimmer:atem_tool:v1:");
@@ -3564,9 +3613,40 @@ pub fn compileAtemToolSchema(
             hasher.update(n);
             hasher.update(":");
         },
+        .required_subset => |sub| {
+            hasher.update(":required_subset:");
+            try hashSortedSubsetNames(allocator, &hasher, sub);
+            hasher.update(":");
+        },
+        .auto_subset => |sub| {
+            hasher.update(":auto_subset:");
+            try hashSortedSubsetNames(allocator, &hasher, sub);
+            hasher.update(":");
+        },
     }
     hasher.update(tools_json);
     hasher.final(&sha);
+    return sha;
+}
+
+const ParsedTool = struct {
+    name: []const u8,
+    parameters: std.json.Value,
+};
+
+/// Compiles OpenAI `tools` JSON array + `tool_choice` (`required`, `named`, `required_subset`,
+/// or `auto_subset`) into a ready-to-upload `CompiledWarpPda` with ForcedSplice boilerplate jumps!
+pub fn compileAtemToolSchema(
+    allocator: std.mem.Allocator,
+    pre: *const VocabPreclassifier,
+    tools_json: []const u8,
+    tool_choice: ToolChoiceConstraint,
+    format: AtemToolFormat,
+) CompileError!CompiledWarpPda {
+    if (tools_json.len == 0 or tools_json.len > MAX_TOOLS_JSON_BYTES) return error.InvalidSchema;
+    if (!validateJsonNestingDepth(tools_json, MAX_JSON_NESTING_DEPTH)) return error.MaxDepthExceeded;
+    const t0 = std.time.nanoTimestamp();
+    const sha = try computeAtemToolsCacheKey(allocator, tools_json, tool_choice, format);
 
     var sfb = std.heap.stackFallback(32 * 1024, allocator);
     var scratch_arena = std.heap.ArenaAllocator.init(sfb.get());
@@ -3578,10 +3658,16 @@ pub fn compileAtemToolSchema(
     };
     defer parsed.deinit();
 
-    if (parsed.value != .array or parsed.value.array.items.len == 0) return error.EmptyToolsList;
+    const is_auto_empty = switch (tool_choice) {
+        .auto_subset => |sub| sub.len == 0,
+        else => false,
+    };
+    if (parsed.value != .array or (parsed.value.array.items.len == 0 and !is_auto_empty)) {
+        return error.EmptyToolsList;
+    }
 
-    var tools = std.ArrayListUnmanaged(ParsedTool){};
-    defer tools.deinit(scratch);
+    var all_tools = std.ArrayListUnmanaged(ParsedTool){};
+    defer all_tools.deinit(scratch);
 
     const empty_params = std.json.Value{ .object = std.json.ObjectMap.init(scratch) };
     for (parsed.value.array.items) |item| {
@@ -3593,36 +3679,545 @@ pub fn compileAtemToolSchema(
         const name_v = fn_obj.get("name") orelse continue;
         if (name_v != .string or name_v.string.len == 0) continue;
         const params_v = fn_obj.get("parameters") orelse empty_params;
+        try all_tools.append(scratch, .{ .name = name_v.string, .parameters = params_v });
+    }
 
-        switch (tool_choice) {
-            .required => {},
-            .named => |want| {
-                if (!std.mem.eql(u8, name_v.string, want)) continue;
-            },
-        }
-        try tools.append(scratch, .{ .name = name_v.string, .parameters = params_v });
+    // Validate subset names exist in declared tools
+    switch (tool_choice) {
+        .required_subset => |sub| {
+            if (sub.len == 0) return error.EmptyToolsList;
+            for (sub) |want| {
+                var found = false;
+                for (all_tools.items) |t| {
+                    if (std.mem.eql(u8, t.name, want)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return error.UnknownToolChoice;
+            }
+        },
+        .auto_subset => |sub| {
+            for (sub) |want| {
+                var found = false;
+                for (all_tools.items) |t| {
+                    if (std.mem.eql(u8, t.name, want)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return error.UnknownToolChoice;
+            }
+        },
+        else => {},
+    }
+
+    var tools = std.ArrayListUnmanaged(ParsedTool){};
+    defer tools.deinit(scratch);
+
+    for (all_tools.items) |t| {
+        const keep = switch (tool_choice) {
+            .required => true,
+            .named => |want| std.mem.eql(u8, t.name, want),
+            .required_subset => |sub| sliceContainsStr(sub, t.name),
+            .auto_subset => |sub| sliceContainsStr(sub, t.name),
+        };
+        if (keep) try tools.append(scratch, t);
     }
 
     if (tools.items.len == 0) {
-        return switch (tool_choice) {
-            .named => error.UnknownToolChoice,
-            .required => error.EmptyToolsList,
-        };
+        switch (tool_choice) {
+            .named => return error.UnknownToolChoice,
+            .required, .required_subset => return error.EmptyToolsList,
+            .auto_subset => {},
+        }
     }
 
     var b = try PdaBuilder.init(allocator, scratch, pre);
     errdefer b.deinitOnError();
 
     const s_start = try b.newState();
-    const s_accept = try b.newState();
+    var s_accept = try b.newState();
 
-    switch (format) {
-        .atem_call_json => try compileAtemCallJsonFormat(scratch, &b, s_start, s_accept, tools.items),
-        .atem_function_calls_xml => try compileAtemXmlFormat(scratch, &b, s_start, s_accept, tools.items),
-        .openai_json_tool_call => try compileOpenAiJsonToolFormat(scratch, &b, s_start, s_accept, tools.items),
+    switch (tool_choice) {
+        .auto_subset => {
+            s_accept = try compileAtemAutoSubset(scratch, &b, s_start, s_accept, tools.items, format);
+        },
+        .required, .named, .required_subset => {
+            switch (format) {
+                .atem_call_json => try compileAtemCallJsonFormat(scratch, &b, s_start, s_accept, tools.items),
+                .atem_function_calls_xml => try compileAtemXmlFormat(scratch, &b, s_start, s_accept, tools.items),
+                .openai_json_tool_call => try compileOpenAiJsonToolFormat(scratch, &b, s_start, s_accept, tools.items),
+            }
+        },
     }
 
     return b.finish(s_start, s_accept, sha, t0);
+}
+
+fn tryPromoteGlimmerCtrlTok(b: *PdaBuilder, tid: i32, expected: []const u8) CompileError!?u8 {
+    if (tid >= 0 and @as(usize, @intCast(tid)) < b.pre.vocab_size) {
+        if (std.mem.eql(u8, b.pre.decodedSlice(@intCast(tid)), expected)) {
+            return try b.singletonClassForTok(tid);
+        }
+    }
+    if (b.pre.findDecoded(expected)) |alt| {
+        return try b.singletonClassForTok(alt);
+    }
+    return null;
+}
+
+/// Optional-tool ATEM PDA for `.auto_subset`: allows normal freeform prose & Glimmer
+/// multi-segment thinking (`<|start|>assistant to=self<|message|>...<|eom|>`), while
+/// constraining ANY `<atem:...>` invocation strictly to `tools` (or forbidding `<atem:...>`
+/// completely when `tools.len == 0`, preserving token-0 KV prefix cache for `tool_choice: "none"`!).
+fn compileAtemAutoSubset(
+    allocator: std.mem.Allocator,
+    b: *PdaBuilder,
+    s_start: u8,
+    s_accept_in: u8,
+    tools: []const ParsedTool,
+    format: AtemToolFormat,
+) CompileError!u8 {
+    const c_eos = try tryPromoteGlimmerCtrlTok(b, 200_001, "<|end_of_text|>");
+    const c_eot = try tryPromoteGlimmerCtrlTok(b, 200_008, "<|eot|>");
+    const c_eom = try tryPromoteGlimmerCtrlTok(b, 200_007, "<|eom|>");
+    const c_ctrl_start = try tryPromoteGlimmerCtrlTok(b, 200_022, "<|start|>");
+    const c_ctrl_msg = try tryPromoteGlimmerCtrlTok(b, 200_023, "<|message|>");
+
+    const has_stop_ctrl = (c_eos != null or c_eot != null);
+    const s_prose = s_start;
+    const s_accept = if (has_stop_ctrl) s_accept_in else s_prose;
+
+    const c_lt = try b.reqCanon(b.pre.canon.lt, "<");
+    const c_atem = try b.reqCanon(b.pre.canon.atem, "atem");
+    const c_col = try b.reqCanon(b.pre.canon.colon, ":");
+    const c_lt_slash = b.pre.canon.lt_slash;
+
+    // Normal freeform prose & multi-segment control flow
+    try b.addBulk(s_prose, s_prose, .xml_body);
+    if (c_eom) |c| b.setEdge(s_prose, c, s_prose, PDA_OP_NOP, 0);
+    if (c_ctrl_start) |c| b.setEdge(s_prose, c, s_prose, PDA_OP_NOP, 0);
+    if (c_ctrl_msg) |c| b.setEdge(s_prose, c, s_prose, PDA_OP_NOP, 0);
+    if (c_eos) |c| b.setEdge(s_prose, c, s_accept, PDA_OP_NOP, 0);
+    if (c_eot) |c| b.setEdge(s_prose, c, s_accept, PDA_OP_NOP, 0);
+
+    const s_after_lt = try b.newState();
+    b.setEdge(s_prose, c_lt, s_after_lt, PDA_OP_NOP, 0);
+    b.setEdge(s_after_lt, c_lt, s_after_lt, PDA_OP_NOP, 0);
+    try b.addBulkExcluding(s_after_lt, s_prose, .xml_body, c_atem);
+    if (c_eom) |c| b.setEdge(s_after_lt, c, s_prose, PDA_OP_NOP, 0);
+    if (c_ctrl_start) |c| b.setEdge(s_after_lt, c, s_prose, PDA_OP_NOP, 0);
+    if (c_ctrl_msg) |c| b.setEdge(s_after_lt, c, s_prose, PDA_OP_NOP, 0);
+    if (c_eos) |c| b.setEdge(s_after_lt, c, s_accept, PDA_OP_NOP, 0);
+    if (c_eot) |c| b.setEdge(s_after_lt, c, s_accept, PDA_OP_NOP, 0);
+
+    if (c_lt_slash != 0) {
+        const s_after_ltslash = try b.newState();
+        b.setEdge(s_prose, c_lt_slash, s_after_ltslash, PDA_OP_NOP, 0);
+        b.setEdge(s_after_ltslash, c_lt, s_after_lt, PDA_OP_NOP, 0);
+        // Forbid stray `</atem:...` tags in prose while permitting normal closing HTML/XML like `</div>`
+        try b.addBulkExcluding(s_after_ltslash, s_prose, .xml_body, c_atem);
+        if (c_eom) |c| b.setEdge(s_after_ltslash, c, s_prose, PDA_OP_NOP, 0);
+        if (c_eos) |c| b.setEdge(s_after_ltslash, c, s_accept, PDA_OP_NOP, 0);
+        if (c_eot) |c| b.setEdge(s_after_ltslash, c, s_accept, PDA_OP_NOP, 0);
+    }
+
+    // Empty allowed_tools (or tool_choice == "none"): FORBID `<atem:...` completely!
+    if (tools.len == 0) {
+        const s_after_lt_atem = try b.newState();
+        b.setEdge(s_after_lt, c_atem, s_after_lt_atem, PDA_OP_NOP, 0);
+        b.setEdge(s_after_lt_atem, c_lt, s_after_lt, PDA_OP_NOP, 0);
+        // Strictly forbid `:` right after `<atem`, blocking `<atem:function_calls>`, `<atem:invoke>`, `<atem:call>`!
+        try b.addBulkExcluding(s_after_lt_atem, s_prose, .xml_body, c_col);
+        if (c_eom) |c| b.setEdge(s_after_lt_atem, c, s_prose, PDA_OP_NOP, 0);
+        if (c_eos) |c| b.setEdge(s_after_lt_atem, c, s_accept, PDA_OP_NOP, 0);
+        if (c_eot) |c| b.setEdge(s_after_lt_atem, c, s_accept, PDA_OP_NOP, 0);
+        return s_accept;
+    }
+
+    switch (format) {
+        .atem_function_calls_xml => {
+            try wireAtemXmlSubgraphAfterLt(allocator, b, s_after_lt, s_prose, tools);
+        },
+        .atem_call_json => {
+            try wireAtemCallJsonSubgraphAfterLt(allocator, b, s_after_lt, s_prose, tools);
+        },
+        .openai_json_tool_call => {
+            // Forbid `<atem:...` while allowing valid prose; JSON tool calls stay constrained via post-parse
+            const s_after_lt_atem = try b.newState();
+            b.setEdge(s_after_lt, c_atem, s_after_lt_atem, PDA_OP_NOP, 0);
+            try b.addBulkExcluding(s_after_lt_atem, s_prose, .xml_body, c_col);
+        },
+    }
+    return s_accept;
+}
+
+/// Wires `<atem:function_calls>\n<atem:invoke name="ALLOWED">...</atem:invoke>\n</atem:function_calls>`
+/// starting from `s_after_lt` (after `<` was consumed) and returning to `s_return` upon `</atem:function_calls>`.
+fn wireAtemXmlSubgraphAfterLt(
+    allocator: std.mem.Allocator,
+    b: *PdaBuilder,
+    s_after_lt: u8,
+    s_return: u8,
+    tools: []const ParsedTool,
+) CompileError!void {
+    const sym_fc = try b.allocStackSym(0xA1);
+    const sym_inv = try b.allocStackSym(0xA2);
+    if (b.max_depth_seen < 2) b.max_depth_seen = 2;
+
+    const c_lt = try b.reqCanon(b.pre.canon.lt, "<");
+    const c_atem = try b.reqCanon(b.pre.canon.atem, "atem");
+    const c_col = try b.reqCanon(b.pre.canon.colon, ":");
+    const c_fn = try b.reqCanon(b.pre.canon.function_tok, "function");
+    const c_ucalls = try b.reqCanon(b.pre.canon.u_calls, "_calls");
+    const c_gt = try b.reqCanon(b.pre.canon.gt, ">");
+    const c_nl = try b.reqCanon(b.pre.canon.nl, "\n");
+    const c_inv = try b.reqCanon(b.pre.canon.invoke, "invoke");
+    const c_sp_name = try b.reqCanon(b.pre.canon.sp_name, " name");
+    const c_eq_q = try b.reqCanon(b.pre.canon.eq_q, "=\"");
+    const c_q_gt = try b.reqCanon(b.pre.canon.q_gt, "\">");
+    const c_param = try b.reqCanon(b.pre.canon.parameter, "parameter");
+    const c_lt_slash = try b.reqCanon(b.pre.canon.lt_slash, "</");
+
+    var cur = try b.newState();
+    b.setEdge(s_after_lt, c_atem, cur, PDA_OP_PUSH, sym_fc);
+    const pre_cls = [_]u8{ c_col, c_fn, c_ucalls, c_gt, c_nl };
+    for (pre_cls) |cc| {
+        const nxt = try b.newState();
+        b.setEdge(cur, cc, nxt, PDA_OP_NOP, 0);
+        cur = nxt;
+    }
+    const p_inv0 = try b.newState();
+    b.setEdge(cur, c_lt, p_inv0, PDA_OP_PUSH, sym_inv);
+    cur = p_inv0;
+    const inv_cls = [_]u8{ c_atem, c_col, c_inv, c_sp_name, c_eq_q };
+    for (inv_cls) |cc| {
+        const nxt = try b.newState();
+        b.setEdge(cur, cc, nxt, PDA_OP_NOP, 0);
+        cur = nxt;
+    }
+    const s_tool_choice = cur;
+
+    // Closing invoke + optional parallel invoke loop + closing </atem:function_calls> -> s_return
+    const s_close_inv = try b.newState();
+    cur = s_close_inv;
+    const c_inv_seq = [_]u8{ c_lt_slash, c_atem, c_col, c_inv };
+    for (c_inv_seq) |cc| {
+        const nxt = try b.newState();
+        b.setEdge(cur, cc, nxt, PDA_OP_NOP, 0);
+        cur = nxt;
+    }
+    const s_after_inv_gt = try b.newState();
+    b.setEdge(cur, c_gt, s_after_inv_gt, PDA_OP_POP_MATCH, sym_inv);
+    const s_after_inv_nl = try b.newState();
+    b.setEdge(s_after_inv_gt, c_nl, s_after_inv_nl, PDA_OP_NOP, 0);
+    // Allow parallel allowed invocations inside the same <atem:function_calls> block!
+    b.setEdge(s_after_inv_nl, c_lt, p_inv0, PDA_OP_PUSH, sym_inv);
+
+    cur = s_after_inv_nl;
+    const c_fc_seq = [_]u8{ c_lt_slash, c_atem, c_col, c_fn, c_ucalls };
+    for (c_fc_seq) |cc| {
+        const nxt = try b.newState();
+        b.setEdge(cur, cc, nxt, PDA_OP_NOP, 0);
+        cur = nxt;
+    }
+    b.setEdge(cur, c_gt, s_return, PDA_OP_POP_MATCH, sym_fc);
+    const close_inv_after_ltslash: u8 = @truncate(b.table.trans[s_close_inv][c_lt_slash] & 0xFF);
+
+    // Check total parameter count so large allowed_tools subsets share a compact generic
+    // `<atem:parameter name="...">xml_body</atem:parameter>` loop without hitting MAX_STATES (255)!
+    var total_props: usize = 0;
+    for (tools) |tool| {
+        if (tool.parameters == .object) {
+            if (tool.parameters.object.get("properties")) |pv| {
+                if (pv == .object) total_props += pv.object.count();
+            }
+        }
+    }
+    const use_generic_params = (tools.len > 4 or total_props > 8);
+    var s_generic_param_loop: u8 = INVALID_STATE;
+    if (use_generic_params) {
+        s_generic_param_loop = try b.newState();
+        b.setEdge(s_generic_param_loop, c_lt_slash, close_inv_after_ltslash, PDA_OP_NOP, 0);
+        var gp = s_generic_param_loop;
+        const p_seq = [_]u8{ c_lt, c_atem, c_col, c_param, c_sp_name, c_eq_q };
+        for (p_seq) |cc| {
+            const nxt = try b.newState();
+            b.setEdge(gp, cc, nxt, PDA_OP_NOP, 0);
+            gp = nxt;
+        }
+        // Generic parameter name body (anything safe without `">` closing) -> `">` -> xml_body -> `</atem:parameter>\n`
+        try b.addBulk(gp, gp, .str_body);
+        const s_val = try b.newState();
+        b.setEdge(gp, c_q_gt, s_val, PDA_OP_NOP, 0);
+        try b.addBulk(s_val, s_val, .xml_body);
+        const s_pc0 = try b.newState();
+        b.setEdge(s_val, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+        gp = s_pc0;
+        const pc_seq = [_]u8{ c_atem, c_col, c_param, c_gt };
+        for (pc_seq) |cc| {
+            const nxt = try b.newState();
+            b.setEdge(gp, cc, nxt, PDA_OP_NOP, 0);
+            gp = nxt;
+        }
+        b.setEdge(gp, c_nl, s_generic_param_loop, PDA_OP_NOP, 0);
+    }
+
+    var name_toks = std.ArrayListUnmanaged(i32){};
+    defer name_toks.deinit(allocator);
+    for (tools) |tool| {
+        name_toks.clearRetainingCapacity();
+        try b.pre.tokenizeLiteral(tool.name, &name_toks, allocator);
+        if (name_toks.items.len == 0) continue;
+
+        cur = s_tool_choice;
+        for (name_toks.items) |tid| {
+            const cls = try b.singletonClassForTok(tid);
+            const existing_ns: u8 = @truncate(b.table.trans[cur][cls] & 0xFF);
+            if (existing_ns != INVALID_STATE) {
+                cur = existing_ns;
+            } else {
+                const nxt = try b.newState();
+                b.setEdge(cur, cls, nxt, PDA_OP_NOP, 0);
+                cur = nxt;
+            }
+        }
+        const s_after_hdr = try b.newState();
+        b.setEdge(cur, c_q_gt, s_after_hdr, PDA_OP_NOP, 0);
+
+        if (use_generic_params) {
+            b.setEdge(s_after_hdr, c_nl, s_generic_param_loop, PDA_OP_NOP, 0);
+            continue;
+        }
+
+        const s_hdr_nl = try b.newState();
+        b.setEdge(s_after_hdr, c_nl, s_hdr_nl, PDA_OP_NOP, 0);
+        cur = s_hdr_nl;
+
+        if (tool.parameters == .object) {
+            if (tool.parameters.object.get("properties")) |pv| {
+                if (pv == .object and pv.object.count() > 0) {
+                    const XmlProp = struct {
+                        name: []const u8,
+                        schema: std.json.Value,
+                        required: bool,
+                    };
+                    var ordered = std.ArrayListUnmanaged(XmlProp){};
+                    defer ordered.deinit(allocator);
+
+                    if (tool.parameters.object.get("required")) |rv| {
+                        if (rv == .array) {
+                            for (rv.array.items) |item| {
+                                if (item != .string) continue;
+                                if (pv.object.get(item.string)) |ps| {
+                                    try ordered.append(allocator, .{ .name = item.string, .schema = ps, .required = true });
+                                }
+                            }
+                        }
+                    }
+                    var pit = pv.object.iterator();
+                    while (pit.next()) |kv| {
+                        var already = false;
+                        for (ordered.items) |ex| {
+                            if (std.mem.eql(u8, ex.name, kv.key_ptr.*)) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already) {
+                            try ordered.append(allocator, .{ .name = kv.key_ptr.*, .schema = kv.value_ptr.*, .required = false });
+                        }
+                    }
+
+                    var schema_ctx = SchemaCompilerCtx{
+                        .allocator = allocator,
+                        .b = b,
+                        .root_schema = tool.parameters,
+                    };
+
+                    for (ordered.items) |xp| {
+                        if (!xp.required) {
+                            b.setEdge(cur, c_lt_slash, close_inv_after_ltslash, PDA_OP_NOP, 0);
+                        }
+                        const p_seq = [_]u8{ c_lt, c_atem, c_col, c_param, c_sp_name, c_eq_q };
+                        for (p_seq) |cc| {
+                            const nxt = try b.newState();
+                            b.setEdge(cur, cc, nxt, PDA_OP_NOP, 0);
+                            cur = nxt;
+                        }
+                        cur = try b.emitLiteralChainToNew(cur, xp.name);
+                        const s_val = try b.newState();
+                        b.setEdge(cur, c_q_gt, s_val, PDA_OP_NOP, 0);
+
+                        const s_pc0 = try b.newState();
+                        const close_delim = [_]SchemaCompilerCtx.DelimAction{
+                            .{ .cls = c_lt_slash, .next_state = s_pc0 },
+                        };
+
+                        const ptype_opt = schema_ctx.parseSchemaType(xp.schema, 0) catch null;
+                        if (ptype_opt) |pt| {
+                            switch (pt.primary) {
+                                .boolean => {
+                                    const c_true = try b.reqCanon(b.pre.canon.kw_true, "true");
+                                    const c_false = try b.reqCanon(b.pre.canon.kw_false, "false");
+                                    const s_after_b = try b.newState();
+                                    b.setEdge(s_val, c_true, s_after_b, PDA_OP_NOP, 0);
+                                    b.setEdge(s_val, c_false, s_after_b, PDA_OP_NOP, 0);
+                                    if (pt.nullable) {
+                                        const c_null = try b.reqCanon(b.pre.canon.kw_null, "null");
+                                        b.setEdge(s_val, c_null, s_after_b, PDA_OP_NOP, 0);
+                                    }
+                                    b.setEdge(s_after_b, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+                                },
+                                .integer => {
+                                    const c_zero = try b.reqCanon(b.pre.canon.zero, "0");
+                                    const c_minus = try b.reqCanon(b.pre.canon.minus, "-");
+                                    const s_neg = try b.newState();
+                                    const s_after_zero = try b.newState();
+                                    const s_digits = try b.newState();
+                                    b.setEdge(s_val, c_minus, s_neg, PDA_OP_NOP, 0);
+                                    b.setEdge(s_val, c_zero, s_after_zero, PDA_OP_NOP, 0);
+                                    if (pt.nullable) {
+                                        const c_null = try b.reqCanon(b.pre.canon.kw_null, "null");
+                                        b.setEdge(s_val, c_null, s_after_zero, PDA_OP_NOP, 0);
+                                    }
+                                    try b.addBulk(s_val, s_digits, .int_nz);
+                                    try b.addBulk(s_val, s_digits, .neg_int);
+                                    b.setEdge(s_neg, c_zero, s_after_zero, PDA_OP_NOP, 0);
+                                    try b.addBulk(s_neg, s_digits, .int_nz);
+                                    try b.addBulk(s_digits, s_digits, .int_cont);
+                                    b.setEdge(s_after_zero, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+                                    b.setEdge(s_digits, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+                                },
+                                .number => {
+                                    const s_after_num = try b.newState();
+                                    try schema_ctx.compileValue(xp.schema, s_val, s_after_num, 2, false, false, false, &.{}, &close_delim);
+                                    b.setEdge(s_after_num, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+                                },
+                                else => {
+                                    try b.addBulk(s_val, s_val, .xml_body);
+                                    b.setEdge(s_val, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+                                },
+                            }
+                        } else {
+                            try b.addBulk(s_val, s_val, .xml_body);
+                            b.setEdge(s_val, c_lt_slash, s_pc0, PDA_OP_NOP, 0);
+                        }
+
+                        cur = s_pc0;
+                        const pc_seq = [_]u8{ c_atem, c_col, c_param, c_gt, c_nl };
+                        for (pc_seq) |cc| {
+                            const nxt = try b.newState();
+                            b.setEdge(cur, cc, nxt, PDA_OP_NOP, 0);
+                            cur = nxt;
+                        }
+                    }
+                }
+            }
+        }
+        b.setEdge(cur, c_lt_slash, close_inv_after_ltslash, PDA_OP_NOP, 0);
+    }
+}
+
+fn wireAtemCallJsonSubgraphAfterLt(
+    allocator: std.mem.Allocator,
+    b: *PdaBuilder,
+    s_after_lt: u8,
+    s_return: u8,
+    tools: []const ParsedTool,
+) CompileError!void {
+    const sym_atem = try b.allocStackSym(0xA1);
+    const sym_outer = try b.allocStackSym(0xB2);
+    const sym_args = try b.allocStackSym(0xB3);
+    if (b.max_depth_seen < 3) b.max_depth_seen = 3;
+
+    const c_atem = try b.reqCanon(b.pre.canon.atem, "atem");
+    const c_col = try b.reqCanon(b.pre.canon.colon, ":");
+    const c_call = try b.reqCanon(b.pre.canon.call, "call");
+    const c_sp_name = try b.reqCanon(b.pre.canon.sp_name, " name");
+    const c_eq_q = try b.reqCanon(b.pre.canon.eq_q, "=\"");
+    const c_q_gt = try b.reqCanon(b.pre.canon.q_gt, "\">");
+    const c_lb_q = try b.reqCanon(b.pre.canon.lb_q, "{\"");
+    const c_q_c_lb_q = try b.reqCanon(b.pre.canon.q_c_lb_q, "\":{\"");
+    const c_q_col = try b.reqCanon(b.pre.canon.q_colon, "\":");
+    const c_rb = try b.reqCanon(b.pre.canon.rbrace, "}");
+    const c_lt_slash = try b.reqCanon(b.pre.canon.lt_slash, "</");
+    const c_gt = try b.reqCanon(b.pre.canon.gt, ">");
+
+    const t_args = b.pre.findDecoded("arguments") orelse return error.MissingRequiredVocabToken;
+    const c_arguments = try b.singletonClassForTok(t_args);
+
+    const s_p2 = try b.newState();
+    const s_p3 = try b.newState();
+    const s_p4 = try b.newState();
+    const s_p5 = try b.newState();
+    const s_tool_choice = try b.newState();
+
+    b.setEdge(s_after_lt, c_atem, s_p2, PDA_OP_PUSH, sym_atem);
+    b.setEdge(s_p2, c_col, s_p3, PDA_OP_NOP, 0);
+    b.setEdge(s_p3, c_call, s_p4, PDA_OP_NOP, 0);
+    b.setEdge(s_p4, c_sp_name, s_p5, PDA_OP_NOP, 0);
+    b.setEdge(s_p5, c_eq_q, s_tool_choice, PDA_OP_NOP, 0);
+
+    const s_close_outer = try b.newState();
+    const s_ca0 = try b.newState();
+    const s_ca1 = try b.newState();
+    const s_ca2 = try b.newState();
+    const s_ca3 = try b.newState();
+    const s_ca4 = try b.newState();
+
+    b.setEdge(s_close_outer, c_rb, s_ca0, PDA_OP_POP_MATCH, sym_outer);
+    b.setEdge(s_ca0, c_lt_slash, s_ca1, PDA_OP_NOP, 0);
+    b.setEdge(s_ca1, c_atem, s_ca2, PDA_OP_NOP, 0);
+    b.setEdge(s_ca2, c_col, s_ca3, PDA_OP_NOP, 0);
+    b.setEdge(s_ca3, c_call, s_ca4, PDA_OP_NOP, 0);
+    b.setEdge(s_ca4, c_gt, s_return, PDA_OP_POP_MATCH, sym_atem);
+
+    var name_toks = std.ArrayListUnmanaged(i32){};
+    defer name_toks.deinit(allocator);
+
+    for (tools) |tool| {
+        name_toks.clearRetainingCapacity();
+        try b.pre.tokenizeLiteral(tool.name, &name_toks, allocator);
+        if (name_toks.items.len == 0) continue;
+
+        var cur = s_tool_choice;
+        for (name_toks.items) |tid| {
+            const cls = try b.singletonClassForTok(tid);
+            const existing_ns: u8 = @truncate(b.table.trans[cur][cls] & 0xFF);
+            if (existing_ns != INVALID_STATE) {
+                cur = existing_ns;
+            } else {
+                const nxt = try b.newState();
+                b.setEdge(cur, cls, nxt, PDA_OP_NOP, 0);
+                cur = nxt;
+            }
+        }
+
+        const s_e2 = try b.newState();
+        const s_e3 = try b.newState();
+        const s_e4 = try b.newState();
+        const s_args_entry = try b.newState();
+
+        b.setEdge(cur, c_q_gt, s_e2, PDA_OP_NOP, 0);
+        b.setEdge(s_e2, c_lb_q, s_e3, PDA_OP_PUSH, sym_outer);
+        b.setEdge(s_e3, c_arguments, s_e4, PDA_OP_NOP, 0);
+
+        const has_req_props = SchemaCompilerCtx.hasRequiredProperty(tool.parameters);
+        var ctx = SchemaCompilerCtx{
+            .allocator = allocator,
+            .b = b,
+            .root_schema = tool.parameters,
+        };
+        if (has_req_props) {
+            b.setEdge(s_e4, c_q_c_lb_q, s_args_entry, PDA_OP_PUSH, sym_args);
+            try ctx.compileObject(tool.parameters, s_args_entry, s_close_outer, 3, true);
+        } else {
+            b.setEdge(s_e4, c_q_col, s_args_entry, PDA_OP_NOP, 0);
+            try ctx.compileObject(tool.parameters, s_args_entry, s_close_outer, 2, false);
+        }
+    }
 }
 
 fn compileAtemCallJsonFormat(
@@ -4129,20 +4724,7 @@ pub const CompiledSchemaCache = struct {
         tool_choice: ToolChoiceConstraint,
         format: AtemToolFormat,
     ) CompileError!CompiledSchemaHandle {
-        var key: [32]u8 = undefined;
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update("glimmer:atem_tool:v1:");
-        hasher.update(&[_]u8{@intFromEnum(format)});
-        switch (tool_choice) {
-            .required => hasher.update(":required:"),
-            .named => |n| {
-                hasher.update(":named:");
-                hasher.update(n);
-                hasher.update(":");
-            },
-        }
-        hasher.update(tools_json);
-        hasher.final(&key);
+        const key = try computeAtemToolsCacheKey(self.allocator, tools_json, tool_choice, format);
 
         {
             self.mutex.lock();
@@ -5335,4 +5917,115 @@ test "glimmer_grammar_pda: STR_CLOSE_* BPE merges, \\uXXXX + promoted escapes, a
     const bad_lt_esc = [_]i32{pre.findDecoded("<\\n").?};
     const xbad2 = forcedSpliceCpu(xpda.table, xpda.token_trans_cls, xpda.initCursor(), &bad_lt_esc, MAX_SPLICE_M);
     try std.testing.expectEqual(@as(i32, 1), xbad2.grammar_rejected_df2);
+}
+
+test "glimmer_grammar_pda: allowed_tools required_subset & auto_subset (with prose, empty subset & sorted cache key)" {
+    const alloc = std.testing.allocator;
+
+    const pieces = [_][]const u8{
+        "{",          "}",            "[",            "]",             ":",
+        ",",          "\"",           "0",            "-",             ".",
+        "true",       "false",        "null",         "{\"",           "\":\"",
+        "\":{\"",     "\":",          ",\"",          "\",",           "\",\"",
+        "\"}",        "\":[",         "\"]",          "<",             "</",
+        ">",          "=\"",          "\">",          "atem",          "call",
+        " name",      "\n",           "function",     "_calls",        "invoke",
+        "parameter",  "read_file",    "write_file",   "delete_db",     "path",
+        "Hello ",     "world",        "div",          "a ",            " b",
+        "src/a.zig",  "<|eot|>",
+    };
+    const is_sp = [_]bool{false} ** pieces.len;
+    var pre = try VocabPreclassifier.initFromDecodedSlices(alloc, &pieces, &is_sp);
+    defer pre.deinit();
+
+    const tools_json =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}},
+        \\ {"type":"function","function":{"name":"write_file","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}},
+        \\ {"type":"function","function":{"name":"delete_db","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}}]
+    ;
+
+    // 1. Fail-closed errors on unknown subset tool or empty required_subset
+    const unknown_sub = [_][]const u8{"nope"};
+    try std.testing.expectError(error.UnknownToolChoice, compileAtemToolSchema(alloc, &pre, tools_json, .{ .required_subset = &unknown_sub }, .atem_function_calls_xml));
+    try std.testing.expectError(error.UnknownToolChoice, compileAtemToolSchema(alloc, &pre, tools_json, .{ .auto_subset = &unknown_sub }, .atem_function_calls_xml));
+    try std.testing.expectError(error.EmptyToolsList, compileAtemToolSchema(alloc, &pre, tools_json, .{ .required_subset = &.{} }, .atem_function_calls_xml));
+
+    // 2. required_subset: accepts allowed tool (`read_file`), rejects disallowed tool (`delete_db`)
+    const sub_rw = [_][]const u8{ "read_file", "write_file" };
+    var pda_req = try compileAtemToolSchema(alloc, &pre, tools_json, .{ .required_subset = &sub_rw }, .atem_function_calls_xml);
+    defer pda_req.deinit();
+
+    const read_call_toks = [_]i32{
+        pre.findDecoded("<").?,         pre.findDecoded("atem").?,     pre.findDecoded(":").?,
+        pre.findDecoded("function").?,  pre.findDecoded("_calls").?,   pre.findDecoded(">").?,
+        pre.findDecoded("\n").?,        pre.findDecoded("<").?,        pre.findDecoded("atem").?,
+        pre.findDecoded(":").?,         pre.findDecoded("invoke").?,   pre.findDecoded(" name").?,
+        pre.findDecoded("=\"").?,       pre.findDecoded("read_file").?, pre.findDecoded("\">").?,
+        pre.findDecoded("\n").?,        pre.findDecoded("<").?,        pre.findDecoded("atem").?,
+        pre.findDecoded(":").?,         pre.findDecoded("parameter").?, pre.findDecoded(" name").?,
+        pre.findDecoded("=\"").?,       pre.findDecoded("path").?,     pre.findDecoded("\">").?,
+        pre.findDecoded("src/a.zig").?, pre.findDecoded("</").?,       pre.findDecoded("atem").?,
+        pre.findDecoded(":").?,         pre.findDecoded("parameter").?, pre.findDecoded(">").?,
+        pre.findDecoded("\n").?,        pre.findDecoded("</").?,       pre.findDecoded("atem").?,
+        pre.findDecoded(":").?,         pre.findDecoded("invoke").?,   pre.findDecoded(">").?,
+        pre.findDecoded("\n").?,        pre.findDecoded("</").?,       pre.findDecoded("atem").?,
+        pre.findDecoded(":").?,         pre.findDecoded("function").?, pre.findDecoded("_calls").?,
+        pre.findDecoded(">").?,
+    };
+    const vr_ok = verifyTokenSequenceCpu(pda_req.table, pda_req.token_trans_cls, &read_call_toks);
+    try std.testing.expectEqual(@as(usize, 0), vr_ok.illegal_steps);
+    try std.testing.expect(vr_ok.reached_accept);
+
+    var bad_call_toks = read_call_toks;
+    bad_call_toks[13] = pre.findDecoded("delete_db").?;
+    const vr_bad = verifyTokenSequenceCpu(pda_req.table, pda_req.token_trans_cls, &bad_call_toks);
+    try std.testing.expect(vr_bad.illegal_steps > 0);
+
+    // 3. auto_subset (non-empty): allows prose + math `<` + HTML `</div>` + allowed tool call; rejects disallowed tool call!
+    var pda_auto = try compileAtemToolSchema(alloc, &pre, tools_json, .{ .auto_subset = &sub_rw }, .atem_function_calls_xml);
+    defer pda_auto.deinit();
+
+    const prose_toks = [_]i32{
+        pre.findDecoded("Hello ").?, pre.findDecoded("world").?, pre.findDecoded("a ").?,
+        pre.findDecoded("<").?,      pre.findDecoded(" b").?,    pre.findDecoded("</").?,
+        pre.findDecoded("div").?,    pre.findDecoded(">").?,     pre.findDecoded("<|eot|>").?,
+    };
+    const va_prose = verifyTokenSequenceCpu(pda_auto.table, pda_auto.token_trans_cls, &prose_toks);
+    try std.testing.expectEqual(@as(usize, 0), va_prose.illegal_steps);
+    try std.testing.expect(va_prose.reached_accept);
+
+    // Prose followed by allowed tool call + <|eot|>
+    var prose_plus_ok = std.ArrayList(i32).init(alloc);
+    defer prose_plus_ok.deinit();
+    try prose_plus_ok.appendSlice(&.{ pre.findDecoded("Hello ").?, pre.findDecoded("world").? });
+    try prose_plus_ok.appendSlice(&read_call_toks);
+    try prose_plus_ok.append(pre.findDecoded("<|eot|>").?);
+    const va_call_ok = verifyTokenSequenceCpu(pda_auto.table, pda_auto.token_trans_cls, prose_plus_ok.items);
+    try std.testing.expectEqual(@as(usize, 0), va_call_ok.illegal_steps);
+    try std.testing.expect(va_call_ok.reached_accept);
+
+    // Disallowed tool call inside auto_subset MUST fail!
+    const va_call_bad = verifyTokenSequenceCpu(pda_auto.table, pda_auto.token_trans_cls, &bad_call_toks);
+    try std.testing.expect(va_call_bad.illegal_steps > 0);
+
+    // 4. auto_subset (empty `allowed_tools: []` / `tool_choice: "none"`): allows prose, FORBIDS `<atem:`!
+    var pda_none = try compileAtemToolSchema(alloc, &pre, tools_json, .{ .auto_subset = &.{} }, .atem_function_calls_xml);
+    defer pda_none.deinit();
+    const vn_prose = verifyTokenSequenceCpu(pda_none.table, pda_none.token_trans_cls, &prose_toks);
+    try std.testing.expectEqual(@as(usize, 0), vn_prose.illegal_steps);
+    try std.testing.expect(vn_prose.reached_accept);
+    const vn_call = verifyTokenSequenceCpu(pda_none.table, pda_none.token_trans_cls, &read_call_toks);
+    try std.testing.expect(vn_call.illegal_steps > 0);
+
+    // 5. CompiledSchemaCache order-insensitive SHA-256 key on allowed_tools!
+    var cache = CompiledSchemaCache.init(alloc, 16);
+    defer cache.deinit();
+    const sub_wr = [_][]const u8{ "write_file", "read_file" };
+    const h1 = try cache.getOrCompileAtemTools(&pre, tools_json, .{ .auto_subset = &sub_rw }, .atem_function_calls_xml);
+    defer h1.release();
+    const h2 = try cache.getOrCompileAtemTools(&pre, tools_json, .{ .auto_subset = &sub_wr }, .atem_function_calls_xml);
+    defer h2.release();
+    try std.testing.expectEqual(@as(u64, 1), cache.hits);
+    try std.testing.expectEqual(@as(u64, 1), cache.misses);
+    try std.testing.expectEqualSlices(u8, &h1.ptr().schema_sha256, &h2.ptr().schema_sha256);
 }

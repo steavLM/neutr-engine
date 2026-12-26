@@ -64,6 +64,12 @@ pub const QwenEngineAdapter = struct {
             .prefill_chunk = h.prefill_chunk,
             .unsafe_excess_total = h.unsafe_excess_total,
             .lossless_verified = lossless_ok,
+            .sleeping = h.sleeping,
+            .sleep_level = h.sleep_level,
+            .sleep_on_idle_sec = h.sleep_on_idle_sec,
+            .sleep_count = h.sleep_count,
+            .last_sleep_ms = h.last_sleep_ms,
+            .last_wake_ms = h.last_wake_ms,
         };
     }
 
@@ -112,6 +118,26 @@ pub const QwenEngineAdapter = struct {
         return self.engine.cfg.mode == .neutr and !self.engine.cfg.hyperdrive_cfg.tier.isLossy();
     }
 
+    fn vSleep(ctx: *anyopaque, level: i32) engine_vtable.EngineError!void {
+        const self = cast(ctx);
+        return self.engine.sleep(level);
+    }
+
+    fn vWakeUp(ctx: *anyopaque) engine_vtable.EngineError!void {
+        const self = cast(ctx);
+        return self.engine.wakeUp();
+    }
+
+    fn vEvictPrefix(
+        ctx: *anyopaque,
+        tokens: ?[]const i32,
+        tag_hash: u64,
+        evict_children: bool,
+    ) engine_vtable.PrefixEvictResult {
+        const self = cast(ctx);
+        return self.engine.evictPrefixEntries(tokens, tag_hash, evict_children);
+    }
+
     pub const vtable = engine_vtable.EngineVTable{
         .deinit = vDeinit,
         .health = vHealth,
@@ -119,6 +145,9 @@ pub const QwenEngineAdapter = struct {
         .step = vStep,
         .stats = vStats,
         .supportsLossless = vSupportsLossless,
+        .sleep = vSleep,
+        .wakeUp = vWakeUp,
+        .evictPrefix = vEvictPrefix,
     };
 };
 

@@ -41,6 +41,7 @@
 
 const std = @import("std");
 const builtin_mod = @import("builtin");
+const shadow_mod = @import("shadow_suffix.zig");
 
 /// ARM64 load-load/load-store acquire fence (`dmb ishld` on aarch64) so payload
 /// `@atomicLoad(..., .monotonic)` reads in a seqlock reader can NEVER reorder past
@@ -89,6 +90,11 @@ pub const GraceFlags = struct {
     pub const DEEP_GT4K: u32 = 1 << 1;
     pub const TURN1_COLD: u32 = 1 << 2;
     pub const TIP_EXT: u32 = 1 << 3;
+    pub const WIDE_32: u32 = 1 << 4;
+    pub const WIDE_64: u32 = 1 << 5;
+    pub const FROM_CURSOR: u32 = 1 << 6;
+    pub const SHADOW_VIEW: u32 = 1 << 7;
+    pub const NUMERIC_PROG: u32 = 1 << 8;
 };
 
 pub const CancelReason = enum(u32) {
@@ -2645,6 +2651,399 @@ pub const GraceCorpusIndex = struct {
 // proposals into `GlimmerCoherentSuffixMailbox` with release semantics!
 // =============================================================================
 
+pub const DecodeTokensFn = *const fn (?*anyopaque, std.mem.Allocator, []const i32) anyerror![]u8;
+pub const EncodeTextFn = *const fn (?*anyopaque, std.mem.Allocator, []const u8) anyerror![]i32;
+
+inline fn hash4GramMasked(t0: i32, t1: i32, t2: i32, t3: i32, mask: usize) usize {
+    const p0: u64 = (@as(u64, @as(u32, @bitCast(t0))) << 32) | @as(u64, @as(u32, @bitCast(t1)));
+    const p1: u64 = (@as(u64, @as(u32, @bitCast(t2))) << 32) | @as(u64, @as(u32, @bitCast(t3)));
+    var h: u64 = p0 *% 0x9E3779B97F4A7C15;
+    h ^= p1 *% 0xBF58476D1CE4E5B9;
+    h = (h ^ (h >> 30)) *% 0x94D049BB133111EB;
+    h ^= h >> 27;
+    h *%= 0x94D049BB133111EB;
+    h ^= h >> 31;
+    return @intCast(h & @as(u64, mask));
+}
+
+/// Compact 4-gram hash index for lazy shadow views (JSON-escaped, unified-diff,
+/// line-number-stripped). Allocated ONLY after structural cues fire (0 B on plain prose!).
+const ShadowTokenIndex = struct {
+    tokens: []i32,
+    head4: []u32,
+    prev4: []u32,
+    head4_mask: usize,
+
+    fn initOwned(allocator: std.mem.Allocator, tokens_owned: []i32) !ShadowTokenIndex {
+        var ht_size: usize = 64;
+        const target = @min(@max(tokens_owned.len * 2, 64), 262_144);
+        while (ht_size < target) ht_size <<= 1;
+
+        const head4 = try allocator.alloc(u32, ht_size);
+        errdefer allocator.free(head4);
+        const prev4 = try allocator.alloc(u32, tokens_owned.len);
+        errdefer allocator.free(prev4);
+
+        @memset(head4, 0);
+        @memset(prev4, 0);
+        const mask = ht_size - 1;
+
+        if (tokens_owned.len >= 4) {
+            for (3..tokens_owned.len) |i| {
+                const t0 = tokens_owned[i - 3];
+                const t1 = tokens_owned[i - 2];
+                const t2 = tokens_owned[i - 1];
+                const t3 = tokens_owned[i];
+                if (t0 < 0 or t1 < 0 or t2 < 0 or t3 < 0) continue;
+                const h = hash4GramMasked(t0, t1, t2, t3, mask);
+                prev4[i] = head4[h];
+                head4[h] = @intCast(i + 1); // 1-based position (0 = empty)
+            }
+        }
+
+        return .{
+            .tokens = tokens_owned,
+            .head4 = head4,
+            .prev4 = prev4,
+            .head4_mask = mask,
+        };
+    }
+
+    fn deinit(self: *ShadowTokenIndex, allocator: std.mem.Allocator) void {
+        allocator.free(self.tokens);
+        allocator.free(self.head4);
+        allocator.free(self.prev4);
+    }
+
+    fn proposeFromTail(
+        self: *const ShadowTokenIndex,
+        query_tail: []const i32,
+        out_drafts: []i32,
+        min_match_in: usize,
+    ) SuffixProposal {
+        if (out_drafts.len == 0 or self.tokens.len < 5) return .{};
+        const min_match: usize = @max(@as(usize, 4), min_match_in);
+        const qlen = query_tail.len;
+        if (qlen < min_match) return .{};
+
+        const q0 = query_tail[qlen - 4];
+        const q1 = query_tail[qlen - 3];
+        const q2 = query_tail[qlen - 2];
+        const q3 = query_tail[qlen - 1];
+        if (q0 < 0 or q1 < 0 or q2 < 0 or q3 < 0) return .{};
+
+        const h = hash4GramMasked(q0, q1, q2, q3, self.head4_mask);
+        var cand1: u32 = self.head4[h];
+        const cap = @min(MAX_DRAFT_K, out_drafts.len);
+
+        var best_cand: usize = 0;
+        var best_ml: usize = 0;
+        var best_cont: usize = 0;
+        var found = false;
+
+        var probes: usize = 0;
+        while (cand1 >= 4 and probes < SUFFIX_MAX_PROBES) : (probes += 1) {
+            const c: usize = @intCast(cand1 - 1);
+            if (c + 1 < self.tokens.len and self.tokens[c + 1] >= 0 and
+                self.tokens[c] == q3 and self.tokens[c - 1] == q2 and
+                self.tokens[c - 2] == q1 and self.tokens[c - 3] == q0)
+            {
+                var ml: usize = 4;
+                const max_ml = @min(SUFFIX_MAX_MATCH_EXT, @min(c + 1, qlen));
+                while (ml < max_ml) : (ml += 1) {
+                    const ct = self.tokens[c - ml];
+                    const qt = query_tail[qlen - 1 - ml];
+                    if (ct < 0 or qt < 0 or ct != qt) break;
+                }
+                if (ml >= min_match) {
+                    var avail: usize = 0;
+                    while (avail < cap and c + 1 + avail < self.tokens.len and self.tokens[c + 1 + avail] >= 0) : (avail += 1) {}
+                    if (avail > 0 and (!found or avail > best_cont or (avail == best_cont and ml > best_ml))) {
+                        found = true;
+                        best_cand = c;
+                        best_ml = ml;
+                        best_cont = avail;
+                        if (best_cont == cap and best_ml >= SUFFIX_MAX_MATCH_EXT) break;
+                    }
+                }
+            }
+            const next1 = self.prev4[c];
+            if (next1 >= cand1 or next1 == 0) break;
+            cand1 = next1;
+        }
+
+        if (!found or best_cont == 0) return .{};
+        for (0..best_cont) |j| {
+            out_drafts[j] = self.tokens[best_cand + 1 + j];
+        }
+        return .{
+            .len = best_cont,
+            .match_len = best_ml,
+            .match_distance = 0,
+        };
+    }
+};
+
+/// Per-slot lazy shadow suffix + history tail + cursor tracking state.
+/// Remains 100% dormant (zero prompt decode, zero shadow transforms) on plain prose!
+const SlotShadowState = struct {
+    const HIST_TAIL_CAP: usize = 512;
+    const MAX_SHADOW_PROMPT_TOKS: usize = 65_536;
+
+    hist_tail: [HIST_TAIL_CAP]i32 = undefined,
+    hist_len: usize = 0,
+    reply_count: usize = 0,
+
+    prompt_tokens: ?[]i32 = null,
+    prompt_utf8: ?[]u8 = null,
+    prompt_utf8_built: bool = false,
+    stripped_utf8: ?[]u8 = null,
+    strip_checked: bool = false,
+
+    detected_cues: u32 = shadow_mod.ShadowCueFlags.NONE,
+    json_shadow: ?ShadowTokenIndex = null,
+    json_built: bool = false,
+    diff_shadow: ?ShadowTokenIndex = null,
+    diff_built: bool = false,
+    strip_shadow: ?ShadowTokenIndex = null,
+    strip_built: bool = false,
+
+    last_pub_draft: [MAX_DRAFT_K]i32 = undefined,
+    last_pub_len: usize = 0,
+    cursor_active: bool = false,
+
+    fn reset(self: *SlotShadowState, allocator: std.mem.Allocator) void {
+        if (self.prompt_tokens) |pt| allocator.free(pt);
+        if (self.prompt_utf8) |pu| allocator.free(pu);
+        if (self.stripped_utf8) |su| allocator.free(su);
+        if (self.json_shadow) |*js| js.deinit(allocator);
+        if (self.diff_shadow) |*ds| ds.deinit(allocator);
+        if (self.strip_shadow) |*ss| ss.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn appendHist(self: *SlotShadowState, toks: []const i32) void {
+        if (toks.len == 0) return;
+        if (toks.len >= HIST_TAIL_CAP) {
+            @memcpy(self.hist_tail[0..HIST_TAIL_CAP], toks[toks.len - HIST_TAIL_CAP ..]);
+            self.hist_len = HIST_TAIL_CAP;
+            return;
+        }
+        if (self.hist_len + toks.len > HIST_TAIL_CAP) {
+            const drop = (self.hist_len + toks.len) - HIST_TAIL_CAP;
+            const keep = self.hist_len - drop;
+            std.mem.copyForwards(i32, self.hist_tail[0..keep], self.hist_tail[drop..self.hist_len]);
+            self.hist_len = keep;
+        }
+        @memcpy(self.hist_tail[self.hist_len .. self.hist_len + toks.len], toks);
+        self.hist_len += toks.len;
+    }
+
+    fn onSeedPrompt(self: *SlotShadowState, allocator: std.mem.Allocator, toks: []const i32, has_codec: bool) void {
+        self.reset(allocator);
+        if (toks.len == 0) return;
+        self.appendHist(toks);
+        if (has_codec) {
+            const take = @min(toks.len, MAX_SHADOW_PROMPT_TOKS);
+            self.prompt_tokens = allocator.dupe(i32, toks[toks.len - take ..]) catch null;
+        }
+    }
+
+    fn onCommitTokens(
+        self: *SlotShadowState,
+        allocator: std.mem.Allocator,
+        toks: []const i32,
+        decode_fn: ?DecodeTokensFn,
+        encode_fn: ?EncodeTextFn,
+        codec_ctx: ?*anyopaque,
+    ) void {
+        if (toks.len == 0) return;
+        // Update cursor-lock state: true iff newly committed tokens matched our previous Channel 0 draft prefix
+        if (self.last_pub_len > 0 and toks.len <= self.last_pub_len and
+            std.mem.eql(i32, toks, self.last_pub_draft[0..toks.len]))
+        {
+            self.cursor_active = true;
+        } else {
+            self.cursor_active = false;
+        }
+        self.appendHist(toks);
+        self.reply_count += toks.len;
+
+        // Lightweight cue scan over decoded recent reply tail (dormant if codec unset!)
+        if (decode_fn != null and encode_fn != null and self.prompt_tokens != null) {
+            const scan_n = @min(self.reply_count, @min(self.hist_len, 64));
+            if (scan_n > 0) {
+                const tail_ids = self.hist_tail[self.hist_len - scan_n .. self.hist_len];
+                if (decode_fn.?(codec_ctx, allocator, tail_ids)) |tail_utf8| {
+                    defer allocator.free(tail_utf8);
+                    self.detected_cues |= shadow_mod.detectShadowCues(tail_utf8);
+                } else |_| {}
+            }
+        }
+    }
+
+    fn recordPublishedDraft(self: *SlotShadowState, draft: []const i32) void {
+        const n = @min(draft.len, MAX_DRAFT_K);
+        if (n > 0) @memcpy(self.last_pub_draft[0..n], draft[0..n]);
+        self.last_pub_len = n;
+    }
+
+    fn ensurePromptUtf8(self: *SlotShadowState, allocator: std.mem.Allocator, decode_fn: DecodeTokensFn, codec_ctx: ?*anyopaque) ?[]const u8 {
+        if (self.prompt_utf8_built) return self.prompt_utf8;
+        self.prompt_utf8_built = true;
+        const ptoks = self.prompt_tokens orelse return null;
+        if (ptoks.len == 0) return null;
+        self.prompt_utf8 = decode_fn(codec_ctx, allocator, ptoks) catch null;
+        return self.prompt_utf8;
+    }
+
+    fn ensureStrippedUtf8(self: *SlotShadowState, allocator: std.mem.Allocator, decode_fn: DecodeTokensFn, codec_ctx: ?*anyopaque) ?[]const u8 {
+        if (self.strip_checked) return self.stripped_utf8;
+        self.strip_checked = true;
+        const raw = self.ensurePromptUtf8(allocator, decode_fn, codec_ctx) orelse return null;
+        self.stripped_utf8 = shadow_mod.shadowStripLineNumbers(allocator, raw) catch null;
+        return self.stripped_utf8;
+    }
+
+    fn ensureStripShadow(self: *SlotShadowState, allocator: std.mem.Allocator, decode_fn: DecodeTokensFn, encode_fn: EncodeTextFn, codec_ctx: ?*anyopaque) void {
+        if (self.strip_built) return;
+        self.strip_built = true;
+        const stripped = self.ensureStrippedUtf8(allocator, decode_fn, codec_ctx) orelse return;
+        if (stripped.len == 0) return;
+        const ids = encode_fn(codec_ctx, allocator, stripped) catch return;
+        if (ids.len < 5) {
+            allocator.free(ids);
+            return;
+        }
+        self.strip_shadow = ShadowTokenIndex.initOwned(allocator, ids) catch {
+            allocator.free(ids);
+            return;
+        };
+    }
+
+    fn ensureJsonShadow(self: *SlotShadowState, allocator: std.mem.Allocator, decode_fn: DecodeTokensFn, encode_fn: EncodeTextFn, codec_ctx: ?*anyopaque) void {
+        if (self.json_built) return;
+        self.json_built = true;
+        const raw = self.ensurePromptUtf8(allocator, decode_fn, codec_ctx) orelse return;
+        if (raw.len == 0) return;
+
+        var combined = std.ArrayList(i32).init(allocator);
+        defer combined.deinit();
+
+        if (shadow_mod.shadowJsonEscape(allocator, raw)) |esc_raw| {
+            defer allocator.free(esc_raw);
+            if (encode_fn(codec_ctx, allocator, esc_raw)) |ids_raw| {
+                defer allocator.free(ids_raw);
+                combined.appendSlice(ids_raw) catch {};
+            } else |_| {}
+        } else |_| {}
+
+        if (self.ensureStrippedUtf8(allocator, decode_fn, codec_ctx)) |stripped| {
+            if (shadow_mod.shadowJsonEscape(allocator, stripped)) |esc_strip| {
+                defer allocator.free(esc_strip);
+                if (encode_fn(codec_ctx, allocator, esc_strip)) |ids_strip| {
+                    defer allocator.free(ids_strip);
+                    if (combined.items.len > 0) combined.append(-1) catch {};
+                    combined.appendSlice(ids_strip) catch {};
+                } else |_| {}
+            } else |_| {}
+        }
+
+        if (combined.items.len < 5) return;
+        const owned = combined.toOwnedSlice() catch return;
+        self.json_shadow = ShadowTokenIndex.initOwned(allocator, owned) catch {
+            allocator.free(owned);
+            return;
+        };
+    }
+
+    fn ensureDiffShadow(self: *SlotShadowState, allocator: std.mem.Allocator, decode_fn: DecodeTokensFn, encode_fn: EncodeTextFn, codec_ctx: ?*anyopaque) void {
+        if (self.diff_built) return;
+        self.diff_built = true;
+        const raw = self.ensurePromptUtf8(allocator, decode_fn, codec_ctx) orelse return;
+        if (raw.len == 0) return;
+        const base = self.ensureStrippedUtf8(allocator, decode_fn, codec_ctx) orelse raw;
+
+        var combined = std.ArrayList(i32).init(allocator);
+        defer combined.deinit();
+
+        const prefixes = [_]u8{ '+', '-', ' ' };
+        for (prefixes) |pch| {
+            if (shadow_mod.shadowUnifiedDiff(allocator, base, pch)) |diff_txt| {
+                defer allocator.free(diff_txt);
+                if (encode_fn(codec_ctx, allocator, diff_txt)) |ids| {
+                    defer allocator.free(ids);
+                    if (combined.items.len > 0) combined.append(-1) catch {};
+                    combined.appendSlice(ids) catch {};
+                } else |_| {}
+            } else |_| {}
+        }
+
+        if (combined.items.len < 5) return;
+        const owned = combined.toOwnedSlice() catch return;
+        self.diff_shadow = ShadowTokenIndex.initOwned(allocator, owned) catch {
+            allocator.free(owned);
+            return;
+        };
+    }
+
+    fn proposeShadow(
+        self: *SlotShadowState,
+        allocator: std.mem.Allocator,
+        decode_fn: ?DecodeTokensFn,
+        encode_fn: ?EncodeTextFn,
+        codec_ctx: ?*anyopaque,
+        out_drafts: []i32,
+        min_match_len: usize,
+    ) SuffixProposal {
+        // 100% dormant on plain prose (zero shadow decode/encode overhead!)
+        if (self.detected_cues == shadow_mod.ShadowCueFlags.NONE) return .{};
+        const dec = decode_fn orelse return .{};
+        const enc = encode_fn orelse return .{};
+        if (self.prompt_tokens == null or self.reply_count < 4 or self.hist_len < 4 or out_drafts.len == 0) return .{};
+
+        const q_len = @min(self.reply_count, @min(self.hist_len, 64));
+        const q_tail = self.hist_tail[self.hist_len - q_len .. self.hist_len];
+        const min_m = @max(@as(usize, 4), min_match_len);
+
+        var best = SuffixProposal{};
+        var tmp: [MAX_DRAFT_K]i32 = undefined;
+        const cap = @min(out_drafts.len, MAX_DRAFT_K);
+
+        if ((self.detected_cues & shadow_mod.ShadowCueFlags.JSON) != 0) {
+            self.ensureJsonShadow(allocator, dec, enc, codec_ctx);
+            if (self.json_shadow) |*js| {
+                const p = js.proposeFromTail(q_tail, tmp[0..cap], min_m);
+                if (p.len > best.len or (p.len == best.len and p.match_len > best.match_len)) {
+                    best = p;
+                    @memcpy(out_drafts[0..p.len], tmp[0..p.len]);
+                }
+            }
+        }
+        if ((self.detected_cues & shadow_mod.ShadowCueFlags.DIFF) != 0) {
+            self.ensureDiffShadow(allocator, dec, enc, codec_ctx);
+            if (self.diff_shadow) |*ds| {
+                const p = ds.proposeFromTail(q_tail, tmp[0..cap], min_m);
+                if (p.len > best.len or (p.len == best.len and p.match_len > best.match_len)) {
+                    best = p;
+                    @memcpy(out_drafts[0..p.len], tmp[0..p.len]);
+                }
+            }
+        }
+        // Check line-number-stripped shadow view when any structural cue is active
+        self.ensureStripShadow(allocator, dec, enc, codec_ctx);
+        if (self.strip_shadow) |*ss| {
+            const p = ss.proposeFromTail(q_tail, tmp[0..cap], min_m);
+            if (p.len > best.len or (p.len == best.len and p.match_len > best.match_len)) {
+                best = p;
+                @memcpy(out_drafts[0..p.len], tmp[0..p.len]);
+            }
+        }
+
+        return best;
+    }
+};
+
 pub const GraceWorkerConfig = struct {
     max_slots: usize = MAX_SLOTS,
     max_active_suffix_slots: usize = DEFAULT_MAX_ACTIVE_SUFFIX_SLOTS,
@@ -2656,6 +3055,11 @@ pub const GraceWorkerConfig = struct {
     enable_suffix_256k: bool = true,
     enable_alpha_sam: bool = true,
     enable_corpus: bool = true,
+    digit0_tok: i32 = -1,
+    wide_policy: shadow_mod.WideVerifyPolicy = .{},
+    decode_fn: ?DecodeTokensFn = null,
+    encode_fn: ?EncodeTextFn = null,
+    codec_ctx: ?*anyopaque = null,
 };
 
 pub const WorkerStats = struct {
@@ -2665,6 +3069,10 @@ pub const WorkerStats = struct {
     suffix_hits: u64 = 0,
     alpha_hits: u64 = 0,
     corpus_hits: u64 = 0,
+    shadow_hits: u64 = 0,
+    numeric_hits: u64 = 0,
+    wide32_publishes: u64 = 0,
+    wide64_publishes: u64 = 0,
     mailbox_publishes: u64 = 0,
 };
 
@@ -2679,6 +3087,7 @@ pub const GlimmerGraceWorker = struct {
         propose_tip,
         reset_slot,
         move_slot,
+        arm_line_strip_cue,
     };
 
     const Event = struct {
@@ -2701,6 +3110,7 @@ pub const GlimmerGraceWorker = struct {
     alpha_slots: []?*AlphaSAM,
     alpha_free: std.ArrayList(*AlphaSAM),
     alpha_allocated: usize = 0,
+    shadow_slots: []SlotShadowState,
     // Persistent workspace code seeded into every newly created AlphaSAM (optional)
     workspace_seed: ?[]i32 = null,
 
@@ -2724,6 +3134,10 @@ pub const GlimmerGraceWorker = struct {
     suffix_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     alpha_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     corpus_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    shadow_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    numeric_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    wide32_publishes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    wide64_publishes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     mailbox_publishes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn init(
@@ -2744,6 +3158,10 @@ pub const GlimmerGraceWorker = struct {
         errdefer allocator.free(alpha_slots);
         @memset(alpha_slots, null);
 
+        const shadow_slots = try allocator.alloc(SlotShadowState, max_s);
+        errdefer allocator.free(shadow_slots);
+        for (shadow_slots) |*ss| ss.* = .{};
+
         self.* = .{
             .allocator = allocator,
             .cfg = cfg,
@@ -2753,6 +3171,7 @@ pub const GlimmerGraceWorker = struct {
             .suffix_pool = suffix_pool,
             .alpha_slots = alpha_slots,
             .alpha_free = std.ArrayList(*AlphaSAM).init(allocator),
+            .shadow_slots = shadow_slots,
         };
         return self;
     }
@@ -2768,6 +3187,8 @@ pub const GlimmerGraceWorker = struct {
             self.q_count -= 1;
         }
         if (self.workspace_seed) |ws| self.allocator.free(ws);
+        for (self.shadow_slots) |*ss| ss.reset(self.allocator);
+        self.allocator.free(self.shadow_slots);
         for (self.alpha_slots) |opt| {
             if (opt) |a| a.deinit();
         }
@@ -2811,6 +3232,10 @@ pub const GlimmerGraceWorker = struct {
             .suffix_hits = self.suffix_hits.load(.monotonic),
             .alpha_hits = self.alpha_hits.load(.monotonic),
             .corpus_hits = self.corpus_hits.load(.monotonic),
+            .shadow_hits = self.shadow_hits.load(.monotonic),
+            .numeric_hits = self.numeric_hits.load(.monotonic),
+            .wide32_publishes = self.wide32_publishes.load(.monotonic),
+            .wide64_publishes = self.wide64_publishes.load(.monotonic),
             .mailbox_publishes = self.mailbox_publishes.load(.monotonic),
         };
     }
@@ -2934,6 +3359,11 @@ pub const GlimmerGraceWorker = struct {
         });
     }
 
+    pub fn enqueueArmLineStripCue(self: *GlimmerGraceWorker, slot_id: usize) bool {
+        if (slot_id >= self.shadow_slots.len) return false;
+        return self.pushEvent(.{ .kind = .arm_line_strip_cue, .slot_id = @intCast(slot_id) });
+    }
+
     /// Wait until all currently queued events have been processed & published to the C2C mailbox.
     pub fn flush(self: *GlimmerGraceWorker) void {
         if (self.thread == null) {
@@ -3035,6 +3465,7 @@ pub const GlimmerGraceWorker = struct {
             .reset_slot => {
                 self.suffix_pool.resetSlot(sid);
                 self.resetAlphaSlot(sid);
+                if (sid < self.shadow_slots.len) self.shadow_slots[sid].reset(self.allocator);
                 self.mailbox.clearSlot(sid);
             },
             .move_slot => {
@@ -3045,12 +3476,26 @@ pub const GlimmerGraceWorker = struct {
                     self.alpha_slots[sid] = self.alpha_slots[src];
                     self.alpha_slots[src] = null;
                 }
+                if (sid != src and sid < self.shadow_slots.len and src < self.shadow_slots.len) {
+                    self.shadow_slots[sid].reset(self.allocator);
+                    self.shadow_slots[sid] = self.shadow_slots[src];
+                    self.shadow_slots[src] = .{};
+                }
                 self.mailbox.clearSlot(src);
+            },
+            .arm_line_strip_cue => {
+                if (sid < self.shadow_slots.len) {
+                    self.shadow_slots[sid].detected_cues |= shadow_mod.ShadowCueFlags.LINE_STRIP;
+                }
             },
             .seed_prompt => {
                 const toks: []const i32 = if (ev.heap_toks) |sl| sl else ev.inline_toks[0..ev.inline_len];
                 if (toks.len > 0) {
                     self.suffix_pool.seedSlot(sid, toks);
+                    if (sid < self.shadow_slots.len) {
+                        const has_codec = (self.cfg.decode_fn != null and self.cfg.encode_fn != null);
+                        self.shadow_slots[sid].onSeedPrompt(self.allocator, toks, has_codec);
+                    }
                     if (self.ensureAlphaSlot(sid)) |alpha| {
                         alpha.resetRequest();
                         alpha.observeTokens(toks);
@@ -3063,6 +3508,15 @@ pub const GlimmerGraceWorker = struct {
                 const toks = ev.inline_toks[0..ev.inline_len];
                 if (toks.len > 0) {
                     self.suffix_pool.pushTokens(sid, toks);
+                    if (sid < self.shadow_slots.len) {
+                        self.shadow_slots[sid].onCommitTokens(
+                            self.allocator,
+                            toks,
+                            self.cfg.decode_fn,
+                            self.cfg.encode_fn,
+                            self.cfg.codec_ctx,
+                        );
+                    }
                     if (self.ensureAlphaSlot(sid)) |alpha| {
                         alpha.observeTokens(toks);
                     }
@@ -3091,26 +3545,122 @@ pub const GlimmerGraceWorker = struct {
         if (max_k == 0 or !isValidVocabTok(anchor_tok)) return;
         var draft_buf: [MAX_DRAFT_K]i32 = undefined;
 
-        // 1. Engine 1: 262K GraceSuffixIndex -> Channel 0
-        if (self.cfg.enable_suffix_256k) {
-            const prop = self.suffix_pool.proposeForSlot(slot_id, draft_buf[0..max_k]);
-            if (prop.len > 0) {
-                const flg: u32 = if (prop.match_distance > 4096) GraceFlags.DEEP_GT4K else GraceFlags.NONE;
+        // 1. Engine 1: 262K GraceSuffixIndex + Lazy Shadow Views + Polynomial Numeric Drafter -> Channel 0
+        {
+            var best_draft: [MAX_DRAFT_K]i32 = undefined;
+            var best_len: usize = 0;
+            var best_match_len: usize = 0;
+            var best_dist: u32 = 0;
+            var best_flags: u32 = GraceFlags.NONE;
+            var best_from_cursor: bool = false;
+            var best_kind: enum { none, suffix, shadow, numeric } = .none;
+
+            const slot_sh: ?*SlotShadowState = if (slot_id < self.shadow_slots.len) &self.shadow_slots[slot_id] else null;
+
+            if (self.cfg.enable_suffix_256k) {
+                const prop = self.suffix_pool.proposeForSlot(slot_id, draft_buf[0..max_k]);
+                if (prop.len > 0) {
+                    @memcpy(best_draft[0..prop.len], draft_buf[0..prop.len]);
+                    best_len = prop.len;
+                    best_match_len = prop.match_len;
+                    best_dist = @intCast(@min(prop.match_distance, std.math.maxInt(u32)));
+                    best_flags = if (prop.match_distance > 4096) GraceFlags.DEEP_GT4K else GraceFlags.NONE;
+                    best_from_cursor = if (slot_sh) |ss| ss.cursor_active else false;
+                    best_kind = .suffix;
+                }
+            }
+
+            // Lazy Shadow Views (JSON-escaped, line-number-stripped, unified-diff):
+            // 100% dormant on plain prose (zero decode/encode when detectShadowCues == NONE)!
+            if (slot_sh) |ss| {
+                var sh_buf: [MAX_DRAFT_K]i32 = undefined;
+                const sh_prop = ss.proposeShadow(
+                    self.allocator,
+                    self.cfg.decode_fn,
+                    self.cfg.encode_fn,
+                    self.cfg.codec_ctx,
+                    sh_buf[0..max_k],
+                    @intCast(@max(@as(i32, 4), self.cfg.wide_policy.general_match_len)),
+                );
+                if (sh_prop.len > best_len or
+                    (sh_prop.len > 0 and sh_prop.len == best_len and sh_prop.match_len > best_match_len))
+                {
+                    @memcpy(best_draft[0..sh_prop.len], sh_buf[0..sh_prop.len]);
+                    best_len = sh_prop.len;
+                    best_match_len = sh_prop.match_len;
+                    best_dist = 0;
+                    best_flags = GraceFlags.SHADOW_VIEW;
+                    best_from_cursor = false;
+                    best_kind = .shadow;
+                }
+            }
+
+            // Polynomial Finite-Difference Numeric Progression Drafter (degrees 0..3)
+            if (self.cfg.digit0_tok >= 0) {
+                var hist_fallback: [512]i32 = undefined;
+                const slot_hist_tail: []const i32 = if (slot_sh) |ss|
+                    ss.hist_tail[0..ss.hist_len]
+                else blk_ht: {
+                    const n = self.suffix_pool.copySlotTail(slot_id, &hist_fallback);
+                    break :blk_ht hist_fallback[0..n];
+                };
+                if (slot_hist_tail.len >= 9) {
+                    var num_buf: [MAX_DRAFT_K]i32 = undefined;
+                    const nk = shadow_mod.numericProgressionDraft(slot_hist_tail, self.cfg.digit0_tok, num_buf[0..max_k]);
+                    const strong_ml: usize = @intCast(@max(@as(i32, 1), self.cfg.wide_policy.strong_match_len));
+                    if (nk > 0 and (nk > best_len or (nk == best_len and best_match_len < strong_ml))) {
+                        @memcpy(best_draft[0..nk], num_buf[0..nk]);
+                        best_len = nk;
+                        best_match_len = @max(best_match_len, strong_ml);
+                        best_dist = 0;
+                        best_flags = GraceFlags.NUMERIC_PROG;
+                        best_from_cursor = true;
+                        best_kind = .numeric;
+                    }
+                }
+            }
+
+            if (best_len > 0) {
+                if (best_from_cursor) best_flags |= GraceFlags.FROM_CURSOR;
+                const tier = self.cfg.wide_policy.selectTier(
+                    @intCast(best_len),
+                    @intCast(best_match_len),
+                    best_from_cursor,
+                );
+                switch (tier) {
+                    .wide_64 => {
+                        best_flags |= GraceFlags.WIDE_64;
+                        _ = self.wide64_publishes.fetchAdd(1, .monotonic);
+                    },
+                    .wide_32 => {
+                        best_flags |= GraceFlags.WIDE_32;
+                        _ = self.wide32_publishes.fetchAdd(1, .monotonic);
+                    },
+                    .wide_16 => {},
+                }
                 _ = self.mailbox.publishChannel(
                     slot_id,
                     CH_SUFFIX_256K,
                     anchor_tok,
                     anchor_pos,
-                    draft_buf[0..prop.len],
-                    prop.match_len,
-                    prop.len,
+                    best_draft[0..best_len],
+                    best_match_len,
+                    best_len,
                     .suffix_256k,
-                    flg,
-                    @intCast(@min(prop.match_distance, std.math.maxInt(u32))),
+                    best_flags,
+                    best_dist,
                     0,
                 );
-                _ = self.suffix_hits.fetchAdd(1, .monotonic);
+                if (slot_sh) |ss| ss.recordPublishedDraft(best_draft[0..best_len]);
+                switch (best_kind) {
+                    .suffix => _ = self.suffix_hits.fetchAdd(1, .monotonic),
+                    .shadow => _ = self.shadow_hits.fetchAdd(1, .monotonic),
+                    .numeric => _ = self.numeric_hits.fetchAdd(1, .monotonic),
+                    .none => {},
+                }
                 _ = self.mailbox_publishes.fetchAdd(1, .monotonic);
+            } else if (slot_sh) |ss| {
+                ss.last_pub_len = 0;
             }
         }
 
@@ -3927,4 +4477,155 @@ test "PR-SCHED-TURBO-DESKTOP: enqueueCommittedTokensBatch enqueues multi-slot co
     try std.testing.expectEqual(@as(u64, 2), worker.stats().events_enqueued);
     worker.flush();
     try std.testing.expectEqual(@as(u64, 2), worker.stats().events_processed);
+}
+
+test "glimmer_grace_spec: shadow suffix dormancy, JSON/Diff/Strip shadow views, numeric progression & WideVerifyPolicy flags" {
+    const alloc = std.testing.allocator;
+    const mbox = try alloc.create(GlimmerCoherentSuffixMailbox);
+    defer alloc.destroy(mbox);
+    mbox.* = .{};
+
+    const vocab = try AlphaVocabTable.initDefaults(alloc);
+    defer vocab.deinit();
+
+    // Byte-level 1:1 toy codec (ASCII byte b -> token ID 1000 + b, so '0'..'9' are contiguous 1048..1057!)
+    const ByteCodecCtx = struct {
+        encode_calls: usize = 0,
+        decode_calls: usize = 0,
+
+        fn decodeFn(raw: ?*anyopaque, a: std.mem.Allocator, ids: []const i32) ![]u8 {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            c.decode_calls += 1;
+            var out = try a.alloc(u8, ids.len);
+            for (ids, 0..) |id, i| {
+                out[i] = if (id >= 1000 and id < 1256) @intCast(id - 1000) else '?';
+            }
+            return out;
+        }
+        fn encodeFn(raw: ?*anyopaque, a: std.mem.Allocator, utf8: []const u8) ![]i32 {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            c.encode_calls += 1;
+            var out = try a.alloc(i32, utf8.len);
+            for (utf8, 0..) |b, i| {
+                out[i] = 1000 + @as(i32, b);
+            }
+            return out;
+        }
+    };
+    var codec = ByteCodecCtx{};
+
+    const worker = try GlimmerGraceWorker.init(alloc, .{
+        .max_slots = 4,
+        .max_active_suffix_slots = 4,
+        .max_active_alpha_slots = 0,
+        .enable_alpha_sam = false,
+        .enable_corpus = false,
+        .max_draft_k = MAX_DRAFT_K,
+        .digit0_tok = 1000 + @as(i32, '0'),
+        .decode_fn = ByteCodecCtx.decodeFn,
+        .encode_fn = ByteCodecCtx.encodeFn,
+        .codec_ctx = @ptrCast(&codec),
+    }, mbox, vocab, null);
+    defer worker.deinit();
+
+    const encodeSlice = struct {
+        fn run(a: std.mem.Allocator, s: []const u8) ![]i32 {
+            var out = try a.alloc(i32, s.len);
+            for (s, 0..) |b, i| out[i] = 1000 + @as(i32, b);
+            return out;
+        }
+    }.run;
+
+    var out_toks: [MAX_DRAFT_K]i32 = undefined;
+
+    // 1. Plain prose MUST remain 100% dormant (ZERO shadow encode_calls!)
+    {
+        const prompt_ids = try encodeSlice(alloc, "The quick brown fox jumps over the lazy dog repeatedly in plain prose.");
+        defer alloc.free(prompt_ids);
+        const reply_ids = try encodeSlice(alloc, "Plain prose response without escapes or diffs.");
+        defer alloc.free(reply_ids);
+        try std.testing.expect(try worker.enqueueSeedPrompt(0, prompt_ids, @intCast(prompt_ids.len - 1)));
+        try std.testing.expect(worker.enqueueCommittedTokens(0, reply_ids, @intCast(prompt_ids.len + reply_ids.len - 1)));
+        worker.flush();
+        try std.testing.expectEqual(@as(usize, 0), codec.encode_calls);
+    }
+
+    // 2. JSON-escaped shadow view hit on numbered source prompt -> SHADOW_VIEW + WIDE_64!
+    {
+        const numbered_src =
+            "101: fn compute_total(val: i32) -> i32 {\n" ++
+            "102:     let msg = \"hello_world\";\n" ++
+            "103:     return val * 2;\n" ++
+            "104: }\n" ++
+            "105: fn extra_helper(x: i32) -> i32 { return x + 1; }\n";
+        const p_ids = try encodeSlice(alloc, numbered_src);
+        defer alloc.free(p_ids);
+        // Reply emits JSON-escaped prefix (contains `\n` cue -> triggers JSON + line-strip shadows!)
+        const r_ids = try encodeSlice(alloc, "{\"code\":\"fn compute_total(val: i32) -> i32 {\\n    let msg = \\\"hello");
+        defer alloc.free(r_ids);
+        try std.testing.expect(try worker.enqueueSeedPrompt(1, p_ids, @intCast(p_ids.len - 1)));
+        try std.testing.expect(worker.enqueueCommittedTokens(1, r_ids, @intCast(p_ids.len + r_ids.len - 1)));
+        worker.flush();
+
+        try std.testing.expect(codec.encode_calls > 0);
+        const snap = mbox.readChannelSnapshot(1, CH_SUFFIX_256K, &out_toks);
+        try std.testing.expect(snap.valid);
+        try std.testing.expect((snap.flags & GraceFlags.SHADOW_VIEW) != 0);
+        try std.testing.expect(snap.draft_len >= 36);
+        try std.testing.expect((snap.flags & GraceFlags.WIDE_64) != 0);
+        // Continuation immediately follows `hello`: `_world\";\n    return val * 2;\n}`
+        const expected_prefix = "_world\\\";\\n    return val * 2;";
+        for (expected_prefix, 0..) |ch, idx| {
+            try std.testing.expectEqual(1000 + @as(i32, ch), out_toks[idx]);
+        }
+    }
+
+    // 3. Unified-diff shadow view hit -> SHADOW_VIEW + WIDE_32/64!
+    {
+        const src =
+            "alpha_line_one_content\n" ++
+            "beta_line_two_content_long_enough\n" ++
+            "gamma_line_three_content_extra_chars\n";
+        const p_ids = try encodeSlice(alloc, src);
+        defer alloc.free(p_ids);
+        const r_ids = try encodeSlice(alloc, "@@ -1,3 +1,3 @@\n+alpha_line_one");
+        defer alloc.free(r_ids);
+        try std.testing.expect(try worker.enqueueSeedPrompt(2, p_ids, @intCast(p_ids.len - 1)));
+        try std.testing.expect(worker.enqueueCommittedTokens(2, r_ids, @intCast(p_ids.len + r_ids.len - 1)));
+        worker.flush();
+
+        const snap = mbox.readChannelSnapshot(2, CH_SUFFIX_256K, &out_toks);
+        try std.testing.expect(snap.valid);
+        try std.testing.expect((snap.flags & GraceFlags.SHADOW_VIEW) != 0);
+        try std.testing.expect(snap.draft_len >= 22);
+        const expected_diff_cont = "_content\n+beta_line_two";
+        for (expected_diff_cont, 0..) |ch, idx| {
+            try std.testing.expectEqual(1000 + @as(i32, ch), out_toks[idx]);
+        }
+    }
+
+    // 4. Polynomial numeric progression drafter -> NUMERIC_PROG + FROM_CURSOR + WIDE_64!
+    {
+        const seq_prompt = "item 1: 1\nitem 2: 4\nitem 3: 9\nitem 4: 16\nitem 5: 25\n";
+        const p_ids = try encodeSlice(alloc, seq_prompt);
+        defer alloc.free(p_ids);
+        try std.testing.expect(try worker.enqueueSeedPrompt(3, p_ids, @intCast(p_ids.len - 1)));
+        worker.flush();
+
+        const snap = mbox.readChannelSnapshot(3, CH_SUFFIX_256K, &out_toks);
+        try std.testing.expect(snap.valid);
+        try std.testing.expect((snap.flags & GraceFlags.NUMERIC_PROG) != 0);
+        try std.testing.expect((snap.flags & GraceFlags.FROM_CURSOR) != 0);
+        try std.testing.expect((snap.flags & GraceFlags.WIDE_64) != 0);
+        try std.testing.expectEqual(@as(usize, MAX_DRAFT_K), snap.draft_len);
+        const exp_next = "item 6: 36\nitem 7: 49\n";
+        for (exp_next, 0..) |ch, idx| {
+            try std.testing.expectEqual(1000 + @as(i32, ch), out_toks[idx]);
+        }
+    }
+
+    const st = worker.stats();
+    try std.testing.expect(st.shadow_hits >= 2);
+    try std.testing.expect(st.numeric_hits >= 1);
+    try std.testing.expect(st.wide64_publishes >= 2);
 }

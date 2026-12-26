@@ -7715,6 +7715,8 @@ struct StrataSpecDevLoop {
         }
         for (int32_t j = 0; j < n_gen - 1; ++j) sc.push_token(out_toks[j]);
       }
+      if (cur_tok >= 0) E.shadow_observe_slot(slot_id, pos0, &cur_tok, 1);
+      if (n_gen > 1) E.shadow_observe_slot(slot_id, pos0 + 1, out_toks, n_gen - 1);
       E.df2.slot_kv_len[static_cast<size_t>(slot_id)] = h_ctl->final_pos;
     }
 
@@ -7954,6 +7956,8 @@ struct StrataSpecDevLoop {
           }
           for (int32_t j = 0; j < ng - 1; ++j) sc.push_token(src_g[j]);
         }
+        if (cur_toks[b] >= 0) E.shadow_observe_slot(sid, pos0s[b], &cur_toks[b], 1);
+        if (ng > 1) E.shadow_observe_slot(sid, pos0s[b] + 1, src_g, ng - 1);
         E.df2.slot_kv_len[static_cast<size_t>(sid)] = h_b_ctl->final_pos[b];
         if (sid >= 0 && sid < 64) slot_last_pos[sid] = h_b_ctl->final_pos[b];
       }

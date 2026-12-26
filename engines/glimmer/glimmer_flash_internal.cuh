@@ -29,41 +29,68 @@ struct GlimmerLayerWeights {
 };
 
 struct GpuPrefixSlot {
-  int32_t seq_len      = 0;
-  int32_t df2_toks     = 0;  // P0-2: compact DF2 tokens packed (<= sliding_window)
-  size_t  swa_bytes    = 0;
-  size_t  global_bytes = 0;
-  size_t  df2_kv_bytes = 0;
-  void*   d_swa        = nullptr;
-  void*   d_global     = nullptr;
-  void*   d_df2_k      = nullptr;
-  void*   d_df2_v      = nullptr;
+  int32_t seq_len         = 0;
+  int32_t df2_toks        = 0;  // P0-2: compact DF2 tokens packed (<= sliding_window)
+  size_t  swa_bytes       = 0;
+  size_t  global_bytes    = 0;
+  size_t  df2_kv_bytes    = 0;
+  void*   d_swa           = nullptr;
+  void*   d_global        = nullptr;
+  void*   d_df2_k         = nullptr;
+  void*   d_df2_v         = nullptr;
+  void*   d_last_hidden   = nullptr;  // [kHidden] BF16 (13,312 B) for Full-Prompt-Hit Zero-Layer Resume
+  int32_t last_argmax_tok = -1;
+  bool    has_last_hidden = false;
   std::vector<int32_t> prefix_tokens;  // Audit #7 Bug C: replay into SAM & DynCtx on GPU prefix load!
 
+  size_t total_bytes() const noexcept {
+    return swa_bytes + global_bytes + df2_kv_bytes +
+           ((has_last_hidden && d_last_hidden != nullptr)
+                ? (static_cast<size_t>(kHidden) * sizeof(__nv_bfloat16))
+                : 0ull);
+  }
+
   void free_gpu() {
-    if (d_swa)    { cudaFree(d_swa);    d_swa    = nullptr; }
-    if (d_global) { cudaFree(d_global); d_global = nullptr; }
-    if (d_df2_k)  { cudaFree(d_df2_k);  d_df2_k  = nullptr; }
-    if (d_df2_v)  { cudaFree(d_df2_v);  d_df2_v  = nullptr; }
+    if (d_swa)         { cudaFree(d_swa);         d_swa         = nullptr; }
+    if (d_global)      { cudaFree(d_global);      d_global      = nullptr; }
+    if (d_df2_k)       { cudaFree(d_df2_k);       d_df2_k       = nullptr; }
+    if (d_df2_v)       { cudaFree(d_df2_v);       d_df2_v       = nullptr; }
+    if (d_last_hidden) { cudaFree(d_last_hidden); d_last_hidden = nullptr; }
     prefix_tokens.clear();
     prefix_tokens.shrink_to_fit();
     seq_len = 0;
     df2_toks = 0;
     swa_bytes = global_bytes = df2_kv_bytes = 0;
+    last_argmax_tok = -1;
+    has_last_hidden = false;
   }
 };
 
 struct HostPrefixHeader {
-  char     magic[8];        // "GLMRPFX1"
+  char     magic[8];        // "GLMRPFX1" / "GLMRPFX2" / "GLMRPFX3"
   int32_t  seq_len;
   int32_t  global_mode;
   int32_t  has_df2;
-  int32_t  reserved0;
+  int32_t  reserved0;       // df2_toks in GLMRPFX2 / GLMRPFX3
   uint64_t swa_bytes;
   uint64_t global_bytes;
   uint64_t df2_k_bytes;
   uint64_t df2_v_bytes;
 };
+
+static constexpr uint32_t kHostPrefixFlagHasLastHidden = 1u << 0;
+
+// 64-byte GLMRPFX3 header: strictly backward-compatible superset of 56-byte GLMRPFX1/GLMRPFX2.
+// When `flags & kHostPrefixFlagHasLastHidden` is set, a 13,312-byte [kHidden] BF16 post-RMSNorm
+// hidden vector is appended immediately after `df2_v` for Full-Prompt-Hit Zero-Layer Resume.
+struct HostPrefixV3Header {
+  HostPrefixHeader base;
+  uint32_t         flags;
+  int32_t          last_argmax_tok;
+};
+
+static_assert(sizeof(HostPrefixHeader) == 56, "HostPrefixHeader (GLMRPFX1/2) must remain 56 B");
+static_assert(sizeof(HostPrefixV3Header) == 64, "HostPrefixV3Header (GLMRPFX3) must be 64 B");
 
 struct DreamCollectorState {
   bool    initialized   = false;

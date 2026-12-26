@@ -602,9 +602,10 @@ struct GlimmerSpecDevLoopRunner {
     float*        logits_ptr  = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
 
     if (is_tree64) {
-      // If SAM or Grace bypassed DFlash-2, pack linear draft into OmniTrie-64 in 2 warps!
+      // If SAM or Grace bypassed DFlash-2, pack linear draft (up to n_verify - 1 <= 63!) into OmniTrie-64 in 2 warps!
+      const int32_t tree64_max_k = std::max<int32_t>(1, std::min<int32_t>(n_verify - 1, kSpecMaxVerifyNodes - 1));
       glimmer_tree64::k_glimmer_chain_to_tree64<<<1u, 64u, 0, s>>>(
-          1, cfg.draft_k, cfg.draft_k, cfg.vocab_size,
+          1, tree64_max_k, kSpecMaxVerifyNodes, cfg.vocab_size,
           state->d_anchor_tok, state->d_draft_toks, state->d_draft_len,
           state->d_bypass_flag, /*only_when_bypass=*/1, n_verify, state->omni_tree64.view);
     } else if (is_tree) {
@@ -1334,6 +1335,144 @@ struct GlimmerSpecDevLoopRunner {
     }
   }
 
+  // Wide W=64 Bypass Target Verify (M=64) + Strictly 0.000000 KL Greedy / 2-Stage Exp-Race ZE Verify + Commit + Inject + SAM
+  void enqueue_cascade_verify64_and_commit(
+      int32_t                       slot_id,
+      const GlimmerSpecRoundConfig& cfg,
+      float*                        ext_verify_logits,
+      GlimmerCondWhileCtrlBlock*    d_while_ctrl,
+      cudaStream_t                  s) {
+    const int32_t M_verify    = kSpecTree64Nodes;
+    const bool    is_ze       = (cfg.mode == SPEC_SAMPLED_ZE);
+    const bool    need_pen    = pen_lp_hooks.pen_enabled();
+    const bool    need_lp     = pen_lp_hooks.logprobs_enabled();
+    const bool    need_logits = is_ze || !cfg.target_writes_argmax || need_pen || need_lp;
+    float*        logits_ptr  = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
+
+    GlimmerVerifyRequest vreq{};
+    vreq.batch_size      = 1;
+    vreq.draft_k         = M_verify - 1;
+    vreq.n_verify_tokens = M_verify;
+    vreq.tree_stride     = kSpecTree64Nodes;
+    vreq.mode            = cfg.mode;
+    vreq.is_tree         = true;
+    vreq.need_logits     = need_logits;
+    vreq.allow_graph     = cfg.allow_verify_graph;
+    vreq.d_slot_ids      = nullptr;
+    vreq.d_verify_tokens = state->omni_tree64.view.d_tree_tokens;
+    vreq.d_pos0          = state->d_pos0;
+    vreq.d_draft_len     = state->d_draft_len;
+    vreq.d_bypass_flag   = state->d_bypass_flag;
+    vreq.d_tree_parent   = state->omni_tree64.view.d_tree_parent;
+    vreq.d_tree_depth    = state->omni_tree64.view.d_tree_depth;
+    vreq.d_tree_mask     = state->omni_tree64.view.d_tree_mask;
+    vreq.d_cascade_mode  = state->d_cascade_mode;
+    vreq.d_verify_logits = logits_ptr;
+    vreq.d_verify_argmax = state->d_verify_argmax;
+
+    target_verify_fn(vreq, s);
+
+    if (need_pen && logits_ptr != nullptr) {
+      k_glimmer_apply_spec_penalties_exact<<<static_cast<uint32_t>(M_verify), 128u, 0, s>>>(
+          logits_ptr,
+          pen_lp_hooks.d_pen_cfgs,
+          pen_lp_hooks.d_pen_hist_tokens,
+          pen_lp_hooks.d_pen_hist_counts,
+          pen_lp_hooks.d_pen_bias_tokens,
+          pen_lp_hooks.d_pen_bias_vals,
+          state->omni_tree64.view.d_tree_tokens,
+          state->omni_tree64.view.d_tree_parent,
+          pen_lp_hooks.pen_slot_id,
+          pen_lp_hooks.pen_num_slots,
+          M_verify,
+          cfg.vocab_size,
+          pen_lp_hooks.include_root_in_prefix ? 1 : 0);
+    }
+
+    if (!is_ze) {
+      if ((need_pen || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
+        k_glimmer_argmax_logits<<<static_cast<uint32_t>(M_verify), 256u, 0, s>>>(
+            logits_ptr, M_verify, cfg.vocab_size, state->d_verify_argmax);
+      }
+      glimmer_tree64::k_glimmer_verify_greedy_tree64<<<1u, 64u, 0, s>>>(
+          state->omni_tree64.view, state->d_verify_argmax, M_verify);
+    } else {
+      (void)enqueue_verify_tree64_ze(
+          1, state->omni_tree64.view, logits_ptr, cfg.vocab_size,
+          cfg.temperature, cfg.top_k, cfg.top_p,
+          state->d_req_seeds, cfg.req_seed,
+          state->d_pos0, 0,
+          cfg.min_p, nullptr,
+          state->cascade_tree.view.d_verify_partials, s, M_verify);
+      if (cfg.enable_online_calib) {
+        k_glimmer_update_tree_calib<<<1u, 32u, 0, s>>>(
+            state->calib.view, state->omni_tree64.view.d_n_accepted, state->d_bypass_flag, 1, cfg.draft_k);
+      }
+    }
+
+    k_glimmer_commit_verified_round<<<1u, 32u, 0, s>>>(
+        state->omni_tree64.view.d_out_toks,
+        state->omni_tree64.view.d_n_accepted,
+        state->omni_tree64.view.d_bonus_tok,
+        state->d_draft_len,
+        state->d_bypass_flag,
+        M_verify - 1,
+        kSpecTree64Nodes,
+        static_cast<int32_t>(cfg.mode),
+        state->d_out_tokens,
+        state->max_gen,
+        state->d_out_count,
+        state->d_max_new_tokens,
+        cfg.max_new_tokens,
+        state->d_stop_ids,
+        state->d_n_stop_ids,
+        cfg.n_stop_ids,
+        state->d_anchor_tok,
+        state->d_pos0,
+        state->d_prev_pos0,
+        state->d_n_accepted,
+        state->d_total_accepted,
+        state->d_bonus_tok,
+        state->d_round_emitted,
+        state->d_round_n_emitted,
+        state->d_stop_flag,
+        d_while_ctrl,
+        state->d_stats,
+        kSpecTree64Nodes);
+
+    enqueue_post_commit_pen_logprobs(
+        cfg,
+        M_verify,
+        logits_ptr,
+        state->omni_tree64.view.d_tree_tokens,
+        state->omni_tree64.view.d_accepted_tree_indices,
+        s);
+
+    GlimmerCommitContext cctx{};
+    cctx.batch_size              = 1;
+    cctx.draft_k                 = M_verify - 1;
+    cctx.n_verify_tokens         = M_verify;
+    cctx.tree_stride             = kSpecTree64Nodes;
+    cctx.emit_stride             = kSpecTree64Nodes;
+    cctx.mode                    = cfg.mode;
+    cctx.is_tree                 = true;
+    cctx.d_slot_ids              = nullptr;
+    cctx.d_prev_pos0             = state->d_prev_pos0;
+    cctx.d_new_pos0              = state->d_pos0;
+    cctx.d_n_accepted            = state->d_n_accepted;
+    cctx.d_n_committed           = state->d_round_n_emitted;
+    cctx.d_round_emitted         = state->d_round_emitted;
+    cctx.d_accepted_tree_indices = state->omni_tree64.view.d_accepted_tree_indices;
+    cctx.d_stop_flag             = state->d_stop_flag;
+
+    inject_ctx_fn(cctx, s);
+
+    if (sam_pool != nullptr && slot_id >= 0 && slot_id < sam_pool->num_slots) {
+      sam_pool->enqueue_ingest_dev_count(
+          slot_id, state->d_round_emitted, state->d_round_n_emitted, M_verify, s);
+    }
+  }
+
   // Build (or reuse cached) Conditional CUDA 13.0 WHILE + IF(dflash_if) Graph for B=1.
   // NOTE: graph_lru[] strictly owns every cudaGraphExec_t; while_loop.exec_g is NEVER left
   // pointing to an LRU-owned handle at rest (prevents accidental double-free on while_loop.destroy_graph()).
@@ -1471,21 +1610,23 @@ struct GlimmerSpecDevLoopRunner {
 
     if (use_cascade) {
 #if GLIMMER_HAS_COND_GRAPH
-      // Wave 5 CascadeDF2 Conditional CUDA 13.0 WHILE + Flat-Sibling IF Graph (0.000000 KL!):
+      // Wave 5+Wide64 CascadeDF2 Conditional CUDA 13.0 WHILE + Flat-Sibling IF Graph (0.000000 KL!):
       //   [seed] -> WHILE(h_while):
-      //     1) GPU SAM propose + optional Grace C2C mailbox poll (up to 31 tokens!) -> sets h_dflash
+      //     1) GPU SAM propose + optional Grace C2C mailbox poll (up to 63 tokens!) -> sets h_dflash
       //     2) IF(h_dflash): Hop-1 DFlash-2 + sort + Grace tail poll + k_glimmer_cascade_gate_eval
-      //     3) k_glimmer_cascade_dispatch_and_bypass -> sets {h_hop2, h_build_tree32, h_ver16, h_ver32}
+      //     3) k_glimmer_cascade_dispatch_and_bypass -> sets strictly mutually exclusive {h_ver16, h_ver32, h_ver64}
       //     4) IF(h_hop2): Hop-2 DFlash-2 + sort
       //     5) IF(h_build_tree32): k_glimmer_build_cascade_tree32
-      //     6) IF(h_ver16): 52L verify(M=16) + Tree-32 verify/commit + inject + SAM
+      //     6) IF(h_ver16): 52L verify(M=16) + Tree-16 verify/commit + inject + SAM
       //     7) IF(h_ver32): 52L verify(M=32) + Tree-32 verify/commit + inject + SAM
-      //     8) k_glimmer_while_decide / k_glimmer_cond_while_ctrl
+      //     8) [when Grace mailbox attached] IF(h_ver64): chain_to_tree64 + 52L verify(M=64) + Tree-64 Greedy/ZE verify/commit + inject + SAM
+      //     9) k_glimmer_while_decide / k_glimmer_cond_while_ctrl
       while_loop.destroy_graph();
       ce = cudaGraphCreate(&while_loop.root_g, 0);
       if (ce != cudaSuccess) { has_cached_graph = false; return ce; }
 
-      GlimmerCondHandle_t h_hop2 = 0, h_build_t32 = 0, h_ver16 = 0, h_ver32 = 0;
+      const bool has_w64 = (d_grace_mailbox != nullptr);
+      GlimmerCondHandle_t h_hop2 = 0, h_build_t32 = 0, h_ver16 = 0, h_ver32 = 0, h_ver64 = 0;
       if ((ce = cudaGraphConditionalHandleCreate(&while_loop.h_while,  while_loop.root_g, 0u, 0u)) != cudaSuccess ||
           (ce = cudaGraphConditionalHandleCreate(&while_loop.h_dflash, while_loop.root_g, 1u, 0u)) != cudaSuccess ||
           (ce = cudaGraphConditionalHandleCreate(&h_hop2,              while_loop.root_g, 0u, 0u)) != cudaSuccess ||
@@ -1493,6 +1634,11 @@ struct GlimmerSpecDevLoopRunner {
           (ce = cudaGraphConditionalHandleCreate(&h_ver16,             while_loop.root_g, 1u, 0u)) != cudaSuccess ||
           (ce = cudaGraphConditionalHandleCreate(&h_ver32,             while_loop.root_g, 0u, 0u)) != cudaSuccess) {
         while_loop.destroy_graph(); has_cached_graph = false; return ce;
+      }
+      if (has_w64) {
+        if ((ce = cudaGraphConditionalHandleCreate(&h_ver64, while_loop.root_g, 0u, 0u)) != cudaSuccess) {
+          while_loop.destroy_graph(); has_cached_graph = false; return ce;
+        }
       }
 
       // 1. Seed node in root_g
@@ -1557,8 +1703,8 @@ struct GlimmerSpecDevLoopRunner {
         const int32_t*                               a_anc = state->d_anchor_tok;
         const int32_t*                               a_pos = state->d_pos0;
         int32_t                                      a_B   = 1;
-        int32_t                                      a_mk  = kSpecCascadeNodes - 1;  // 31!
-        int32_t                                      a_str = kSpecCascadeNodes;      // 32!
+        int32_t                                      a_mk  = kSpecMaxVerifyNodes - 1;  // 63!
+        int32_t                                      a_str = kSpecMaxVerifyNodes;      // 64!
         int32_t                                      a_mh  = cfg.sam_min_hit_bypass;
         int32_t                                      a_mm  = cfg.grace_min_match_len;
         int32_t*                                     a_out = state->d_draft_toks;
@@ -1610,26 +1756,30 @@ struct GlimmerSpecDevLoopRunner {
       ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
       if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
 
-      // 5. Cascade dispatch + bypass Tree-16/Tree-32 builder kernel node
+      // 5. Cascade dispatch + bypass Tree-16/Tree-32/Tree-64 WideVerifyPolicy kernel node
       cudaGraphNode_t n_disp = nullptr;
       {
-        const int32_t*                            a_byp  = state->d_bypass_flag;
-        const int32_t*                            a_anc  = state->d_anchor_tok;
-        const int32_t*                            a_dt   = state->d_draft_toks;
-        int32_t*                                  a_dl   = state->d_draft_len;
-        int32_t                                   a_v    = cfg.vocab_size;
-        int32_t*                                  a_cm   = state->d_cascade_mode;
-        int32_t*                                  a_tm   = state->d_cascade_target_m;
-        int32_t*                                  a_dh2  = state->d_cascade_do_hop2;
-        int32_t*                                  a_dv32 = state->d_cascade_do_ver32;
-        glimmer_cascade::GlimmerCascadeTree32View a_ct   = state->cascade_tree.view;
-        uint64_t*                                 a_cnt  = state->d_cascade_step_counts;
-        GlimmerCondHandle_t                       a_hh2  = h_hop2;
-        GlimmerCondHandle_t                       a_hb   = h_build_t32;
-        GlimmerCondHandle_t                       a_hv16 = h_ver16;
-        GlimmerCondHandle_t                       a_hv32 = h_ver32;
+        const int32_t*                             a_byp  = state->d_bypass_flag;
+        const int32_t*                             a_anc  = state->d_anchor_tok;
+        const int32_t*                             a_dt   = state->d_draft_toks;
+        int32_t*                                   a_dl   = state->d_draft_len;
+        int32_t                                    a_v    = cfg.vocab_size;
+        int32_t*                                   a_cm   = state->d_cascade_mode;
+        int32_t*                                   a_tm   = state->d_cascade_target_m;
+        int32_t*                                   a_dh2  = state->d_cascade_do_hop2;
+        int32_t*                                   a_dv32 = state->d_cascade_do_ver32;
+        glimmer_cascade::GlimmerCascadeTree32View  a_ct   = state->cascade_tree.view;
+        uint64_t*                                  a_cnt  = state->d_cascade_step_counts;
+        GlimmerCondHandle_t                        a_hh2  = h_hop2;
+        GlimmerCondHandle_t                        a_hb   = h_build_t32;
+        GlimmerCondHandle_t                        a_hv16 = h_ver16;
+        GlimmerCondHandle_t                        a_hv32 = h_ver32;
+        GlimmerCondHandle_t                        a_hv64 = h_ver64;
+        const glimmer_grace::GlimmerGracePollMeta* a_gm   = has_w64 ? state->d_grace_poll_meta : nullptr;
+        const GlimmerNgramSamMeta*                 a_sm   = sam_st.valid() ? state->d_sam_meta : nullptr;
+        int32_t                                    a_aw64 = has_w64 ? 1 : 0;
         void* args[] = {&a_byp, &a_anc, &a_dt, &a_dl, &a_v, &a_cm, &a_tm, &a_dh2, &a_dv32,
-                        &a_ct, &a_cnt, &a_hh2, &a_hb, &a_hv16, &a_hv32};
+                        &a_ct, &a_cnt, &a_hh2, &a_hb, &a_hv16, &a_hv32, &a_hv64, &a_gm, &a_sm, &a_aw64};
         cudaKernelNodeParams kp{};
         kp.func = reinterpret_cast<void*>(k_glimmer_cascade_dispatch_and_bypass);
         kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
@@ -1705,8 +1855,29 @@ struct GlimmerSpecDevLoopRunner {
       ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
       if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
 
-      // 10. Loop controller node in while_body after n_if_ver32
-      ce = cudaStreamBeginCaptureToGraph(cap_stream, while_body, &n_if_ver32, nullptr, 1,
+      // 9b. IF(h_ver64): Sibling Wide W=64 Bypass Verify (M=64) + Greedy/ZE Verify + Commit + Inject + SAM
+      cudaGraphNode_t n_last_ver = n_if_ver32;
+      if (has_w64) {
+        cudaGraphNode_t n_if_ver64 = nullptr;
+        cudaGraph_t     g_if_ver64 = nullptr;
+        ce = add_if_node(h_ver64, n_if_ver32, n_if_ver64, g_if_ver64);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+        ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_ver64, nullptr, nullptr, 0,
+                                           cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+        glimmer_tree64::k_glimmer_chain_to_tree64<<<1u, 64u, 0, cap_stream>>>(
+            1, kSpecMaxVerifyNodes - 1, kSpecMaxVerifyNodes, cfg.vocab_size,
+            state->d_anchor_tok, state->d_draft_toks, state->d_draft_len,
+            state->d_bypass_flag, /*only_when_bypass=*/0, kSpecTree64Nodes,
+            state->omni_tree64.view);
+        this->enqueue_cascade_verify64_and_commit(slot_id, cfg, ext_verify_logits, ctrl_dev, cap_stream);
+        ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+        n_last_ver = n_if_ver64;
+      }
+
+      // 10. Loop controller node in while_body after n_last_ver
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, while_body, &n_last_ver, nullptr, 1,
                                          cudaStreamCaptureModeThreadLocal);
       if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
       if (d_grace_cancel_mask != nullptr) {
@@ -1830,13 +2001,16 @@ struct GlimmerSpecDevLoopRunner {
         if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
       }
       if (d_grace_mailbox != nullptr) {
+        const bool is_t64 = is_spec_tree64_mode(cfg.mode);
         glimmer_grace::GlimmerCoherentSuffixMailbox* a_mb  = d_grace_mailbox;
         const int32_t*                               a_sid = state->d_slot_ids;
         const int32_t*                               a_anc = state->d_anchor_tok;
         const int32_t*                               a_pos = state->d_pos0;
         int32_t                                      a_B   = 1;
-        int32_t                                      a_mk  = cfg.draft_k;
-        int32_t                                      a_str = cfg.draft_k;
+        int32_t                                      a_mk  = is_t64
+            ? std::max<int32_t>(1, std::min<int32_t>(cfg.tree64_m_budget - 1, kSpecMaxVerifyNodes - 1))
+            : cfg.draft_k;
+        int32_t                                      a_str = is_t64 ? kSpecMaxVerifyNodes : cfg.draft_k;
         int32_t                                      a_mh  = cfg.sam_min_hit_bypass;
         int32_t                                      a_mm  = cfg.grace_min_match_len;
         int32_t*                                     a_out = state->d_draft_toks;
@@ -2220,8 +2394,12 @@ struct GlimmerSpecDevLoopRunner {
           user_stream, sam_shared_slot);
     }
     if (d_grace_mailbox != nullptr) {
-      const int32_t poll_mk  = use_cascade ? (kSpecCascadeNodes - 1) : cfg.draft_k;
-      const int32_t poll_str = use_cascade ? kSpecCascadeNodes : cfg.draft_k;
+      const bool    is_t64   = is_spec_tree64_mode(cfg.mode);
+      const int32_t poll_mk  = use_cascade
+          ? (kSpecMaxVerifyNodes - 1)
+          : (is_t64 ? std::max<int32_t>(1, std::min<int32_t>(cfg.tree64_m_budget - 1, kSpecMaxVerifyNodes - 1))
+                    : cfg.draft_k);
+      const int32_t poll_str = (use_cascade || is_t64) ? kSpecMaxVerifyNodes : cfg.draft_k;
       glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, user_stream>>>(
           d_grace_mailbox, state->d_slot_ids, state->d_anchor_tok, state->d_pos0,
           1, poll_mk, poll_str, cfg.sam_min_hit_bypass, cfg.grace_min_match_len,
@@ -2779,16 +2957,25 @@ struct GlimmerSpecDevLoopRunner {
     if (!sam_hit) {
       enqueue_cascade_hop1_dflash(slot_id, cfg, s);
     }
+    const bool has_w64 = (d_grace_mailbox != nullptr);
+    const bool has_sam = (sam_pool != nullptr && cfg.enable_sam_bypass &&
+                          slot_id >= 0 && slot_id < sam_pool->num_slots);
     k_glimmer_cascade_dispatch_and_bypass<<<1u, 32u, 0, s>>>(
         state->d_bypass_flag, state->d_anchor_tok, state->d_draft_toks,
         state->d_draft_len, cfg.vocab_size,
         state->d_cascade_mode, state->d_cascade_target_m,
         state->d_cascade_do_hop2, state->d_cascade_do_ver32,
         state->cascade_tree.view, state->d_cascade_step_counts,
-        0, 0, 0, 0);
+        0, 0, 0, 0, 0,
+        has_w64 ? state->d_grace_poll_meta : nullptr,
+        has_sam ? state->d_sam_meta : nullptr,
+        has_w64 ? 1 : 0);
 
     cudaError_t ce = cudaMemcpyAsync(&state->h_meta->cascade_mode[0], state->d_cascade_mode,
                                      sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    if (ce != cudaSuccess) return ce;
+    ce = cudaMemcpyAsync(&state->h_meta->cascade_mode[1], state->d_cascade_target_m,
+                         sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     if (ce != cudaSuccess) return ce;
     ce = cudaStreamSynchronize(s);
     if (ce != cudaSuccess) return ce;
@@ -2797,7 +2984,17 @@ struct GlimmerSpecDevLoopRunner {
                          (state->d_cascade_ts != nullptr) &&
                          (state->d_cascade_lat != nullptr);
     const CascadeRuntimePolicy cas_pol = resolve_cascade_runtime_policy();
-    const int32_t cmode = state->h_meta->cascade_mode[0];
+    const int32_t cmode    = state->h_meta->cascade_mode[0];
+    const int32_t target_m = state->h_meta->cascade_mode[1];
+    if (sam_hit && target_m == kSpecTree64Nodes) {
+      glimmer_tree64::k_glimmer_chain_to_tree64<<<1u, 64u, 0, s>>>(
+          1, kSpecMaxVerifyNodes - 1, kSpecMaxVerifyNodes, cfg.vocab_size,
+          state->d_anchor_tok, state->d_draft_toks, state->d_draft_len,
+          state->d_bypass_flag, /*only_when_bypass=*/0, kSpecTree64Nodes,
+          state->omni_tree64.view);
+      enqueue_cascade_verify64_and_commit(slot_id, cfg, ext_verify_logits, nullptr, s);
+      return cudaGetLastError();
+    }
     if (cmode == static_cast<int32_t>(glimmer_cascade::CascadeMode::M16_TREE16)) {
       if (rec_tel) glimmer_cascade::launch_cascade_record_ts(state->d_cascade_ts, 2, s);
       enqueue_single_post_draft(slot_id, cfg, ext_verify_logits, nullptr, s, /*count_m16_step=*/false);
@@ -2867,8 +3064,12 @@ struct GlimmerSpecDevLoopRunner {
             state->d_bypass_flag, 0, state->d_sam_meta, cfg.sam_min_hit_bypass, s, sam_shared_slot);
       }
       if (d_grace_mailbox != nullptr) {
-        const int32_t poll_mk  = use_cascade ? (kSpecCascadeNodes - 1) : cfg.draft_k;
-        const int32_t poll_str = use_cascade ? kSpecCascadeNodes : cfg.draft_k;
+        const bool    is_t64   = is_spec_tree64_mode(cfg.mode);
+        const int32_t poll_mk  = use_cascade
+            ? (kSpecMaxVerifyNodes - 1)
+            : (is_t64 ? std::max<int32_t>(1, std::min<int32_t>(cfg.tree64_m_budget - 1, kSpecMaxVerifyNodes - 1))
+                      : cfg.draft_k);
+        const int32_t poll_str = (use_cascade || is_t64) ? kSpecMaxVerifyNodes : cfg.draft_k;
         glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, s>>>(
             d_grace_mailbox, state->d_slot_ids, state->d_anchor_tok, state->d_pos0,
             1, poll_mk, poll_str, cfg.sam_min_hit_bypass, cfg.grace_min_match_len,

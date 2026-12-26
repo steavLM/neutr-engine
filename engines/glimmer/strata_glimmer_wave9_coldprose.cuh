@@ -370,7 +370,8 @@ struct Wave9ColdProseController {
         : (max_new_tokens >= cfg.b51_min_gen_tokens);
     const bool allow_b51 = cfg.enable_b51_on_coldprose && b51_len_ok;
 
-    // Sampled modes (T > 0.05): preserve lossless ZE (:8085) / MZE (:8086) / Rejection (OFF) at K=15!
+    // Sampled modes (T > kSpecGreedyTempEps): preserve lossless ZE (:8085) / MZE (:8086) / Rejection (OFF) at K=15!
+    // On :8085 SAFE (SPEC_SAMPLED_ZE), unlock CascadeDF2 (W=16 / W=32 / W=64 exact Exponential-Race / ZE, 0.000000 KL)!
     if (temperature > glimmer::kSpecGreedyTempEps) {
       if (hyperdrive_mode == GLIMMER_HYPERDRIVE_OFF) {
         d.mode = glimmer::SPEC_SAMPLED_REJECTION;
@@ -379,8 +380,23 @@ struct Wave9ColdProseController {
       } else {
         d.mode = glimmer::SPEC_SAMPLED_ZE;
       }
-      d.enable_b51 = false;
-      d.enable_cascade_df2 = false;
+      d.enable_b51    = false;
+      d.viterbi_gamma = 0.0f;
+      if (d.mode == glimmer::SPEC_SAMPLED_ZE && kv_allows_cascade && max_new_tokens > 16) {
+        const char* m32_ev = std::getenv("NEUTR_CASCADE_M32");
+        const bool disable_cascade_1x_highsm =
+            (m32_ev != nullptr &&
+             (std::strcmp(m32_ev, "0") == 0 || std::strcmp(m32_ev, "off") == 0 ||
+              std::strcmp(m32_ev, "false") == 0));
+        const bool skip_cascade_1x_highsm =
+            (detected_sms > 64 && cfg.tp_world_size <= 1 && disable_cascade_1x_highsm);
+        d.enable_cascade_df2 = !skip_cascade_1x_highsm;
+        if (d.enable_cascade_df2) {
+          d.tree64_m_budget = 32;
+        }
+      } else {
+        d.enable_cascade_df2 = false;
+      }
       return d;
     }
 

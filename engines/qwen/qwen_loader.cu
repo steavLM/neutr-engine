@@ -219,7 +219,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
 
     auto dfree = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     auto hfree = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
-    dfree(d_backbone);
+    free_vmm_weight_slab(vmm_backbone_slab, d_backbone);
     dfree(d_hc_up_soa);
     dfree(d_hc_down_mma);
     dfree(d_hc_up_mma);
@@ -241,11 +241,12 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     dfree(d_lm_head_mtp_nvfp4);
     dfree(d_lm_head_mtp_short);
     dfree(d_mtp_draft_vocab_map);
-    dfree(d_experts);
+    free_vmm_weight_slab(vmm_experts_slab, d_experts);
     dfree(d_experts_p6_meta);
     dfree(d_experts_p6_off);
     dfree(d_bypass_pool);
-    dfree(d_mtp_weights);
+    free_vmm_weight_slab(vmm_mtp_weights_slab, d_mtp_weights);
+    dfree(d_single_last_res_hc);
     dfree(d_state_buf);
     dfree(d_prof_stats);
     prof_stats_layers = 0;
@@ -940,6 +941,8 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     suffix_cache.begin_request();
     cur_pos = 0;
     mtp_kv_len = 0;
+    single_last_res_hc_valid = false;
+    single_last_argmax_tok = -1;
     set_single_yarn_factor(dynamic_yarn_enabled ? 1.0f : yarn_factor);
     set_single_rope_delta(0);
 #ifdef STRATA_GPU
@@ -1322,7 +1325,24 @@ static bool load_mode0_moe_experts(Qwen38Engine* eng, int32_t target_sub4_qtype,
     alloc_exp_bytes = std::min<size_t>(exp_total, p6_est + (static_cast<size_t>(64) << 20));
   }
 
+  std::unique_ptr<StrataVmmSlab> new_exp_slab;
   uint8_t* new_d_experts = nullptr;
+  auto free_new_experts = [&]() {
+    eng->free_vmm_weight_slab(new_exp_slab, new_d_experts);
+  };
+  auto alloc_new_experts = [&](size_t bytes) -> cudaError_t {
+    free_new_experts();
+    if (bytes == 0) return cudaSuccess;
+    int dev = (eng->dist_device_id >= 0) ? eng->dist_device_id : 0;
+    if (eng->dist_device_id < 0) (void)cudaGetDevice(&dev);
+    auto cand = std::make_unique<StrataVmmSlab>();
+    if (cand->init(dev, bytes, nullptr)) {
+      new_d_experts = cand->ptr<uint8_t>();
+      new_exp_slab = std::move(cand);
+      return cudaSuccess;
+    }
+    return cudaMalloc(&new_d_experts, bytes);
+  };
   uint8_t* new_d_p6_meta = nullptr;
   int64_t* new_d_p6_off  = nullptr;
   size_t vf = 0, vt = 0;
@@ -1333,7 +1353,7 @@ static bool load_mode0_moe_experts(Qwen38Engine* eng, int32_t target_sub4_qtype,
             vf / (1024.0 * 1024.0 * 1024.0), vt / (1024.0 * 1024.0 * 1024.0),
             alloc_exp_bytes / (1024.0 * 1024.0 * 1024.0));
   }
-  const cudaError_t alloc_rc = cudaMalloc(&new_d_experts, alloc_exp_bytes);
+  const cudaError_t alloc_rc = alloc_new_experts(alloc_exp_bytes);
   if (alloc_rc != cudaSuccess || !new_d_experts) {
     const double gib = 1024.0 * 1024.0 * 1024.0;
     const double rec_gib = have_meminfo
@@ -1367,8 +1387,7 @@ static bool load_mode0_moe_experts(Qwen38Engine* eng, int32_t target_sub4_qtype,
       want_p6_repack = false;
       new_d_p6_meta = nullptr;
       if (alloc_exp_bytes < exp_total) {
-        cudaFree(new_d_experts);
-        if (cudaMalloc(&new_d_experts, exp_total) != cudaSuccess) return false;
+        if (alloc_new_experts(exp_total) != cudaSuccess) return false;
         alloc_exp_bytes = exp_total;
       }
     }
@@ -1995,8 +2014,7 @@ static bool load_mode0_moe_experts(Qwen38Engine* eng, int32_t target_sub4_qtype,
         if (d_nv_stage) { CUDA_CHECK(cudaFree(d_nv_stage)); d_nv_stage = nullptr; d_nv_stage_cap = 0; }
         if (new_d_p6_meta) { CUDA_CHECK(cudaFree(new_d_p6_meta)); new_d_p6_meta = nullptr; }
         if (new_d_p6_off)  { CUDA_CHECK(cudaFree(new_d_p6_off));  new_d_p6_off = nullptr; }
-        CUDA_CHECK(cudaFree(new_d_experts));
-        if (cudaMalloc(&new_d_experts, exp_total) != cudaSuccess) {
+        if (alloc_new_experts(exp_total) != cudaSuccess) {
           for (int dfd : direct_fds) if (dfd >= 0) close(dfd);
           free_io_bufs();
           return false;
@@ -2028,7 +2046,7 @@ static bool load_mode0_moe_experts(Qwen38Engine* eng, int32_t target_sub4_qtype,
           if (cudaMalloc(&d_nv_stage, it.src_nbytes) != cudaSuccess) {
             for (int dfd : direct_fds) if (dfd >= 0) close(dfd);
             free_io_bufs();
-            cudaFree(new_d_experts);
+            free_new_experts();
             return false;
           }
           d_nv_stage_cap = it.src_nbytes;
@@ -2257,6 +2275,8 @@ static bool load_mode0_moe_experts(Qwen38Engine* eng, int32_t target_sub4_qtype,
     cudaFree(eng->d_experts_p6_off);
     eng->d_experts_p6_off = nullptr;
   }
+  eng->free_vmm_weight_slab(eng->vmm_experts_slab, eng->d_experts);
+  eng->vmm_experts_slab = std::move(new_exp_slab);
   eng->d_experts = new_d_experts;
   eng->d_experts_p6_meta = new_d_p6_meta;
   eng->d_experts_p6_off = new_d_p6_off;
@@ -3935,12 +3955,16 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     *it.target_ptr_slot = gpu_base + it.dst_off;
   };
   eng->d_backbone_bytes = bb_total;
-  CUDA_CHECK(cudaMalloc(&eng->d_backbone, bb_total));
+  if (!eng->alloc_vmm_weight_slab(eng->vmm_backbone_slab, eng->d_backbone, bb_total, nullptr)) {
+    CUDA_CHECK(cudaMalloc(&eng->d_backbone, bb_total));
+  }
   for (const auto& it : bb_copies) upload_item(eng->d_backbone, it);
   // Upload MTP weights BEFORE building HIP HC/Router sidecars so mtp_layer & mtp_hc_head are already on GPU!
   if (eng->has_mtp && mtp_total > 0) {
     eng->d_mtp_bytes = mtp_total;
-    CUDA_CHECK(cudaMalloc(&eng->d_mtp_weights, mtp_total));
+    if (!eng->alloc_vmm_weight_slab(eng->vmm_mtp_weights_slab, eng->d_mtp_weights, mtp_total, nullptr)) {
+      CUDA_CHECK(cudaMalloc(&eng->d_mtp_weights, mtp_total));
+    }
     for (const auto& it : mtp_copies) upload_item(eng->d_mtp_weights, it);
     // Release temporary MTP host buffers now that they are on GPU!
     eng->mtp_fc_emb_host.clear(); eng->mtp_fc_emb_host.shrink_to_fit();
@@ -5151,6 +5175,11 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
   CUDA_CHECK(cudaMalloc(&eng->d_state_buf, st_off));
   CUDA_CHECK(cudaMemset(eng->d_state_buf, 0, st_off));
   CUDA_CHECK(cudaMemset(eng->d_state_buf + o_b32_all_raw_bo, 0xFF, b32_all_raw_bo_bytes));
+  const size_t last_res_hc_bytes = static_cast<size_t>(cfg.hc_count) * static_cast<size_t>(cfg.hidden) * sizeof(float);
+  CUDA_CHECK(cudaMalloc(&eng->d_single_last_res_hc, last_res_hc_bytes));
+  CUDA_CHECK(cudaMemset(eng->d_single_last_res_hc, 0, last_res_hc_bytes));
+  eng->single_last_res_hc_valid = false;
+  eng->single_last_argmax_tok = -1;
   auto ptr_f = [&](size_t o) -> float* { return reinterpret_cast<float*>(eng->d_state_buf + o); };
   auto bind_q8_1 = [&](const Q8_1Off& qo) -> Q8_1Mat {
     return Q8_1Mat{
@@ -6467,7 +6496,11 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
       pool_total += static_cast<size_t>(ns) * layer_sb[il];
       total_slots += ns;
     }
-    const cudaError_t pool_rc = cudaMalloc(&eng->d_experts, pool_total);
+    cudaError_t pool_rc = cudaSuccess;
+    if (!eng->alloc_vmm_weight_slab(eng->vmm_experts_slab, eng->d_experts, pool_total, nullptr)) {
+      pool_rc = cudaGetLastError();
+      if (pool_rc == cudaSuccess) pool_rc = cudaErrorMemoryAllocation;
+    }
     if (pool_rc != cudaSuccess || (pool_total > 0u && !eng->d_experts)) {
       const double gib = 1024.0 * 1024.0 * 1024.0;
       eng->d_experts = nullptr;

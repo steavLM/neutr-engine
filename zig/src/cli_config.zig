@@ -759,6 +759,8 @@ pub const CliOptions = struct {
     vision_allow_file_uri: bool = false,
     deterministic_mode: bool = false,
     reserve_interactive_slots: usize = 1,
+    sleep_on_idle_sec: u64 = 0,
+    sleep_level: i32 = 1,
     arch_arg: []const u8 = "auto",
     cuda_lib_arg: []const u8 = "",
     glimmer_tp_size: i32 = 1,
@@ -806,6 +808,18 @@ pub const CliOptions = struct {
         }
         if (http_common.envFlagTruthy("STRATA_DETERMINISTIC")) {
             opts.deterministic_mode = true;
+        }
+        if (http_common.envStr("NEUTR_SLEEP_ON_IDLE_SEC")) |ev| {
+            const trimmed = std.mem.trim(u8, ev, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.fmt.parseInt(u64, trimmed, 10)) |sec| {
+                    opts.sleep_on_idle_sec = sec;
+                } else |_| {}
+            }
+        }
+        const env_sleep_level = http_common.envI32("NEUTR_SLEEP_LEVEL", 1);
+        if (env_sleep_level == 1 or env_sleep_level == 2) {
+            opts.sleep_level = env_sleep_level;
         }
         return opts;
     }
@@ -877,6 +891,8 @@ pub fn printHelp() void {
             "  --ple-io <mode> | --ple-cache-mb <mb>\n\n" ++
             "Scheduling, Multi-GPU & Speculative Decoding:\n" ++
             "  --max-slots 8 | --reserve-interactive-slots <n> | --max-queue-depth <n>\n" ++
+            "  --sleep-on-idle <sec>                 Auto-sleep GPU via VMM after <sec> idle (0=off, env: NEUTR_SLEEP_ON_IDLE_SEC)\n" ++
+            "  --sleep-level <1|2>                   GPU sleep level: 1=CPU offload, 2=discard weights (default: 1, env: NEUTR_SLEEP_LEVEL)\n" ++
             "  --prefill-chunk 512 | --max-chunk 4096\n" ++
             "  --devloop-rounds <n> | --stream-rounds, --stream-devloop-rounds <n>\n" ++
             "  --tp <n> | --tp-devices <0,1,...>     Tensor parallelism config\n" ++
@@ -1585,6 +1601,23 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
             opts.vision_allow_file_uri = true;
         } else if (std.mem.eql(u8, a, "--reserve-interactive-slots")) {
             opts.reserve_interactive_slots = try std.fmt.parseInt(usize, try nextArgVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--sleep-on-idle")) {
+            const raw_sec = try nextArgVal(args, &i);
+            opts.sleep_on_idle_sec = std.fmt.parseInt(u64, std.mem.trim(u8, raw_sec, " \t\r\n"), 10) catch {
+                if (!builtin.is_test) std.log.err("Invalid --sleep-on-idle '{s}': expected non-negative integer seconds", .{raw_sec});
+                return error.InvalidArgument;
+            };
+        } else if (std.mem.eql(u8, a, "--sleep-level")) {
+            const raw_lvl = try nextArgVal(args, &i);
+            const lvl = std.fmt.parseInt(i32, std.mem.trim(u8, raw_lvl, " \t\r\n"), 10) catch {
+                if (!builtin.is_test) std.log.err("Invalid --sleep-level '{s}': expected 1 or 2", .{raw_lvl});
+                return error.InvalidArgument;
+            };
+            if (lvl != 1 and lvl != 2) {
+                if (!builtin.is_test) std.log.err("Invalid --sleep-level {d}: expected 1 or 2", .{lvl});
+                return error.InvalidArgument;
+            }
+            opts.sleep_level = lvl;
         } else if (std.mem.eql(u8, a, "--arch")) {
             opts.arch_arg = try nextArgVal(args, &i);
         } else if (std.mem.eql(u8, a, "--deterministic")) {
@@ -2452,6 +2485,39 @@ test "parseCliArgs parses and validates --vision-cache-mb and --selective-kv fla
         var opts = CliOptions.init(alloc);
         defer opts.deinit();
         const argv = [_][]const u8{ "strata-openai-server", "--selective-kv-block-size", bad_bs };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+}
+
+test "parseCliArgs parses and validates --sleep-on-idle and --sleep-level" {
+    const alloc = std.testing.allocator;
+    {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        try std.testing.expectEqual(@as(u64, 0), opts.sleep_on_idle_sec);
+        try std.testing.expectEqual(@as(i32, 1), opts.sleep_level);
+
+        const argv = [_][]const u8{
+            "strata-openai-server",
+            "--sleep-on-idle",
+            "300",
+            "--sleep-level",
+            "2",
+        };
+        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
+        try std.testing.expectEqual(@as(u64, 300), opts.sleep_on_idle_sec);
+        try std.testing.expectEqual(@as(i32, 2), opts.sleep_level);
+    }
+    for ([_][]const u8{ "-1", "abc", "12.5" }) |bad_sec| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--sleep-on-idle", bad_sec };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+    for ([_][]const u8{ "0", "3", "-1", "deep" }) |bad_lvl| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--sleep-level", bad_lvl };
         try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
     }
 }
