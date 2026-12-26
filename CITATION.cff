@@ -20,8 +20,8 @@ keywords:
   - zig
   - lean4
 license: "PolyForm-Noncommercial-1.0.0"
-version: "1.3.1"
-date-released: 2026-12-25
+version: "1.5.0"
+date-released: 2026-12-26
 preferred-citation:
   type: report
   title: "NeuTR Engine: Device-Resident Speculative Decoding for Mixture-of-Experts Serving"

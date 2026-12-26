@@ -182,9 +182,10 @@ jobs:
             STRATA_SPILL_AUDIT=ratchet \
             STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${CUDA_ARCH}.json" \
             ./engines/qwen/build_cuda.sh
-          nm -D --defined-only engines/qwen/libstrata_qwen38_cuda.so > /tmp/qwen_syms.txt
-          grep -q ' T strata_get_loop_cond_graph_info$' /tmp/qwen_syms.txt
-          rm -f /tmp/qwen_syms.txt
+          SYMS_TMP="$(mktemp)"
+          trap 'rm -f "$SYMS_TMP"' EXIT
+          nm -D --defined-only engines/qwen/libstrata_qwen38_cuda.so > "$SYMS_TMP"
+          grep -q ' T strata_get_loop_cond_graph_info$' "$SYMS_TMP"
           EOS
           NVCC_BIN="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
           if [ -x "$NVCC_BIN" ] && "$NVCC_BIN" --version | grep -qE 'release 13\.'; then
@@ -311,9 +312,10 @@ jobs:
             STRATA_SPILL_AUDIT=ratchet \
             STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${CUDA_ARCH}.json" \
             ./engines/qwen/build_cuda.sh
-          nm -D --defined-only engines/qwen/libstrata_qwen38_cuda.so > /tmp/qwen_syms.txt
-          grep -q ' T strata_get_loop_cond_graph_info$' /tmp/qwen_syms.txt
-          rm -f /tmp/qwen_syms.txt
+          SYMS_TMP="$(mktemp)"
+          trap 'rm -f "$SYMS_TMP"' EXIT
+          nm -D --defined-only engines/qwen/libstrata_qwen38_cuda.so > "$SYMS_TMP"
+          grep -q ' T strata_get_loop_cond_graph_info$' "$SYMS_TMP"
           EOS
           NVCC_BIN="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
           if [ -x "$NVCC_BIN" ] && "$NVCC_BIN" --version | grep -qE 'release 13\.'; then
