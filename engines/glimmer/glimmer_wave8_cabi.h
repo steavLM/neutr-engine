@@ -347,8 +347,8 @@ typedef struct GlimmerSelectiveKvTelemetry {
   uint64_t reserved0;                              /* offset 56 (pad to 64 B) */
 } GlimmerSelectiveKvTelemetry;
 
-/* Configure Certified Selective Global-KV control-plane state strictly on :8086
- * (rc=-2 on :8085/TP; GPU global-attention pruning kernel dispatch not yet wired). */
+/* Configure Certified Selective Global-KV GPU attention strictly on :8086
+ * (rc=-2 on :8085/TP; allocates per-slot block summaries lazily on demand). */
 GLIMMER_API int32_t  glimmer_selective_kv_configure(
     void* h, const GlimmerSelectiveKvConfig* cfg);
 

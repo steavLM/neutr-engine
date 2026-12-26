@@ -117,6 +117,9 @@
 // Opt-In (:8086 Superluminal ONLY) ORB2 ViT/JEPA BF16 Embedding Splice (`k_glimmer_orb2_splice_bf16`)
 #include "strata_glimmer_orb2_splice.cuh"
 
+// Opt-In (:8086 Superluminal ONLY) Certified Selective Global-KV Attention (`--selective-kv`)
+#include "strata_glimmer_selective_kv.cuh"
+
 static_assert(sizeof(GlimmerWave11MFlashConfig) == sizeof(glimmer_mflash::GlimmerWave11MFlashConfig),
               "Wave 11 MFlashConfig C-ABI size mismatch");
 static_assert(sizeof(GlimmerWave11Telemetry) == sizeof(glimmer_mflash::GlimmerWave11Telemetry),

@@ -236,6 +236,12 @@ inline void GlimmerHandle::enqueue_base_layers(
       superluminal && !photon_any && (kv_mode == GLIMMER_KV_QSA) && qsa_cache.ready && !deterministic;
   const bool  use_qsa_8086 =
       want_qsa_update && is_nvfp4_kv && (slot_seq_len[slot_id] + 512 >= qsa_pol.qsa_threshold);
+  const bool  want_selkv_update =
+      superluminal && !is_tp() && !photon_any && !is_nope_kv_mode() && !is_kivi2_mode() &&
+      (kv_mode == GLIMMER_KV_FULL_VMM) && selective_kv_active && selkv_rt.ready && !deterministic;
+  const bool  use_selkv_8086 =
+      want_selkv_update && !use_tree_mask && !full_prov_bias.enabled &&
+      (M >= 1 && M <= glimmer_selkv::kMaxSelKvM);
 
   const bool  use_nope_gist_m1 =
       !photon_any && is_nope_kv_mode() && (M == 1) && !use_tree_mask &&
@@ -318,6 +324,7 @@ inline void GlimmerHandle::enqueue_base_layers(
   (void)defer_kivi2_commit;
   const bool  use_qsa4m_8086 = false;
   const bool  use_qsa_8086 = false;
+  const bool  use_selkv_8086 = false;
   const bool  use_nope_gist_m1 = false;
   const bool  use_nope_gist_prefill_bounded = false;
   const bool  use_kivi2_8086 = false;
@@ -371,7 +378,7 @@ inline void GlimmerHandle::enqueue_base_layers(
   const bool  w8_skip_pre_f16_m1 =
       env_5090_drop_dead_f16 && (w8_sm_tag == 120) && w8_high_sm_gpu &&
       use_w8_streamk && !parity_strict && (M == 1) && !use_tree_mask &&
-      !use_nope_gist_m1 && !use_kivi2_8086 && !use_qsa4m_8086 && !use_qsa_8086;
+      !use_nope_gist_m1 && !use_kivi2_8086 && !use_qsa4m_8086 && !use_qsa_8086 && !use_selkv_8086;
   const bool  use_w8_pdl =
       (w8_sm_tag >= 90) &&
       ((wave8_flags & GLIMMER_W8_FLAG_PDL_ATTN) != 0ULL) &&
@@ -449,7 +456,7 @@ inline void GlimmerHandle::enqueue_base_layers(
     const bool layer_w8_pdl =
         use_w8_pdl && !full_prov_on &&
         (w8_high_sm_gpu || !use_w8_streamk) &&
-        (!is_glob || (!use_nope_gist_m1 && !use_kivi2_8086 && !use_qsa4m_8086 && !use_qsa_8086)) &&
+        (!is_glob || (!use_nope_gist_m1 && !use_kivi2_8086 && !use_qsa4m_8086 && !use_qsa_8086 && !use_selkv_8086)) &&
         !(M >= 32 && use_tc_flash_prefill);
     bool pdl_handled_oproj = false;
     if (layer_w8_pdl) {
@@ -513,6 +520,8 @@ inline void GlimmerHandle::enqueue_base_layers(
           qsa4m.update_layers(kv, glimmer_attn::global_layer_idx(il), 1, slot_id, d_pos0, pos0_host, M, 0, s);
         } else if (is_glob && want_qsa_update) {
           glimmer_qsa::launch_glimmer_qsa_update_layer(kv, qsa_cache, il, slot_id, d_pos0, pos0_host, M, s);
+        } else if (is_glob && want_selkv_update) {
+          selkv_rt.update_layer(kv, glimmer_attn::global_layer_idx(il), slot_id, d_pos0, pos0_host, M, s);
         }
 #endif
         pdl_err = glimmer_pdl_attn::launch_stage2_splitkv64_attn_gate<true>(
@@ -634,6 +643,8 @@ inline void GlimmerHandle::enqueue_base_layers(
       } else if (is_glob && want_qsa_update && M <= 64) {
         glimmer_qsa::launch_glimmer_qsa_update_layer(
             kv, qsa_cache, il, slot_id, d_pos0, pos0_host, M, s);
+      } else if (is_glob && want_selkv_update && M <= 64) {
+        selkv_rt.update_layer(kv, glimmer_attn::global_layer_idx(il), slot_id, d_pos0, pos0_host, M, s);
       }
       if (is_glob && use_qsa4m_8086 && M <= 64 && qsa_ws.d_sel_blks != nullptr) {
         qsa4m.select_and_expand_layer(
@@ -787,6 +798,8 @@ inline void GlimmerHandle::enqueue_base_layers(
       } else if (is_glob && want_qsa_update) {
         glimmer_qsa::launch_glimmer_qsa_update_layer(
             kv, qsa_cache, il, slot_id, d_pos0, pos0_host, M, s);
+      } else if (is_glob && want_selkv_update) {
+        selkv_rt.update_layer(kv, glimmer_attn::global_layer_idx(il), slot_id, d_pos0, pos0_host, M, s);
       }
       if (is_glob && use_nope_gist_m1 && nope_dst_slot >= 0) {
         const int32_t g_idx = glimmer_attn::global_layer_idx(il);
@@ -883,6 +896,12 @@ inline void GlimmerHandle::enqueue_base_layers(
             full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
             full_prov_on ? full_prov_bias.n_tags : 0,
             full_prov_on ? full_prov_bias.max_ctx : 0);
+      } else if (is_glob && use_selkv_8086) {
+        selkv_rt.launch_global_attn_certified(
+            d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
+            d_attn_out, pre_f16, kv, il, slot_id, d_pos0, pos0_host, M,
+            cfg.attn_scale, s);
+        attn_wrote_pre_f16 = (pre_f16 != nullptr);
       } else if (is_glob && is_nvfp4_kv && use_qsa4m_8086 && M > 64 && use_tc_flash_prefill &&
                  eff_pos0_h >= qsa4m_threshold && qsa4m.ready && qsa_ws.d_sel_blks != nullptr &&
                  ([]() { const char* e = std::getenv("STRATA_QSA4M_SPARSE_PREFILL"); return e == nullptr || std::atoi(e) != 0; }())) {
@@ -1292,6 +1311,10 @@ inline void GlimmerHandle::enqueue_base_layers_batched(
     } else {
       glimmer_attn::launch_fused_qknorm_rope_kvstore_batched(
           d_qkvg, d_q_rot, kv, il, d_slot_ids, d_pos_ids, B, s);
+      if (glimmer_attn::is_global_layer(il) && superluminal && !is_tp() &&
+          kv_mode == GLIMMER_KV_FULL_VMM && selective_kv_active && selkv_rt.ready && !deterministic) {
+        selkv_rt.update_layer_batched(kv, glimmer_attn::global_layer_idx(il), d_slot_ids, d_pos_ids, B, s);
+      }
       glimmer_attn::launch_glimmer_attention_decode_batched(
           d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
           d_attn_out, kv, attn_ws, il, d_slot_ids, d_pos_ids, B, cfg.attn_scale, ns, s, attn_pre_f16_b);
@@ -2085,6 +2108,8 @@ inline void GlimmerHandle::check_graph_invalidation() {
       wave8_flags != graph_wave8_flags
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
       || (is_kivi2_mode() && kivi2_rt.pool_gen != graph_kivi2_gen)
+      || (selective_kv_active != graph_selkv_active)
+      || (selective_kv_active && selkv_rt.pool_gen != graph_selkv_gen)
 #endif
       ) {
     invalidate_graphs();
@@ -2096,6 +2121,8 @@ inline void GlimmerHandle::check_graph_invalidation() {
     graph_wave8_flags  = wave8_flags;
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
     graph_kivi2_gen    = kivi2_rt.pool_gen;
+    graph_selkv_active = selective_kv_active;
+    graph_selkv_gen    = selkv_rt.pool_gen;
 #endif
   }
 }
@@ -2321,6 +2348,7 @@ inline int32_t GlimmerHandle::run_decode_m1_slot0(int32_t tok, float* out_logits
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
           && !(is_qsa4m_mode() && qsa4m.ready)
           && !(is_superluminal_tier() && kv_mode == GLIMMER_KV_QSA && qsa_cache.ready)
+          && !(is_superluminal_tier() && kv_mode == GLIMMER_KV_FULL_VMM && selective_kv_active && selkv_rt.ready)
 #endif
           ;
       enqueue_base_layers(0, d_tok_ids, false, 1, d_pos0_scalar, 0,
@@ -2371,6 +2399,7 @@ inline int32_t GlimmerHandle::run_decode_m1_slot0(int32_t tok, float* out_logits
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
         && !(is_qsa4m_mode() && qsa4m.ready)
         && !(is_superluminal_tier() && kv_mode == GLIMMER_KV_QSA && qsa_cache.ready)
+        && !(is_superluminal_tier() && kv_mode == GLIMMER_KV_FULL_VMM && selective_kv_active && selkv_rt.ready)
 #endif
         ;
     enqueue_lm_head(d_x_norm, 1, 0, want_logits, /*need_argmax=*/true,
