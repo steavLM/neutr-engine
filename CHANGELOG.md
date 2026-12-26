@@ -3,6 +3,14 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] - 2026-12-26
+
+### Fixed
+
+- **Live GPU `--selective-kv` dispatch (`:8086` Superluminal only):** Wired `engines/glimmer/strata_glimmer_selective_kv.cuh` into Glimmer `:8086` single-GPU `full-vmm` linear decode/verify (`M=1..16`, non-tree, non-deterministic, provenance bias off) with live zero-spill GPU block summaries, Top-`p` + rotating Round-Robin cold selection, exact Edmundson-Madansky KL certification + inline per-head fail-closed exact fallback, prefix-restore / tree-compaction rebuilds, and live GPU telemetry (`/health` + Prometheus `strata_selective_kv_*`), verified `0 B` spills across `sm_86`, `sm_89`, `sm_120a`, and `sm_121a`.
+- **CUDA 13.0+ runtime requirement docs & `install.sh` preflight:** Documented CUDA 13.0+ driver (`>= 580`) and runtime library requirements (`libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`) in `README.md` and added POSIX runtime detection in `install.sh`.
+- **Release workflow `SIGPIPE` (`exit 141`) fix:** Avoided early-exit `nm -D ... | grep -q` under `set -euo pipefail` in `.github/workflows/release.yml` so `linux-x86_64-sm_120a` and `linux-aarch64-sm_121a` release builds publish reliably.
+
 ## [1.4.0] - 2026-12-26
 
 ### Added

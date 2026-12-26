@@ -9,18 +9,18 @@
 #   - AMD Strix Halo bundle (gfx1151): ROCm 7.1+ runtime libraries.
 #
 # Usage:
-#   sh install.sh [--dry-run] [--version v1.4.0] [--prefix ~/.local] [--arch sm_120a]
+#   sh install.sh [--dry-run] [--version v1.4.1] [--prefix ~/.local] [--arch sm_120a]
 #
 # Environment overrides:
 #   NEUTR_REPO     GitHub repository (default: steavLM/neutr-engine)
-#   NEUTR_VERSION  Release tag or "latest" (default: v1.4.0)
+#   NEUTR_VERSION  Release tag or "latest" (default: v1.4.1)
 #   NEUTR_PREFIX   Install prefix (default: $HOME/.local)
 #   NEUTR_ARCH     Override backend target (sm_120a | sm_89 | sm_86 | sm_121a | gfx1151 | zig-only)
 #   GH_TOKEN       Optional GitHub token (used when gh CLI is installed)
 set -eu
 
 REPO="${NEUTR_REPO:-steavLM/neutr-engine}"
-VERSION="${NEUTR_VERSION:-v1.4.0}"
+VERSION="${NEUTR_VERSION:-v1.4.1}"
 PREFIX="${NEUTR_PREFIX:-$HOME/.local}"
 ARCH_OVERRIDE="${NEUTR_ARCH:-}"
 DRY_RUN=0
@@ -30,7 +30,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version TAG     Release tag to install (default: v1.4.0, or "latest")
+  --version TAG     Release tag to install (default: v1.4.1, or "latest")
   --prefix DIR      Install prefix (default: $HOME/.local)
   --arch TARGET     Override backend target (sm_120a, sm_89, sm_86, sm_121a, gfx1151, zig-only)
   --repo OWNER/REPO GitHub repo (default: steavLM/neutr-engine)
@@ -102,7 +102,7 @@ resolve_version() {
     esac
   fi
   if [ -z "$resolved" ]; then
-    echo "error: could not resolve --version latest for ${REPO}; pass an explicit tag (e.g. --version v1.4.0)." >&2
+    echo "error: could not resolve --version latest for ${REPO}; pass an explicit tag (e.g. --version v1.4.1)." >&2
     exit 1
   fi
   VERSION="$resolved"
