@@ -31,7 +31,7 @@ accelerator behind a minimal native Zig server.
 | **Kernel & cache discipline** | Generic mixed-precision loads | Native NVFP4 / WMMA, `L2::evict_first`, **PTX/SASS spill audits** |
 | **Speculation & grammar** | Separate draft path / CPU masks | **0.0 KL** DFlash-2 + fused on-GPU **WarpPDA** |
 | **Long-context KV** | Fixed contiguous RAM cache | Hybrid SWA/NoPE, VMM NVFP4 KV, **RadixCoW + NVMe** |
-| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** 5 **Lean 4.35** formal specification certificates |
+| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** 6 **Lean 4.35** formal specification certificates |
 
 ---
 
