@@ -1,0 +1,58 @@
+name: Feature Request
+description: Propose a new capability, optimization, or architectural improvement for NeuTR Engine
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to propose a feature or engine optimization.
+        For general questions, benchmark comparisons, or open-ended ideas, please start a thread in [GitHub Discussions](https://github.com/steavLM/neutr-engine/discussions).
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Target Subsystem
+      options:
+        - "Glimmer Engine (CUDA)"
+        - "Qwen Engine (CUDA)"
+        - "Qwen Engine (AMD ROCm/HIP)"
+        - "Zig Server / API Compatibility / Tooling"
+        - "KV Cache / Memory Tiering / Speculative Decoding"
+        - "Formal Verification (Lean 4)"
+        - "Build / Packaging / CI"
+        - "Documentation"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem, bottleneck, or missing workflow does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the proposed behavior, API surface, kernel design, or configuration flags.
+    validations:
+      required: true
+
+  - type: textarea
+    id: parity_and_gates
+    attributes:
+      label: Lossless-Tier & Verification Considerations
+      description: Does this preserve `0.000000 KL` lossless parity (or should it be gated behind a default-OFF opt-in flag)? Are there register/spill budget implications?
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any alternative designs or workarounds you have evaluated.
+    validations:
+      required: false

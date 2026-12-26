@@ -1,0 +1,82 @@
+cff-version: 1.2.0
+title: "NeuTR Engine"
+message: "If you use NeuTR Engine or its accompanying technical reports in your work, please cite the software or preferred technical report below."
+type: software
+authors:
+  - family-names: "Tran"
+    given-names: "Nicholas"
+    affiliation: "STEAV"
+    email: "nicholas@steav.io"
+repository-code: "https://github.com/steavLM/neutr-engine"
+url: "https://github.com/steavLM/neutr-engine"
+abstract: "Source-available Zig and CUDA/HIP inference serving engine for Mixture-of-Experts language models featuring device-resident speculative decoding, conditional CUDA graphs, AQL packet chains, three-tier KV memory management, and machine-checked Lean 4 verification models."
+keywords:
+  - llm-serving
+  - speculative-decoding
+  - mixture-of-experts
+  - nvfp4
+  - cuda-graphs
+  - rocm-hip
+  - zig
+  - lean4
+license: "PolyForm-Noncommercial-1.0.0"
+version: "1.3.1"
+date-released: 2026-12-25
+preferred-citation:
+  type: report
+  title: "NeuTR Engine: Device-Resident Speculative Decoding for Mixture-of-Experts Serving"
+  authors:
+    - family-names: "Tran"
+      given-names: "Nicholas"
+      affiliation: "STEAV"
+      email: "nicholas@steav.io"
+  institution:
+    name: "STEAV"
+  year: 2026
+  month: 12
+  url: "https://github.com/steavLM/neutr-engine/tree/main/docs/papers/neutr-engine"
+references:
+  - type: report
+    title: "NeuTR: Single-Graph Neural Execution from Formally Verified Integer Circuits to a 27B LLM Application on the GPU"
+    authors:
+      - family-names: "Tran"
+        given-names: "Nicholas"
+        affiliation: "STEAV"
+    institution:
+      name: "STEAV"
+    year: 2026
+    month: 12
+    url: "https://github.com/steavLM/neutr-engine/tree/main/docs/papers/neutr-single-graph"
+  - type: report
+    title: "Deferred Partial-Report KV Eviction and Cold-Tier Re-Cueing for Long-Context Agentic Inference"
+    authors:
+      - family-names: "Tran"
+        given-names: "Nicholas"
+        affiliation: "STEAV"
+    institution:
+      name: "STEAV"
+    year: 2026
+    month: 12
+    url: "https://github.com/steavLM/neutr-engine/tree/main/docs/papers/sperling-deferred-kv"
+  - type: report
+    title: "Breaking the Text-Only Provenance Ceiling with 22.5-39.0 KiB of Frozen-Base Attention Logit Biases"
+    authors:
+      - family-names: "Tran"
+        given-names: "Nicholas"
+        affiliation: "STEAV"
+    institution:
+      name: "STEAV"
+    year: 2026
+    month: 12
+    url: "https://github.com/steavLM/neutr-engine/tree/main/docs/papers/provenance-attention"
+  - type: report
+    title: "Non-Evicting KV Rescue, Adaptive-Depth Halting, and Inference Calibration for MoE Serving"
+    authors:
+      - family-names: "Tran"
+        given-names: "Nicholas"
+        affiliation: "STEAV"
+    institution:
+      name: "STEAV"
+    year: 2026
+    month: 12
+    url: "https://github.com/steavLM/neutr-engine/tree/main/docs/papers/non-evicting-kv-and-halting"
