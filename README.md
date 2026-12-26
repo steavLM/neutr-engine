@@ -31,7 +31,7 @@ accelerator behind a minimal native Zig server.
 | **Kernel & cache discipline** | Generic mixed-precision loads | Native NVFP4 / WMMA, `L2::evict_first`, **PTX/SASS spill audits** |
 | **Speculation & grammar** | Separate draft path / CPU masks | **0.0 KL** DFlash-2 + fused on-GPU **WarpPDA** |
 | **Long-context KV** | Fixed contiguous RAM cache | Hybrid SWA/NoPE, VMM NVFP4 KV, **RadixCoW + NVMe** |
-| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** 5 **Lean 4.35** formal specification certificates |
+| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** 6 **Lean 4.35** formal specification certificates |
 
 ---
 
@@ -123,7 +123,7 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `--kv-mode narmer-nope` | Fixed O(1) GPU KV memory | Fixed `7.72 MiB` O(1) GPU frame for Glimmer 1.5 (`7.67 MB` KV + `0.43 MB` meta = `8.09 MB`). | `:8086`-only; evicts older non-sink context without NVMe recall. |
 | `--kv-mode qsa` / `orbital-qsa` | Sparse long-context recall | Exact `32`-token block query-aware recall past `--qsa-threshold` (default `65536`; `orbital-qsa` spills cold blocks to NVMe up to `4M` tokens). | `:8086`-only; recall quality depends on `--qsa-threshold` and block scoring. |
 | `--mflash-kv` | Flash-paged KV / EXL3 (`:8086`) | Optional `--mflash-kv-pages` (default `4096`), `--mflash-lookahead-weights`, `--mflash-exl3-dir`, `--mflash-tq2`. | Default OFF; strictly isolated to `:8086`. |
-| `--selective-kv` | Certified selective global KV (`:8086`) | Runtime Edmundson-Madansky KL certificate `L_g = log(Z^+ / Z_hat)` with fail-closed exact fallback (`--selective-kv-kl-budget 0.05`, `--selective-kv-block-size 64`, `--selective-kv-top-p 32`); verified by `NeuTRGlimmerSelectiveKvCert.lean`. | Default OFF; strictly isolated to `:8086` single-GPU (rejected on `:8085` and TP). |
+| `--selective-kv` | Certified selective global KV (`:8086`, **scaffolding only**) | Validates CLI/C-ABI config, enforces `:8085`/TP fail-closed isolation, and exposes `/health` + `/metrics` telemetry; host math primitives (`engines/common/neutr_selective_kv_cert.h`) and Lean 4 model (`NeuTRGlimmerSelectiveKvCert.lean`) are unit-tested on host. | **Not yet wired into GPU decode attention** — passing `--selective-kv` currently leaves live decode on full exact attention (`steps_evaluated` remains `0`). Default OFF; rejected on `:8085` and TP. |
 | `--wave8-turboquant` / `--wave8-lexhash` / `--wave8-thought-gate` | Experimental Wave 8 speed/memory | Opt-in bitflags for TurboQuant KV, LexHash QSA indexing, and dynamic ThoughtGate control. | Default OFF; strictly rejected on `:8085`. |
 | `STRATA_SPERLING_RING=1` | Retroactive KV rescue | Opt-in Sperling ring buffer (`STRATA_SPERLING_RING_TOK`, `STRATA_SPERLING_TTL`, `STRATA_SPERLING_KEEP_PCT`). | Default OFF; hard-rejected (`-8085`) on lossless port. |
 | `STRATA_PROV_BIAS_PATH=<file>` | Provenance attention bias | Loads `"NEUTRPRV"` binary table (`v1`: `n_tags=5`, `33,280 B`; `v2`: `n_tags=6`, `39,936 B`, tag `5 = PROV_RECALLED_STALE_KV`). | Default OFF; hard-rejected (`-8085`) on lossless port; strict CRC32 check. |
@@ -194,7 +194,7 @@ STRATA_GLIMMER_NVME_DIR=/path/to/nvme_spill STRATA_GLIMMER_NVME_MAX_GB=64 \
 - **Strict Dual-Port Isolation:** Hard firewall separating lossless (`:8085`)
   from experimental high-speed tiers (`:8086`) — experimental features fail
   closed on lossless endpoints.
-- **Machine-Checked Formal Specification Certificates:** Five pure Lean 4.35
+- **Machine-Checked Formal Specification Certificates:** Six pure Lean 4.35
   formal specification proofs (`Init` only, zero `sorry`, standard axioms only)
   certifying mathematical models of spline bounds, speculative parity,
   deterministic TP reductions, grammar soundness, and tier isolation alongside
@@ -249,8 +249,19 @@ for **`x86_64_v3` (AVX2, zero AVX-512)** and `aarch64` binaries compiled for
 `baseline`. For pre-AVX2 x86 CPUs (`ZIG_CPU=baseline`), build from source
 below.
 
+**Runtime requirements for prebuilt GPU bundles:**
+- **NVIDIA (`sm_120a`, `sm_89`, `sm_86`, `sm_121a`): CUDA 13.0+ required.**
+  Prebuilt `.so` libraries are compiled with CUDA 13.0 and dynamically link
+  against `libcudart.so.13`, `libcublas.so.13`, and `libcublasLt.so.13`. You
+  need a CUDA 13.0+ NVIDIA driver (`nvidia-smi` reporting `CUDA Version: 13.x`,
+  Linux driver >= 580) **and** the CUDA 13 runtime libraries on your linker
+  path (e.g. `/usr/local/cuda-13.0/lib64`). On CUDA 12 hosts, loading the
+  prebuilt `.so` will fail unless you upgrade to CUDA 13.0+, use the CUDA 13
+  Docker image below, or build from source.
+- **AMD Strix Halo (`gfx1151`):** ROCm 7.1+ runtime libraries required.
+
 ```bash
-# Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local
+# Detects OS, arch, and GPU; checks CUDA 13 runtime; verifies SHA256SUMS.txt before installing to ~/.local
 sh install.sh --version v1.4.0
 ```
 

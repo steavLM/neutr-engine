@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Install prebuilt NeuTR Engine release artifacts with strict SHA-256 verification.
 #
+# Runtime requirements:
+#   - NVIDIA bundles (sm_120a, sm_89, sm_86, sm_121a): CUDA 13.0+ driver
+#     (nvidia-smi CUDA Version >= 13.0 / Linux driver >= 580) and CUDA 13
+#     runtime libraries (libcudart.so.13, libcublas.so.13, libcublasLt.so.13).
+#   - AMD Strix Halo bundle (gfx1151): ROCm 7.1+ runtime libraries.
+#
 # Usage:
 #   sh install.sh [--dry-run] [--version v1.4.0] [--prefix ~/.local] [--arch sm_120a]
 #
@@ -30,6 +36,11 @@ Options:
   --repo OWNER/REPO GitHub repo (default: steavLM/neutr-engine)
   --dry-run         Print detected platform and asset without downloading
   -h, --help        Show this help
+
+Runtime requirements:
+  NVIDIA bundles (sm_120a, sm_89, sm_86, sm_121a) require CUDA 13.0+
+  (nvidia-smi CUDA Version >= 13.0 / Linux driver >= 580, plus libcudart.so.13,
+  libcublas.so.13, and libcublasLt.so.13). AMD gfx1151 requires ROCm 7.1+.
 EOF
 }
 
@@ -150,11 +161,79 @@ case "$CPU_ARCH:$BACKEND" in
 esac
 
 TARBALL="${BUNDLE}.tar.gz"
-echo "repo:    $REPO"
-echo "version: $VERSION"
-echo "target:  ${CPU_ARCH} / ${BACKEND}"
-echo "asset:   $TARBALL"
-echo "prefix:  $PREFIX"
+RUNTIME_REQ="none"
+case "$BACKEND" in
+  sm_120a|sm_89|sm_86|sm_121a)
+    RUNTIME_REQ="CUDA 13.0+ driver & runtime (libcudart.so.13, libcublas.so.13, libcublasLt.so.13)" ;;
+  gfx1151)
+    RUNTIME_REQ="ROCm 7.1+ runtime" ;;
+esac
+
+echo "repo:     $REPO"
+echo "version:  $VERSION"
+echo "target:   ${CPU_ARCH} / ${BACKEND}"
+echo "requires: ${RUNTIME_REQ}"
+echo "asset:    $TARBALL"
+echo "prefix:   $PREFIX"
+
+has_shared_lib() {
+  lib="$1"
+  if command -v ldconfig >/dev/null 2>&1; then
+    if ldconfig -p 2>/dev/null | grep -Fq "$lib"; then
+      return 0
+    fi
+  fi
+  for d in /usr/local/cuda/lib64 /usr/local/cuda-13/lib64 /usr/local/cuda-13.0/lib64 /usr/local/cuda-13.1/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu; do
+    if [ -e "${d}/${lib}" ]; then
+      return 0
+    fi
+  done
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    old_ifs="$IFS"
+    IFS=":"
+    set -f
+    for d in $LD_LIBRARY_PATH; do
+      if [ -n "$d" ] && [ -e "${d}/${lib}" ]; then
+        set +f
+        IFS="$old_ifs"
+        return 0
+      fi
+    done
+    set +f
+    IFS="$old_ifs"
+  fi
+  return 1
+}
+
+check_cuda13_runtime() {
+  case "$BACKEND" in
+    sm_120a|sm_89|sm_86|sm_121a) ;;
+    *) return 0 ;;
+  esac
+
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    drv_cuda="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version:[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1 || true)"
+    drv_major="${drv_cuda%%.*}"
+    if [ -n "$drv_major" ] && [ "$drv_major" -lt 13 ] 2>/dev/null; then
+      echo "warning: detected NVIDIA driver CUDA Version ${drv_cuda}, but prebuilt ${BACKEND} libraries require CUDA 13.0+ (Linux driver >= 580)." >&2
+      echo "warning: upgrade your NVIDIA driver to CUDA 13.0+, use the CUDA 13 Docker image, or build from source." >&2
+    fi
+  fi
+
+  missing=""
+  for lib in libcudart.so.13 libcublas.so.13 libcublasLt.so.13; do
+    if ! has_shared_lib "$lib"; then
+      missing="${missing} ${lib}"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    echo "warning: missing CUDA 13 runtime library(ies):${missing}" >&2
+    echo "warning: prebuilt ${BACKEND} GPU libraries dynamically link CUDA 13.0 and will fail to load without them." >&2
+    echo "warning: install the CUDA 13.0+ runtime toolkit (or add /usr/local/cuda-13.0/lib64 to LD_LIBRARY_PATH)." >&2
+  fi
+}
+
+check_cuda13_runtime
 
 if [ "$DRY_RUN" -eq 1 ]; then
   exit 0

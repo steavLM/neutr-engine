@@ -916,7 +916,7 @@ pub fn printHelp() void {
             "  --wave8-tree64 | --no-wave8-tree64 | --wave8-chunked-b64 | --no-wave8-chunked-b64\n" ++
             "  --wave8-thought-gate | --wave8-turboquant | --wave8-lexhash  (superluminal-only)\n" ++
             "  --mflash-kv [--mflash-kv-pages 4096] [--mflash-lookahead-weights <path>] [--mflash-exl3-dir <dir>] [--mflash-tq2]  (:8086 superluminal-only)\n" ++
-            "  --selective-kv [--selective-kv-kl-budget 0.05] [--selective-kv-block-size 64] [--selective-kv-top-p 32] [--selective-kv-eta 1]  (:8086 superluminal-only)\n" ++
+            "  --selective-kv [--selective-kv-kl-budget 0.05] [--selective-kv-block-size 64] [--selective-kv-top-p 32] [--selective-kv-eta 1]  (:8086 superluminal-only; scaffolding — GPU attention dispatch not yet wired)\n" ++
             "  -h, --help                            Show this help and exit\n",
         .{},
     );
