@@ -123,6 +123,12 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen \
             tests/common/test_orbital_tp_sync.cpp -o "$RUNNER_TEMP/test_orbital_tp_sync"
           "$RUNNER_TEMP/test_orbital_tp_sync"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_selective_kv_cert.cpp -o "$RUNNER_TEMP/test_selective_kv_cert"
+          "$RUNNER_TEMP/test_selective_kv_cert"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_vision_cache.cpp -o "$RUNNER_TEMP/test_vision_cache"
+          "$RUNNER_TEMP/test_vision_cache"
 
   zig-server-and-tests:
     name: Zig 0.14.1 Server Build, Cross-Compile & Unit Tests
@@ -228,13 +234,13 @@ jobs:
           elan default "$LEAN_TOOLCHAIN"
           lean --version
 
-      - name: Verify all 5 Glimmer Lean 4 certificates (warning-as-error, zero sorry, standard axioms)
+      - name: Verify all 6 Glimmer Lean 4 certificates (warning-as-error, zero sorry, standard axioms)
         shell: bash
         run: |
           set -euo pipefail
           certs=(formal/lean/NeuTRGlimmer*Cert.lean)
-          if [ "${#certs[@]}" -ne 5 ]; then
-            echo "Expected 5 Lean certificates, found ${#certs[@]}" >&2
+          if [ "${#certs[@]}" -ne 6 ]; then
+            echo "Expected 6 Lean certificates, found ${#certs[@]}" >&2
             exit 1
           fi
           for cert in "${certs[@]}"; do

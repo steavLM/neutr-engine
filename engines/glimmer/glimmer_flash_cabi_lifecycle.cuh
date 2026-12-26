@@ -2161,31 +2161,102 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
     return GLIMMER_ERR_OOM;
   }
 
-  // Wave 4-C: Stage ViT weights ONCE across the entire multi-image batch via ScopedVitStage!
+  // Deterministic host-RAM SHA-256 VisionCache (default OFF = 0 MiB; 0 B persistent GPU VRAM):
+  // Cache hits skip both ScopedVitStage weight staging and 50-layer ViT-G/14 compute with bit-exact BF16 output.
+  const int64_t patch_dim = static_cast<int64_t>(h->vit.cfg.patch_dim());
+  const bool use_vcache = h->vit.vision_cache.is_enabled();
+  std::vector<int32_t> media_out(static_cast<size_t>(n_media), 0);
+  std::vector<int64_t> media_vis_off(static_cast<size_t>(n_media), 0);
+  std::vector<int64_t> media_patch_off(static_cast<size_t>(n_media), 0);
+  std::vector<uint8_t> media_hit(static_cast<size_t>(n_media), 0u);
+  std::vector<neutr_vision::Sha256Digest> media_keys;
+  if (use_vcache) media_keys.resize(static_cast<size_t>(n_media));
+
   {
-    glimmer::GlimmerVitRuntime::ScopedVitStage vit_stage(h->vit);
     int64_t vis_off = 0, patch_off = 0;
-    const int64_t patch_dim = static_cast<int64_t>(h->vit.cfg.patch_dim());
+    const uint64_t vit_fp = use_vcache ? h->vit.vision_cache_fingerprint() : 0ULL;
+    std::vector<uint16_t> hit_buf;
     for (int32_t m = 0; m < n_media; ++m) {
       const int32_t gt = grid_thw[m * 3 + 0];
       const int32_t gh = grid_thw[m * 3 + 1];
       const int32_t gw = grid_thw[m * 3 + 2];
-      const int32_t n_out = h->vit.encode_patches_to_device(
-          pixel_patches + static_cast<size_t>(patch_off * patch_dim),
-          gt, gh, gw, is_video != 0,
-          d_vis_all + static_cast<size_t>(vis_off) * kHidden,
-          h->stream);
-      if (n_out <= 0) { cudaFree(d_vis_all); return GLIMMER_ERR_CUDA; }
+      const int32_t n_out = is_video ? h->vit.calc_video_tokens(gt, gh, gw)
+                                     : h->vit.calc_image_tokens(gt, gh, gw);
+      media_out[static_cast<size_t>(m)]       = n_out;
+      media_vis_off[static_cast<size_t>(m)]   = vis_off;
+      media_patch_off[static_cast<size_t>(m)] = patch_off;
+      const int64_t item_patches = static_cast<int64_t>(gt) * static_cast<int64_t>(gh) * static_cast<int64_t>(gw);
+      if (use_vcache) {
+        const size_t n_floats = static_cast<size_t>(item_patches * patch_dim);
+        media_keys[static_cast<size_t>(m)] = neutr_vision::compute_media_key(
+            vit_fp, gt, gh, gw, is_video != 0,
+            pixel_patches + static_cast<size_t>(patch_off * patch_dim), n_floats);
+        if (h->vit.vision_cache.lookup(media_keys[static_cast<size_t>(m)], n_out, hit_buf) &&
+            hit_buf.size() == static_cast<size_t>(n_out) * static_cast<size_t>(kHidden)) {
+          if (cudaMemcpy(d_vis_all + static_cast<size_t>(vis_off) * kHidden,
+                         hit_buf.data(),
+                         hit_buf.size() * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(d_vis_all);
+            return GLIMMER_ERR_CUDA;
+          }
+          media_hit[static_cast<size_t>(m)] = 1u;
+        }
+      }
       vis_off   += n_out;
-      patch_off += static_cast<int64_t>(gt) * static_cast<int64_t>(gh) * static_cast<int64_t>(gw);
+      patch_off += item_patches;
     }
   }
-  // With resident ViT weights the encodes above return before the GPU finishes (the
-  // output reaches h->stream through an event). Wait here so the decoder prefill clock
-  // below (prefill_ms_total) does not absorb the ViT GPU time: the server reports
-  // (multimodal prefill wall - decoder prefill) as the ViT cost. h->stream already
-  // waits on the same event, so this adds only host launch latency.
-  if (!h->vit.wait_encode_complete()) { cudaFree(d_vis_all); return GLIMMER_ERR_CUDA; }
+
+  bool any_miss = false;
+  for (int32_t m = 0; m < n_media; ++m) {
+    if (media_hit[static_cast<size_t>(m)] == 0u) {
+      any_miss = true;
+      break;
+    }
+  }
+
+  if (any_miss) {
+    // Stage ViT weights once across missed media items in this batch via ScopedVitStage.
+    {
+      glimmer::GlimmerVitRuntime::ScopedVitStage vit_stage(h->vit);
+      for (int32_t m = 0; m < n_media; ++m) {
+        if (media_hit[static_cast<size_t>(m)] != 0u) continue;
+        const int32_t gt = grid_thw[m * 3 + 0];
+        const int32_t gh = grid_thw[m * 3 + 1];
+        const int32_t gw = grid_thw[m * 3 + 2];
+        const int32_t n_out = h->vit.encode_patches_to_device(
+            pixel_patches + static_cast<size_t>(media_patch_off[static_cast<size_t>(m)] * patch_dim),
+            gt, gh, gw, is_video != 0,
+            d_vis_all + static_cast<size_t>(media_vis_off[static_cast<size_t>(m)]) * kHidden,
+            h->stream);
+        if (n_out <= 0) { cudaFree(d_vis_all); return GLIMMER_ERR_CUDA; }
+      }
+    }
+    // With resident ViT weights the encodes above return before the GPU finishes (the
+    // output reaches h->stream through an event). Wait here so the decoder prefill clock
+    // below (prefill_ms_total) does not absorb the ViT GPU time: the server reports
+    // (multimodal prefill wall - decoder prefill) as the ViT cost. h->stream already
+    // waits on the same event, so this adds only host launch latency.
+    if (!h->vit.wait_encode_complete()) { cudaFree(d_vis_all); return GLIMMER_ERR_CUDA; }
+
+    if (use_vcache) {
+      std::vector<uint16_t> miss_buf;
+      for (int32_t m = 0; m < n_media; ++m) {
+        if (media_hit[static_cast<size_t>(m)] != 0u) continue;
+        const int32_t n_out = media_out[static_cast<size_t>(m)];
+        const size_t n_u16  = static_cast<size_t>(n_out) * static_cast<size_t>(kHidden);
+        miss_buf.resize(n_u16);
+        if (cudaMemcpy(miss_buf.data(),
+                       d_vis_all + static_cast<size_t>(media_vis_off[static_cast<size_t>(m)]) * kHidden,
+                       n_u16 * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost) == cudaSuccess) {
+          (void)h->vit.vision_cache.insert(
+              media_keys[static_cast<size_t>(m)], n_out, miss_buf.data(), n_u16);
+        }
+      }
+    }
+  }
 
   const int32_t target_tok = is_video ? h->cfg.video_token_id : h->cfg.image_token_id;
   std::vector<int32_t> ph_positions;
@@ -2370,6 +2441,28 @@ GLIMMER_API int32_t glimmer_prefill_vlm(
   h->prefill_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
   h->prefill_tokens_total += static_cast<uint64_t>(n_tokens);
   return next_tok;
+}
+
+GLIMMER_API int32_t glimmer_set_vision_cache_mb(GlimmerHandle* h, int32_t max_mb) {
+  if (!h) return GLIMMER_ERR_INVALID_ARG;
+  if (!h->vit.vision_cache.configure_mb(max_mb)) {
+    return GLIMMER_ERR_INVALID_ARG;
+  }
+  return GLIMMER_OK;
+}
+
+GLIMMER_API int32_t glimmer_get_vision_cache_stats(
+    const GlimmerHandle* h, GlimmerVisionCacheStats* out) {
+  if (!h || !out) return GLIMMER_ERR_INVALID_ARG;
+  const neutr_vision::VisionCacheSnapshot snap = h->vit.vision_cache.snapshot();
+  out->enabled       = snap.enabled;
+  out->entries       = snap.entries;
+  out->max_bytes     = snap.max_bytes;
+  out->current_bytes = snap.current_bytes;
+  out->hits          = snap.hits;
+  out->misses        = snap.misses;
+  out->evictions     = snap.evictions;
+  return GLIMMER_OK;
 }
 
 }  // extern "C"

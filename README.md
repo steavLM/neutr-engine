@@ -111,6 +111,7 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `skip_special: false` (JSON) | `true` | `/v1/completions` flag (also accepts `skip_special_tokens`): preserves special tokens verbatim during decode. |
 | `continue_final_message` (JSON) | `false` | `/v1/chat/completions` flag: continues the final `assistant` message prefix without closing the turn. |
 | `GET /metrics` | enabled | Prometheus-style telemetry (plus `?format=json`), including `unsafe_excess_total` zero-leak assertions. |
+| `--vision-cache-mb <0..16384>` / `NEUTR_VISION_CACHE_MB` | `0` (off) | Opt-in host-RAM SHA-256 VisionCache (`0 B` persistent GPU VRAM); skips dynamic ViT staging and 50L ViT-G/14 encode on repeat media with bit-exact `0.000000 KL` BF16 output. |
 
 ### `:8086` Superluminal (`--hyperdrive superluminal`, rejected on `:8085`)
 
@@ -122,6 +123,7 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `--kv-mode narmer-nope` | Fixed O(1) GPU KV memory | Fixed `7.72 MiB` O(1) GPU frame for Glimmer 1.5 (`7.67 MB` KV + `0.43 MB` meta = `8.09 MB`). | `:8086`-only; evicts older non-sink context without NVMe recall. |
 | `--kv-mode qsa` / `orbital-qsa` | Sparse long-context recall | Exact `32`-token block query-aware recall past `--qsa-threshold` (default `65536`; `orbital-qsa` spills cold blocks to NVMe up to `4M` tokens). | `:8086`-only; recall quality depends on `--qsa-threshold` and block scoring. |
 | `--mflash-kv` | Flash-paged KV / EXL3 (`:8086`) | Optional `--mflash-kv-pages` (default `4096`), `--mflash-lookahead-weights`, `--mflash-exl3-dir`, `--mflash-tq2`. | Default OFF; strictly isolated to `:8086`. |
+| `--selective-kv` | Certified selective global KV (`:8086`) | Runtime Edmundson-Madansky KL certificate `L_g = log(Z^+ / Z_hat)` with fail-closed exact fallback (`--selective-kv-kl-budget 0.05`, `--selective-kv-block-size 64`, `--selective-kv-top-p 32`); verified by `NeuTRGlimmerSelectiveKvCert.lean`. | Default OFF; strictly isolated to `:8086` single-GPU (rejected on `:8085` and TP). |
 | `--wave8-turboquant` / `--wave8-lexhash` / `--wave8-thought-gate` | Experimental Wave 8 speed/memory | Opt-in bitflags for TurboQuant KV, LexHash QSA indexing, and dynamic ThoughtGate control. | Default OFF; strictly rejected on `:8085`. |
 | `STRATA_SPERLING_RING=1` | Retroactive KV rescue | Opt-in Sperling ring buffer (`STRATA_SPERLING_RING_TOK`, `STRATA_SPERLING_TTL`, `STRATA_SPERLING_KEEP_PCT`). | Default OFF; hard-rejected (`-8085`) on lossless port. |
 | `STRATA_PROV_BIAS_PATH=<file>` | Provenance attention bias | Loads `"NEUTRPRV"` binary table (`v1`: `n_tags=5`, `33,280 B`; `v2`: `n_tags=6`, `39,936 B`, tag `5 = PROV_RECALLED_STALE_KV`). | Default OFF; hard-rejected (`-8085`) on lossless port; strict CRC32 check. |
@@ -249,15 +251,15 @@ below.
 
 ```bash
 # Detects OS, arch, and GPU; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.3.1
+sh install.sh --version v1.4.0
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.1 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.4.0 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.3.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.4.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -274,7 +276,7 @@ make zig-build && make zig-test
 # Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
 #   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
 #   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
-#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.3.1 .
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.4.0 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
@@ -285,7 +287,7 @@ make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal header
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 15 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 17 host C++20 tests, Zig, Lean 4)
 make preflight
 ```
 
@@ -324,7 +326,7 @@ PDF, arXiv LaTeX sources, and GitHub Markdown—are indexed in
 ```text
 engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
 zig/       Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
-formal/    5 Lean 4.35 formal specification certificates
+formal/    6 Lean 4.35 formal specification certificates
 tests/     CUDA, ROCm/HIP, and host C++20 test suites
 tools/     Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
 docs/      Architecture reference, comparison diagrams, and technical report

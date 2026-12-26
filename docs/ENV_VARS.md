@@ -883,6 +883,7 @@ Total: **28** variable(s).
 | `STRATA_DF2_PDL` | `1` (`sm_120a+`, `0` if `STRATA_NO_PDL=1`) | `lossless` | 1 | `engines/qwen/strata_dflash2.cuh:465` | End-to-end Blackwell PDL overlap chain across DFlash-2 draft kernels |
 | `NEUTR_SM86_WAVE_OPT` | `1` (`sm_86`) | `lossless` | 1 | `engines/glimmer/strata_glimmer_sm8x_peak.cuh:2520` | Glimmer `sm_86` wave-balanced `O`-proj `m16` kernel (regressive `qkvg` variant removed) |
 | `NEUTR_SM86_DF2_F16ACC_SEL` | `0` | `perf-tuning` | 2 | `engines/glimmer/dflash2/dflash2_engine.cuh:735` | Opt-in FP16-accum DF2 selector on `sm_86` (default OFF to preserve exact acceptance) |
+| `NEUTR_VISION_CACHE_MB` | `0` (`0..16384`) | `lossless` | 1 | `zig/src/cli_config.zig:795` | Opt-in host-RAM SHA-256 VisionCache cap in MiB (`0` disables; `0 B` persistent GPU VRAM; bit-exact BF16 reuse on `:8085` and `:8086`) |
 
 ## Indirect / Table-Driven Keys (Not Literal in `getenv`)
 

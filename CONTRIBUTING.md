@@ -40,6 +40,6 @@ public-repo hygiene rules enforced in CI. Key requirements:
   until verified with an uncontended `0.000000 KL` A/B receipt; register and
   document new env vars in [docs/ENV_VARS.md](docs/ENV_VARS.md).
 - **Local preflight gate:** run `make preflight` (hygiene, env-var/split-plan
-  audits, all 15 host C++20 tests, Python tests, `zig build test`, `zig build`,
+  audits, all 17 host C++20 tests, Python tests, `zig build test`, `zig build`,
   and Lean 4 proofs) before opening a pull request.
 - Include `SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0` in new files.

@@ -486,6 +486,28 @@ GLIMMER_API int32_t glimmer_slot_set_prov_spans(
     const GlimmerProvSpan* spans,
     int32_t n_spans);
 
+/* Deterministic host-RAM SHA-256 VisionCache stats (48 B; 0 B persistent GPU VRAM;
+ * lossless 0.000000 KL safe on both :8085 and :8086). */
+typedef struct GlimmerVisionCacheStats {
+  int32_t  enabled;       /* offset  0: 1 if max_bytes > 0, else 0 */
+  int32_t  entries;       /* offset  4: currently cached embeddings */
+  uint64_t max_bytes;     /* offset  8: host-RAM LRU cap in bytes */
+  uint64_t current_bytes; /* offset 16: host-RAM bytes currently used */
+  uint64_t hits;          /* offset 24: deterministic SHA-256 cache hits */
+  uint64_t misses;        /* offset 32: cache misses */
+  uint64_t evictions;     /* offset 40: LRU evictions */
+} GlimmerVisionCacheStats;
+
+/* Configure host-RAM SHA-256 VisionCache cap in MiB (0 disables & frees host RAM; 1..16384 enables). */
+GLIMMER_API int32_t glimmer_set_vision_cache_mb(
+    GlimmerHandle* h,
+    int32_t max_mb);
+
+/* Query host-RAM SHA-256 VisionCache telemetry snapshot (safe read-only on :8085 and :8086). */
+GLIMMER_API int32_t glimmer_get_vision_cache_stats(
+    const GlimmerHandle* h,
+    GlimmerVisionCacheStats* out);
+
 /* ============================================================================
  * Compile-Time ABI Layout Assertions (binary parity with `strata_qwen38_flash.cu`)
  * ============================================================================ */
@@ -493,6 +515,9 @@ GLIMMER_API int32_t glimmer_slot_set_prov_spans(
 #if defined(__cplusplus)
 static_assert(sizeof(GlimmerWave5Telemetry) == 72, "GlimmerWave5Telemetry must be 72B");
 static_assert(sizeof(GlimmerProvSpan) == 12, "GlimmerProvSpan must be 12B");
+static_assert(sizeof(GlimmerVisionCacheStats) == 48, "GlimmerVisionCacheStats must be 48B");
+static_assert(offsetof(GlimmerVisionCacheStats, max_bytes) == 8, "GlimmerVisionCacheStats.max_bytes offset");
+static_assert(offsetof(GlimmerVisionCacheStats, hits) == 24, "GlimmerVisionCacheStats.hits offset");
 static_assert(sizeof(GlimmerTpStats) == 168, "GlimmerTpStats ABI size (168B)");
 static_assert(offsetof(GlimmerTpStats, allreduce_calls) == 16, "GlimmerTpStats.allreduce_calls offset");
 static_assert(offsetof(GlimmerTpStats, device_ids) == 40, "GlimmerTpStats.device_ids offset");
@@ -500,6 +525,7 @@ static_assert(offsetof(GlimmerTpStats, vram_bytes_per_rank) == 104, "GlimmerTpSt
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(GlimmerWave5Telemetry) == 72, "GlimmerWave5Telemetry must be 72B");
 _Static_assert(sizeof(GlimmerProvSpan) == 12, "GlimmerProvSpan must be 12B");
+_Static_assert(sizeof(GlimmerVisionCacheStats) == 48, "GlimmerVisionCacheStats must be 48B");
 _Static_assert(sizeof(GlimmerTpStats) == 168, "GlimmerTpStats ABI size (168B)");
 #endif
 

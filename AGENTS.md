@@ -246,7 +246,7 @@ make preflight
 This runs, in order:
 1. `make hygiene` (`tools/check_repo_hygiene.py`, shell syntax, Python compile)
 2. `make audit` (`audit_env_vars.py --strict-macros --check-docs docs/ENV_VARS.md`, `check_flash_split_plan.py`)
-3. `make test-host` (all 15 host C++20 unit tests + all Python tooling/packer tests)
+3. `make test-host` (all 17 host C++20 unit tests + all Python tooling/packer tests)
 4. `make zig-test` and `make zig-build`
 
 Additionally, whenever changing CUDA/HIP code or C ABI headers:
