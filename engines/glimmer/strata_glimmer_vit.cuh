@@ -70,6 +70,7 @@
 #include <cuda_runtime.h>
 
 #include "../common/fp_host_math.h"
+#include "../common/neutr_vision_cache.h"
 #include "../common/ptx_primitives.cuh"
 #include "../common/safetensors_json.h"
 #include "glimmer_device_profile.cuh"
@@ -1853,6 +1854,26 @@ struct GlimmerVitRuntime {
   size_t         scratch_slab_bytes_ = 0;
   int32_t        batch_stage_depth_ = 0;
 
+  // Deterministic host-RAM SHA-256 VisionCache (default disabled: 0 B; 0 B persistent GPU VRAM)
+  neutr_vision::HostVisionCache vision_cache{};
+
+  uint64_t vision_cache_fingerprint() const noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(cfg.num_hidden_layers));
+    mix(static_cast<uint64_t>(cfg.hidden_size));
+    mix(static_cast<uint64_t>(cfg.intermediate_size));
+    mix(static_cast<uint64_t>(cfg.patch_size));
+    mix(static_cast<uint64_t>(cfg.patch_temporal));
+    mix(static_cast<uint64_t>(cfg.text_hidden_size));
+    mix(static_cast<uint64_t>(n_indexed_tensors));
+    mix(static_cast<uint64_t>(slab_total_bytes));
+    return h;
+  }
+
   // Bound device weight pointers (point into d_mapped_slab_ or d_weight_slab)
   const __half*        d_patch_w = nullptr;        // [1536, 1176] FP16 (converted from BF16 once at init_index)
   const __nv_bfloat16* d_pos_tbl = nullptr;        // [1024, 1536] BF16
@@ -2599,6 +2620,7 @@ struct GlimmerVitRuntime {
     shard_plan_order_.clear();
     shard_paths_.clear();
     model_dir_.clear();
+    vision_cache.clear();
   }
 
   void free_scratch_locked() {

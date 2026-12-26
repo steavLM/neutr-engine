@@ -1855,6 +1855,19 @@ GLIMMER_API int32_t glimmer_wave12_prefill_orb2_bf16(
   return h_raw ? GLIMMER_W8_ERR_SUPER_DENIED : GLIMMER_W8_ERR_INVALID;
 }
 
+GLIMMER_API int32_t glimmer_selective_kv_configure(
+    void* h_raw, const GlimmerSelectiveKvConfig* cfg) {
+  (void)cfg;
+  return h_raw ? GLIMMER_W8_ERR_SUPER_DENIED : GLIMMER_W8_ERR_INVALID;
+}
+
+GLIMMER_API int32_t glimmer_selective_kv_get_telemetry(
+    const void* h_raw, GlimmerSelectiveKvTelemetry* out) {
+  if (!h_raw || !out) return GLIMMER_W8_ERR_INVALID;
+  std::memset(out, 0, sizeof(*out));
+  return GLIMMER_W8_OK;
+}
+
 #else
 
 GLIMMER_API int32_t glimmer_wave11_mflash_configure(
@@ -2748,6 +2761,53 @@ GLIMMER_API int32_t glimmer_wave12_prefill_orb2_bf16(
   h->prefill_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
   h->prefill_tokens_total += static_cast<uint64_t>(n_tokens);
   return next_tok;
+}
+
+GLIMMER_API int32_t glimmer_selective_kv_configure(
+    void* h_raw, const GlimmerSelectiveKvConfig* cfg) {
+  auto* h = static_cast<GlimmerHandle*>(h_raw);
+  if (!h || !cfg) return GLIMMER_W8_ERR_INVALID;
+  // Fail-closed dual-port firewall: strictly denied on :8085 Lossless or multi-GPU TP.
+  if (h->hyperdrive_mode < GLIMMER_HYPERDRIVE_TURBO || h->is_tp()) {
+    return GLIMMER_W8_ERR_SUPER_DENIED;
+  }
+  neutr_selective_kv::SelectiveKvParams params{};
+  params.tier_magic       = cfg->tier_magic;
+  params.flags            = cfg->flags;
+  params.tier_commit_hash = cfg->tier_commit_hash;
+  params.kl_budget        = cfg->kl_budget;
+  params.block_size       = cfg->block_size;
+  params.top_p_blocks     = cfg->top_p_blocks;
+  params.eta_summary      = cfg->eta_summary;
+  const int32_t rc = neutr_selective_kv::authorize_selective_kv(
+      h->hyperdrive_mode, neutr_selective_kv::kPortSuperluminal8086, params);
+  if (rc != neutr_selective_kv::kStatusOk) {
+    return rc;
+  }
+  h->selective_kv_cfg    = params;
+  h->selective_kv_active = true;
+  h->invalidate_graphs();
+  return GLIMMER_W8_OK;
+}
+
+GLIMMER_API int32_t glimmer_selective_kv_get_telemetry(
+    const void* h_raw, GlimmerSelectiveKvTelemetry* out) {
+  const auto* h = static_cast<const GlimmerHandle*>(h_raw);
+  if (!h || !out) return GLIMMER_W8_ERR_INVALID;
+  std::memset(out, 0, sizeof(*out));
+  if (h->hyperdrive_mode < GLIMMER_HYPERDRIVE_TURBO || !h->selective_kv_active) {
+    return GLIMMER_W8_OK;
+  }
+  out->active                = 1;
+  out->block_size            = h->selective_kv_cfg.block_size;
+  out->top_p_blocks          = h->selective_kv_cfg.top_p_blocks;
+  out->eta_summary           = h->selective_kv_cfg.eta_summary;
+  out->kl_budget             = static_cast<double>(h->selective_kv_cfg.kl_budget);
+  out->max_observed_kl_bound = h->selective_kv_max_kl_bound;
+  out->steps_evaluated       = h->selective_kv_steps_evaluated;
+  out->steps_certified       = h->selective_kv_steps_certified;
+  out->steps_fallback_exact  = h->selective_kv_steps_fallback_exact;
+  return GLIMMER_W8_OK;
 }
 
 #endif  // !STRATA_ENABLE_SUPERLUMINAL_ENABLED

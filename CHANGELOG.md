@@ -3,6 +3,23 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-26
+
+### Added
+
+- **Per-User Configurable Rolling Circular `ORB1` & Async Batched-Decode Auto-Ingest (`:8086` Superluminal only; strictly `403` forbidden on `:8085` Lossless):**
+  - Per-user bounded NVMe circular rings (`rolling_window_tokens` `1024..100000000`, default segment `1M` tokens ≈ `6.5 MiB`), live runtime window resize via `PATCH /v1/orbital/sessions/{id}/config` (`20M <-> 50M <-> 100M`, strictly owner-authenticated), monotonic `u64` watermarks, and `O(1)` segment unlink (`~130 MiB` NVMe cap for `20M`, `~650 MiB` for `100M`) with zero compaction pauses.
+  - `/pin` invariants remain exempt in `records.orb1` across segment roll-off and restarts; `meta.bin` v2 + fail-closed IEEE CRC32 validation; clean `DELETE` removes all session files.
+  - Zero-stall asynchronous batched-decode auto-ingest (`live_auto_ingest: true`, post-flush non-blocking queue `cap = 4096`, `< 2 us` push, `0 ms` GPU decode stall, clean drain on shutdown).
+- **Certified Selective Global-KV Attention & 6th Lean 4 Formal Certificate (`:8086` Superluminal only, default OFF):**
+  - Added header-only C++17/C++20/CUDA certified selective global-KV primitives (`engines/common/neutr_selective_kv_cert.h`) implementing exact additive dyadic block summaries (`A \ U` residual subtraction), axis-aligned bounding-box support bounds (`-u_A(-x) <= <x, k> <= u_A(x)`), exact `Delta_D = 0` Jensen lower bound (`Z_hat <= Z^Q`), numerically stable Edmundson-Madansky secant upper bound (`Z^Q <= Z^+`), certified KL bound `L_g = log(Z^+ / Z_hat)` + L2 output error bound, zero-width quantization guard, starvation-free GQA Round-Robin selection, and fail-closed fallback to exact attention whenever `L_g > kl_budget` or any bound is non-finite.
+  - Added 6th pure-`Init` Lean 4.35 formal certificate (`formal/lean/NeuTRGlimmerSelectiveKvCert.lean`, zero `sorry`, standard axioms only) machine-checking dual-port `:8085` isolation, partition conservation, box support soundness, Jensen & Edmundson-Madansky bounds, fail-closed fallback, zero-width guard, and GQA Round-Robin fairness.
+  - Added C-ABI exports (`glimmer_selective_kv_configure`, `glimmer_selective_kv_get_telemetry`), CLI flags (`--selective-kv`, `--selective-kv-kl-budget`, `--selective-kv-block-size`, `--selective-kv-top-p`, `--selective-kv-eta`), `/health` JSON and Prometheus `/metrics` (`strata_selective_kv_*`), and host C++20 unit suite (`tests/common/test_selective_kv_cert.cpp`). Strictly rejected on `:8085` Lossless and multi-GPU TP.
+- **Deterministic Host-RAM SHA-256 `VisionCache` (`:8085` Lossless & `:8086`, default OFF):**
+  - Added thread-safe bounded host-RAM LRU embedding cache (`engines/common/neutr_vision_cache.h`) keyed by full 256-bit FIPS 180-4 SHA-256 over ViT fingerprint, `(gt, gh, gw, is_video)`, and raw patch bytes, with strict finite BF16 validation (`NaN`/`Inf` rejected before caching) and `0 B` persistent GPU VRAM.
+  - Wired into `glimmer_prefill_vlm` so repeat images skip both dynamic `1.61 GiB` `ScopedVitStage` weight staging and the 50-layer ViT-G/14 forward pass while preserving bit-exact `0.000000 KL` BF16 output.
+  - Added C-ABI exports (`glimmer_set_vision_cache_mb`, `glimmer_get_vision_cache_stats`), CLI flag `--vision-cache-mb <0..16384>`, env var `NEUTR_VISION_CACHE_MB`, `/health` + `/metrics` (`strata_vision_cache_*`), and host C++20 unit suite (`tests/common/test_vision_cache.cpp`).
+
 ## [1.3.1] - 2026-12-25
 
 ### Added

@@ -415,9 +415,16 @@ struct GlimmerHandle {
   float                                   w11_tq2_cert_eps                  = 0.05f;
   std::string                             w11_lookahead_path{};
   std::string                             w11_exl3_dir{};
-  // Wave 12 :8086-ONLY Glimmer-PHOTON Phase 1 (`GHF1`, 0 B VRAM when unloaded!)
+  // Opt-In (:8086 Superluminal ONLY) Glimmer-PHOTON (`GHF1`, 0 B VRAM when unloaded!)
   glimmer_photon::GlimmerPhotonRuntime    w12_photon{};
   std::string                             w12_photon_path{};
+  // Opt-In (:8086 Superluminal ONLY) Certified Selective Global-KV state (default OFF)
+  bool                                    selective_kv_active               = false;
+  neutr_selective_kv::SelectiveKvParams   selective_kv_cfg{};
+  double                                  selective_kv_max_kl_bound         = 0.0;
+  uint64_t                                selective_kv_steps_evaluated      = 0ULL;
+  uint64_t                                selective_kv_steps_certified      = 0ULL;
+  uint64_t                                selective_kv_steps_fallback_exact = 0ULL;
 #endif  // STRATA_ENABLE_SUPERLUMINAL_ENABLED
 
   void invalidate_graphs(bool keep_warppda_graph = false) {

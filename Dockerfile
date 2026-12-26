@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Multi-stage CUDA 13.0 image for NeuTR Engine (amd64 sm_120a / arm64 sm_121a).
 # Build:
-#   docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.3.1 .
-#   docker build --platform linux/arm64 --build-arg CUDA_ARCH=sm_121a -t neutr-engine:1.3.1-arm64 .
+#   docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.4.0 .
+#   docker build --platform linux/arm64 --build-arg CUDA_ARCH=sm_121a -t neutr-engine:1.4.0-arm64 .
 # Run:
 #   docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-#     neutr-engine:1.3.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 ...
+#     neutr-engine:1.4.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 ...
 
 ARG CUDA_ARCH=sm_120a
 ARG ZIG_CPU=

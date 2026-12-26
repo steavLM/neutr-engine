@@ -319,6 +319,43 @@ GLIMMER_API int32_t  glimmer_wave12_prefill_orb2_bf16(
     float* out_logits_or_null);
 
 /* ============================================================================
+ * Certified Selective Global-KV Attention (:8086 Superluminal ONLY, default OFF)
+ *   Edmundson-Madansky secant KL certificate L_g = log(Z^+ / Z_hat) with
+ *   fail-closed fallback to exact attention whenever L_g > kl_budget.
+ *   HARD-REJECTED on :8085 Lossless (hyperdrive_mode < 2 or TP) with -2.
+ * ============================================================================ */
+typedef struct GlimmerSelectiveKvConfig {
+  GLIMMER_W8_ALIGNAS(8) uint32_t tier_magic;       /* offset  0: Must be 0x4F524253u ("ORBS") */
+  uint32_t flags;                                  /* offset  4: Must be 0 */
+  uint64_t tier_commit_hash;                       /* offset  8: Non-zero :8086 tier commit hash */
+  float    kl_budget;                              /* offset 16: Certified KL threshold in (0, 2.0] */
+  int32_t  block_size;                             /* offset 20: 16 or 64 */
+  int32_t  top_p_blocks;                           /* offset 24: Selected cold blocks (>= 1) */
+  int32_t  eta_summary;                            /* offset 28: 0 or 1 (pad to 32 B) */
+} GlimmerSelectiveKvConfig;
+
+typedef struct GlimmerSelectiveKvTelemetry {
+  GLIMMER_W8_ALIGNAS(8) int32_t active;            /* offset  0: 1 if active on :8086, else 0 */
+  int32_t  block_size;                             /* offset  4 */
+  int32_t  top_p_blocks;                           /* offset  8 */
+  int32_t  eta_summary;                            /* offset 12 */
+  double   kl_budget;                              /* offset 16 */
+  double   max_observed_kl_bound;                  /* offset 24 */
+  uint64_t steps_evaluated;                        /* offset 32 */
+  uint64_t steps_certified;                        /* offset 40 */
+  uint64_t steps_fallback_exact;                   /* offset 48 */
+  uint64_t reserved0;                              /* offset 56 (pad to 64 B) */
+} GlimmerSelectiveKvTelemetry;
+
+/* Configure Certified Selective Global-KV Attention strictly on :8086 (rc=-2 on :8085/TP). */
+GLIMMER_API int32_t  glimmer_selective_kv_configure(
+    void* h, const GlimmerSelectiveKvConfig* cfg);
+
+/* Read 64-byte Certified Selective Global-KV telemetry (safe read-only on :8085: returns 0s). */
+GLIMMER_API int32_t  glimmer_selective_kv_get_telemetry(
+    const void* h, GlimmerSelectiveKvTelemetry* out);
+
+/* ============================================================================
  * Compile-Time ABI Layout Assertions
  * ============================================================================ */
 #if defined(__cplusplus)
@@ -353,6 +390,12 @@ static_assert(offsetof(GlimmerWave12Orb2SpliceConfig, expected_tier_commit_hash)
 static_assert(offsetof(GlimmerWave12Orb2SpliceConfig, active_vit_hash) == 16, "w12 orb2 vit hash offset");
 static_assert(offsetof(GlimmerWave12Orb2SpliceConfig, dst_start_tok) == 24, "w12 orb2 dst_start offset");
 static_assert(offsetof(GlimmerWave12Orb2SpliceConfig, reserved0) == 36, "w12 orb2 reserved0 offset");
+static_assert(sizeof(GlimmerSelectiveKvConfig) == 32, "GlimmerSelectiveKvConfig must be 32B");
+static_assert(offsetof(GlimmerSelectiveKvConfig, tier_commit_hash) == 8, "selective_kv commit offset");
+static_assert(offsetof(GlimmerSelectiveKvConfig, kl_budget) == 16, "selective_kv kl_budget offset");
+static_assert(sizeof(GlimmerSelectiveKvTelemetry) == 64, "GlimmerSelectiveKvTelemetry must be 64B");
+static_assert(offsetof(GlimmerSelectiveKvTelemetry, kl_budget) == 16, "selective_kv tel kl_budget offset");
+static_assert(offsetof(GlimmerSelectiveKvTelemetry, steps_evaluated) == 32, "selective_kv steps_evaluated offset");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(GlimmerWave8TopLogprobsResult) == 168, "GlimmerWave8TopLogprobsResult must be 168B");
 _Static_assert(sizeof(GlimmerWave8SlotPenaltyConfig) == 32, "GlimmerWave8SlotPenaltyConfig must be 32B");
@@ -366,6 +409,8 @@ _Static_assert(sizeof(GlimmerWave11Telemetry) == 128, "GlimmerWave11Telemetry mu
 _Static_assert(sizeof(GlimmerWave12PhotonConfig) == 32, "GlimmerWave12PhotonConfig must be 32B");
 _Static_assert(sizeof(GlimmerWave12CalibConfig) == 32, "GlimmerWave12CalibConfig must be 32B");
 _Static_assert(sizeof(GlimmerWave12Orb2SpliceConfig) == 40, "GlimmerWave12Orb2SpliceConfig must be 40B");
+_Static_assert(sizeof(GlimmerSelectiveKvConfig) == 32, "GlimmerSelectiveKvConfig must be 32B");
+_Static_assert(sizeof(GlimmerSelectiveKvTelemetry) == 64, "GlimmerSelectiveKvTelemetry must be 64B");
 #endif
 
 #ifdef __cplusplus

@@ -110,6 +110,7 @@ pub const Config = struct {
     odirect_load: bool = true,
     no_vit: bool = false,
     vision_mode: []const u8 = "dynamic",
+    vision_cache_mb: i32 = 0,
     no_sam: bool = false,
     no_graphs: bool = false,
     no_lm_shortlist: bool = false,
@@ -140,6 +141,12 @@ pub const Config = struct {
     mflash_exl3_dir: []const u8 = "",
     mflash_tq2_storage: bool = false,
     mflash_tq2_cert_eps: f32 = 0.05,
+    // Certified Selective Global-KV Attention (:8086 Superluminal ONLY, default OFF)
+    selective_kv: bool = false,
+    selective_kv_kl_budget: f32 = 0.05,
+    selective_kv_block_size: i32 = 64,
+    selective_kv_top_p: i32 = 32,
+    selective_kv_eta_summary: i32 = 1,
     // Wave 12 (:8086 Superluminal ONLY, non-TP) opt-in Glimmer-PHOTON Phase 1 (`GHF1`)
     photon_path: []const u8 = "",
     photon_win: i32 = 0,
@@ -701,6 +708,65 @@ pub fn initWave11MFlashForEngine(
         }
     }
 
+    return st;
+}
+
+pub const SelectiveKvInitState = struct {
+    cabi_supported: bool = false,
+    enabled: bool = false,
+    kl_budget: f32 = 0.05,
+    block_size: i32 = 64,
+    top_p_blocks: i32 = 32,
+    eta_summary: i32 = 1,
+};
+
+/// Configures Certified Selective Global-KV Attention strictly on `:8086` Superluminal (non-TP).
+/// Fail-closed firewall: on `:8085` Lossless (`hyperdrive_tier != .superluminal`, `deterministic`,
+/// or `no_graphs`), NEVER calls `glimmer_selective_kv_configure` and returns
+/// `error.SuperluminalFlagOnLosslessServer` if requested.
+pub fn initSelectiveKvForEngine(
+    lib: *const cabi.GlimmerCabi,
+    eng: *anyopaque,
+    cfg: Config,
+    tier_commit_hash: u64,
+) !SelectiveKvInitState {
+    const lossless_enforced = (cfg.hyperdrive_tier != .superluminal or cfg.deterministic or cfg.no_graphs);
+    if (lossless_enforced) {
+        if (cfg.selective_kv) {
+            return error.SuperluminalFlagOnLosslessServer;
+        }
+        return .{
+            .cabi_supported = (lib.glimmer_selective_kv_get_telemetry != null),
+            .enabled = false,
+        };
+    }
+
+    var st = SelectiveKvInitState{
+        .cabi_supported = (lib.glimmer_selective_kv_configure != null),
+        .enabled = false,
+        .kl_budget = cfg.selective_kv_kl_budget,
+        .block_size = cfg.selective_kv_block_size,
+        .top_p_blocks = cfg.selective_kv_top_p,
+        .eta_summary = cfg.selective_kv_eta_summary,
+    };
+    if (!cfg.selective_kv) return st;
+    if (cfg.tp_size > 1) return error.SelectiveKvForbiddenInTpMode;
+    if (tier_commit_hash == 0) return error.SuperluminalFlagOnLosslessServer;
+
+    const cfg_fn = lib.glimmer_selective_kv_configure orelse return error.SelectiveKvUnsupportedByLibrary;
+    const scfg = cabi.GlimmerSelectiveKvConfig{
+        .tier_magic = cabi.GLIMMER_W11_MFLASH_TIER_MAGIC,
+        .flags = 0,
+        .tier_commit_hash = tier_commit_hash,
+        .kl_budget = cfg.selective_kv_kl_budget,
+        .block_size = cfg.selective_kv_block_size,
+        .top_p_blocks = cfg.selective_kv_top_p,
+        .eta_summary = cfg.selective_kv_eta_summary,
+    };
+    const rc = cfg_fn(eng, &scfg);
+    if (rc == cabi.GLIMMER_W8_ERR_SUPER_DENIED) return error.SuperluminalFlagOnLosslessServer;
+    if (rc != cabi.GLIMMER_W8_OK) return error.SelectiveKvConfigureFailed;
+    st.enabled = true;
     return st;
 }
 
@@ -4396,6 +4462,8 @@ pub const HealthSnapshot = struct {
     orbital_persisted_sessions: usize = 0,
     orbital_persist_rejected_corrupt: usize = 0,
     orbital_persist_rejected_owner: usize = 0,
+    vision_cache: cabi.GlimmerVisionCacheStats = .{},
+    selective_kv: cabi.GlimmerSelectiveKvTelemetry = .{},
     tier_commit_hash: u64 = 0,
 };
 
@@ -4598,8 +4666,26 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
     );
     try std.json.stringify(h.photon_path, .{}, w);
     try w.print(
-        "}},\"orbital_embedder_loaded\":{s},\"orbital_embedder_dim\":{d},\"orbital_persist_enabled\":{s},\"orbital_persisted_sessions\":{d},\"orbital_persist_rejected_corrupt\":{d},\"orbital_persist_rejected_owner\":{d},\"tier_commit_hash\":\"0x{x:0>16}\"}}",
+        "}},\"vision_cache\":{{\"enabled\":{s},\"entries\":{d},\"max_bytes\":{d},\"current_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d}}}," ++
+            "\"selective_kv\":{{\"active\":{s},\"block_size\":{d},\"top_p_blocks\":{d},\"eta_summary\":{d},\"kl_budget\":{d:.4},\"max_observed_kl_bound\":{d:.6},\"steps_evaluated\":{d},\"steps_certified\":{d},\"steps_fallback_exact\":{d}}}," ++
+            "\"orbital_embedder_loaded\":{s},\"orbital_embedder_dim\":{d},\"orbital_persist_enabled\":{s},\"orbital_persisted_sessions\":{d},\"orbital_persist_rejected_corrupt\":{d},\"orbital_persist_rejected_owner\":{d},\"tier_commit_hash\":\"0x{x:0>16}\"}}",
         .{
+            if (h.vision_cache.enabled != 0) "true" else "false",
+            h.vision_cache.entries,
+            h.vision_cache.max_bytes,
+            h.vision_cache.current_bytes,
+            h.vision_cache.hits,
+            h.vision_cache.misses,
+            h.vision_cache.evictions,
+            if (h.selective_kv.active != 0) "true" else "false",
+            h.selective_kv.block_size,
+            h.selective_kv.top_p_blocks,
+            h.selective_kv.eta_summary,
+            json_util.sanitizeFloat(h.selective_kv.kl_budget),
+            json_util.sanitizeFloat(h.selective_kv.max_observed_kl_bound),
+            h.selective_kv.steps_evaluated,
+            h.selective_kv.steps_certified,
+            h.selective_kv.steps_fallback_exact,
             if (h.orbital_embedder_loaded) "true" else "false",
             h.orbital_embedder_dim,
             if (h.orbital_persist_enabled) "true" else "false",
@@ -5288,8 +5374,11 @@ const ServerState = struct {
     cached_wave8_telemetry_valid: bool = false,
     cached_wave11_telemetry: cabi.GlimmerWave11Telemetry = .{},
     cached_wave11_telemetry_valid: bool = false,
+    cached_vision_cache_stats: cabi.GlimmerVisionCacheStats = .{},
+    cached_selective_kv_telemetry: cabi.GlimmerSelectiveKvTelemetry = .{},
     wave11_state: Wave11MFlashState = .{},
     wave12_photon: Wave12PhotonState = .{},
+    selective_kv_state: SelectiveKvInitState = .{},
     last_synced_unsafe_excess: f64 = 0.0,
     req_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     total_requests: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -5867,6 +5956,30 @@ const ServerState = struct {
                 }
             }
         }
+        var vc_stats: cabi.GlimmerVisionCacheStats = .{};
+        var has_vc_stats = false;
+        if (self.lib.glimmer_get_vision_cache_stats) |get_vc| {
+            if (get_vc(self.eng, &vc_stats) == cabi.GLIMMER_OK) {
+                has_vc_stats = true;
+            }
+        }
+        var skv_tel: cabi.GlimmerSelectiveKvTelemetry = .{};
+        var has_skv_tel = false;
+        if (self.lib.glimmer_selective_kv_get_telemetry) |get_skv| {
+            if (get_skv(self.eng, &skv_tel) == cabi.GLIMMER_W8_OK) {
+                has_skv_tel = true;
+                if (lossless_enforced and skv_tel.active != 0) {
+                    if (!self.wave8_firewall_violation.swap(true, .acq_rel)) {
+                        if (!@import("builtin").is_test) {
+                            std.log.err(
+                                "[glimmer] fail-closed selective-kv firewall violation on lossless tier={s}",
+                                .{self.cfg.hyperdrive_tier.asStr()},
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.telemetry_mu.lock();
         self.cached_telemetry = tel;
         self.cached_unsafe_excess_bits.store(@bitCast(tel.unsafe_excess_total), .release);
@@ -5886,6 +5999,12 @@ const ServerState = struct {
         if (has_w11_tel) {
             self.cached_wave11_telemetry = w11_tel;
             self.cached_wave11_telemetry_valid = true;
+        }
+        if (has_vc_stats) {
+            self.cached_vision_cache_stats = vc_stats;
+        }
+        if (has_skv_tel) {
+            self.cached_selective_kv_telemetry = skv_tel;
         }
         self.telemetry_mu.unlock();
         {
@@ -6020,6 +6139,8 @@ const ServerState = struct {
         const w8_valid = self.cached_wave8_telemetry_valid;
         const w11_tel = self.cached_wave11_telemetry;
         const w11_valid = self.cached_wave11_telemetry_valid;
+        const vc_snap = self.cached_vision_cache_stats;
+        const skv_snap = self.cached_selective_kv_telemetry;
         const w5_inj: u64 = if (self.cached_wave5_telemetry_valid) self.cached_wave5_telemetry.orbital_blocks_injected_total else 0;
         self.telemetry_mu.unlock();
         const w8_snap = wave8.buildHealthSnapshot(w8_tel, w8_valid, self.wave8_rt);
@@ -6116,6 +6237,8 @@ const ServerState = struct {
             .orbital_persisted_sessions = orb_agg.persisted_sessions,
             .orbital_persist_rejected_corrupt = orb_agg.persist_rejected_corrupt,
             .orbital_persist_rejected_owner = orb_agg.persist_rejected_owner,
+            .vision_cache = vc_snap,
+            .selective_kv = if (self.cfg.hyperdrive_tier == .superluminal and !self.cfg.deterministic and !self.cfg.no_graphs) skv_snap else .{},
             .tier_commit_hash = self.serverTierCommitHash(),
         };
     }
@@ -9937,6 +10060,38 @@ fn writeOrbitalMediaPrometheus(w: anytype, st: *ServerState) !void {
             st.vlm_prefill_total.load(.monotonic),
             st.orbital_media_last_skipped_unreadable.load(.monotonic),
             st.orbital_media_last_skipped_video.load(.monotonic),
+        },
+    );
+    st.telemetry_mu.lock();
+    const vc = st.cached_vision_cache_stats;
+    const skv = st.cached_selective_kv_telemetry;
+    st.telemetry_mu.unlock();
+    try w.print(
+        "strata_vision_cache_enabled {d}\n" ++
+            "strata_vision_cache_entries {d}\n" ++
+            "strata_vision_cache_bytes {d}\n" ++
+            "strata_vision_cache_hits_total {d}\n" ++
+            "strata_vision_cache_misses_total {d}\n" ++
+            "strata_vision_cache_evictions_total {d}\n" ++
+            "strata_selective_kv_active {d}\n" ++
+            "strata_selective_kv_kl_budget {d:.6}\n" ++
+            "strata_selective_kv_max_kl_bound {d:.6}\n" ++
+            "strata_selective_kv_steps_evaluated_total {d}\n" ++
+            "strata_selective_kv_steps_certified_total {d}\n" ++
+            "strata_selective_kv_steps_fallback_exact_total {d}\n",
+        .{
+            vc.enabled,
+            vc.entries,
+            vc.current_bytes,
+            vc.hits,
+            vc.misses,
+            vc.evictions,
+            skv.active,
+            json_util.sanitizeFloat(skv.kl_budget),
+            json_util.sanitizeFloat(skv.max_observed_kl_bound),
+            skv.steps_evaluated,
+            skv.steps_certified,
+            skv.steps_fallback_exact,
         },
     );
 }
@@ -14582,6 +14737,45 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
         );
     }
 
+    // Opt-in deterministic host-RAM SHA-256 VisionCache (lossless-safe on :8085 & :8086, default 0 = off)
+    if (cfg.vision_cache_mb > 0) {
+        if (lib.glimmer_set_vision_cache_mb) |set_vc| {
+            const vrc = set_vc(eng, cfg.vision_cache_mb);
+            if (vrc != cabi.GLIMMER_OK) {
+                std.log.err("[glimmer] failed to configure --vision-cache-mb={d} (rc={d})", .{ cfg.vision_cache_mb, vrc });
+                return error.VisionCacheConfigureFailed;
+            }
+            std.log.info("[glimmer] host-RAM SHA-256 VisionCache enabled (cap={d} MiB, 0 B GPU VRAM)", .{cfg.vision_cache_mb});
+        }
+    }
+
+    // Opt-in Certified Selective Global-KV Attention (:8086 Superluminal ONLY, default off)
+    if (cfg.selective_kv) {
+        if (lib.glimmer_get_tp_size) |f| {
+            if (f(eng) > 1) {
+                std.log.err("[glimmer] fail-closed selective-kv violation: --selective-kv forbidden with tp_size={d}", .{f(eng)});
+                return error.SelectiveKvForbiddenInTpMode;
+            }
+        }
+    }
+    const selective_kv_state = initSelectiveKvForEngine(
+        &lib,
+        eng,
+        cfg,
+        w5_ctrl.tier_commit_hash,
+    ) catch |err| {
+        std.log.err("[glimmer] selective-kv init rejected (tier={s}, enabled={}): {}", .{
+            cfg.hyperdrive_tier.asStr(), cfg.selective_kv, err,
+        });
+        return err;
+    };
+    if (selective_kv_state.enabled) {
+        std.log.info(
+            "[glimmer] certified selective global-KV active on :8086 (kl_budget={d:.4}, block_size={d}, top_p={d}, eta={d})",
+            .{ selective_kv_state.kl_budget, selective_kv_state.block_size, selective_kv_state.top_p_blocks, selective_kv_state.eta_summary },
+        );
+    }
+
     // 5b. Optional Tier-3 NVMe Persistent Prefix Cache (`--prefix-cache-dir`)
     var nvme_cache_opt: ?*nvme_cache_mod.NvmePrefixCache = null;
     defer if (nvme_cache_opt) |nv| nv.deinit();
@@ -14804,6 +14998,7 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
         .wave8_rt = w8_rt,
         .wave11_state = w11_state,
         .wave12_photon = w12_photon,
+        .selective_kv_state = selective_kv_state,
         .gpu_tier = init_gpu_tier,
         .sm_count = init_sm_count_u32,
         .tp_size = live_tp_size,
@@ -25203,4 +25398,87 @@ test "glimmer_server: dense-assisted PHOTON Stage-3b forced blocks for 0-lexical
         try std.testing.expectEqual(@as(u32, 12), blks2[0]);
         try std.testing.expectEqual(@as(u32, 77), blks2[1]);
     }
+}
+
+test "initSelectiveKvForEngine enforces hard :8085 lossless firewall and configures :8086 cleanly" {
+    const MockSkv = struct {
+        var calls: usize = 0;
+        var last_cfg: cabi.GlimmerSelectiveKvConfig = .{};
+        fn configure(_: *anyopaque, cfg: *const cabi.GlimmerSelectiveKvConfig) callconv(.c) i32 {
+            calls += 1;
+            last_cfg = cfg.*;
+            return cabi.GLIMMER_W8_OK;
+        }
+    };
+    MockSkv.calls = 0;
+    var lib: cabi.GlimmerCabi = undefined;
+    lib.glimmer_selective_kv_configure = MockSkv.configure;
+    lib.glimmer_selective_kv_get_telemetry = null;
+    var dummy_eng: u8 = 0;
+
+    // 1. :8085 Lossless with selective_kv=true MUST fail closed with 0 CUDA calls.
+    try std.testing.expectError(
+        error.SuperluminalFlagOnLosslessServer,
+        initSelectiveKvForEngine(&lib, @ptrCast(&dummy_eng), .{
+            .model_dir = "",
+            .hyperdrive_tier = .lossless,
+            .selective_kv = true,
+        }, 0x8086_1400_0000_0001),
+    );
+    try std.testing.expectEqual(@as(usize, 0), MockSkv.calls);
+
+    // 2. :8085 Lossless with selective_kv=false stays inactive cleanly.
+    const st_off = try initSelectiveKvForEngine(&lib, @ptrCast(&dummy_eng), .{
+        .model_dir = "",
+        .hyperdrive_tier = .lossless,
+        .selective_kv = false,
+    }, 0x8086_1400_0000_0001);
+    try std.testing.expect(!st_off.enabled);
+    try std.testing.expectEqual(@as(usize, 0), MockSkv.calls);
+
+    // 3. :8086 Superluminal with TP > 1 MUST fail closed.
+    try std.testing.expectError(
+        error.SelectiveKvForbiddenInTpMode,
+        initSelectiveKvForEngine(&lib, @ptrCast(&dummy_eng), .{
+            .model_dir = "",
+            .hyperdrive_tier = .superluminal,
+            .tp_size = 2,
+            .selective_kv = true,
+        }, 0x8086_1400_0000_0001),
+    );
+    try std.testing.expectEqual(@as(usize, 0), MockSkv.calls);
+
+    // 4. :8086 Superluminal single-GPU configures with ORBS magic & exact KL budget.
+    const st_on = try initSelectiveKvForEngine(&lib, @ptrCast(&dummy_eng), .{
+        .model_dir = "",
+        .hyperdrive_tier = .superluminal,
+        .selective_kv = true,
+        .selective_kv_kl_budget = 0.08,
+        .selective_kv_block_size = 16,
+        .selective_kv_top_p = 48,
+        .selective_kv_eta_summary = 1,
+    }, 0x8086_1400_0000_0001);
+    try std.testing.expect(st_on.enabled);
+    try std.testing.expectEqual(@as(usize, 1), MockSkv.calls);
+    try std.testing.expectEqual(cabi.GLIMMER_W11_MFLASH_TIER_MAGIC, MockSkv.last_cfg.tier_magic);
+    try std.testing.expectEqual(@as(u64, 0x8086_1400_0000_0001), MockSkv.last_cfg.tier_commit_hash);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.08), MockSkv.last_cfg.kl_budget, 1e-6);
+    try std.testing.expectEqual(@as(i32, 16), MockSkv.last_cfg.block_size);
+    try std.testing.expectEqual(@as(i32, 48), MockSkv.last_cfg.top_p_blocks);
+
+    // 5. Health JSON cleanly serializes vision_cache and selective_kv objects.
+    const json_out = try formatHealthJson(std.testing.allocator, .{
+        .vision_cache = .{ .enabled = 1, .entries = 3, .max_bytes = 256 * 1024 * 1024, .current_bytes = 9_000_000, .hits = 7, .misses = 3, .evictions = 0 },
+        .selective_kv = .{ .active = 1, .block_size = 16, .top_p_blocks = 48, .eta_summary = 1, .kl_budget = 0.08, .max_observed_kl_bound = 0.0125, .steps_evaluated = 10, .steps_certified = 9, .steps_fallback_exact = 1 },
+    });
+    defer std.testing.allocator.free(json_out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_out, .{});
+    defer parsed.deinit();
+    const vc_obj = parsed.value.object.get("vision_cache").?.object;
+    try std.testing.expect(vc_obj.get("enabled").?.bool);
+    try std.testing.expectEqual(@as(i64, 7), vc_obj.get("hits").?.integer);
+    const skv_obj = parsed.value.object.get("selective_kv").?.object;
+    try std.testing.expect(skv_obj.get("active").?.bool);
+    try std.testing.expectEqual(@as(i64, 9), skv_obj.get("steps_certified").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), skv_obj.get("steps_fallback_exact").?.integer);
 }

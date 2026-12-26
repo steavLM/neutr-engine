@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "../common/strata_arch_macros.h"
+#include "../common/neutr_selective_kv_cert.h"
 #include "glimmer_config.h"
 #include "glimmer_cabi.h"
 #include "glimmer_safetensors.h"

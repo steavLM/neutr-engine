@@ -676,6 +676,11 @@ pub const CliOptions = struct {
     mflash_lookahead_weights: []const u8 = "",
     mflash_exl3_dir: []const u8 = "",
     mflash_tq2_storage: bool = false,
+    selective_kv_cli: bool = false,
+    selective_kv_kl_budget: f32 = 0.05,
+    selective_kv_block_size: i32 = 64,
+    selective_kv_top_p: i32 = 32,
+    selective_kv_eta_summary: i32 = 1,
     devloop_rounds: i32 = 4,
     stream_rounds: i32 = 0,
     batch_draft_k: i32 = 3,
@@ -746,6 +751,7 @@ pub const CliOptions = struct {
     moe_union_cap_per_req: i32 = 18,
     moe_union_cap_max: i32 = 64,
     vision_mode: eng_mod.VisionMode = .dynamic,
+    vision_cache_mb: i32 = 0,
     vision_required: bool = false,
     vision_dir_override: []const u8 = "",
     vision_max_pixels: usize = 4194304,
@@ -794,6 +800,10 @@ pub const CliOptions = struct {
             http_common.envStr("STRATA_VISION_DYNAMIC"),
         );
         opts.video_max_tokens = resolveDefaultVideoMaxTokens(http_common.envStr("STRATA_VIDEO_MAX_TOKENS"));
+        const env_vcache_mb = http_common.envI32("NEUTR_VISION_CACHE_MB", 0);
+        if (env_vcache_mb >= 0 and env_vcache_mb <= 16384) {
+            opts.vision_cache_mb = env_vcache_mb;
+        }
         if (http_common.envFlagTruthy("STRATA_DETERMINISTIC")) {
             opts.deterministic_mode = true;
         }
@@ -892,6 +902,7 @@ pub fn printHelp() void {
             "  --thinking-temp, --thinking-temperature <f64> | --phase-aware-sampling\n" ++
             "  --thinking-cool-after <n> | --think-converge | --no-think-converge\n" ++
             "  --vision | --no-vision | --vision-mode dynamic|resident|off | --vision-dir <dir>\n" ++
+            "  --vision-cache-mb <0..16384>          Host-RAM SHA-256 VisionCache MiB (default: 0 = off, 0 B GPU VRAM)\n" ++
             "  --vision-max-pixels 4194304 | --video-max-tokens 12288 | --vision-allow-file-uri\n" ++
             "  --board-embed-url <url> [--board-embed-key-file <path>] [--board-embed-model bge-small-en-v1.5]\n\n" ++
             "Loop, Photon, Model Aliases & Experimental Tiers:\n" ++
@@ -905,6 +916,7 @@ pub fn printHelp() void {
             "  --wave8-tree64 | --no-wave8-tree64 | --wave8-chunked-b64 | --no-wave8-chunked-b64\n" ++
             "  --wave8-thought-gate | --wave8-turboquant | --wave8-lexhash  (superluminal-only)\n" ++
             "  --mflash-kv [--mflash-kv-pages 4096] [--mflash-lookahead-weights <path>] [--mflash-exl3-dir <dir>] [--mflash-tq2]  (:8086 superluminal-only)\n" ++
+            "  --selective-kv [--selective-kv-kl-budget 0.05] [--selective-kv-block-size 64] [--selective-kv-top-p 32] [--selective-kv-eta 1]  (:8086 superluminal-only)\n" ++
             "  -h, --help                            Show this help and exit\n",
         .{},
     );
@@ -1227,6 +1239,52 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
             opts.mflash_exl3_dir = try nextArgVal(args, &i);
         } else if (std.mem.eql(u8, a, "--mflash-tq2")) {
             opts.mflash_tq2_storage = true;
+        } else if (std.mem.eql(u8, a, "--selective-kv")) {
+            opts.selective_kv_cli = true;
+        } else if (std.mem.eql(u8, a, "--selective-kv-kl-budget")) {
+            const raw_kb = try nextArgVal(args, &i);
+            const kb = std.fmt.parseFloat(f32, raw_kb) catch {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-kl-budget '{s}': expected float in (0.0, 2.0]", .{raw_kb});
+                return error.InvalidArgument;
+            };
+            if (!std.math.isFinite(kb) or kb <= 0.0 or kb > 2.0) {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-kl-budget {d}: expected finite value in (0.0, 2.0]", .{kb});
+                return error.InvalidArgument;
+            }
+            opts.selective_kv_kl_budget = kb;
+        } else if (std.mem.eql(u8, a, "--selective-kv-block-size")) {
+            const raw_bs = try nextArgVal(args, &i);
+            const bs = std.fmt.parseInt(i32, raw_bs, 10) catch {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-block-size '{s}': expected 16 or 64", .{raw_bs});
+                return error.InvalidArgument;
+            };
+            if (bs != 16 and bs != 64) {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-block-size {d}: expected 16 or 64", .{bs});
+                return error.InvalidArgument;
+            }
+            opts.selective_kv_block_size = bs;
+        } else if (std.mem.eql(u8, a, "--selective-kv-top-p")) {
+            const raw_tp = try nextArgVal(args, &i);
+            const tp = std.fmt.parseInt(i32, raw_tp, 10) catch {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-top-p '{s}': expected integer >= 1", .{raw_tp});
+                return error.InvalidArgument;
+            };
+            if (tp < 1 or tp > 65536) {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-top-p {d}: expected integer in 1..65536", .{tp});
+                return error.InvalidArgument;
+            }
+            opts.selective_kv_top_p = tp;
+        } else if (std.mem.eql(u8, a, "--selective-kv-eta")) {
+            const raw_eta = try nextArgVal(args, &i);
+            const eta = std.fmt.parseInt(i32, raw_eta, 10) catch {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-eta '{s}': expected 0 or 1", .{raw_eta});
+                return error.InvalidArgument;
+            };
+            if (eta != 0 and eta != 1) {
+                if (!@import("builtin").is_test) std.log.err("Invalid --selective-kv-eta {d}: expected 0 or 1", .{eta});
+                return error.InvalidArgument;
+            }
+            opts.selective_kv_eta_summary = eta;
         } else if (std.mem.eql(u8, a, "--devloop-rounds")) {
             const raw_dr = try nextArgVal(args, &i);
             const dr_v = std.fmt.parseInt(i32, raw_dr, 10) catch {
@@ -1502,6 +1560,17 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
             if (opts.vision_mode == .off) opts.vision_mode = .dynamic;
         } else if (std.mem.eql(u8, a, "--vision-max-pixels")) {
             opts.vision_max_pixels = try std.fmt.parseInt(usize, try nextArgVal(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--vision-cache-mb")) {
+            const raw_vcm = try nextArgVal(args, &i);
+            const vcm = std.fmt.parseInt(i32, raw_vcm, 10) catch {
+                if (!@import("builtin").is_test) std.log.err("Invalid --vision-cache-mb '{s}': expected integer in 0..16384", .{raw_vcm});
+                return error.InvalidArgument;
+            };
+            if (vcm < 0 or vcm > 16384) {
+                if (!@import("builtin").is_test) std.log.err("Invalid --vision-cache-mb {d}: expected integer in 0..16384", .{vcm});
+                return error.InvalidArgument;
+            }
+            opts.vision_cache_mb = vcm;
         } else if (std.mem.eql(u8, a, "--video-max-tokens")) {
             const raw_vmt = try nextArgVal(args, &i);
             opts.video_max_tokens = parseVideoMaxTokens(raw_vmt) catch {
@@ -2329,5 +2398,60 @@ test "parseCliArgs validates --exec-mode and --vram-budget-gib" {
         try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
         try std.testing.expect(opts.vram_budget_explicit);
         try std.testing.expectApproxEqAbs(@as(f64, 65536.0), opts.vram_budget_gib, 1e-9);
+    }
+}
+
+test "parseCliArgs parses and validates --vision-cache-mb and --selective-kv flags" {
+    const alloc = std.testing.allocator;
+    {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        // Default OFF for both new v1.4 features
+        try std.testing.expectEqual(@as(i32, 0), opts.vision_cache_mb);
+        try std.testing.expect(!opts.selective_kv_cli);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), opts.selective_kv_kl_budget, 1e-6);
+        try std.testing.expectEqual(@as(i32, 64), opts.selective_kv_block_size);
+        try std.testing.expectEqual(@as(i32, 32), opts.selective_kv_top_p);
+        try std.testing.expectEqual(@as(i32, 1), opts.selective_kv_eta_summary);
+
+        const argv = [_][]const u8{
+            "strata-openai-server",
+            "--vision-cache-mb",
+            "256",
+            "--selective-kv",
+            "--selective-kv-kl-budget",
+            "0.10",
+            "--selective-kv-block-size",
+            "16",
+            "--selective-kv-top-p",
+            "48",
+            "--selective-kv-eta",
+            "0",
+        };
+        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
+        try std.testing.expectEqual(@as(i32, 256), opts.vision_cache_mb);
+        try std.testing.expect(opts.selective_kv_cli);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.10), opts.selective_kv_kl_budget, 1e-6);
+        try std.testing.expectEqual(@as(i32, 16), opts.selective_kv_block_size);
+        try std.testing.expectEqual(@as(i32, 48), opts.selective_kv_top_p);
+        try std.testing.expectEqual(@as(i32, 0), opts.selective_kv_eta_summary);
+    }
+    for ([_][]const u8{ "-1", "16385", "abc" }) |bad_mb| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--vision-cache-mb", bad_mb };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+    for ([_][]const u8{ "0", "-0.1", "2.5", "nan", "inf" }) |bad_kb| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--selective-kv-kl-budget", bad_kb };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+    for ([_][]const u8{ "32", "128", "0" }) |bad_bs| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--selective-kv-block-size", bad_bs };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
     }
 }

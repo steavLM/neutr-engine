@@ -1273,6 +1273,42 @@ pub const GlimmerWave12Orb2SpliceConfig = extern struct {
     reserved0: i32 = 0,
 };
 
+/// 48 B, align 8 — exact mirror of `GlimmerVisionCacheStats` in `glimmer/glimmer_cabi.h`.
+pub const GlimmerVisionCacheStats = extern struct {
+    enabled: i32 align(8) = 0,
+    entries: i32 = 0,
+    max_bytes: u64 = 0,
+    current_bytes: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+};
+
+/// 32 B, align 8 — exact mirror of `GlimmerSelectiveKvConfig` in `glimmer/glimmer_wave8_cabi.h`.
+pub const GlimmerSelectiveKvConfig = extern struct {
+    tier_magic: u32 align(8) = GLIMMER_W11_MFLASH_TIER_MAGIC,
+    flags: u32 = 0,
+    tier_commit_hash: u64 = 0,
+    kl_budget: f32 = 0.05,
+    block_size: i32 = 64,
+    top_p_blocks: i32 = 32,
+    eta_summary: i32 = 1,
+};
+
+/// 64 B, align 8 — exact mirror of `GlimmerSelectiveKvTelemetry` in `glimmer/glimmer_wave8_cabi.h`.
+pub const GlimmerSelectiveKvTelemetry = extern struct {
+    active: i32 align(8) = 0,
+    block_size: i32 = 0,
+    top_p_blocks: i32 = 0,
+    eta_summary: i32 = 0,
+    kl_budget: f64 = 0.0,
+    max_observed_kl_bound: f64 = 0.0,
+    steps_evaluated: u64 = 0,
+    steps_certified: u64 = 0,
+    steps_fallback_exact: u64 = 0,
+    reserved0: u64 = 0,
+};
+
 comptime {
     if ((GLIMMER_W11_ALL_SUPER_FLAGS & GLIMMER_W8_LOSSLESS_MASK) != 0) {
         @compileError("HARD DUAL-PORT FIREWALL: Wave 11 flags MUST NEVER intersect GLIMMER_W8_LOSSLESS_MASK");
@@ -1312,6 +1348,30 @@ comptime {
         @offsetOf(GlimmerWave12PhotonConfig, "reserved0") != 28)
     {
         @compileError("GlimmerWave12PhotonConfig ABI layout mismatch vs glimmer_wave8_cabi.h");
+    }
+    if (@sizeOf(GlimmerVisionCacheStats) != 48 or
+        @alignOf(GlimmerVisionCacheStats) != 8 or
+        @offsetOf(GlimmerVisionCacheStats, "max_bytes") != 8 or
+        @offsetOf(GlimmerVisionCacheStats, "hits") != 24 or
+        @offsetOf(GlimmerVisionCacheStats, "evictions") != 40)
+    {
+        @compileError("GlimmerVisionCacheStats ABI layout mismatch vs glimmer_cabi.h");
+    }
+    if (@sizeOf(GlimmerSelectiveKvConfig) != 32 or
+        @alignOf(GlimmerSelectiveKvConfig) != 8 or
+        @offsetOf(GlimmerSelectiveKvConfig, "tier_commit_hash") != 8 or
+        @offsetOf(GlimmerSelectiveKvConfig, "kl_budget") != 16 or
+        @offsetOf(GlimmerSelectiveKvConfig, "eta_summary") != 28)
+    {
+        @compileError("GlimmerSelectiveKvConfig ABI layout mismatch vs glimmer_wave8_cabi.h");
+    }
+    if (@sizeOf(GlimmerSelectiveKvTelemetry) != 64 or
+        @alignOf(GlimmerSelectiveKvTelemetry) != 8 or
+        @offsetOf(GlimmerSelectiveKvTelemetry, "kl_budget") != 16 or
+        @offsetOf(GlimmerSelectiveKvTelemetry, "steps_evaluated") != 32 or
+        @offsetOf(GlimmerSelectiveKvTelemetry, "steps_fallback_exact") != 48)
+    {
+        @compileError("GlimmerSelectiveKvTelemetry ABI layout mismatch vs glimmer_wave8_cabi.h");
     }
 }
 
@@ -1660,6 +1720,11 @@ pub const GlimmerCabi = struct {
         *const GlimmerWave12Orb2SpliceConfig,
         ?[*]f32,
     ) callconv(.c) i32 = null,
+    // 13. Deterministic host-RAM VisionCache (:8085 & :8086) & Certified Selective Global-KV (:8086 only)
+    glimmer_set_vision_cache_mb: ?*const fn (*anyopaque, i32) callconv(.c) i32 = null,
+    glimmer_get_vision_cache_stats: ?*const fn (*const anyopaque, *GlimmerVisionCacheStats) callconv(.c) i32 = null,
+    glimmer_selective_kv_configure: ?*const fn (*anyopaque, *const GlimmerSelectiveKvConfig) callconv(.c) i32 = null,
+    glimmer_selective_kv_get_telemetry: ?*const fn (*const anyopaque, *GlimmerSelectiveKvTelemetry) callconv(.c) i32 = null,
 
     pub fn open(path: []const u8) !GlimmerCabi {
         if (builtin.os.tag == .linux) {
@@ -1743,6 +1808,10 @@ pub const GlimmerCabi = struct {
             .glimmer_wave11_get_telemetry = lib.lookup(*const fn (*const anyopaque, *GlimmerWave11Telemetry) callconv(.c) i32, "glimmer_wave11_get_telemetry"),
             .glimmer_wave12_load_photon = lib.lookup(*const fn (*anyopaque, [*:0]const u8, *const GlimmerWave12PhotonConfig) callconv(.c) i32, "glimmer_wave12_load_photon"),
             .glimmer_wave12_prefill_orb2_bf16 = lib.lookup(*const fn (*anyopaque, i32, [*]const i32, i32, [*]const u8, [*]const u16, usize, *const GlimmerWave12Orb2SpliceConfig, ?[*]f32) callconv(.c) i32, "glimmer_wave12_prefill_orb2_bf16"),
+            .glimmer_set_vision_cache_mb = lib.lookup(*const fn (*anyopaque, i32) callconv(.c) i32, "glimmer_set_vision_cache_mb"),
+            .glimmer_get_vision_cache_stats = lib.lookup(*const fn (*const anyopaque, *GlimmerVisionCacheStats) callconv(.c) i32, "glimmer_get_vision_cache_stats"),
+            .glimmer_selective_kv_configure = lib.lookup(*const fn (*anyopaque, *const GlimmerSelectiveKvConfig) callconv(.c) i32, "glimmer_selective_kv_configure"),
+            .glimmer_selective_kv_get_telemetry = lib.lookup(*const fn (*const anyopaque, *GlimmerSelectiveKvTelemetry) callconv(.c) i32, "glimmer_selective_kv_get_telemetry"),
         };
     }
 
