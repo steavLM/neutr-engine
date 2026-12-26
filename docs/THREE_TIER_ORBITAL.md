@@ -262,8 +262,37 @@ files, strict `uid == geteuid()` ownership checks):
    cold disk without deleting their `.orb1`/`.orb2` files.
 4. **Delete ONLY on Explicit `DELETE` (`deleteSessionDir`):**
    Only an authenticated `DELETE /v1/orbital/sessions/{id}` verifies
-   `owner_hash`, unlinks `records.orb1`, `media.orb2`, `dense.f16`,
-   `dense.ids`, and `meta.bin`, and removes the session directory cleanly.
+   `owner_hash`, unlinks `records.orb1`, `ring/seg_*.orb1`, `media.orb2`,
+   `dense.f16`, `dense.ids`, and `meta.bin`, and removes the session directory
+   cleanly.
+
+### 4.3 Per-User Configurable Rolling Circular `ORB1` & Live Batched-Decode Auto-Ingest
+
+Each tenant session can independently configure a bounded circular rolling
+context window (e.g., `20M` tokens for one user, `5M` for another, `100M` for a
+power user) alongside continuous background chat-log ingestion during batched
+GPU decode:
+
+- **Create with per-user rolling config (`POST /v1/orbital/sessions`):**
+  Pass optional `"rolling_window_tokens"` (`1024..100000000`, `0` = legacy
+  unbounded), `"rolling_segment_tokens"` (`256..10000000`, default `1000000`
+  ≈ `6.5 MiB`/segment), and `"live_auto_ingest"` (`true`/`false`).
+- **Live runtime resize (`PATCH /v1/orbital/sessions/{id}/config` or `POST .../config`):**
+  Owner-authenticated update of `rolling_window_tokens` (`20M <-> 100M`) and
+  `live_auto_ingest` at runtime; shrinking immediately advances
+  `rolling_floor_tokens = total_tokens -| rolling_window_tokens`, evicts
+  expired non-pinned records in amortized `O(1)`, and unlinks expired NVMe
+  segments `<sdir>/ring/seg_XXXXXXXX.orb1` in `O(1)` (`~130 MiB` constant NVMe
+  for a `20M` user, `~650 MiB` for `100M`).
+- **Pinned invariants survive roll-off:** Records marked via `/pin` are exempt
+  from circular eviction and are mirrored into non-evicting `records.orb1` so
+  they survive both segment roll-off and server restarts (sealed in `meta.bin`
+  v2 with strict fail-closed IEEE CRC32).
+- **Zero-stall batched-decode auto-ingest:** When `live_auto_ingest=true` (or
+  `"orbital_auto_ingest": true` per request), completed streaming SSE and
+  non-streaming `/v1/chat/completions` turns enqueue `(user, assistant)` text
+  into a bounded lock-protected ring drained by a dedicated background CPU
+  worker thread AFTER the HTTP response finishes (`0 ms` GPU decode stall).
 
 ---
 

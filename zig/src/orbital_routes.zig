@@ -228,6 +228,10 @@ pub const RewrittenMessages = struct {
     /// Feature #2: prefix-cache-safe pinned + delta recall metadata (`orbital_delta_recall=true`).
     delta_mode: bool = false,
     has_delta_message: bool = true,
+    /// Per-user rolling circular ORB1 live auto-ingest metadata (0 ms GPU stall via async worker).
+    session_id: []const u8 = "",
+    live_auto_ingest: bool = false,
+    last_user_text: []const u8 = "",
     pinned_memory_index: ?usize = null,
     pinned_context_text: []const u8 = "",
     pinned_prov_spans: []const orbital_sessions.ProvByteSpan = &.{},
@@ -1298,6 +1302,14 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         for (hot_tail) |hm| try s_msgs.append(hm);
     }
 
+    const req_auto_ingest: ?bool = if (findOrbitalOpt(obj, "orbital_auto_ingest")) |aiv|
+        (if (aiv == .bool) aiv.bool else null)
+    else
+        null;
+    const eff_live_auto_ingest: bool = req_auto_ingest orelse sess.liveAutoIngestEnabled();
+    const sid_copy = try aa.dupe(u8, sess.id);
+    const last_u_copy = if (eff_live_auto_ingest and sq.len > 0) try aa.dupe(u8, sq) else "";
+
     return RewrittenMessages{
         .arena = arena,
         .messages = try s_msgs.toOwnedSlice(),
@@ -1315,6 +1327,9 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         .memory_index = memory_index,
         .delta_mode = delta_recall,
         .has_delta_message = has_delta_message,
+        .session_id = sid_copy,
+        .live_auto_ingest = eff_live_auto_ingest,
+        .last_user_text = last_u_copy,
         .pinned_memory_index = pinned_memory_index,
         .pinned_context_text = pinned_ctx_copy,
         .pinned_prov_spans = pinned_spans_copy,
@@ -1473,6 +1488,44 @@ pub fn writeContextTiersHealthJson(
     );
 }
 
+pub fn parseRollingConfigJson(
+    obj: std.json.ObjectMap,
+    base: orbital_sessions.RollingConfig,
+) !orbital_sessions.RollingConfig {
+    var out = base;
+    if (obj.get("rolling_window_tokens")) |v| {
+        if (v != .integer or v.integer < 0) return error.InvalidRollingWindow;
+        out.rolling_window_tokens = @intCast(v.integer);
+    }
+    if (obj.get("rolling_segment_tokens")) |v| {
+        if (v != .integer or v.integer <= 0) return error.InvalidRollingSegmentSize;
+        out.rolling_segment_tokens = @intCast(v.integer);
+    }
+    if (obj.get("live_auto_ingest")) |v| {
+        if (v != .bool) return error.InvalidRollingConfig;
+        out.live_auto_ingest = v.bool;
+    }
+    try orbital_sessions.validateRollingConfig(out);
+    return out;
+}
+
+pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats) !void {
+    try w.print(
+        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d}",
+        .{
+            ss.rolling_window_tokens,
+            ss.rolling_segment_tokens,
+            ss.rolling_floor_tokens,
+            if (ss.live_auto_ingest) "true" else "false",
+            ss.rolling_evicted_records,
+            ss.rolling_evicted_tokens,
+            ss.rolling_active_segments,
+            ss.rolling_segments_unlinked,
+            ss.rolling_auto_ingested_turns,
+        },
+    );
+}
+
 fn writeSessionStatsJson(w: anytype, ss: orbital_sessions.SessionStats, include_totals: bool) !void {
     try w.writeAll("{\"session_id\":");
     try std.json.stringify(ss.session_id, .{}, w);
@@ -1480,6 +1533,7 @@ fn writeSessionStatsJson(w: anytype, ss: orbital_sessions.SessionStats, include_
         ",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d}",
         .{ ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes },
     );
+    try writeRollingStatsFieldsJson(w, ss);
     if (include_totals) {
         try w.print(",\"ingest_ms_total\":{d:.3},\"queries_total\":{d}", .{ ss.ingest_ms_total, ss.queries_total });
     }
@@ -1611,6 +1665,49 @@ pub fn handleMemoryOpsSubroute(
     writer: anytype,
 ) !bool {
     const is_head = std.mem.eql(u8, method, "HEAD");
+
+    if (std.mem.eql(u8, sub, "/config")) {
+        if (!std.mem.eql(u8, method, "PATCH") and !std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJson(allocator, writer, 404, "Session not found", "not_found_error");
+            return true;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const cur_ss = sess.stats();
+        const next_cfg = parseRollingConfigJson(parsed.value.object, .{
+            .rolling_window_tokens = cur_ss.rolling_window_tokens,
+            .rolling_segment_tokens = cur_ss.rolling_segment_tokens,
+            .live_auto_ingest = cur_ss.live_auto_ingest,
+        }) catch |err| {
+            try sendErrorJson(allocator, writer, 400, @errorName(err), "invalid_request_error");
+            return true;
+        };
+        const updated_ss = sess.configureRolling(next_cfg) catch |err| {
+            try sendErrorJson(allocator, writer, 400, @errorName(err), "invalid_request_error");
+            return true;
+        };
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        try writeSessionStatsJson(out.writer(), updated_ss, true);
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
 
     if (std.mem.eql(u8, sub, "/pin")) {
         if (!std.mem.eql(u8, method, "POST")) {
@@ -2344,6 +2441,7 @@ pub fn handleOrbitalSessionRequestForOwner(
         }
         var id_buf: [32]u8 = undefined;
         var chosen_id: []const u8 = "";
+        var rolling_cfg = orbital_sessions.RollingConfig{};
         var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
         defer if (parsed_opt) |p| p.deinit();
         const trimmed_body = std.mem.trim(u8, body_bytes, " \t\r\n");
@@ -2362,13 +2460,17 @@ pub fn handleOrbitalSessionRequestForOwner(
                 return;
             }
             if (server_ctx.jsonNonEmptyStr(p.value.object, "session_id")) |sid| chosen_id = sid;
+            rolling_cfg = parseRollingConfigJson(p.value.object, rolling_cfg) catch |err| {
+                try sendErrorJson(allocator, writer, 400, @errorName(err), "invalid_request_error");
+                return;
+            };
         }
         if (chosen_id.len == 0) {
             var rng: [8]u8 = undefined;
             std.crypto.random.bytes(&rng);
             chosen_id = std.fmt.bufPrint(&id_buf, "s_{s}", .{std.fmt.bytesToHex(rng, .lower)}) catch "s_default";
         }
-        const sess = mgr.createForOwner(chosen_id, owner_hash) catch |err| {
+        const sess = mgr.createForOwnerWithRolling(chosen_id, owner_hash, rolling_cfg) catch |err| {
             const code: u16 = switch (err) {
                 error.SessionAlreadyExists => 409,
                 error.TooManySessions => 429,
@@ -4635,5 +4737,74 @@ test "orbital_routes: video fallback blocked, u64::MAX blob_id rejected, raw-bas
         var p = try std.json.parseFromSlice(std.json.Value, alloc, msg_json, .{});
         defer p.deinit();
         try std.testing.expectEqual(@as(u64, 1000), estimateMessagesMediaEncodedBytes(p.value.array.items));
+    }
+}
+
+test "per-user rolling circular ORB1 HTTP routes: POST create, PATCH /config live resize, bounds 400, owner 404, lossless 403" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(tmp_path);
+    const sdir = try std.fs.path.join(alloc, &.{ tmp_path, "spill" });
+    defer alloc.free(sdir);
+
+    const mgr = try orbital_sessions.SessionManager.init(alloc, sdir);
+    defer mgr.deinit();
+
+    const owner_a = ownerHashFromHeaders("Bearer sk-roll-a", null);
+    const owner_b = ownerHashFromHeaders("Bearer sk-roll-b", null);
+
+    // 1. :8085 lossless rejects PATCH /config fail-closed with 403
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(alloc, false, mgr, owner_a, "PATCH", "/v1/orbital/sessions/u20m/config", "{\"rolling_window_tokens\":20000000}", out.writer());
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 403") != null);
+    }
+
+    // 2. POST /v1/orbital/sessions creates a 20M rolling session with live_auto_ingest=true
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(
+            alloc,
+            true,
+            mgr,
+            owner_a,
+            "POST",
+            "/v1/orbital/sessions",
+            "{\"session_id\":\"u20m\",\"rolling_window_tokens\":20000000,\"rolling_segment_tokens\":1000000,\"live_auto_ingest\":true}",
+            out.writer(),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"rolling_window_tokens\":20000000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"live_auto_ingest\":true") != null);
+    }
+
+    // 3. Invalid rolling_window_tokens (too small) -> HTTP 400
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(alloc, true, mgr, owner_a, "PATCH", "/v1/orbital/sessions/u20m/config", "{\"rolling_window_tokens\":128}", out.writer());
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 400") != null);
+    }
+
+    // 4. Wrong owner cannot PATCH /config -> HTTP 404
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(alloc, true, mgr, owner_b, "PATCH", "/v1/orbital/sessions/u20m/config", "{\"rolling_window_tokens\":5000000}", out.writer());
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 404") != null);
+    }
+
+    // 5. Owner dynamically resizes 20M -> 50M via PATCH /config -> HTTP 200
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(alloc, true, mgr, owner_a, "PATCH", "/v1/orbital/sessions/u20m/config", "{\"rolling_window_tokens\":50000000,\"live_auto_ingest\":false}", out.writer());
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"rolling_window_tokens\":50000000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"live_auto_ingest\":false") != null);
     }
 }

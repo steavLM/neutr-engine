@@ -3222,6 +3222,7 @@ pub fn GlimmerOpenAiCb(comptime WriterType: type) type {
         held_stop_logprobs: std.ArrayListUnmanaged(api_v2.GlimmerTopLogprobsResult) = .{},
         pending_content_logprobs: std.ArrayListUnmanaged(api_v2.GlimmerTopLogprobsResult) = .{},
         collected_content_logprobs: std.ArrayListUnmanaged(api_v2.GlimmerTopLogprobsResult) = .{},
+        auto_ingest_capture: ?*std.ArrayList(u8) = null,
 
         pub fn init(
             alloc: std.mem.Allocator,
@@ -3360,6 +3361,13 @@ pub fn GlimmerOpenAiCb(comptime WriterType: type) type {
 
         fn emitContentRaw(self: *@This(), text: []const u8) !void {
             if (text.len == 0) return;
+            if (self.auto_ingest_capture) |cap| {
+                const max_cap: usize = 64 * 1024;
+                if (cap.items.len < max_cap) {
+                    const take = @min(text.len, max_cap - cap.items.len);
+                    cap.appendSlice(text[0..take]) catch {};
+                }
+            }
             if (self.is_stream) {
                 if (self.pending_channel != .content and self.pending_text.items.len > 0) {
                     try self.sealPendingToWire();
@@ -10823,6 +10831,7 @@ fn handleOrbitalSessionsOpts(
         var id_buf: [32]u8 = undefined;
         var chosen_id: []const u8 = "";
         var req_tenant_hash: u64 = 0;
+        var rolling_cfg = orbital_sessions.RollingConfig{};
         var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
         defer if (parsed_opt) |p| p.deinit();
         const trimmed_body = std.mem.trim(u8, req.body, " \t\r\n");
@@ -10846,13 +10855,17 @@ fn handleOrbitalSessionsOpts(
             if (parseJsonU64Flexible(p.value.object.get("tenant_id_hash"))) |th| {
                 req_tenant_hash = th;
             }
+            rolling_cfg = orbital_routes.parseRollingConfigJson(p.value.object, rolling_cfg) catch |err| {
+                sendOpenAiErrorOpts(st.allocator, writer, 400, @errorName(err), "invalid_request_error", commit[0..], opts);
+                return opts.keep_alive;
+            };
         }
         if (chosen_id.len == 0) {
             var rng: [8]u8 = undefined;
             std.crypto.random.bytes(&rng);
             chosen_id = std.fmt.bufPrint(&id_buf, "s_{s}", .{std.fmt.bytesToHex(rng, .lower)}) catch "s_default";
         }
-        const sess = mgr.createForOwner(chosen_id, owner_hash) catch |err| {
+        const sess = mgr.createForOwnerWithRolling(chosen_id, owner_hash, rolling_cfg) catch |err| {
             const code: u16 = switch (err) {
                 error.SessionAlreadyExists => 409,
                 error.TooManySessions => 429,
@@ -10870,9 +10883,11 @@ fn handleOrbitalSessionsOpts(
         var body = std.ArrayList(u8).init(st.allocator);
         defer body.deinit();
         try body.writer().print(
-            "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"tier_commit_hash\":\"0x{x:0>16}\",\"tenant_id_hash\":\"0x{x:0>16}\"}}",
+            "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"tier_commit_hash\":\"0x{x:0>16}\",\"tenant_id_hash\":\"0x{x:0>16}\"",
             .{ ss.session_id, ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes, t_hash, ss.tenant_id_hash },
         );
+        try orbital_routes.writeRollingStatsFieldsJson(body.writer(), ss);
+        try body.append('}');
         try sendTextEx(writer, 200, "application/json", body.items, prov, opts, false);
         return opts.keep_alive;
     }
@@ -11082,9 +11097,11 @@ fn handleOrbitalSessionsOpts(
             var body = std.ArrayList(u8).init(st.allocator);
             defer body.deinit();
             try body.writer().print(
-                "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"tenant_id_hash\":\"0x{x:0>16}\",\"tier_commit_hash\":\"0x{x:0>16}\",\"ingest_ms_total\":{d:.3},\"queries_total\":{d}}}",
+                "{{\"session_id\":\"{s}\",\"total_messages\":{d},\"total_tokens\":{d},\"total_records\":{d},\"ram_text_bytes\":{d},\"spill_bytes\":{d},\"dense_dim\":{d},\"dense_records\":{d},\"orb2_blobs\":{d},\"orb2_bytes\":{d},\"tenant_id_hash\":\"0x{x:0>16}\",\"tier_commit_hash\":\"0x{x:0>16}\",\"ingest_ms_total\":{d:.3},\"queries_total\":{d}",
                 .{ ss.session_id, ss.total_messages, ss.total_tokens, ss.total_records, ss.ram_text_bytes, ss.spill_bytes, ss.dense_dim, ss.dense_records, ss.orb2_blobs, ss.orb2_bytes, ss.tenant_id_hash, t_hash, ss.ingest_ms_total, ss.queries_total },
             );
+            try orbital_routes.writeRollingStatsFieldsJson(body.writer(), ss);
+            try body.append('}');
             try sendTextEx(writer, 200, "application/json", body.items, prov, opts, std.mem.eql(u8, req.method, "HEAD"));
             return opts.keep_alive;
         }
@@ -12025,6 +12042,12 @@ fn handleChatCompletionsOpts(
     cb.top_logprobs_k = sampling_v2.top_logprobs;
     cb.logprobs_buf = job.wave8_logprobs;
     cb.logprobs_resolver = tok_resolver;
+    var auto_ingest_capture = std.ArrayList(u8).init(st.allocator);
+    defer auto_ingest_capture.deinit();
+    const want_live_auto_ingest = (orb_rw != null and orb_rw.?.live_auto_ingest and st.orbital_session_mgr != null);
+    if (want_live_auto_ingest and is_stream) {
+        cb.auto_ingest_capture = &auto_ingest_capture;
+    }
     defer cb.deinit();
 
     const warp_forced_atem_tool = (job.wave8_warp_pda != null and tools_slice != null and (tool_choice == .required or tool_choice == .named));
@@ -12205,6 +12228,17 @@ fn handleChatCompletionsOpts(
             try writeOpenAiSseUsageChunkBuf(writer, &cb.sse_scratch, cid, created, req_model, "chat.completion.chunk", ujson);
         }
         try writer.writeAll("data: [DONE]\n\n");
+        if (want_live_auto_ingest) {
+            const rw = &orb_rw.?;
+            _ = st.orbital_session_mgr.?.enqueueAsyncChatTurn(
+                rw.session_id,
+                owner_hash,
+                rw.last_user_text,
+                auto_ingest_capture.items,
+                null,
+                if (gen_tokens > 0) @intCast(@min(gen_tokens, std.math.maxInt(u32))) else null,
+            );
+        }
         return false;
     } else {
         // P1-1: Emit strictly content-channel logprobs aligned 1-to-1 with `cb.content`!
@@ -12229,6 +12263,17 @@ fn handleChatCompletionsOpts(
         );
         defer st.allocator.free(resp);
         try sendJsonEx(writer, 200, resp, prov_end, opts);
+        if (want_live_auto_ingest) {
+            const rw = &orb_rw.?;
+            _ = st.orbital_session_mgr.?.enqueueAsyncChatTurn(
+                rw.session_id,
+                owner_hash,
+                rw.last_user_text,
+                cb.content.items,
+                null,
+                if (gen_tokens > 0) @intCast(@min(gen_tokens, std.math.maxInt(u32))) else null,
+            );
+        }
         return opts.keep_alive;
     }
 }
