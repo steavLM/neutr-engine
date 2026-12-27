@@ -17,6 +17,337 @@ const agent_pb = @import("agent_park_branch.zig");
 const http_common = @import("server_http_common.zig");
 const shadow_mod = @import("shadow_suffix.zig");
 const engine_vtable = @import("engine_vtable.zig");
+const grammar_req = @import("grammar_request.zig");
+const grammar_rx = @import("grammar_regex.zig");
+const grammar_worker = @import("grammar_mailbox_worker.zig");
+
+pub const MASK_BIT_ASYNC_GRAMMAR: i32 = 1 << 6;
+const CODEC_GRAMMAR_STATE_MAGIC: u64 = 0x4E54_4347_5354_0001;
+const ASYNC_GRAMMAR_REQ_MAGIC: u64 = 0x4E54_4147_5251_0001;
+
+const SharedToolSchema = struct {
+    allocator: std.mem.Allocator,
+    ref_count: std.atomic.Value(u32),
+    spec: tool_gram.ToolSchemaSet,
+
+    fn acquire(self: *SharedToolSchema) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *SharedToolSchema) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            self.spec.deinit();
+            alloc.destroy(self);
+        }
+    }
+};
+
+/// Custom `AnyGrammarEvaluator` adapter wrapping Qwen's `ToolSchemaSet` / `FsmState`
+/// so XML tool-calling grammar can run over the async MappedHost mailbox at full `W > 1`.
+pub const ToolGrammarAsyncAdapter = struct {
+    shared: *SharedToolSchema,
+    vocab_idx: *const tool_gram.VocabGrammarIndex,
+    fsm: tool_gram.FsmState,
+    finished: bool = false,
+    deadlocked: bool = false,
+
+    pub fn initEvaluator(
+        allocator: std.mem.Allocator,
+        spec: tool_gram.ToolSchemaSet,
+        vocab_idx: *const tool_gram.VocabGrammarIndex,
+    ) !grammar_worker.AnyGrammarEvaluator {
+        var owned_spec = spec;
+        var spec_transferred = false;
+        errdefer if (!spec_transferred) owned_spec.deinit();
+
+        const shared = try allocator.create(SharedToolSchema);
+        errdefer allocator.destroy(shared);
+        shared.* = .{
+            .allocator = allocator,
+            .ref_count = std.atomic.Value(u32).init(1),
+            .spec = owned_spec,
+        };
+        spec_transferred = true;
+        errdefer shared.release();
+
+        const adapter = try allocator.create(ToolGrammarAsyncAdapter);
+        const init_kind: tool_gram.FsmKind = if (shared.spec.auto_subset) .free_or_tool_call else .expect_tool_call_open;
+        adapter.* = .{
+            .shared = shared,
+            .vocab_idx = vocab_idx,
+            .fsm = .{ .kind = init_kind, .leading_nl_rem = 0 },
+        };
+        return .{ .custom = .{
+            .ctx = @ptrCast(adapter),
+            .vtable = &VTABLE,
+        } };
+    }
+
+    pub fn setLeadingNlRem(ev: *grammar_worker.AnyGrammarEvaluator, leading_nl_rem: u8) void {
+        if (ev.* != .custom or ev.custom.vtable != &VTABLE) return;
+        const self: *ToolGrammarAsyncAdapter = @ptrCast(@alignCast(ev.custom.ctx));
+        if (!self.shared.spec.auto_subset) {
+            self.fsm.leading_nl_rem = leading_nl_rem;
+        }
+    }
+
+    fn cloneFn(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!*anyopaque {
+        const src: *ToolGrammarAsyncAdapter = @ptrCast(@alignCast(raw));
+        const copy = try allocator.create(ToolGrammarAsyncAdapter);
+        src.shared.acquire();
+        copy.* = src.*;
+        return @ptrCast(copy);
+    }
+
+    fn advanceTokenFn(
+        raw: *anyopaque,
+        _: *const grammar_rx.TokenVocabView,
+        tok_id: i32,
+    ) anyerror!grammar_worker.StepOutcome {
+        const self: *ToolGrammarAsyncAdapter = @ptrCast(@alignCast(raw));
+        if (self.finished) return .finished;
+        if (self.deadlocked) return .invalid;
+        switch (tool_gram.stepToken(&self.shared.spec, self.vocab_idx, self.fsm, tok_id)) {
+            .next => |ns| {
+                self.fsm = ns;
+                return .advanced;
+            },
+            .finished => {
+                self.finished = true;
+                return .finished;
+            },
+            .invalid => {
+                self.deadlocked = true;
+                return .invalid;
+            },
+        }
+    }
+
+    fn fillMaskFn(
+        raw: *anyopaque,
+        _: *const grammar_rx.TokenVocabView,
+        out_words: []u32,
+    ) anyerror!usize {
+        const self: *ToolGrammarAsyncAdapter = @ptrCast(@alignCast(raw));
+        if (self.deadlocked or self.finished) {
+            @memset(out_words, 0);
+            return 0;
+        }
+        return tool_gram.fillStateBitmask(&self.shared.spec, self.vocab_idx, self.fsm, out_words);
+    }
+
+    fn isAllOnesFn(_: *const anyopaque, _: *const grammar_rx.TokenVocabView) bool {
+        return false;
+    }
+
+    fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *ToolGrammarAsyncAdapter = @ptrCast(@alignCast(raw));
+        self.shared.release();
+        allocator.destroy(self);
+    }
+
+    pub const VTABLE = grammar_worker.CustomVTable{
+        .clone_fn = cloneFn,
+        .advance_token_fn = advanceTokenFn,
+        .fill_mask_fn = fillMaskFn,
+        .is_all_ones_fn = isAllOnesFn,
+        .deinit_fn = deinitFn,
+    };
+};
+
+pub fn isAnyEvalFinished(ev: *grammar_worker.AnyGrammarEvaluator) bool {
+    return switch (ev.*) {
+        .regex => |*r| r.cloneCursor().finished,
+        .cfg => |*c| c.cloneCursor().finished,
+        .custom => |cu| if (cu.vtable == &ToolGrammarAsyncAdapter.VTABLE)
+            @as(*const ToolGrammarAsyncAdapter, @ptrCast(@alignCast(cu.ctx))).finished
+        else
+            false,
+    };
+}
+
+pub fn applyAnyEvalHostLogitsMask(
+    ev: *grammar_worker.AnyGrammarEvaluator,
+    vocab: *const grammar_rx.TokenVocabView,
+    logits: []f32,
+    scratch_words: []u32,
+) bool {
+    if (logits.len == 0 or vocab.vocab_size == 0 or vocab.bitmap_words == 0 or scratch_words.len < vocab.bitmap_words) {
+        return false;
+    }
+    const words = scratch_words[0..vocab.bitmap_words];
+    const fast_all_ones = switch (ev.*) {
+        .regex => |*r| r.isAllOnesForCursor(r.cloneCursor(), vocab),
+        .cfg => |*c| c.isAllOnesForCursor(c.cloneCursor(), vocab),
+        .custom => |cu| cu.vtable.is_all_ones_fn(cu.ctx, vocab),
+    };
+    if (fast_all_ones) return true;
+    @memset(words, 0);
+    const allowed = switch (ev.*) {
+        .regex => |*r| r.fillMaskForCursor(r.cloneCursor(), vocab, words) catch return false,
+        .cfg => |*c| c.fillMaskForCursor(c.cloneCursor(), vocab, words) catch return false,
+        .custom => |cu| cu.vtable.fill_mask_fn(cu.ctx, vocab, words) catch return false,
+    };
+    if (allowed == 0) return false;
+    grammar_rx.clearPaddingBits(vocab.vocab_size, words);
+    if (grammar_rx.isAllOnesMask(vocab.vocab_size, words)) return true;
+    var any_in_logits = false;
+    for (0..logits.len) |vi| {
+        if (!grammar_rx.getMaskBit(words, vi)) {
+            logits[vi] = -1.0e30;
+        } else {
+            any_in_logits = true;
+        }
+    }
+    return any_in_logits;
+}
+
+/// Negative error code returned by Qwen C-ABI spec/devloop entrypoints when the
+/// async grammar mailbox fails closed (timeout, abort, malformed lane, or deadlock).
+pub const STRATA_ERR_ASYNC_GRAMMAR_FAIL_CLOSED: i32 = -13;
+
+pub const BatchSlotDispatchFlags = struct {
+    want_spec: bool = true,
+    needs_sampling: bool = false,
+    needs_host_guard_logits: bool = false,
+    repetition_penalty_non_unit: bool = false,
+    legacy_grammar_active: bool = false,
+    async_grammar_armed: bool = false,
+    host_grammar_active: bool = false,
+};
+
+pub const BatchDispatchMode = enum {
+    batched_spec,
+    batched_gpu_ar,
+    batched_host_ar,
+    split_async_and_host,
+    fail_closed_async_unavailable,
+};
+
+pub const BatchDispatchPlan = struct {
+    mode: BatchDispatchMode,
+    gpu_len: usize = 0,
+    host_len: usize = 0,
+    gpu_indices: [MAX_SLOTS]usize = [_]usize{0} ** MAX_SLOTS,
+    host_indices: [MAX_SLOTS]usize = [_]usize{0} ** MAX_SLOTS,
+};
+
+/// Partitions a continuous batch so `async_grammar_armed` slots NEVER dispatch into
+/// `strata_slot_step_batch` (which has no `gm_rt` hooks) and never share a single
+/// `strata_slot_spec_step_batch_ex` call with legacy GPU grammar bitmap slots (which
+/// disables `use_async_gram` in C++).
+pub fn planBatchDispatch(
+    slots: []const BatchSlotDispatchFlags,
+    has_v14_ex: bool,
+    has_grammar_bitmaps: bool,
+    max_dk_cfg: i32,
+    has_spec_backend: bool,
+) BatchDispatchPlan {
+    var need_logits = false;
+    var need_host_guard_logits = false;
+    var all_want_spec = true;
+    var all_gpu_sampleable = true;
+    var any_legacy_grammar_active = false;
+    var any_async_grammar_active = false;
+    var any_host_grammar_active = false;
+
+    for (slots) |s| {
+        if (s.needs_sampling) need_logits = true;
+        if (s.needs_host_guard_logits) need_host_guard_logits = true;
+        if (!s.want_spec) all_want_spec = false;
+        if (s.repetition_penalty_non_unit) all_gpu_sampleable = false;
+        if (s.legacy_grammar_active) any_legacy_grammar_active = true;
+        if (s.async_grammar_armed) any_async_grammar_active = true;
+        if (s.host_grammar_active) any_host_grammar_active = true;
+    }
+
+    const gpu_grammar_ok = ((!any_legacy_grammar_active) or has_grammar_bitmaps) and
+        !any_host_grammar_active and
+        !(any_async_grammar_active and any_legacy_grammar_active);
+
+    const use_batched_mtp = (gpu_grammar_ok and
+        all_gpu_sampleable and
+        max_dk_cfg > 0 and
+        has_spec_backend and
+        all_want_spec and
+        (has_v14_ex or (!need_logits and !any_async_grammar_active)));
+
+    const use_batched_gpu_ar = (gpu_grammar_ok and
+        !use_batched_mtp and
+        has_v14_ex and
+        all_gpu_sampleable and
+        (need_logits or need_host_guard_logits or any_async_grammar_active));
+
+    var plan = BatchDispatchPlan{ .mode = .batched_host_ar };
+    if (use_batched_mtp) {
+        plan.mode = .batched_spec;
+        for (0..slots.len) |i| plan.gpu_indices[i] = i;
+        plan.gpu_len = slots.len;
+        return plan;
+    }
+    if (use_batched_gpu_ar) {
+        plan.mode = .batched_gpu_ar;
+        for (0..slots.len) |i| plan.gpu_indices[i] = i;
+        plan.gpu_len = slots.len;
+        return plan;
+    }
+    if (!any_async_grammar_active) {
+        plan.mode = .batched_host_ar;
+        for (0..slots.len) |i| plan.host_indices[i] = i;
+        plan.host_len = slots.len;
+        return plan;
+    }
+    if (!has_v14_ex) {
+        plan.mode = .fail_closed_async_unavailable;
+        return plan;
+    }
+    for (slots, 0..) |s, i| {
+        const incompatible_with_async_gpu = !s.async_grammar_armed and
+            (s.repetition_penalty_non_unit or s.host_grammar_active or s.legacy_grammar_active);
+        if (incompatible_with_async_gpu) {
+            plan.host_indices[plan.host_len] = i;
+            plan.host_len += 1;
+        } else {
+            plan.gpu_indices[plan.gpu_len] = i;
+            plan.gpu_len += 1;
+        }
+    }
+    plan.mode = if (plan.host_len == 0) .batched_gpu_ar else .split_async_and_host;
+    return plan;
+}
+
+pub const AsyncGrammarSlotFlags = struct {
+    extra_flags: i32 = 0,
+    row_base: i32 = -1,
+    allow_full_k: bool = true,
+};
+
+pub fn computeAsyncGrammarFlags(
+    in_thinking: bool,
+    async_grammar_wanted: bool,
+    async_grammar_armed: bool,
+) AsyncGrammarSlotFlags {
+    if (in_thinking) {
+        return .{
+            .extra_flags = if (async_grammar_wanted) 16 else 0,
+            .row_base = -1,
+            .allow_full_k = true,
+        };
+    }
+    if (async_grammar_armed) {
+        return .{
+            .extra_flags = MASK_BIT_ASYNC_GRAMMAR,
+            .row_base = -1,
+            .allow_full_k = true,
+        };
+    }
+    return .{};
+}
+
+pub fn isDevloopEligibleForGrammar(any_legacy_grammar_active: bool, _: bool) bool {
+    return !any_legacy_grammar_active;
+}
 
 fn envI32Clamped(name: [:0]const u8, fallback: i32, lo: i32, hi: i32) i32 {
     return @max(lo, @min(hi, http_common.envI32(name, fallback)));
@@ -598,6 +929,8 @@ pub const SamplingParams = struct {
     orbital_live_tail: ?qwen_orbital_live.LiveTailRequest = null, // Qwen Tier 2 (:8086 only) live-tail + recalled ORB1 recall
     orbital_query_pos: i32 = -1,
     orbital_max_l1_blk_hint: u32 = 0,
+    exact_prefix_opts: http_common.ExactPrefixReqOpts = .{},
+    grammar_spec: grammar_req.ParsedGrammarSpec = .none,
 };
 
 pub const SubmitParams = SamplingParams;
@@ -643,12 +976,13 @@ pub const StreamEvent = union(enum) {
     think_close: void,
     tool_call_open: void,
     tool_call_close: void,
+    prefix_miss: http_common.PrefixMissInfo,
     done: DoneStats,
     err: []u8,
 
     pub fn deinit(self: *StreamEvent, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close => {},
+            .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close, .prefix_miss => {},
             .delta => |s| allocator.free(s),
             .done => |*d| d.deinit(allocator),
             .err => |s| allocator.free(s),
@@ -997,6 +1331,28 @@ pub const PrefixCache = struct {
         return null;
     }
 
+    pub fn findEntryByTagHash(
+        self: *const PrefixCache,
+        tag_hash: u64,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+    ) ?PrefixEntry {
+        if (tag_hash == 0 or self.max_entries == 0 or self.entries.items.len == 0) return null;
+        var best: ?PrefixEntry = null;
+        for (self.entries.items) |e| {
+            if (e.tag_hash != tag_hash) continue;
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            const vh = vision.computeVisionPrefixHash(vis_spans, e.tokens.len) orelse continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (best == null or e.tokens.len > best.?.tokens.len) {
+                best = e;
+            }
+        }
+        return best;
+    }
+
     fn estimateBytes(self: *const PrefixCache, n_toks: usize) usize {
         return self.fixed_snap_bytes + n_toks * self.bytes_per_token;
     }
@@ -1144,6 +1500,78 @@ pub const PrefixCache = struct {
         }
         self.misses += 1;
         return null;
+    }
+
+    /// Read-only longest-prefix lookup (no LRU mutation, no hit/miss counter mutation).
+    fn peekLongestPrefixVis(
+        self: *const PrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        allow_exact: bool,
+        for_prefill_only: bool,
+        can_resume_hidden: bool,
+        can_tier_a: bool,
+    ) ?PrefixHit {
+        const min_len: usize = if (allow_exact) 1 else 2;
+        if (self.max_entries == 0 or tokens.len < min_len or self.entries.items.len == 0) return null;
+        var best_entry: ?PrefixEntry = null;
+        var best_len: usize = 0;
+        for (self.entries.items) |e| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            const klen = e.tokens.len;
+            if (klen > tokens.len or klen <= best_len) continue;
+            if (klen == tokens.len) {
+                if (!allow_exact) continue;
+                if (!for_prefill_only) {
+                    const ok_exact = e.has_last_hidden and (can_resume_hidden or (can_tier_a and e.cached_argmax_tok >= 0));
+                    if (!ok_exact) continue;
+                }
+            }
+            const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
+                best_entry = e;
+                best_len = klen;
+            }
+        }
+        if (best_entry) |entry| {
+            return .{
+                .snap_id = entry.snap_id,
+                .prefix_len = best_len,
+                .is_exact = (best_len == tokens.len),
+                .has_last_hidden = entry.has_last_hidden,
+                .cached_argmax_tok = entry.cached_argmax_tok,
+            };
+        }
+        return null;
+    }
+
+    fn hasExactEntryWithoutResumeVis(
+        self: *const PrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        can_resume_hidden: bool,
+        can_tier_a: bool,
+    ) bool {
+        if (self.max_entries == 0 or tokens.len == 0 or self.entries.items.len == 0) return false;
+        const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        var saw_exact = false;
+        for (self.entries.items) |e| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            if (e.tokens.len != tokens.len) continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (!std.mem.eql(i32, tokens, e.tokens)) continue;
+            saw_exact = true;
+            const ok_exact = e.has_last_hidden and (can_resume_hidden or (can_tier_a and e.cached_argmax_tok >= 0));
+            if (ok_exact) return false;
+        }
+        return saw_exact;
     }
 
     fn hasExactResumePrefixVis(
@@ -1550,6 +1978,7 @@ pub const GenRequest = struct {
     prefill_only: bool = false,
     ephemeral_prefix: bool = false,
     prefix_tag_hash: u64 = 0,
+    exact_prefix_opts: http_common.ExactPrefixReqOpts = .{},
     exact_prefix_hit: bool = false,
     exact_has_last_hidden: bool = false,
     exact_cached_argmax: i32 = -1,
@@ -1577,6 +2006,14 @@ pub const GenRequest = struct {
     ban_in_think_tok: i32 = -1,
     ban_tool_call_always: bool = false,
     tool_grammar: ?tool_gram.ToolGrammarState = null,
+    async_grammar_magic: u64 = ASYNC_GRAMMAR_REQ_MAGIC,
+    pending_async_eval: ?grammar_worker.AnyGrammarEvaluator = null,
+    async_grammar_host_eval: ?grammar_worker.AnyGrammarEvaluator = null,
+    async_grammar_wanted: bool = false,
+    async_grammar_armed: bool = false,
+    async_grammar_gen: u64 = 0,
+    async_grammar_slot: i32 = -1,
+    async_grammar_is_tool: bool = false,
     // Lazy Shadow Suffix + wide cursor cache (100% dormant unless shadow cues fire)
     shadow_prompt_utf8: ?[]u8 = null,
     shadow_prompt_decoded: bool = false,
@@ -1614,6 +2051,8 @@ pub const GenRequest = struct {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
             const alloc = self.allocator;
             if (self.tool_grammar) |*tg| tg.deinit();
+            if (self.pending_async_eval) |*ev| ev.deinit(alloc);
+            if (self.async_grammar_host_eval) |*ev| ev.deinit(alloc);
             if (self.shadow_prompt_utf8) |s| alloc.free(s);
             if (self.shadow_json_toks) |s| alloc.free(s);
             if (self.shadow_diff_plus_toks) |s| alloc.free(s);
@@ -1840,6 +2279,8 @@ pub const HealthSnapshot = struct {
     sleep_count: u64 = 0,
     last_sleep_ms: f64 = 0.0,
     last_wake_ms: f64 = 0.0,
+    kv_codec: ?cabi.StrataKvCodecStats = null,
+    async_grammar: ?cabi.StrataAsyncGrammarStats = null,
 };
 
 pub const EngineConfig = struct {
@@ -1907,6 +2348,11 @@ pub const EngineConfig = struct {
     orbital_tier_commit_hash: u64 = 0,
     sleep_on_idle_sec: u64 = 0,
     sleep_level: i32 = 1,
+    lossless_kv_compression: http_common.KvCodecMode = .off,
+    kv_codec_sms: ?i32 = null,
+    kv_codec_green_ctx: bool = false,
+    kv_codec_green_ctx_set: bool = false,
+    async_grammar: http_common.AsyncGrammarMode = .auto,
 };
 
 pub const PrefixDiskPruneStats = struct {
@@ -2200,6 +2646,20 @@ pub const NeuTRServingEngine = struct {
     cached_sleep_count: u64 = 0,
     cached_last_sleep_ms: f64 = 0.0,
     cached_last_wake_ms: f64 = 0.0,
+    codec_grammar_magic: u64 = CODEC_GRAMMAR_STATE_MAGIC,
+    kv_codec_stats_poll_enabled: bool = false,
+    async_grammar_cabi_enabled: bool = false,
+    async_grammar_stats_poll_enabled: bool = false,
+    async_grammar_eos_ids: [16]u32 = [_]u32{0} ** 16,
+    async_grammar_eos_len: usize = 0,
+    token_vocab_view: ?grammar_rx.TokenVocabView = null,
+    async_grammar_mu: std.Thread.Mutex = .{},
+    async_grammar_worker: ?*grammar_worker.AsyncGrammarWorker = null,
+    async_grammar_next_gen: u64 = 1,
+    cached_kv_codec_stats: cabi.StrataKvCodecStats = .{},
+    kv_codec_stats_valid: bool = false,
+    cached_async_grammar_stats: cabi.StrataAsyncGrammarStats = .{},
+    async_grammar_stats_valid: bool = false,
 
     free_slots: std.ArrayList(i32),
     batch_slot_owned: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS,
@@ -2707,6 +3167,61 @@ pub const NeuTRServingEngine = struct {
             null;
         const out_dk_dl = envI32Clamped("STRATA_OUT_DK_DL", 15, 3, 15);
         const burst_sse_coalesce = http_common.envBool("STRATA_BURST_SSE_COALESCE", false);
+        if (cfg.lossless_kv_compression != .off) {
+            if (lib.strata_set_kv_codec_mode) |set_codec_fn| {
+                const sms_arg: i32 = cfg.kv_codec_sms orelse 0;
+                const rc_codec = set_codec_fn(eng_handle, @intFromEnum(cfg.lossless_kv_compression), sms_arg);
+                if (rc_codec < 0) {
+                    std.log.warn("[neutr] strata_set_kv_codec_mode(mode={s}, sms={d}) failed (rc={d}); continuing uncompressed", .{
+                        cfg.lossless_kv_compression.asStr(),
+                        sms_arg,
+                        rc_codec,
+                    });
+                } else {
+                    var codec_st: cabi.StrataKvCodecStats = .{};
+                    var have_codec_st = false;
+                    if (lib.strata_get_kv_codec_stats) |st_fn| {
+                        have_codec_st = (st_fn(eng_handle, &codec_st) >= 0);
+                    }
+                    std.log.info("[neutr] Lossless KV codec ACTIVE (mode={s}, green_ctx={s}, codec_sms={d})", .{
+                        cfg.lossless_kv_compression.asStr(),
+                        if (have_codec_st and codec_st.green_ctx_active != 0) "on" else "off",
+                        if (have_codec_st) codec_st.codec_sms else sms_arg,
+                    });
+                }
+            } else {
+                std.log.warn("[neutr] --lossless-kv-compression={s} requested, but loaded strata library lacks strata_set_kv_codec_mode", .{
+                    cfg.lossless_kv_compression.asStr(),
+                });
+            }
+        }
+
+        const kv_codec_poll_ok = (lib.strata_get_kv_codec_stats != null);
+        var init_kv_codec_stats: cabi.StrataKvCodecStats = .{};
+        var init_kv_codec_valid = false;
+        if (lib.strata_get_kv_codec_stats) |codec_st_fn| {
+            if (codec_st_fn(eng_handle, &init_kv_codec_stats) >= 0) {
+                init_kv_codec_valid = true;
+            }
+        }
+        const async_gram_cabi_ok = (lib.strata_get_grammar_mailbox_ptr != null and lib.strata_slot_set_async_grammar != null);
+        const async_gram_poll_ok = (lib.strata_get_grammar_mailbox_stats != null);
+        var init_async_gram_stats: cabi.StrataAsyncGrammarStats = .{};
+        var init_async_gram_valid = false;
+        if (lib.strata_get_grammar_mailbox_stats) |ag_st_fn| {
+            if (ag_st_fn(eng_handle, &init_async_gram_stats) >= 0) {
+                init_async_gram_valid = true;
+            }
+        }
+        var init_eos_ids: [16]u32 = [_]u32{0} ** 16;
+        var init_eos_len: usize = 0;
+        for (tokenizer.eos_token_ids.items) |eid| {
+            if (eid >= 0 and init_eos_len < init_eos_ids.len) {
+                init_eos_ids[init_eos_len] = @intCast(eid);
+                init_eos_len += 1;
+            }
+        }
+
         const init_orb_armed = cfg.orbital_c2c_armed and cfg.orbital_tier_commit_hash != 0;
         var init_orb_stats: cabi.StrataQwenOrbitalStats = .{};
         if (init_orb_armed) {
@@ -2792,6 +3307,15 @@ pub const NeuTRServingEngine = struct {
             .cached_default_moe_mode = init_moe_mode,
             .cached_cost_planner_stats = init_cost_planner.snapshotStats(),
             .cached_orbital_stats = init_orb_stats,
+            .kv_codec_stats_poll_enabled = kv_codec_poll_ok,
+            .async_grammar_cabi_enabled = async_gram_cabi_ok,
+            .async_grammar_stats_poll_enabled = async_gram_poll_ok,
+            .async_grammar_eos_ids = init_eos_ids,
+            .async_grammar_eos_len = init_eos_len,
+            .cached_kv_codec_stats = init_kv_codec_stats,
+            .kv_codec_stats_valid = init_kv_codec_valid,
+            .cached_async_grammar_stats = init_async_gram_stats,
+            .async_grammar_stats_valid = init_async_gram_valid,
             .free_slots = free_slots,
             .vocab_grammar_idx = vocab_grammar_idx,
             .host_grammar_scratch = host_grammar_scratch,
@@ -2814,6 +3338,7 @@ pub const NeuTRServingEngine = struct {
                 _ = set_cb_fn(self.eng_handle, null, null);
             }
         };
+        self.token_vocab_view = self.buildBorrowedTokenVocabView();
         self.prefix_cache.attachGcpuCoordinators(&self.park_registry, &self.branch_mgr);
 
         self.preseedSharedSam();
@@ -2954,6 +3479,14 @@ pub const NeuTRServingEngine = struct {
         if (self.sched_thread) |th| {
             th.join();
             self.sched_thread = null;
+        }
+        // Strict LIFO teardown: stop/join async grammar worker BEFORE freeing
+        // VocabGrammarIndex or destroying the C++ engine / MappedHost mailbox.
+        if (self.async_grammar_worker) |worker| {
+            worker.stop();
+            worker.deinit();
+            self.allocator.destroy(worker);
+            self.async_grammar_worker = null;
         }
         for (self.waiting.items) |req| req.release();
         self.waiting.deinit();
@@ -3198,7 +3731,209 @@ pub const NeuTRServingEngine = struct {
             .sleep_count = self.cached_sleep_count,
             .last_sleep_ms = self.cached_last_sleep_ms,
             .last_wake_ms = self.cached_last_wake_ms,
+            .kv_codec = if (self.codec_grammar_magic == CODEC_GRAMMAR_STATE_MAGIC and self.kv_codec_stats_valid) self.cached_kv_codec_stats else null,
+            .async_grammar = if (self.codec_grammar_magic == CODEC_GRAMMAR_STATE_MAGIC and self.async_grammar_stats_valid) self.cached_async_grammar_stats else null,
         };
+    }
+
+    fn buildBorrowedTokenVocabView(self: *const NeuTRServingEngine) grammar_rx.TokenVocabView {
+        return grammar_rx.TokenVocabView.fromBorrowedCsr(
+            self.vocab_grammar_idx.vocab_size,
+            self.async_grammar_eos_ids[0..self.async_grammar_eos_len],
+            self.vocab_grammar_idx.bytes_arena,
+            self.vocab_grammar_idx.tok_off,
+            self.vocab_grammar_idx.tok_len,
+            self.vocab_grammar_idx.tok_is_text,
+            self.vocab_grammar_idx.fb_offsets,
+            self.vocab_grammar_idx.fb_tok_ids,
+        );
+    }
+
+    fn ensureTokenVocabView(self: *NeuTRServingEngine) *const grammar_rx.TokenVocabView {
+        if (self.token_vocab_view == null) {
+            self.async_grammar_eos_len = 0;
+            for (self.tokenizer.eos_token_ids.items) |eid| {
+                if (eid >= 0 and self.async_grammar_eos_len < self.async_grammar_eos_ids.len) {
+                    self.async_grammar_eos_ids[self.async_grammar_eos_len] = @intCast(eid);
+                    self.async_grammar_eos_len += 1;
+                }
+            }
+            self.token_vocab_view = self.buildBorrowedTokenVocabView();
+        }
+        return &self.token_vocab_view.?;
+    }
+
+    fn ensureAsyncGrammarWorker(self: *NeuTRServingEngine) ?*grammar_worker.AsyncGrammarWorker {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC) return null;
+        if (self.cfg.async_grammar == .off or !self.async_grammar_cabi_enabled) return null;
+        self.async_grammar_mu.lock();
+        defer self.async_grammar_mu.unlock();
+        if (self.async_grammar_worker) |w| return w;
+
+        const ptr_fn = self.lib.strata_get_grammar_mailbox_ptr orelse return null;
+        var arena_bytes: u64 = 0;
+        const raw_ptr = ptr_fn(self.eng_handle, &arena_bytes) orelse return null;
+        if (arena_bytes == 0) return null;
+
+        const vocab = self.ensureTokenVocabView();
+        const worker = self.allocator.create(grammar_worker.AsyncGrammarWorker) catch return null;
+        worker.* = grammar_worker.AsyncGrammarWorker.init(
+            self.allocator,
+            @ptrCast(raw_ptr),
+            @intCast(arena_bytes),
+            vocab,
+        ) catch {
+            self.allocator.destroy(worker);
+            return null;
+        };
+        worker.start() catch {
+            worker.deinit();
+            self.allocator.destroy(worker);
+            return null;
+        };
+        self.async_grammar_worker = worker;
+        std.log.info("[neutr] Async grammar mailbox worker ACTIVE (arena={d} bytes, mode={s})", .{
+            arena_bytes,
+            self.cfg.async_grammar.asStr(),
+        });
+        return worker;
+    }
+
+    fn armAsyncGrammarForSlot(self: *NeuTRServingEngine, req: *GenRequest) void {
+        if (req.in_thinking) return;
+        const pending_ev = req.pending_async_eval orelse return;
+        if (req.slot_id >= 0 and
+            req.repetition_penalty == 1.0 and
+            self.cfg.async_grammar != .off and
+            self.async_grammar_cabi_enabled)
+        {
+            if (self.ensureAsyncGrammarWorker()) |worker| {
+                if (self.lib.strata_slot_set_async_grammar) |set_fn| {
+                    if (self.lib.strata_slot_clear_async_grammar_carryover) |clr_fn| {
+                        _ = clr_fn(self.eng_handle, req.slot_id);
+                    }
+                    const gen = self.async_grammar_next_gen;
+                    self.async_grammar_next_gen +%= 1;
+                    if (self.async_grammar_next_gen == 0) self.async_grammar_next_gen = 1;
+                    if (set_fn(self.eng_handle, req.slot_id, gen, 1) >= 0) {
+                        if (worker.registerSlot(@intCast(req.slot_id), gen, pending_ev)) |_| {
+                            req.pending_async_eval = null;
+                            req.async_grammar_armed = true;
+                            req.async_grammar_gen = gen;
+                            req.async_grammar_slot = req.slot_id;
+                            return;
+                        } else |_| {
+                            _ = set_fn(self.eng_handle, req.slot_id, 0, 0);
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback when async mailbox is unavailable or repetition_penalty != 1.0 forces host decode.
+        req.async_grammar_host_eval = pending_ev;
+        req.pending_async_eval = null;
+    }
+
+    fn disarmAsyncGrammarForSlot(self: *NeuTRServingEngine, req: *GenRequest) void {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC) return;
+        if (req.async_grammar_magic != ASYNC_GRAMMAR_REQ_MAGIC or !req.async_grammar_armed) return;
+        const sid = if (req.async_grammar_slot >= 0) req.async_grammar_slot else req.slot_id;
+        if (sid >= 0) {
+            if (self.async_grammar_worker) |worker| {
+                worker.unregisterSlot(@intCast(sid), req.async_grammar_gen) catch {};
+            }
+            if (self.async_grammar_cabi_enabled) {
+                if (self.lib.strata_slot_clear_async_grammar_carryover) |clr_fn| {
+                    _ = clr_fn(self.eng_handle, sid);
+                }
+                if (self.lib.strata_slot_set_async_grammar) |set_fn| {
+                    _ = set_fn(self.eng_handle, sid, 0, 0);
+                }
+            }
+        }
+        req.async_grammar_armed = false;
+        req.async_grammar_gen = 0;
+        req.async_grammar_slot = -1;
+    }
+
+    fn clearAllAsyncGrammarCarryover(self: *NeuTRServingEngine) void {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC) return;
+        if (!self.async_grammar_cabi_enabled) return;
+        if (self.lib.strata_slot_clear_async_grammar_carryover) |clr_fn| {
+            for (0..self.max_slots) |s| _ = clr_fn(self.eng_handle, @intCast(s));
+        }
+    }
+
+    fn asyncGrammarReqEpoch(self: *const NeuTRServingEngine) u64 {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC) return 0;
+        if (self.async_grammar_worker) |worker| {
+            return worker.readStatsPod().req_epoch;
+        }
+        return 0;
+    }
+
+    fn confirmAsyncGrammarCommitted(
+        self: *NeuTRServingEngine,
+        req: *const GenRequest,
+        commit_seq: u64,
+        emitted: []const i32,
+    ) void {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC) return;
+        if (req.async_grammar_magic != ASYNC_GRAMMAR_REQ_MAGIC) return;
+        if (!req.async_grammar_armed or req.slot_id < 0 or commit_seq == 0 or emitted.len == 0) return;
+        if (self.async_grammar_worker) |worker| {
+            worker.confirmCommitted(@intCast(req.slot_id), req.async_grammar_gen, commit_seq, emitted) catch {};
+        }
+    }
+
+    fn pollCodecAndGrammarTelemetry(self: *NeuTRServingEngine) void {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC) return;
+        var codec_st: cabi.StrataKvCodecStats = .{};
+        var codec_ok = false;
+        if (self.kv_codec_stats_poll_enabled) {
+            if (self.lib.strata_get_kv_codec_stats) |st_fn| {
+                if (st_fn(self.eng_handle, &codec_st) >= 0) codec_ok = true;
+            }
+        }
+        var ag_st: cabi.StrataAsyncGrammarStats = .{};
+        var ag_ok = false;
+        if (self.async_grammar_stats_poll_enabled) {
+            if (self.lib.strata_get_grammar_mailbox_stats) |st_fn| {
+                if (st_fn(self.eng_handle, &ag_st) >= 0) ag_ok = true;
+            }
+        }
+        if (self.async_grammar_worker) |worker| {
+            const wp = worker.readStatsPod();
+            if (!ag_ok and wp.initialized != 0) {
+                ag_st = .{
+                    .initialized = wp.initialized,
+                    .active_slots = wp.active_slots,
+                    .last_fail_closed = wp.last_fail_closed,
+                    .max_compact_rows = wp.max_compact_rows,
+                    .req_epoch = wp.req_epoch,
+                    .resp_epoch = wp.resp_epoch,
+                    .gpu_wait_hits = wp.gpu_wait_hits,
+                    .gpu_wait_stalls = wp.gpu_wait_stalls,
+                    .gpu_timeouts = wp.gpu_timeouts,
+                    .gpu_wait_ns_total = wp.gpu_wait_ns_total,
+                };
+                ag_ok = true;
+            } else if (ag_ok and wp.active_slots > ag_st.active_slots) {
+                ag_st.active_slots = wp.active_slots;
+            }
+        }
+        if (codec_ok or ag_ok) {
+            self.status_mu.lock();
+            if (codec_ok) {
+                self.cached_kv_codec_stats = codec_st;
+                self.kv_codec_stats_valid = true;
+            }
+            if (ag_ok) {
+                self.cached_async_grammar_stats = ag_st;
+                self.async_grammar_stats_valid = true;
+            }
+            self.status_mu.unlock();
+        }
     }
 
     pub fn recordSpoofAttemptsBlocked(self: *NeuTRServingEngine, count: usize) void {
@@ -3565,6 +4300,7 @@ pub const NeuTRServingEngine = struct {
             }
         }
         // Release idle single/slot KV mappings before VMM unmap
+        self.clearAllAsyncGrammarCarryover();
         self.lib.strata_reset(self.eng_handle);
         if (self.lib.strata_slot_release) |rel_fn| {
             for (0..self.max_slots) |s| rel_fn(self.eng_handle, @intCast(s));
@@ -3704,6 +4440,7 @@ pub const NeuTRServingEngine = struct {
                 _ = pruneNvmePrefixCacheDir(self.allocator, dpc, false);
             }
             if (self.lib.strata_clear_suffix_cache) |sc_fn| sc_fn(self.eng_handle);
+            self.clearAllAsyncGrammarCarryover();
             self.lib.strata_reset(self.eng_handle);
             if (self.lib.strata_slot_release) |rel_fn| {
                 for (0..self.max_slots) |s| rel_fn(self.eng_handle, @intCast(s));
@@ -3798,7 +4535,6 @@ pub const NeuTRServingEngine = struct {
 
     pub fn submit(self: *NeuTRServingEngine, prompt_text: []const u8, params: SamplingParams) !*GenRequest {
         const prompt_tokens = try self.tokenizer.encode(self.allocator, prompt_text);
-        errdefer self.allocator.free(prompt_tokens);
         return self.submitOwnedTokens(prompt_tokens, prompt_text, params);
     }
 
@@ -3809,7 +4545,6 @@ pub const NeuTRServingEngine = struct {
             if (t < 0 or (vocab_n > 0 and t >= vocab_n)) return error.InvalidTokenId;
         }
         const prompt_tokens = try self.allocator.dupe(i32, tokens_in);
-        errdefer self.allocator.free(prompt_tokens);
         return self.submitOwnedTokens(prompt_tokens, null, params);
     }
 
@@ -3895,6 +4630,9 @@ pub const NeuTRServingEngine = struct {
 
         const max_ctx: usize = @intCast(self.model_cfg.max_context);
         if (prompt_tokens.len + 2 >= max_ctx) return error.PromptTooLong;
+        if (params.exact_prefix_opts.require_exact_prefix_tokens) |k_req| {
+            if (k_req > prompt_tokens.len) return error.ExactPrefixTokensExceedPrompt;
+        }
 
         const n_gen: usize = if (params.prefill_only)
             0
@@ -3957,9 +4695,21 @@ pub const NeuTRServingEngine = struct {
             -1;
         var opt_grammar: ?tool_gram.ToolGrammarState = null;
         errdefer if (opt_grammar) |*tg| tg.deinit();
+        var opt_async_eval: ?grammar_worker.AnyGrammarEvaluator = null;
+        errdefer if (opt_async_eval) |*ev| ev.deinit(self.allocator);
+        var async_grammar_is_tool = false;
         const want_tool_grammar = has_tools and !ban_tool_call_always and
             (params.tool_choice.requiresGrammar() or (params.tool_choice == .auto and has_nonempty_allowed));
-        if (want_tool_grammar) {
+        const want_req_grammar = !params.prefill_only and params.grammar_spec.isConstrained();
+        if (want_tool_grammar and want_req_grammar) {
+            return error.ConflictingGrammarConstraints;
+        }
+        if (want_req_grammar) {
+            if (self.cfg.async_grammar == .off) {
+                return error.AsyncGrammarDisabled;
+            }
+            opt_async_eval = try grammar_worker.AnyGrammarEvaluator.fromParsedSpec(self.allocator, params.grammar_spec);
+        } else if (want_tool_grammar) {
             const schema_set = try tool_gram.ToolSchemaSet.fromJsonTools(
                 self.allocator,
                 params.tools_json.?,
@@ -3967,9 +4717,18 @@ pub const NeuTRServingEngine = struct {
                 params.parallel_tool_calls,
                 params.allowed_tools,
             );
-            // Activate immediately on token 0 when thinking is disabled;
-            // when thinking is enabled, keep inactive until `commitThinkClose`!
-            opt_grammar = tool_gram.ToolGrammarState.init(schema_set, !params.started_in_think);
+            if (self.cfg.async_grammar == .on) {
+                opt_async_eval = try ToolGrammarAsyncAdapter.initEvaluator(
+                    self.allocator,
+                    schema_set,
+                    &self.vocab_grammar_idx,
+                );
+                async_grammar_is_tool = true;
+            } else {
+                // Activate immediately on token 0 when thinking is disabled;
+                // when thinking is enabled, keep inactive until `commitThinkClose`!
+                opt_grammar = tool_gram.ToolGrammarState.init(schema_set, !params.started_in_think);
+            }
         }
 
         const domain_sig = params.domain_sig_override orelse batch_affinity.fingerprintCombined(prompt_tokens, prompt_text_opt orelse "");
@@ -4072,6 +4831,12 @@ pub const NeuTRServingEngine = struct {
                 .prefill_only = params.prefill_only,
                 .ephemeral_prefix = params.ephemeral_prefix,
                 .prefix_tag_hash = params.prefix_tag_hash,
+                .exact_prefix_opts = .{
+                    .require_exact_prefix = params.exact_prefix_opts.require_exact_prefix,
+                    .parent_prefix_id = null,
+                    .parent_prefix_hash = params.exact_prefix_opts.parent_prefix_hash,
+                    .require_exact_prefix_tokens = params.exact_prefix_opts.require_exact_prefix_tokens,
+                },
                 .want_spec = want_spec,
                 .needs_sampling = needs_sampling,
                 .prng = std.Random.DefaultPrng.init(seed_val),
@@ -4089,6 +4854,9 @@ pub const NeuTRServingEngine = struct {
                 .ban_in_think_tok = ban_in_think_tok,
                 .ban_tool_call_always = ban_tool_call_always,
                 .tool_grammar = opt_grammar,
+                .pending_async_eval = opt_async_eval,
+                .async_grammar_wanted = (opt_async_eval != null),
+                .async_grammar_is_tool = async_grammar_is_tool,
                 .session_id = owned_session_id,
                 .park_on_finish = park_on_finish,
                 .park_ttl_ms = params.park_ttl_ms,
@@ -4140,6 +4908,7 @@ pub const NeuTRServingEngine = struct {
         self.cached_fern_dual_bank = fern_st;
         self.cached_cost_planner_stats = self.cost_planner.snapshotStats();
         self.status_mu.unlock();
+        self.pollCodecAndGrammarTelemetry();
 
         if (tot != 0.0 and self.cfg.mode == .neutr) {
             std.log.err("[ZIG-STRATA] NeuTR domain telemetry violation! sum={d} latched={d} active={d}", .{
@@ -4193,11 +4962,13 @@ pub const NeuTRServingEngine = struct {
         self.cached_grace_stats = grace_soc.collectStats(&self.grace_suffix, self.grace_ple);
         self.cached_cost_planner_stats = self.cost_planner.snapshotStats();
         self.status_mu.unlock();
+        self.pollCodecAndGrammarTelemetry();
     }
 
     pub fn releaseSlot(self: *NeuTRServingEngine, req: *GenRequest) void {
         if (req.slot_id >= 0) {
             const released_sid = req.slot_id;
+            self.disarmAsyncGrammarForSlot(req);
             self.branch_mgr.detachSlot(released_sid);
             req.branch_attached = false;
             self.grace_suffix.resetSlot(released_sid);
@@ -4403,11 +5174,25 @@ pub const NeuTRServingEngine = struct {
         const need_u: usize = @intCast(need_b);
         if (!dpc.canEnqueueAsync(pos, need_u)) return;
 
-        const buf = self.allocator.alignedAlloc(u8, nvme_pck.PAGE_ALIGN, need_u) catch return;
+        var buf = self.allocator.alignedAlloc(u8, nvme_pck.PAGE_ALIGN, need_u) catch return;
         const written = export_fn(self.eng_handle, slot_id, @intCast(pos), buf.ptr, need_b);
-        if (written != need_b) {
+        if (written <= 0 or written > need_b) {
             self.allocator.free(buf);
             return;
+        }
+        const written_u: usize = @intCast(written);
+        if (written_u < need_u) {
+            if (self.allocator.realloc(buf, written_u)) |shrunk| {
+                buf = shrunk;
+            } else |_| {
+                const shrunk_copy = self.allocator.alignedAlloc(u8, nvme_pck.PAGE_ALIGN, written_u) catch {
+                    self.allocator.free(buf);
+                    return;
+                };
+                @memcpy(shrunk_copy, buf[0..written_u]);
+                self.allocator.free(buf);
+                buf = shrunk_copy;
+            }
         }
         if (!dpc.enqueueAsyncSaveOwnedVis(prefix_toks, buf, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) {
             self.allocator.free(buf);
@@ -5750,6 +6535,9 @@ pub const NeuTRServingEngine = struct {
         if (req.tool_grammar) |*tg| {
             if (tg.isActive() and tg.fsm.kind != .free_or_tool_call) return false;
         }
+        if (!req.in_thinking and (req.async_grammar_armed or req.pending_async_eval != null or req.async_grammar_host_eval != null)) {
+            return false;
+        }
         if (!req.think_guard_enabled or req.ignore_eos) return false;
         if (req.in_thinking) return req.n_gen >= 32 and (req.gen_ids.items.len + 4 < req.n_gen);
         if (!req.is_chat) return false;
@@ -5798,7 +6586,7 @@ pub const NeuTRServingEngine = struct {
         // Tool-grammar requests (`tool_choice="required"` or named function) may emit a single-paragraph
         // thought ending with `...sentence.</think>` without a preceding newline; allow closing cleanly
         // outside open quotes/backticks/code-fences so XML tool grammar activates immediately!
-        const tool_gram_close_ok = (req.tool_grammar != null and st.block == .normal);
+        const tool_gram_close_ok = ((req.tool_grammar != null or req.async_grammar_wanted) and st.block == .normal);
         // Native Qwen4 tight close (`...answer is 204.</think>content`) outside open fences/quotes/indents!
         const tight_qwen4_close_ok = (!at_col0_nl and isTightThinkCloseSafe(slice));
         if (!at_col0_nl and !tool_gram_close_ok and !tight_qwen4_close_ok) return false;
@@ -5956,10 +6744,10 @@ pub const NeuTRServingEngine = struct {
     }
 
     fn reqRequiresUnifiedSlotSpec(req: *const GenRequest) bool {
-        return req.ban_in_think_tok >= 0 or req.ban_tool_call_always or req.tool_grammar != null;
+        return req.ban_in_think_tok >= 0 or req.ban_tool_call_always or req.tool_grammar != null or req.async_grammar_wanted;
     }
 
-    fn applyHostThinkGuard(self: *NeuTRServingEngine, req: *GenRequest, logits: []f32) void {
+    fn applyHostThinkGuard(self: *NeuTRServingEngine, req: *GenRequest, logits: []f32) bool {
         const tg = computeThinkGuard(req);
         const v_len = logits.len;
         // 1. Soft close bias BEFORE hard masks (matches strata_token_select.cuh precedence!)
@@ -6001,6 +6789,20 @@ pub const NeuTRServingEngine = struct {
                 g.applyHostLogitsMask(&self.vocab_grammar_idx, logits, self.host_grammar_scratch);
             }
         }
+        if (!req.in_thinking) {
+            if (req.pending_async_eval) |*ev| {
+                const vocab = self.ensureTokenVocabView();
+                if (!applyAnyEvalHostLogitsMask(ev, vocab, logits, self.host_grammar_scratch)) {
+                    return false;
+                }
+            } else if (req.async_grammar_host_eval) |*ev| {
+                const vocab = self.ensureTokenVocabView();
+                if (!applyAnyEvalHostLogitsMask(ev, vocab, logits, self.host_grammar_scratch)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     fn needsHostGuardLogits(req: *const GenRequest) bool {
@@ -6010,6 +6812,7 @@ pub const NeuTRServingEngine = struct {
         if (req.tool_grammar) |*g| {
             if (g.isActive()) return true;
         }
+        if (!req.in_thinking and (req.pending_async_eval != null or req.async_grammar_host_eval != null)) return true;
         return false;
     }
 
@@ -6046,7 +6849,23 @@ pub const NeuTRServingEngine = struct {
     }
 
     fn selectTokenFromLogits(self: *NeuTRServingEngine, req: *GenRequest, logits: []f32) !i32 {
-        self.applyHostThinkGuard(req, logits);
+        if (!self.applyHostThinkGuard(req, logits)) {
+            if (!req.ignore_eos and self.tokenizer.eos_token_ids.items.len > 0) {
+                const tg_flags = computeThinkGuard(req).flags;
+                const ev_finished = blk_fin: {
+                    if (req.pending_async_eval) |*ev| {
+                        break :blk_fin isAnyEvalFinished(ev);
+                    } else if (req.async_grammar_host_eval) |*ev| {
+                        break :blk_fin isAnyEvalFinished(ev);
+                    }
+                    break :blk_fin false;
+                };
+                if (ev_finished and (tg_flags & tool_gram.MASK_BIT_EOS) == 0) {
+                    return self.tokenizer.eos_token_ids.items[0];
+                }
+            }
+            return error.GrammarMaskFailedClosed;
+        }
         const eff_t = effectiveTemperature(req);
         if (req.needs_sampling and (!(eff_t <= 0.0 or req.top_k == 1) or req.repetition_penalty != 1.0)) {
             return sampleNextToken(
@@ -6136,6 +6955,12 @@ pub const NeuTRServingEngine = struct {
         // otherwise (e.g. ThinkGuard disabled / n_gen < 32), allow up to 2 optional `\n` before `<tool_call>`.
         if (req.tool_grammar) |*g| {
             g.activate(if (from_lookahead) 0 else 2);
+        }
+        if (req.pending_async_eval) |*ev| {
+            if (req.async_grammar_is_tool) {
+                ToolGrammarAsyncAdapter.setLeadingNlRem(ev, if (from_lookahead) 0 else 2);
+            }
+            self.armAsyncGrammarForSlot(req);
         }
         req.event_q.push(.think_close);
     }
@@ -6318,9 +7143,9 @@ pub const NeuTRServingEngine = struct {
                 return false;
             }
             // Hold candidate close for 1 token to verify Qwen3.8's `\n\n` separator (except tiny n_gen < 32
-            // or active tool-grammar requests, which MUST commit immediately so XML grammar constrains the
+            // or active tool-grammar / async-grammar requests, which MUST commit immediately so grammar constrains the
             // very next token instead of letting prose like `</think>I'll...` revert back into thinking!).
-            if (req.think_guard_enabled and req.n_gen >= 32 and req.tool_grammar == null and !(req.rep_loop_count >= 12 and req.think_tokens >= 64)) {
+            if (req.think_guard_enabled and req.n_gen >= 32 and req.tool_grammar == null and !req.async_grammar_wanted and !(req.rep_loop_count >= 12 and req.think_tokens >= 64)) {
                 req.gen_ids.append(tok) catch {
                     req.done = true;
                     return true;
@@ -6383,6 +7208,13 @@ pub const NeuTRServingEngine = struct {
                     if (req.tool_grammar) |*g| {
                         if (g.isActive()) _ = g.advanceToken(&self.vocab_grammar_idx, tok);
                     }
+                    if (req.pending_async_eval) |*ev| {
+                        const vocab = self.ensureTokenVocabView();
+                        _ = ev.advanceCommitted(vocab, tok) catch {};
+                    } else if (req.async_grammar_host_eval) |*ev| {
+                        const vocab = self.ensureTokenVocabView();
+                        _ = ev.advanceCommitted(vocab, tok) catch {};
+                    }
                 }
                 if (is_tc_open) {
                     if (!pre_stop_hit and !tag_stop_hit) {
@@ -6424,6 +7256,13 @@ pub const NeuTRServingEngine = struct {
             if (!just_committed_think_close) {
                 if (req.tool_grammar) |*g| {
                     if (g.isActive()) _ = g.advanceToken(&self.vocab_grammar_idx, tok);
+                }
+                if (req.pending_async_eval) |*ev| {
+                    const vocab = self.ensureTokenVocabView();
+                    _ = ev.advanceCommitted(vocab, tok) catch {};
+                } else if (req.async_grammar_host_eval) |*ev| {
+                    const vocab = self.ensureTokenVocabView();
+                    _ = ev.advanceCommitted(vocab, tok) catch {};
                 }
             }
             if (req.is_chat) {
@@ -6913,11 +7752,213 @@ pub const NeuTRServingEngine = struct {
         return first_tok;
     }
 
+    fn emitPrefixMiss(self: *NeuTRServingEngine, req: *GenRequest, info: http_common.PrefixMissInfo) void {
+        _ = self;
+        req.done = true;
+        if (!req.cancelled.load(.acquire)) {
+            req.event_q.push(.{ .prefix_miss = info });
+        }
+    }
+
+    fn peekDiskStrictPrefixLen(
+        self: *const NeuTRServingEngine,
+        toks: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+    ) usize {
+        const dpc = self.disk_prefix_cache orelse return 0;
+        if (self.lib.strata_slot_import_prefix_state == null or toks.len < 2) return 0;
+        dpc.mu.lock();
+        defer dpc.mu.unlock();
+        var best_len: usize = 0;
+        for (dpc.entries.items) |e| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            const klen = e.tokens.len;
+            if (klen >= toks.len or klen <= best_len) continue;
+            const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (std.mem.eql(i32, toks[0..klen], e.tokens)) {
+                best_len = klen;
+            }
+        }
+        return best_len;
+    }
+
+    fn checkExactPrefixPreAdmit(self: *const NeuTRServingEngine, req: *const GenRequest) ?http_common.PrefixMissInfo {
+        if (!req.exact_prefix_opts.isEnforced()) return null;
+        const toks = req.prompt_tokens;
+        const can_tier_b = (self.lib.strata_resume_lm_head != null);
+        const can_tier_a = !needsHostGuardLogits(req);
+        const allow_exact = req.prefill_only or can_tier_b or can_tier_a;
+
+        const ram_hit = self.prefix_cache.peekLongestPrefixVis(
+            toks,
+            req.yarn_tier,
+            req.loop_passes,
+            req.loop_cd_key,
+            req.vis_spans,
+            allow_exact,
+            req.prefill_only,
+            can_tier_b,
+            can_tier_a,
+        );
+        const ram_len: usize = if (ram_hit) |h| h.prefix_len else 0;
+        const disk_len: usize = if (ram_len < toks.len)
+            self.peekDiskStrictPrefixLen(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)
+        else
+            0;
+        const best_len: usize = @max(ram_len, disk_len);
+
+        if (req.exact_prefix_opts.parent_prefix_hash != 0) {
+            const parent = self.prefix_cache.findEntryByTagHash(
+                req.exact_prefix_opts.parent_prefix_hash,
+                req.yarn_tier,
+                req.loop_passes,
+                req.loop_cd_key,
+                req.vis_spans,
+            ) orelse {
+                return .{
+                    .matched_tokens = best_len,
+                    .required_tokens = req.exact_prefix_opts.require_exact_prefix_tokens orelse 0,
+                    .prompt_tokens = toks.len,
+                    .parent_not_found = true,
+                };
+            };
+            const req_k: usize = if (req.exact_prefix_opts.require_exact_prefix_tokens) |k|
+                @max(parent.tokens.len, k)
+            else
+                parent.tokens.len;
+            const prefix_matches = toks.len >= parent.tokens.len and
+                std.mem.eql(i32, toks[0..parent.tokens.len], parent.tokens);
+            if (!prefix_matches or best_len < req_k) {
+                const exact_no_res = prefix_matches and req_k == toks.len and
+                    self.prefix_cache.hasExactEntryWithoutResumeVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans, can_tier_b, can_tier_a);
+                return .{
+                    .matched_tokens = if (exact_no_res) toks.len else best_len,
+                    .required_tokens = req_k,
+                    .prompt_tokens = toks.len,
+                    .exact_resume_unavailable = exact_no_res,
+                };
+            }
+            return null;
+        }
+
+        if (req.exact_prefix_opts.require_exact_prefix_tokens) |k_req| {
+            if (best_len < k_req) {
+                const exact_no_res = (k_req == toks.len) and
+                    self.prefix_cache.hasExactEntryWithoutResumeVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans, can_tier_b, can_tier_a);
+                return .{
+                    .matched_tokens = if (exact_no_res) toks.len else best_len,
+                    .required_tokens = k_req,
+                    .prompt_tokens = toks.len,
+                    .exact_resume_unavailable = exact_no_res,
+                };
+            }
+            return null;
+        }
+
+        if (ram_hit) |h| {
+            if (h.is_exact and h.prefix_len == toks.len) return null;
+        }
+        const exact_no_res = self.prefix_cache.hasExactEntryWithoutResumeVis(
+            toks,
+            req.yarn_tier,
+            req.loop_passes,
+            req.loop_cd_key,
+            req.vis_spans,
+            can_tier_b,
+            can_tier_a,
+        );
+        return .{
+            .matched_tokens = if (exact_no_res) toks.len else best_len,
+            .required_tokens = toks.len,
+            .prompt_tokens = toks.len,
+            .exact_resume_unavailable = exact_no_res,
+        };
+    }
+
+    fn verifyRestoredExactPrefix(
+        self: *const NeuTRServingEngine,
+        req: *const GenRequest,
+        restored_len: usize,
+    ) ?http_common.PrefixMissInfo {
+        if (!req.exact_prefix_opts.isEnforced()) return null;
+        const toks = req.prompt_tokens;
+        if (req.exact_prefix_opts.parent_prefix_hash != 0) {
+            const parent = self.prefix_cache.findEntryByTagHash(
+                req.exact_prefix_opts.parent_prefix_hash,
+                req.yarn_tier,
+                req.loop_passes,
+                req.loop_cd_key,
+                req.vis_spans,
+            ) orelse {
+                return .{
+                    .matched_tokens = restored_len,
+                    .required_tokens = req.exact_prefix_opts.require_exact_prefix_tokens orelse 0,
+                    .prompt_tokens = toks.len,
+                    .parent_not_found = true,
+                };
+            };
+            const req_k: usize = if (req.exact_prefix_opts.require_exact_prefix_tokens) |k|
+                @max(parent.tokens.len, k)
+            else
+                parent.tokens.len;
+            if (toks.len < parent.tokens.len or
+                !std.mem.eql(i32, toks[0..parent.tokens.len], parent.tokens) or
+                restored_len < req_k)
+            {
+                return .{
+                    .matched_tokens = restored_len,
+                    .required_tokens = req_k,
+                    .prompt_tokens = toks.len,
+                };
+            }
+            return null;
+        }
+        if (req.exact_prefix_opts.require_exact_prefix_tokens) |k_req| {
+            if (restored_len < k_req) {
+                return .{
+                    .matched_tokens = restored_len,
+                    .required_tokens = k_req,
+                    .prompt_tokens = toks.len,
+                };
+            }
+            return null;
+        }
+        if (restored_len != toks.len or !req.exact_prefix_hit) {
+            return .{
+                .matched_tokens = restored_len,
+                .required_tokens = toks.len,
+                .prompt_tokens = toks.len,
+            };
+        }
+        return null;
+    }
+
     fn prefillWithPrefixCache(self: *NeuTRServingEngine, req: *GenRequest, logits_buf: ?[]f32) !i32 {
         const toks = req.prompt_tokens;
         const t0 = std.time.nanoTimestamp();
-        self.noteAdmitted(req, t0);
+        const enforced = req.exact_prefix_opts.isEnforced();
+        if (enforced) {
+            if (self.checkExactPrefixPreAdmit(req)) |miss| {
+                self.emitPrefixMiss(req, miss);
+                return error.PrefixCacheMiss;
+            }
+        } else {
+            self.noteAdmitted(req, t0);
+        }
         var start_pos: usize = self.tryRestorePrefixFromRamOrDisk(req, toks, req.vis_spans);
+        if (enforced) {
+            if (self.verifyRestoredExactPrefix(req, start_pos)) |miss| {
+                self.lib.strata_reset(self.eng_handle);
+                req.prefix_cached_tokens = 0;
+                req.exact_prefix_hit = false;
+                self.emitPrefixMiss(req, miss);
+                return error.PrefixCacheMiss;
+            }
+        }
         if (self.lib.strata_set_single_loop_passes) |slp_fn| {
             _ = slp_fn(self.eng_handle, @intCast(req.loop_passes));
         }
@@ -6932,15 +7973,29 @@ pub const NeuTRServingEngine = struct {
         // Exact-hit Zero-Layer Resume (`start_pos == toks.len`):
         if (start_pos == toks.len) {
             if (req.prefill_only) {
+                if (enforced) self.noteAdmitted(req, t0);
                 const t1_hit = std.time.nanoTimestamp();
                 req.prefill_ms = @as(f64, @floatFromInt(t1_hit - t0)) / 1_000_000.0;
                 return 0;
             }
             if (self.resumeExactHitFirstToken(req, logits_buf)) |res_tok| {
+                if (enforced) self.noteAdmitted(req, t0);
                 _ = try self.auditTelemetry();
                 const t1_res = std.time.nanoTimestamp();
                 req.prefill_ms = @as(f64, @floatFromInt(t1_res - t0)) / 1_000_000.0;
                 return res_tok;
+            }
+            if (enforced) {
+                self.lib.strata_reset(self.eng_handle);
+                req.prefix_cached_tokens = 0;
+                req.exact_prefix_hit = false;
+                self.emitPrefixMiss(req, .{
+                    .matched_tokens = toks.len,
+                    .required_tokens = req.exact_prefix_opts.require_exact_prefix_tokens orelse toks.len,
+                    .prompt_tokens = toks.len,
+                    .exact_resume_unavailable = true,
+                });
+                return error.PrefixCacheMiss;
             }
             // Fallback if resume failed unexpectedly: reset single-seq and run normal prefill
             self.lib.strata_reset(self.eng_handle);
@@ -6948,6 +8003,7 @@ pub const NeuTRServingEngine = struct {
             req.exact_prefix_hit = false;
             start_pos = 0;
         }
+        if (enforced) self.noteAdmitted(req, t0);
 
         if (start_pos == 0 and self.prefix_cache.max_entries >= 2) {
             if (self.findSystemPromptBoundary(toks)) |sys_end| {
@@ -7140,6 +8196,9 @@ pub const NeuTRServingEngine = struct {
             self.finishRequest(req, unsafe_tot);
             return false;
         }
+        if (!req.in_thinking and req.pending_async_eval != null) {
+            self.armAsyncGrammarForSlot(req);
+        }
         return true;
     }
 
@@ -7179,12 +8238,16 @@ pub const NeuTRServingEngine = struct {
             self.finishRequest(req, unsafe_tot);
             return false;
         }
+        if (!req.in_thinking and req.pending_async_eval != null) {
+            self.armAsyncGrammarForSlot(req);
+        }
         return true;
     }
 
     fn isEligibleForBatchPrefill(self: *const NeuTRServingEngine, req: *const GenRequest) bool {
         const toks = req.prompt_tokens;
         if (toks.len == 0) return false;
+        if (req.exact_prefix_opts.isEnforced()) return false;
         if (req.prefill_only) return false;
         if (req.hasVision()) return false;
         if (self.prefix_cache.hasStrictPrefixVis(toks, req.yarn_tier, req.loop_passes, req.loop_cd_key, req.vis_spans)) return false;
@@ -7225,10 +8288,10 @@ pub const NeuTRServingEngine = struct {
         }
     }
 
-    fn admitRequest(self: *NeuTRServingEngine, req: *GenRequest, use_slot_pool: bool, scratch_logits: []f32) bool {
+    pub fn admitRequest(self: *NeuTRServingEngine, req: *GenRequest, use_slot_pool: bool, scratch_logits: []f32) bool {
         const lslice: ?[]f32 = if (!req.prefill_only and needsHostGuardLogits(req)) scratch_logits else null;
         const first_tok = self.prefillWithPrefixCache(req, lslice) catch |err| {
-            self.pushError(req, err);
+            if (err != error.PrefixCacheMiss) self.pushError(req, err);
             return false;
         };
         if (req.prefill_only) {
@@ -7249,7 +8312,7 @@ pub const NeuTRServingEngine = struct {
         if (req.hasVision()) {
             const lslice: ?[]f32 = if (!req.prefill_only and needsHostGuardLogits(req)) scratch_logits else null;
             const first_tok = self.prefillWithPrefixCache(req, lslice) catch |err| {
-                self.pushError(req, err);
+                if (err != error.PrefixCacheMiss) self.pushError(req, err);
                 return .finished;
             };
             if (req.prefill_only) {
@@ -7263,8 +8326,25 @@ pub const NeuTRServingEngine = struct {
         }
         const toks = req.prompt_tokens;
         req.prefill_t0_ns = std.time.nanoTimestamp();
-        self.noteAdmitted(req, req.prefill_t0_ns);
+        const enforced = req.exact_prefix_opts.isEnforced();
+        if (enforced) {
+            if (self.checkExactPrefixPreAdmit(req)) |miss| {
+                self.emitPrefixMiss(req, miss);
+                return .finished;
+            }
+        } else {
+            self.noteAdmitted(req, req.prefill_t0_ns);
+        }
         var start_pos: usize = self.tryRestorePrefixFromRamOrDisk(req, toks, req.vis_spans);
+        if (enforced) {
+            if (self.verifyRestoredExactPrefix(req, start_pos)) |miss| {
+                self.lib.strata_reset(self.eng_handle);
+                req.prefix_cached_tokens = 0;
+                req.exact_prefix_hit = false;
+                self.emitPrefixMiss(req, miss);
+                return .finished;
+            }
+        }
         if (self.lib.strata_set_single_loop_passes) |slp_fn| {
             _ = slp_fn(self.eng_handle, @intCast(req.loop_passes));
         }
@@ -7278,6 +8358,7 @@ pub const NeuTRServingEngine = struct {
         // Exact-hit Zero-Layer Resume (`start_pos == toks.len`):
         if (start_pos == toks.len) {
             if (req.prefill_only) {
+                if (enforced) self.noteAdmitted(req, req.prefill_t0_ns);
                 const t1_hit = std.time.nanoTimestamp();
                 req.prefill_ms = @as(f64, @floatFromInt(t1_hit - req.prefill_t0_ns)) / 1_000_000.0;
                 self.finishPrefillOnly(req, false);
@@ -7285,17 +8366,31 @@ pub const NeuTRServingEngine = struct {
             }
             const lslice_res: ?[]f32 = if (needsHostGuardLogits(req)) scratch_logits else null;
             if (self.resumeExactHitFirstToken(req, lslice_res)) |res_tok| {
+                if (enforced) self.noteAdmitted(req, req.prefill_t0_ns);
                 const t1_res = std.time.nanoTimestamp();
                 req.prefill_ms = @as(f64, @floatFromInt(t1_res - req.prefill_t0_ns)) / 1_000_000.0;
                 const keep_solo_df2 = (!has_active_decoders and req.branch_group_id == null and !self.waiting_flag.load(.acquire) and self.canUseUnconstrainedSoloDf2(req));
                 const use_slot_pool = ((self.max_slots > 1) or (self.lib.strata_slot_spec_step_batch_ex != null)) and !keep_solo_df2;
                 return if (self.finalizeAdmittedPrefill(req, res_tok, use_slot_pool, scratch_logits)) .decoding else .finished;
             }
+            if (enforced) {
+                self.lib.strata_reset(self.eng_handle);
+                req.prefix_cached_tokens = 0;
+                req.exact_prefix_hit = false;
+                self.emitPrefixMiss(req, .{
+                    .matched_tokens = toks.len,
+                    .required_tokens = req.exact_prefix_opts.require_exact_prefix_tokens orelse toks.len,
+                    .prompt_tokens = toks.len,
+                    .exact_resume_unavailable = true,
+                });
+                return .finished;
+            }
             self.lib.strata_reset(self.eng_handle);
             req.prefix_cached_tokens = 0;
             req.exact_prefix_hit = false;
             start_pos = 0;
         }
+        if (enforced) self.noteAdmitted(req, req.prefill_t0_ns);
 
         req.save_sys_boundary = 0;
         if (start_pos == 0 and self.prefix_cache.max_entries >= 2) {
@@ -8855,7 +9950,8 @@ pub const NeuTRServingEngine = struct {
                         req.release();
                         self.releaseSingleSeq();
                     }
-                } else if (!req.needs_sampling and req.loop_passes <= 1 and rem > 0 and self.devloop != null and
+                } else if (!req.needs_sampling and !needsHostGuardLogits(req) and !req.async_grammar_armed and
+                    !reqRequiresUnifiedSlotSpec(req) and req.loop_passes <= 1 and rem > 0 and self.devloop != null and
                     self.lib.strata_devloop_launch_decode != null and self.lib.strata_devloop_finish != null)
                 {
                     req.devloop_used = true;
@@ -8938,6 +10034,7 @@ pub const NeuTRServingEngine = struct {
                             self.pushError(req, err);
                             active.clearRetainingCapacity();
                             req.release();
+                            self.releaseSingleSeq();
                             self.updatePriorityActiveCounters(active.items, prefilling.items);
                             continue;
                         };
@@ -8964,66 +10061,118 @@ pub const NeuTRServingEngine = struct {
                 }
                 self.updatePriorityActiveCounters(active.items, prefilling.items);
             } else {
-                // Continuous batched step across B = active.items.len slots (up to MAX_SLOTS = 32!) simultaneously!
-                const B = active.items.len;
-                var slot_ids: [MAX_SLOTS]i32 = undefined;
-                var toks: [MAX_SLOTS]i32 = undefined;
-                var positions: [MAX_SLOTS]i32 = undefined;
-                var need_logits = false;
-                var need_host_guard_logits = false;
-                var all_want_spec = true;
-                var all_gpu_sampleable = true;
-                var any_grammar_active = false;
+                // Continuous batched step across B_all = active.items.len slots (up to MAX_SLOTS = 64) simultaneously.
+                const B_all = active.items.len;
+                var dispatch_flags: [MAX_SLOTS]BatchSlotDispatchFlags = undefined;
                 for (active.items, 0..) |r, idx| {
-                    slot_ids[idx] = r.slot_id;
-                    toks[idx] = r.cur_tok;
-                    positions[idx] = r.pos;
-                    if (r.needs_sampling) need_logits = true;
-                    if (needsHostGuardLogits(r)) need_host_guard_logits = true;
-                    if (!r.want_spec) all_want_spec = false;
-                    if (r.repetition_penalty != 1.0) all_gpu_sampleable = false;
-                    if (r.tool_grammar) |*g| {
-                        if (g.isActive()) any_grammar_active = true;
-                    }
+                    const legacy_active = if (r.tool_grammar) |*g| g.isActive() else false;
+                    dispatch_flags[idx] = .{
+                        .want_spec = r.want_spec,
+                        .needs_sampling = r.needs_sampling,
+                        .needs_host_guard_logits = needsHostGuardLogits(r),
+                        .repetition_penalty_non_unit = (r.repetition_penalty != 1.0),
+                        .legacy_grammar_active = legacy_active,
+                        .async_grammar_armed = r.async_grammar_armed,
+                        .host_grammar_active = (!r.in_thinking and (r.pending_async_eval != null or r.async_grammar_host_eval != null)),
+                    };
                 }
 
                 const has_v14_ex = (self.lib.strata_slot_spec_step_batch_ex != null);
-                const gpu_grammar_ok = (!any_grammar_active) or (self.lib.strata_slot_set_grammar_bitmaps != null);
-                const df2_batch_eligible = (self.cfg.has_dflash2 and B <= BATCH_SPEC_DEVLOOP_MAX_B);
-                const adapt_batch_k_active = (self.cfg.adaptive_batch_draft_k and B >= 2);
-                const adapt_batch_k: i32 = if (adapt_batch_k_active)
-                    computeAdaptiveBatchDraftK(B, self.cfg.draft_k)
-                else
-                    0;
-                // Batched DFlash2 supports B=1..32 (B<=8 K<=7, B<=16..32 K<=3 with StairCut per-slot pruning); MTP handles B>32 or fallback!
-                // Wave 12 (#3): When `--adaptive-batch-draft-k` is enabled, B>=2 uses deterministic K_eff(B) clamped by draft_k and B*(K+1)<=128, B*K<=112.
-                const max_dk_cfg: i32 = if (adapt_batch_k_active)
-                    adapt_batch_k
-                else if (df2_batch_eligible)
-                    @min(@as(i32, if (B == 1) 15 else 7), @max(self.cfg.draft_k, self.cfg.batch_draft_k))
-                else if (B == 1)
+                const has_grammar_bitmaps = (self.lib.strata_slot_set_grammar_bitmaps != null);
+                const df2_all_eligible = (self.cfg.has_dflash2 and B_all <= BATCH_SPEC_DEVLOOP_MAX_B);
+                const adapt_all_active = (self.cfg.adaptive_batch_draft_k and B_all >= 2);
+                const max_dk_all: i32 = if (adapt_all_active)
+                    computeAdaptiveBatchDraftK(B_all, self.cfg.draft_k)
+                else if (df2_all_eligible)
+                    @min(@as(i32, if (B_all == 1) 15 else 7), @max(self.cfg.draft_k, self.cfg.batch_draft_k))
+                else if (B_all == 1)
                     @max(self.cfg.draft_k, self.cfg.batch_draft_k)
                 else
                     self.cfg.batch_draft_k;
-                const use_batched_mtp = (gpu_grammar_ok and
-                    max_dk_cfg > 0 and
-                    (self.model_cfg.has_mtp != 0 or df2_batch_eligible) and
-                    all_want_spec and
-                    (has_v14_ex or !need_logits));
-                // P0 #1: Route non-spec Pure AR (draft_k == 0) sampled/guarded steps through
-                // on-GPU k_spec_verify_logits_batch (dk=0) instead of 1MB D2H logit copy + CPU sort!
-                const use_batched_gpu_ar = (gpu_grammar_ok and
-                    !use_batched_mtp and
-                    has_v14_ex and
-                    all_gpu_sampleable and
-                    (need_logits or need_host_guard_logits));
 
-                if (use_batched_mtp or use_batched_gpu_ar) {
+                const plan = planBatchDispatch(
+                    dispatch_flags[0..B_all],
+                    has_v14_ex,
+                    has_grammar_bitmaps,
+                    max_dk_all,
+                    self.model_cfg.has_mtp != 0 or df2_all_eligible,
+                );
+
+                if (plan.mode == .fail_closed_async_unavailable) {
+                    var w_fc: usize = 0;
+                    for (active.items) |r_fc| {
+                        if (r_fc.async_grammar_armed) {
+                            self.pushError(r_fc, error.AsyncGrammarDispatchUnavailable);
+                            self.releaseSlot(r_fc);
+                            r_fc.release();
+                        } else {
+                            active.items[w_fc] = r_fc;
+                            w_fc += 1;
+                        }
+                    }
+                    active.items.len = w_fc;
+                    self.updatePriorityActiveCounters(active.items, prefilling.items);
+                    continue;
+                }
+
+                var active_done: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS;
+                var active_errored: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS;
+                var any_finishing_tick = false;
+
+                if (plan.gpu_len > 0) {
+                    const B = plan.gpu_len;
+                    var gpu_reqs: [MAX_SLOTS]*GenRequest = undefined;
+                    var slot_ids: [MAX_SLOTS]i32 = undefined;
+                    var toks: [MAX_SLOTS]i32 = undefined;
+                    var positions: [MAX_SLOTS]i32 = undefined;
+                    var need_logits = false;
+                    var all_want_spec = true;
+                    var any_legacy_grammar_active = false;
+                    var any_async_grammar_active = false;
+                    var was_async_armed: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS;
+                    for (0..B) |idx| {
+                        const orig_i = plan.gpu_indices[idx];
+                        const r = active.items[orig_i];
+                        gpu_reqs[idx] = r;
+                        slot_ids[idx] = r.slot_id;
+                        toks[idx] = r.cur_tok;
+                        positions[idx] = r.pos;
+                        if (r.needs_sampling) need_logits = true;
+                        if (!r.want_spec) all_want_spec = false;
+                        if (r.tool_grammar) |*g| {
+                            if (g.isActive()) any_legacy_grammar_active = true;
+                        }
+                        if (r.async_grammar_armed) {
+                            any_async_grammar_active = true;
+                            was_async_armed[idx] = true;
+                        }
+                    }
+                    const gpu_slice = gpu_reqs[0..B];
+                    const df2_batch_eligible = (self.cfg.has_dflash2 and B <= BATCH_SPEC_DEVLOOP_MAX_B);
+                    const adapt_batch_k_active = (self.cfg.adaptive_batch_draft_k and B >= 2);
+                    const adapt_batch_k: i32 = if (adapt_batch_k_active)
+                        computeAdaptiveBatchDraftK(B, self.cfg.draft_k)
+                    else
+                        0;
+                    const max_dk_cfg: i32 = if (adapt_batch_k_active)
+                        adapt_batch_k
+                    else if (df2_batch_eligible)
+                        @min(@as(i32, if (B == 1) 15 else 7), @max(self.cfg.draft_k, self.cfg.batch_draft_k))
+                    else if (B == 1)
+                        @max(self.cfg.draft_k, self.cfg.batch_draft_k)
+                    else
+                        self.cfg.batch_draft_k;
+                    const use_batched_mtp = (max_dk_cfg > 0 and
+                        (self.model_cfg.has_mtp != 0 or df2_batch_eligible) and
+                        all_want_spec and
+                        (has_v14_ex or (!need_logits and !any_async_grammar_active)));
+
                     var slot_params: [MAX_SLOTS]cabi.SlotSpecParams = undefined;
                     var n_gram_rows: usize = 0;
                     var all_force_dk0 = true;
+                    var bitmap_upload_failed = false;
                     if (self.lib.strata_slot_spec_step_batch_ex != null) {
-                        for (active.items, 0..) |r, idx| {
+                        for (gpu_slice, 0..) |r, idx| {
                             const tg = computeSpecThinkGuard(r);
                             const gram_active = if (r.tool_grammar) |*g| g.isActive() else false;
                             const use_gram_draft_cb = self.grammar_draft_cb_registered and self.grammar_spec_enabled;
@@ -9036,7 +10185,8 @@ pub const NeuTRServingEngine = struct {
                                 gram_active,
                                 use_gram_draft_cb,
                             );
-                            var eff_flags: i32 = tg.flags | td.extra_flags;
+                            const ag_flags = computeAsyncGrammarFlags(r.in_thinking, r.async_grammar_wanted, r.async_grammar_armed);
+                            var eff_flags: i32 = tg.flags | td.extra_flags | ag_flags.extra_flags;
                             var row_base: i32 = -1;
                             const need_hard_loop_break = (r.in_thinking and r.think_guard_enabled and
                                 (r.pending_think_close != .none or
@@ -9053,7 +10203,7 @@ pub const NeuTRServingEngine = struct {
                                 r.ignore_eos,
                                 r.content_rep_loop_count,
                             );
-                            var smax_k: i32 = if (td.slot_max_k < 0 or need_hard_loop_break)
+                            var smax_k: i32 = if (!r.want_spec or td.slot_max_k < 0 or need_hard_loop_break)
                                 @as(i32, -1)
                             else if (need_loop_cap)
                                 @as(i32, 1)
@@ -9076,9 +10226,6 @@ pub const NeuTRServingEngine = struct {
                             if (smax_k >= 0) all_force_dk0 = false;
                             const eff_t_f64: f64 = effectiveTemperature(r);
                             const eff_temp: f32 = if (r.top_k == 1 or eff_t_f64 <= 0.0) 0.0 else @floatCast(eff_t_f64);
-                            // If dual-temperature (thinking_temperature != temperature) is active inside <think>,
-                            // arm bit 16 (kMaskBitStopOnThinkClose) so </think> always ends the speculative round
-                            // and the very first output token immediately switches to output `temperature`!
                             if (r.in_thinking) {
                                 if (eff_t_f64 != r.temperature or r.think_converge or (tg.flags & 4) != 0) eff_flags |= 16;
                             }
@@ -9107,20 +10254,16 @@ pub const NeuTRServingEngine = struct {
                             if (self.lib.strata_slot_set_grammar_bitmaps) |set_bm_fn| {
                                 if (set_bm_fn(self.eng_handle, grammar_bitmap_host.ptr, @intCast(n_gram_rows), @intCast(gram_words)) < 0) {
                                     std.log.err("[ZIG-STRATA] strata_slot_set_grammar_bitmaps failed for {d} rows; failing affected grammar requests", .{n_gram_rows});
-                                    var w_bm: usize = 0;
-                                    for (active.items, 0..) |r_bm, idx_bm| {
+                                    for (gpu_slice, 0..) |r_bm, idx_bm| {
                                         if (slot_params[idx_bm].grammar_row_base >= 0) {
+                                            const orig_i = plan.gpu_indices[idx_bm];
                                             self.pushError(r_bm, error.GrammarBitmapUploadFailed);
-                                            self.releaseSlot(r_bm);
-                                            r_bm.release();
-                                        } else {
-                                            active.items[w_bm] = r_bm;
-                                            w_bm += 1;
+                                            active_done[orig_i] = true;
+                                            active_errored[orig_i] = true;
+                                            any_finishing_tick = true;
                                         }
                                     }
-                                    active.items.len = w_bm;
-                                    self.updatePriorityActiveCounters(active.items, prefilling.items);
-                                    continue;
+                                    bitmap_upload_failed = true;
                                 }
                             }
                         }
@@ -9128,545 +10271,540 @@ pub const NeuTRServingEngine = struct {
                         all_force_dk0 = false;
                     }
 
-                    var dk: i32 = if (!use_batched_mtp or all_force_dk0)
-                        @as(i32, 0)
-                    else if (adapt_batch_k_active) blk_adp: {
-                        var max_alpha: f32 = 0.0;
-                        for (active.items) |r| max_alpha = @max(max_alpha, r.spec_ema_alpha);
-                        break :blk_adp if (max_alpha >= 0.52)
-                            @max(@as(i32, 1), adapt_batch_k)
-                        else
-                            self.chooseAdaptiveDraftK(active.items, max_dk_cfg);
-                    } else if (has_v14_ex)
-                        self.chooseAdaptiveDraftK(active.items, max_dk_cfg)
-                    else
-                        @max(@as(i32, 1), @min(@as(i32, 8), self.cfg.batch_draft_k));
-
-                    // Wave 2D: Marginal-Gain Water-Filling Ragged K_b on heterogeneous B>=2 batches
-                    // (keeps homogeneous greedy batches at slot_max_k=0 so 4-round BatchSpecDevLoop stays active!)
-                    if (B >= 2 and B <= BATCH_SPEC_DEVLOOP_MAX_B and dk >= 2 and use_batched_mtp and !all_force_dk0 and
-                        has_v14_ex and self.cfg.adaptive_depth and self.lib.strata_slot_spec_step_batch_ex != null)
-                    {
-                        var wf_alphas: [MAX_SLOTS]f32 = undefined;
-                        var wf_fixed: [MAX_SLOTS]i32 = undefined;
-                        var wf_rems: [MAX_SLOTS]usize = undefined;
-                        var wf_out_k: [MAX_SLOTS]i32 = undefined;
-                        var wf_any_sampled = false;
-                        var wf_max_t: u8 = 1;
-                        for (active.items, 0..) |r, idx| {
-                            wf_alphas[idx] = r.spec_ema_alpha;
-                            wf_fixed[idx] = slot_params[idx].slot_max_k;
-                            wf_rems[idx] = if (r.n_gen > r.gen_ids.items.len) r.n_gen - r.gen_ids.items.len else 1;
-                            if (slot_params[idx].temp > 0.0) wf_any_sampled = true;
-                            if (r.loop_passes > wf_max_t) wf_max_t = r.loop_passes;
-                        }
-                        if (chooseWaterFillRaggedK(
-                            wf_alphas[0..B],
-                            wf_fixed[0..B],
-                            wf_rems[0..B],
-                            dk,
-                            max_dk_cfg,
-                            wf_max_t,
-                            self.cfg.has_dflash2,
-                            wf_any_sampled,
-                            wf_out_k[0..B],
-                        )) |rag_max_k| {
-                            dk = rag_max_k;
-                            for (0..B) |idx| {
-                                if (slot_params[idx].slot_max_k == 0) {
-                                    slot_params[idx].slot_max_k = wf_out_k[idx];
-                                }
-                            }
-                        }
-                    }
-
-                    // Tier 2A+2B: Publish 262K-token Grace X925 CPU suffix hints & warm PLE rows (<5 us/slot, 0.0 KL!)
-                    if (use_batched_mtp and dk > 0) {
-                        for (active.items) |r_h| {
-                            self.publishGraceSuffixHints(r_h.slot_id, r_h);
-                        }
-                    }
-
-                    // Lever #6 + Phase 4 + Wave-A + v17: On-device CUDA 13.0 conditional graph speculative loop:
-                    //   - B=1 Greedy (Multi-Depth StairCut tap in {0,1,2}) & Sampled / Dual-Temp (0.9->0.6 Exact Block Verification)
-                    //   - Stays active when client passes `stop` sequences (bounded burst <= DEVLOOP_STOP_MAX_RDS, exact trimStopSequences!)
-                    //   - Skips 2 -> 8 ramp on max_slots == 1 (solo serving, zero preemption risk!)
-                    if (B == 1 and dk >= 3 and self.cfg.has_dflash2 and
-                        !any_grammar_active and !all_force_dk0 and self.lib.strata_slot_spec_devloop != null)
-                    {
-                        const r0 = active.items[0];
-                        var sp0 = slot_params[0];
-                        if (r0.in_thinking) sp0.think_mask_flags |= 16;
-                        const rem0: usize = if (r0.n_gen > r0.gen_ids.items.len) r0.n_gen - r0.gen_ids.items.len else 0;
-                        if (rem0 >= 4 and sp0.accept_top_k <= 1 and
-                            sp0.slot_max_k >= 0 and
-                            !(self.max_slots > 1 and self.interactive_waiting_flag.load(.acquire)) and
-                            !self.admin_barrier_flag.load(.acquire) and
-                            !self.stop_flag.load(.acquire))
-                        {
-                            var dl_toks: [256]i32 = undefined;
-                            var dl_eos_saves: i32 = 0;
-                            const eos_slice = self.tokenizer.eos_token_ids.items;
-                            const eos_ptr: ?[*]const i32 = if (eos_slice.len > 0) eos_slice.ptr else null;
-                            const n_eos_i32: i32 = @intCast(@min(eos_slice.len, @as(usize, 8)));
-                            const blk_eos: i32 = if (shouldBlockPrematureEos(r0)) 1 else 0;
-                            const think_max_rds: i32 = self.think_max_rds;
-                            const think_dk_dl: i32 = self.think_dk_dl;
-                            const out_max_rds: i32 = self.out_max_rds_override orelse if (self.cfg.has_dflash2)
-                                DEVLOOP_DEFAULT_MAX_RDS
-                            else if (positions[0] >= 384 and self.model_cfg.suffix_lookup != 0)
-                                3
+                    if (!bitmap_upload_failed) {
+                        var dk: i32 = if (!use_batched_mtp or all_force_dk0)
+                            @as(i32, 0)
+                        else if (adapt_batch_k_active) blk_adp: {
+                            var max_alpha: f32 = 0.0;
+                            for (gpu_slice) |r| max_alpha = @max(max_alpha, r.spec_ema_alpha);
+                            break :blk_adp if (max_alpha >= 0.52)
+                                @max(@as(i32, 1), adapt_batch_k)
                             else
-                                DEVLOOP_DEFAULT_MAX_RDS;
-                            const out_dk_dl: i32 = self.out_dk_dl;
-                            const raw_dk_dl: i32 = @max(self.cfg.draft_k, self.cfg.batch_draft_k);
-                            const dk_dl: i32 = if (sp0.slot_max_k == 0) (if (r0.in_thinking) @min(raw_dk_dl, think_dk_dl) else @min(max_dk_cfg, out_dk_dl)) else dk;
-                            const target_max_rds: i32 = if (r0.in_thinking) think_max_rds else out_max_rds;
-                            const max_rds: i32 = clampDevloopMaxRoundsForThinkGuard(
-                                computeDevloopMaxRoundsEx(
-                                    target_max_rds,
-                                    dk_dl,
-                                    r0.devloop_bursts,
-                                    r0.photon_used and self.photon_decode_lazy and r0.gen_ids.items.len < 24,
-                                    self.max_slots == 1,
-                                    r0.stops.len > 0,
-                                ),
-                                sp0.think_close_bias,
-                                r0.rep_loop_count,
-                            );
-                            const bud0: i32 = @intCast(@min(rem0, @as(usize, DEVLOOP_MAX_BURST_TOKS)));
-                            const t0_dl = std.time.nanoTimestamp();
-                            const rc_dl: i32 = if (r0.ponder_on_fork and r0.loop_passes >= 2 and self.lib.strata_slot_ponder_on_fork != null) blk_pf: {
-                                const rc_pf = self.lib.strata_slot_ponder_on_fork.?(
-                                    self.eng_handle,
-                                    slot_ids[0],
-                                    toks[0],
-                                    positions[0],
-                                    dk_dl,
-                                    max_rds,
-                                    bud0,
-                                    &sp0,
-                                    eos_ptr,
-                                    n_eos_i32,
-                                    if (r0.ignore_eos) 1 else 0,
-                                    blk_eos,
-                                    r0.ponder_tau,
-                                    r0.ponder_omega,
-                                    &dl_toks,
-                                    &dl_eos_saves,
-                                );
-                                if (rc_pf > 0) {
-                                    r0.ponder_used = true;
-                                    break :blk_pf rc_pf;
-                                }
-                                break :blk_pf self.lib.strata_slot_spec_devloop.?(
-                                    self.eng_handle,
-                                    slot_ids[0],
-                                    toks[0],
-                                    positions[0],
-                                    dk_dl,
-                                    max_rds,
-                                    bud0,
-                                    &sp0,
-                                    eos_ptr,
-                                    n_eos_i32,
-                                    if (r0.ignore_eos) 1 else 0,
-                                    blk_eos,
-                                    &dl_toks,
-                                    &dl_eos_saves,
-                                );
-                            } else self.lib.strata_slot_spec_devloop.?(
-                                self.eng_handle,
-                                slot_ids[0],
-                                toks[0],
-                                positions[0],
-                                dk_dl,
-                                max_rds,
-                                bud0,
-                                &sp0,
-                                eos_ptr,
-                                n_eos_i32,
-                                if (r0.ignore_eos) 1 else 0,
-                                blk_eos,
-                                &dl_toks,
-                                &dl_eos_saves,
-                            );
-                            if (rc_dl > 0) {
-                                const t1_dl = std.time.nanoTimestamp();
-                                const dl_us = @as(f64, @floatFromInt(t1_dl - t0_dl)) / 1_000.0;
-                                self.recordCostDecode(1, dl_us / @as(f64, @floatFromInt(@max(@as(i32, 1), max_rds))));
-                                self.branch_mgr.recordSlotDecodeStep(r0.slot_id);
-                                r0.spec_used = true;
-                                r0.devloop_bursts +|= 1;
-                                if (!r0.in_thinking and dl_eos_saves > 0) r0.eos_guard_saves += @intCast(dl_eos_saves);
-                                const n_emit: usize = @intCast(rc_dl);
-                                const last_dl = dl_toks[n_emit - 1];
-                                const was_thinking = r0.in_thinking;
-                                var done0 = false;
-                                self.beginBurstDeltaCoalesce(r0);
-                                {
-                                    defer self.endBurstDeltaCoalesce(r0);
-                                    for (0..n_emit) |j| {
-                                        const nt = dl_toks[j];
-                                        r0.pos += 1;
-                                        r0.cur_tok = nt;
-                                        if (self.acceptToken(r0, nt) or self.isRequestCancelled(r0)) {
-                                            done0 = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (!done0 and n_emit < @as(usize, @intCast(bud0)) and !(was_thinking and last_dl == 248069)) {
-                                    // Exact per-round avg when all max_rds rounds completed!
-                                    const avg_tok_rd: f32 = @as(f32, @floatFromInt(n_emit)) / @as(f32, @floatFromInt(max_rds));
-                                    const avg_acc: f32 = @max(0.0, @min(@as(f32, @floatFromInt(dk)), avg_tok_rd - 1.0));
-                                    const avg_tr: f32 = @min(@as(f32, @floatFromInt(dk)), avg_acc + 1.0);
-                                    r0.spec_ema_acc = 0.70 * r0.spec_ema_acc + 0.30 * avg_acc * 4.0;
-                                    r0.spec_ema_trials = 0.70 * r0.spec_ema_trials + 0.30 * avg_tr * 4.0;
-                                    if (r0.spec_ema_trials > 1e-4) {
-                                        r0.spec_ema_alpha = @max(0.05, @min(0.995, r0.spec_ema_acc / r0.spec_ema_trials));
-                                    }
-                                }
-                                batch_telem_steps += 1;
-                                if (done0 or (batch_telem_steps & 15) == 0) {
-                                    const ut = self.auditTelemetry() catch |err| {
-                                        self.pushError(r0, err);
-                                        self.releaseSlot(r0);
-                                        r0.release();
-                                        active.clearRetainingCapacity();
-                                        self.updatePriorityActiveCounters(active.items, prefilling.items);
-                                        continue;
-                                    };
-                                    if (done0) {
-                                        self.finishRequest(r0, ut);
-                                        self.releaseSlot(r0);
-                                        r0.release();
-                                        active.clearRetainingCapacity();
-                                        self.updatePriorityActiveCounters(active.items, prefilling.items);
-                                    }
-                                }
-                                if (!done0) self.tickPhotonLazy(r0);
-                                continue;
-                            }
-                        }
-                    }
+                                self.chooseAdaptiveDraftK(gpu_slice, max_dk_cfg);
+                        } else if (has_v14_ex)
+                            self.chooseAdaptiveDraftK(gpu_slice, max_dk_cfg)
+                        else
+                            @max(@as(i32, 1), @min(@as(i32, 8), self.cfg.batch_draft_k));
 
-                    // Wave-A Idea #3B + Galaxy G3.1: Batched B=2..32 On-Device CUDA 13.0 Conditional Graph Speculative Loop!
-                    // Runs up to 4 consecutive batched greedy DFlash2 rounds with ZERO host syncs, exiting
-                    // immediately at end-of-round if any slot hits EOS, </think>, or budget.
-                    if (B >= 2 and B <= BATCH_SPEC_DEVLOOP_MAX_B and dk >= 2 and self.cfg.has_dflash2 and
-                        !any_grammar_active and !all_force_dk0 and !self.interactive_waiting_flag.load(.acquire) and
-                        self.lib.strata_slot_spec_devloop_batch != null)
-                    {
-                        var b_ok = true;
-                        var b_buds: [MAX_SLOTS]i32 = undefined;
-                        var b_ign: [MAX_SLOTS]i32 = undefined;
-                        var b_blk: [MAX_SLOTS]i32 = undefined;
-                        var b_sp: [MAX_SLOTS]cabi.SlotSpecParams = undefined;
-                        var max_b_rds: i32 = 4;
-                        for (active.items, 0..) |r, idx| {
-                            const rem_i: usize = if (r.n_gen > r.gen_ids.items.len) r.n_gen - r.gen_ids.items.len else 0;
-                            b_sp[idx] = slot_params[idx];
-                            if (r.in_thinking) b_sp[idx].think_mask_flags |= 16;
-                            if (rem_i < 4 or r.stops.len != 0 or b_sp[idx].temp > 0.0 or
-                                b_sp[idx].accept_top_k > 1 or b_sp[idx].slot_max_k != 0)
-                            {
-                                b_ok = false;
-                                break;
+                        if (B >= 2 and B <= BATCH_SPEC_DEVLOOP_MAX_B and dk >= 2 and use_batched_mtp and !all_force_dk0 and
+                            has_v14_ex and self.cfg.adaptive_depth and self.lib.strata_slot_spec_step_batch_ex != null)
+                        {
+                            var wf_alphas: [MAX_SLOTS]f32 = undefined;
+                            var wf_fixed: [MAX_SLOTS]i32 = undefined;
+                            var wf_rems: [MAX_SLOTS]usize = undefined;
+                            var wf_out_k: [MAX_SLOTS]i32 = undefined;
+                            var wf_any_sampled = false;
+                            var wf_max_t: u8 = 1;
+                            for (gpu_slice, 0..) |r, idx| {
+                                wf_alphas[idx] = r.spec_ema_alpha;
+                                wf_fixed[idx] = slot_params[idx].slot_max_k;
+                                wf_rems[idx] = if (r.n_gen > r.gen_ids.items.len) r.n_gen - r.gen_ids.items.len else 1;
+                                if (slot_params[idx].temp > 0.0) wf_any_sampled = true;
+                                if (r.loop_passes > wf_max_t) wf_max_t = r.loop_passes;
                             }
-                            max_b_rds = clampDevloopMaxRoundsForThinkGuard(max_b_rds, b_sp[idx].think_close_bias, r.rep_loop_count);
-                            b_buds[idx] = @intCast(@min(rem_i, @as(usize, 64)));
-                            b_ign[idx] = if (r.ignore_eos) 1 else 0;
-                            b_blk[idx] = if (shouldBlockPrematureEos(r)) 1 else 0;
-                        }
-                        if (b_ok) {
-                            const b_stride: i32 = 64;
-                            var b_out_toks: [MAX_SLOTS * 64]i32 = undefined;
-                            var b_out_cnts: [MAX_SLOTS]i32 = [_]i32{0} ** MAX_SLOTS;
-                            var b_eos_saves: [MAX_SLOTS]i32 = [_]i32{0} ** MAX_SLOTS;
-                            const eos_slice = self.tokenizer.eos_token_ids.items;
-                            const eos_ptr: ?[*]const i32 = if (eos_slice.len > 0) eos_slice.ptr else null;
-                            const n_eos_i32: i32 = @intCast(@min(eos_slice.len, @as(usize, 8)));
-                            const t0_bdl = std.time.nanoTimestamp();
-                            const rc_bdl = self.lib.strata_slot_spec_devloop_batch.?(
-                                self.eng_handle,
-                                @intCast(B),
-                                &slot_ids,
-                                &toks,
-                                &positions,
+                            if (chooseWaterFillRaggedK(
+                                wf_alphas[0..B],
+                                wf_fixed[0..B],
+                                wf_rems[0..B],
                                 dk,
-                                max_b_rds,
-                                &b_buds,
-                                &b_sp,
-                                eos_ptr,
-                                n_eos_i32,
-                                &b_ign,
-                                &b_blk,
-                                b_stride,
-                                &b_out_toks,
-                                &b_out_cnts,
-                                &b_eos_saves,
-                            );
-                            if (rc_bdl > 0) {
-                                const t1_bdl = std.time.nanoTimestamp();
-                                const bdl_us = @as(f64, @floatFromInt(t1_bdl - t0_bdl)) / 1_000.0;
-                                self.recordCostDecode(B, bdl_us / @as(f64, @floatFromInt(rc_bdl)));
-                                var any_done_b = false;
-                                var finished_b: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS;
-                                const rds_f: f32 = @floatFromInt(rc_bdl);
-                                for (active.items, 0..) |r, idx| {
-                                    self.branch_mgr.recordSlotDecodeStep(r.slot_id);
-                                    r.spec_used = true;
-                                    if (!r.in_thinking and b_eos_saves[idx] > 0) r.eos_guard_saves += @intCast(b_eos_saves[idx]);
-                                    const ng: usize = @intCast(@max(@as(i32, 0), @min(b_out_cnts[idx], b_stride)));
-                                    var d_i = false;
-                                    self.beginBurstDeltaCoalesce(r);
+                                max_dk_cfg,
+                                wf_max_t,
+                                self.cfg.has_dflash2,
+                                wf_any_sampled,
+                                wf_out_k[0..B],
+                            )) |rag_max_k| {
+                                dk = rag_max_k;
+                                for (0..B) |idx| {
+                                    if (slot_params[idx].slot_max_k == 0) {
+                                        slot_params[idx].slot_max_k = wf_out_k[idx];
+                                    }
+                                }
+                            }
+                        }
+
+                        if (use_batched_mtp and dk > 0) {
+                            for (gpu_slice) |r_h| {
+                                self.publishGraceSuffixHints(r_h.slot_id, r_h);
+                            }
+                        }
+
+                        var gpu_step_handled = false;
+
+                        // On-device CUDA 13.0 conditional graph speculative loop (B=1)
+                        if (B == 1 and dk >= 3 and self.cfg.has_dflash2 and
+                            isDevloopEligibleForGrammar(any_legacy_grammar_active, any_async_grammar_active) and
+                            !all_force_dk0 and self.lib.strata_slot_spec_devloop != null)
+                        {
+                            const r0 = gpu_slice[0];
+                            const orig0 = plan.gpu_indices[0];
+                            var sp0 = slot_params[0];
+                            if (r0.in_thinking) sp0.think_mask_flags |= 16;
+                            const rem0: usize = if (r0.n_gen > r0.gen_ids.items.len) r0.n_gen - r0.gen_ids.items.len else 0;
+                            if (rem0 >= 4 and sp0.accept_top_k <= 1 and
+                                sp0.slot_max_k >= 0 and
+                                !(self.max_slots > 1 and self.interactive_waiting_flag.load(.acquire)) and
+                                !self.admin_barrier_flag.load(.acquire) and
+                                !self.stop_flag.load(.acquire))
+                            {
+                                var dl_toks: [256]i32 = undefined;
+                                var dl_eos_saves: i32 = 0;
+                                const eos_slice = self.tokenizer.eos_token_ids.items;
+                                const eos_ptr: ?[*]const i32 = if (eos_slice.len > 0) eos_slice.ptr else null;
+                                const n_eos_i32: i32 = @intCast(@min(eos_slice.len, @as(usize, 8)));
+                                const blk_eos: i32 = if (shouldBlockPrematureEos(r0)) 1 else 0;
+                                const think_max_rds: i32 = self.think_max_rds;
+                                const think_dk_dl: i32 = self.think_dk_dl;
+                                const out_max_rds: i32 = self.out_max_rds_override orelse if (self.cfg.has_dflash2)
+                                    DEVLOOP_DEFAULT_MAX_RDS
+                                else if (positions[0] >= 384 and self.model_cfg.suffix_lookup != 0)
+                                    3
+                                else
+                                    DEVLOOP_DEFAULT_MAX_RDS;
+                                const out_dk_dl: i32 = self.out_dk_dl;
+                                const raw_dk_dl: i32 = @max(self.cfg.draft_k, self.cfg.batch_draft_k);
+                                const dk_dl: i32 = if (sp0.slot_max_k == 0) (if (r0.in_thinking) @min(raw_dk_dl, think_dk_dl) else @min(max_dk_cfg, out_dk_dl)) else dk;
+                                const target_max_rds: i32 = if (r0.in_thinking) think_max_rds else out_max_rds;
+                                const max_rds: i32 = clampDevloopMaxRoundsForThinkGuard(
+                                    computeDevloopMaxRoundsEx(
+                                        target_max_rds,
+                                        dk_dl,
+                                        r0.devloop_bursts,
+                                        r0.photon_used and self.photon_decode_lazy and r0.gen_ids.items.len < 24,
+                                        self.max_slots == 1,
+                                        r0.stops.len > 0,
+                                    ),
+                                    sp0.think_close_bias,
+                                    r0.rep_loop_count,
+                                );
+                                const bud0: i32 = @intCast(@min(rem0, @as(usize, DEVLOOP_MAX_BURST_TOKS)));
+                                const ag_ep_before_dl = if (was_async_armed[0]) self.asyncGrammarReqEpoch() else 0;
+                                const t0_dl = std.time.nanoTimestamp();
+                                const rc_dl: i32 = if (r0.ponder_on_fork and r0.loop_passes >= 2 and self.lib.strata_slot_ponder_on_fork != null) blk_pf: {
+                                    const rc_pf = self.lib.strata_slot_ponder_on_fork.?(
+                                        self.eng_handle,
+                                        slot_ids[0],
+                                        toks[0],
+                                        positions[0],
+                                        dk_dl,
+                                        max_rds,
+                                        bud0,
+                                        &sp0,
+                                        eos_ptr,
+                                        n_eos_i32,
+                                        if (r0.ignore_eos) 1 else 0,
+                                        blk_eos,
+                                        r0.ponder_tau,
+                                        r0.ponder_omega,
+                                        &dl_toks,
+                                        &dl_eos_saves,
+                                    );
+                                    if (rc_pf > 0) {
+                                        r0.ponder_used = true;
+                                        break :blk_pf rc_pf;
+                                    }
+                                    if (rc_pf < -1) break :blk_pf rc_pf;
+                                    break :blk_pf self.lib.strata_slot_spec_devloop.?(
+                                        self.eng_handle,
+                                        slot_ids[0],
+                                        toks[0],
+                                        positions[0],
+                                        dk_dl,
+                                        max_rds,
+                                        bud0,
+                                        &sp0,
+                                        eos_ptr,
+                                        n_eos_i32,
+                                        if (r0.ignore_eos) 1 else 0,
+                                        blk_eos,
+                                        &dl_toks,
+                                        &dl_eos_saves,
+                                    );
+                                } else self.lib.strata_slot_spec_devloop.?(
+                                    self.eng_handle,
+                                    slot_ids[0],
+                                    toks[0],
+                                    positions[0],
+                                    dk_dl,
+                                    max_rds,
+                                    bud0,
+                                    &sp0,
+                                    eos_ptr,
+                                    n_eos_i32,
+                                    if (r0.ignore_eos) 1 else 0,
+                                    blk_eos,
+                                    &dl_toks,
+                                    &dl_eos_saves,
+                                );
+                                if (rc_dl < -1) {
+                                    // Hard fail-closed error (e.g. -13 async grammar timeout/abort/deadlock):
+                                    // terminate slot cleanly rather than falling through to unconstrained decode.
+                                    self.pushError(r0, if (was_async_armed[0] or rc_dl == STRATA_ERR_ASYNC_GRAMMAR_FAIL_CLOSED)
+                                        error.AsyncGrammarFailedClosed
+                                    else
+                                        error.DeviceLoopFailed);
+                                    active_done[orig0] = true;
+                                    active_errored[orig0] = true;
+                                    any_finishing_tick = true;
+                                    gpu_step_handled = true;
+                                } else if (rc_dl > 0) {
+                                    const t1_dl = std.time.nanoTimestamp();
+                                    const dl_us = @as(f64, @floatFromInt(t1_dl - t0_dl)) / 1_000.0;
+                                    self.recordCostDecode(1, dl_us / @as(f64, @floatFromInt(@max(@as(i32, 1), max_rds))));
+                                    self.branch_mgr.recordSlotDecodeStep(r0.slot_id);
+                                    r0.spec_used = true;
+                                    r0.devloop_bursts +|= 1;
+                                    if (!r0.in_thinking and dl_eos_saves > 0) r0.eos_guard_saves += @intCast(dl_eos_saves);
+                                    const n_emit: usize = @intCast(rc_dl);
+                                    const last_dl = dl_toks[n_emit - 1];
+                                    const was_thinking = r0.in_thinking;
+                                    var done0 = false;
+                                    self.beginBurstDeltaCoalesce(r0);
                                     {
-                                        defer self.endBurstDeltaCoalesce(r);
-                                        for (0..ng) |j| {
-                                            const nt = b_out_toks[idx * @as(usize, @intCast(b_stride)) + j];
-                                            r.pos += 1;
-                                            r.cur_tok = nt;
-                                            if (self.acceptToken(r, nt) or self.isRequestCancelled(r)) {
-                                                d_i = true;
+                                        defer self.endBurstDeltaCoalesce(r0);
+                                        for (0..n_emit) |j| {
+                                            const nt = dl_toks[j];
+                                            r0.pos += 1;
+                                            r0.cur_tok = nt;
+                                            if (self.acceptToken(r0, nt) or self.isRequestCancelled(r0)) {
+                                                done0 = true;
                                                 break;
                                             }
                                         }
                                     }
-                                    if (!d_i and self.isRequestCancelled(r)) d_i = true;
-                                    if (!d_i and ng > 0) {
-                                        const avg_tok_rd: f32 = @as(f32, @floatFromInt(ng)) / rds_f;
+                                    if (!done0 and was_async_armed[0]) {
+                                        const ag_ep_after_dl = self.asyncGrammarReqEpoch();
+                                        if (ag_ep_after_dl == ag_ep_before_dl + 1) {
+                                            self.confirmAsyncGrammarCommitted(r0, ag_ep_after_dl, dl_toks[0..n_emit]);
+                                        }
+                                    }
+                                    if (!done0 and n_emit < @as(usize, @intCast(bud0)) and !(was_thinking and last_dl == 248069)) {
+                                        const avg_tok_rd: f32 = @as(f32, @floatFromInt(n_emit)) / @as(f32, @floatFromInt(max_rds));
                                         const avg_acc: f32 = @max(0.0, @min(@as(f32, @floatFromInt(dk)), avg_tok_rd - 1.0));
                                         const avg_tr: f32 = @min(@as(f32, @floatFromInt(dk)), avg_acc + 1.0);
-                                        r.spec_ema_acc = 0.75 * r.spec_ema_acc + 0.25 * avg_acc * rds_f;
-                                        r.spec_ema_trials = 0.75 * r.spec_ema_trials + 0.25 * avg_tr * rds_f;
-                                        if (r.spec_ema_trials > 1e-4) {
-                                            r.spec_ema_alpha = @max(0.05, @min(0.995, r.spec_ema_acc / r.spec_ema_trials));
+                                        r0.spec_ema_acc = 0.70 * r0.spec_ema_acc + 0.30 * avg_acc * 4.0;
+                                        r0.spec_ema_trials = 0.70 * r0.spec_ema_trials + 0.30 * avg_tr * 4.0;
+                                        if (r0.spec_ema_trials > 1e-4) {
+                                            r0.spec_ema_alpha = @max(0.05, @min(0.995, r0.spec_ema_acc / r0.spec_ema_trials));
                                         }
                                     }
-                                    if (d_i) {
-                                        finished_b[idx] = true;
-                                        any_done_b = true;
+                                    if (done0) {
+                                        active_done[orig0] = true;
+                                        any_finishing_tick = true;
                                     }
+                                    batch_telem_steps += 1;
+                                    gpu_step_handled = true;
                                 }
-                                batch_telem_steps += 1;
-                                if (any_done_b or (batch_telem_steps & 15) == 0) {
-                                    const ut = self.auditTelemetry() catch |err| {
-                                        for (active.items) |r| {
-                                            self.pushError(r, err);
-                                            self.releaseSlot(r);
-                                            r.release();
-                                        }
-                                        active.clearRetainingCapacity();
-                                        self.updatePriorityActiveCounters(active.items, prefilling.items);
-                                        continue;
-                                    };
-                                    if (any_done_b) {
-                                        var wi: usize = 0;
-                                        for (active.items, 0..) |r, idx| {
-                                            if (finished_b[idx]) {
-                                                self.finishRequest(r, ut);
-                                                self.releaseSlot(r);
-                                                r.release();
-                                            } else {
-                                                active.items[wi] = r;
-                                                wi += 1;
-                                            }
-                                        }
-                                        active.items.len = wi;
-                                        self.updatePriorityActiveCounters(active.items, prefilling.items);
-                                        if (self.interactive_waiting.load(.acquire) > 0 or self.background_waiting.load(.acquire) > 0) {
-                                            self.waiting_flag.store(true, .release);
-                                        }
-                                    }
-                                }
-                                for (active.items) |r| self.tickPhotonLazy(r);
-                                continue;
                             }
                         }
-                    }
 
-                    const stride: usize = @intCast(dk + 1);
-                    var out_emitted: [MAX_SLOTS * 16]i32 = undefined;
-                    var out_counts: [MAX_SLOTS]i32 = undefined;
-                    var eos_alt: [MAX_SLOTS]i32 = [_]i32{-1} ** MAX_SLOTS;
-                    const t0_sb = std.time.nanoTimestamp();
-                    if (self.lib.strata_slot_spec_step_batch_ex) |spec_ex_fn| {
-                        const use_gram_draft_cb_call = any_grammar_active and self.grammar_draft_cb_registered and self.grammar_spec_enabled;
+                        // Batched B=2..32 on-device CUDA 13.0 conditional graph speculative loop
+                        if (!gpu_step_handled and B >= 2 and B <= BATCH_SPEC_DEVLOOP_MAX_B and dk >= 2 and self.cfg.has_dflash2 and
+                            isDevloopEligibleForGrammar(any_legacy_grammar_active, any_async_grammar_active) and
+                            !all_force_dk0 and !self.interactive_waiting_flag.load(.acquire) and
+                            self.lib.strata_slot_spec_devloop_batch != null)
                         {
-                            if (use_gram_draft_cb_call) {
-                                for (active.items) |r_g| {
-                                    if (r_g.slot_id >= 0 and @as(usize, @intCast(r_g.slot_id)) < MAX_SLOTS) {
-                                        self.grammar_draft_slots[@intCast(r_g.slot_id)] = r_g;
+                            var b_ok = true;
+                            var b_buds: [MAX_SLOTS]i32 = undefined;
+                            var b_ign: [MAX_SLOTS]i32 = undefined;
+                            var b_blk: [MAX_SLOTS]i32 = undefined;
+                            var b_sp: [MAX_SLOTS]cabi.SlotSpecParams = undefined;
+                            var max_b_rds: i32 = 4;
+                            for (gpu_slice, 0..) |r, idx| {
+                                const rem_i: usize = if (r.n_gen > r.gen_ids.items.len) r.n_gen - r.gen_ids.items.len else 0;
+                                b_sp[idx] = slot_params[idx];
+                                if (r.in_thinking) b_sp[idx].think_mask_flags |= 16;
+                                if (rem_i < 4 or r.stops.len != 0 or b_sp[idx].temp > 0.0 or
+                                    b_sp[idx].accept_top_k > 1 or b_sp[idx].slot_max_k != 0)
+                                {
+                                    b_ok = false;
+                                    break;
+                                }
+                                max_b_rds = clampDevloopMaxRoundsForThinkGuard(max_b_rds, b_sp[idx].think_close_bias, r.rep_loop_count);
+                                b_buds[idx] = @intCast(@min(rem_i, @as(usize, 64)));
+                                b_ign[idx] = if (r.ignore_eos) 1 else 0;
+                                b_blk[idx] = if (shouldBlockPrematureEos(r)) 1 else 0;
+                            }
+                            if (b_ok) {
+                                const b_stride: i32 = 64;
+                                var b_out_toks: [MAX_SLOTS * 64]i32 = undefined;
+                                var b_out_cnts: [MAX_SLOTS]i32 = [_]i32{0} ** MAX_SLOTS;
+                                var b_eos_saves: [MAX_SLOTS]i32 = [_]i32{0} ** MAX_SLOTS;
+                                const eos_slice = self.tokenizer.eos_token_ids.items;
+                                const eos_ptr: ?[*]const i32 = if (eos_slice.len > 0) eos_slice.ptr else null;
+                                const n_eos_i32: i32 = @intCast(@min(eos_slice.len, @as(usize, 8)));
+                                const ag_ep_before_bdl = if (any_async_grammar_active) self.asyncGrammarReqEpoch() else 0;
+                                const t0_bdl = std.time.nanoTimestamp();
+                                const rc_bdl = self.lib.strata_slot_spec_devloop_batch.?(
+                                    self.eng_handle,
+                                    @intCast(B),
+                                    &slot_ids,
+                                    &toks,
+                                    &positions,
+                                    dk,
+                                    max_b_rds,
+                                    &b_buds,
+                                    &b_sp,
+                                    eos_ptr,
+                                    n_eos_i32,
+                                    &b_ign,
+                                    &b_blk,
+                                    b_stride,
+                                    &b_out_toks,
+                                    &b_out_cnts,
+                                    &b_eos_saves,
+                                );
+                                if (rc_bdl < -1) {
+                                    for (gpu_slice, 0..) |r, idx| {
+                                        if (was_async_armed[idx] or !any_async_grammar_active) {
+                                            const orig_i = plan.gpu_indices[idx];
+                                            self.pushError(r, if (was_async_armed[idx] or rc_bdl == STRATA_ERR_ASYNC_GRAMMAR_FAIL_CLOSED)
+                                                error.AsyncGrammarFailedClosed
+                                            else
+                                                error.DeviceLoopFailed);
+                                            active_done[orig_i] = true;
+                                            active_errored[orig_i] = true;
+                                            any_finishing_tick = true;
+                                        }
                                     }
+                                    gpu_step_handled = true;
+                                } else if (rc_bdl > 0) {
+                                    const t1_bdl = std.time.nanoTimestamp();
+                                    const ag_ep_after_bdl = if (any_async_grammar_active) self.asyncGrammarReqEpoch() else 0;
+                                    const confirm_bdl_epoch: u64 = if (rc_bdl == 1 and ag_ep_after_bdl == ag_ep_before_bdl + 1) ag_ep_after_bdl else 0;
+                                    const bdl_us = @as(f64, @floatFromInt(t1_bdl - t0_bdl)) / 1_000.0;
+                                    self.recordCostDecode(B, bdl_us / @as(f64, @floatFromInt(rc_bdl)));
+                                    const rds_f: f32 = @floatFromInt(rc_bdl);
+                                    for (gpu_slice, 0..) |r, idx| {
+                                        const orig_i = plan.gpu_indices[idx];
+                                        self.branch_mgr.recordSlotDecodeStep(r.slot_id);
+                                        r.spec_used = true;
+                                        if (!r.in_thinking and b_eos_saves[idx] > 0) r.eos_guard_saves += @intCast(b_eos_saves[idx]);
+                                        const ng: usize = @intCast(@max(@as(i32, 0), @min(b_out_cnts[idx], b_stride)));
+                                        var d_i = false;
+                                        self.beginBurstDeltaCoalesce(r);
+                                        {
+                                            defer self.endBurstDeltaCoalesce(r);
+                                            for (0..ng) |j| {
+                                                const nt = b_out_toks[idx * @as(usize, @intCast(b_stride)) + j];
+                                                r.pos += 1;
+                                                r.cur_tok = nt;
+                                                if (self.acceptToken(r, nt) or self.isRequestCancelled(r)) {
+                                                    d_i = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!d_i and self.isRequestCancelled(r)) d_i = true;
+                                        if (!d_i and was_async_armed[idx] and confirm_bdl_epoch > 0 and ng > 0) {
+                                            const base_off = idx * @as(usize, @intCast(b_stride));
+                                            self.confirmAsyncGrammarCommitted(r, confirm_bdl_epoch, b_out_toks[base_off .. base_off + ng]);
+                                        }
+                                        if (!d_i and ng > 0) {
+                                            const avg_tok_rd: f32 = @as(f32, @floatFromInt(ng)) / rds_f;
+                                            const avg_acc: f32 = @max(0.0, @min(@as(f32, @floatFromInt(dk)), avg_tok_rd - 1.0));
+                                            const avg_tr: f32 = @min(@as(f32, @floatFromInt(dk)), avg_acc + 1.0);
+                                            r.spec_ema_acc = 0.75 * r.spec_ema_acc + 0.25 * avg_acc * rds_f;
+                                            r.spec_ema_trials = 0.75 * r.spec_ema_trials + 0.25 * avg_tr * rds_f;
+                                            if (r.spec_ema_trials > 1e-4) {
+                                                r.spec_ema_alpha = @max(0.05, @min(0.995, r.spec_ema_acc / r.spec_ema_trials));
+                                            }
+                                        }
+                                        if (d_i) {
+                                            active_done[orig_i] = true;
+                                            any_finishing_tick = true;
+                                        }
+                                    }
+                                    batch_telem_steps += 1;
+                                    gpu_step_handled = true;
                                 }
                             }
-                            defer if (use_gram_draft_cb_call) {
-                                for (active.items) |r_g| {
-                                    if (r_g.slot_id >= 0 and @as(usize, @intCast(r_g.slot_id)) < MAX_SLOTS) {
-                                        self.grammar_draft_slots[@intCast(r_g.slot_id)] = null;
+                        }
+
+                        if (!gpu_step_handled) {
+                            const stride: usize = @intCast(dk + 1);
+                            var out_emitted: [MAX_SLOTS * 16]i32 = undefined;
+                            var out_counts: [MAX_SLOTS]i32 = [_]i32{0} ** MAX_SLOTS;
+                            var eos_alt: [MAX_SLOTS]i32 = [_]i32{-1} ** MAX_SLOTS;
+                            const t0_sb = std.time.nanoTimestamp();
+                            const ag_ep_before_ex = if (any_async_grammar_active) self.asyncGrammarReqEpoch() else 0;
+                            const rc_sb: i32 = if (self.lib.strata_slot_spec_step_batch_ex) |spec_ex_fn| blk_ex: {
+                                const use_gram_draft_cb_call = any_legacy_grammar_active and self.grammar_draft_cb_registered and self.grammar_spec_enabled;
+                                if (use_gram_draft_cb_call) {
+                                    for (gpu_slice) |r_g| {
+                                        if (r_g.slot_id >= 0 and @as(usize, @intCast(r_g.slot_id)) < MAX_SLOTS) {
+                                            self.grammar_draft_slots[@intCast(r_g.slot_id)] = r_g;
+                                        }
                                     }
                                 }
-                            };
-                            _ = spec_ex_fn(
+                                defer if (use_gram_draft_cb_call) {
+                                    for (gpu_slice) |r_g| {
+                                        if (r_g.slot_id >= 0 and @as(usize, @intCast(r_g.slot_id)) < MAX_SLOTS) {
+                                            self.grammar_draft_slots[@intCast(r_g.slot_id)] = null;
+                                        }
+                                    }
+                                };
+                                const r_ex = spec_ex_fn(
+                                    self.eng_handle,
+                                    @intCast(B),
+                                    &slot_ids,
+                                    &toks,
+                                    &positions,
+                                    dk,
+                                    &slot_params,
+                                    &out_emitted,
+                                    &out_counts,
+                                );
+                                if (r_ex >= 0) {
+                                    if (self.lib.strata_slot_spec_last_noeos) |noeos_fn| {
+                                        _ = noeos_fn(self.eng_handle, @intCast(B), &eos_alt);
+                                    }
+                                }
+                                break :blk_ex r_ex;
+                            } else self.lib.strata_slot_spec_step_batch(
                                 self.eng_handle,
                                 @intCast(B),
                                 &slot_ids,
                                 &toks,
                                 &positions,
                                 dk,
-                                &slot_params,
                                 &out_emitted,
                                 &out_counts,
                             );
-                        }
-                        if (self.lib.strata_slot_spec_last_noeos) |noeos_fn| {
-                            _ = noeos_fn(self.eng_handle, @intCast(B), &eos_alt);
-                        }
-                    } else {
-                        _ = self.lib.strata_slot_spec_step_batch(
-                            self.eng_handle,
-                            @intCast(B),
-                            &slot_ids,
-                            &toks,
-                            &positions,
-                            dk,
-                            &out_emitted,
-                            &out_counts,
-                        );
-                    }
-                    const t1_sb = std.time.nanoTimestamp();
-                    self.recordCostDecode(B, @as(f64, @floatFromInt(t1_sb - t0_sb)) / 1_000.0);
-                    batch_telem_steps += 1;
-                    var any_finishing = false;
-                    var done_flags: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS;
-                    for (active.items, 0..) |req, idx| {
-                        self.branch_mgr.recordSlotDecodeStep(req.slot_id);
-                        if (use_batched_mtp and dk > 0) req.spec_used = true;
-                        var done_now = false;
-                        const cnt: usize = @intCast(@max(@as(i32, 0), out_counts[idx]));
-                        const slot_forced_dk0 = (self.lib.strata_slot_spec_step_batch_ex != null and slot_params[idx].slot_max_k < 0);
-                        if (dk > 0 and cnt > 0 and !slot_forced_dk0) {
-                            const eff_dk_i: i32 = if (self.lib.strata_slot_spec_step_batch_ex != null and slot_params[idx].slot_max_k > 0)
-                                @min(dk, slot_params[idx].slot_max_k)
-                            else
-                                dk;
-                            const dk_u: usize = @intCast(@max(@as(i32, 1), eff_dk_i));
-                            const acc_u: usize = @min(cnt - 1, dk_u);
-                            // Unbiased geometric survival MLE ratio-of-EMAs: only `min(eff_dk, acc_u + 1)`
-                            // draft positions were actually observed before the first rejection!
-                            const trials_u: usize = @min(dk_u, acc_u + 1);
-                            req.spec_ema_acc = 0.90 * req.spec_ema_acc + @as(f32, @floatFromInt(acc_u));
-                            req.spec_ema_trials = 0.90 * req.spec_ema_trials + @as(f32, @floatFromInt(trials_u));
-                            if (req.spec_ema_trials > 1e-4) {
-                                req.spec_ema_alpha = @max(0.05, @min(0.995, req.spec_ema_acc / req.spec_ema_trials));
-                            }
-                        }
-                        self.beginBurstDeltaCoalesce(req);
-                        {
-                            defer self.endBurstDeltaCoalesce(req);
-                            for (0..cnt) |j| {
-                                var nt = out_emitted[idx * stride + j];
-                                // Mid-round premature EOS guard: EOS is guaranteed to be at j == cnt - 1
-                                // (un-forwarded into KV/GDN), so substituting eos_alt[idx] is 100% bit-exact!
-                                if (j + 1 == cnt and !req.ignore_eos and self.isEos(nt) and
-                                    shouldBlockPrematureEos(req) and eos_alt[idx] >= 0)
-                                {
-                                    nt = eos_alt[idx];
-                                    if (!req.in_thinking) req.eos_guard_saves += 1;
+
+                            if (rc_sb < 0) {
+                                for (gpu_slice, 0..) |req, idx| {
+                                    if (was_async_armed[idx] or !any_async_grammar_active) {
+                                        const orig_i = plan.gpu_indices[idx];
+                                        self.pushError(req, if (was_async_armed[idx] or rc_sb == STRATA_ERR_ASYNC_GRAMMAR_FAIL_CLOSED)
+                                            error.AsyncGrammarFailedClosed
+                                        else
+                                            error.DeviceLoopFailed);
+                                        active_done[orig_i] = true;
+                                        active_errored[orig_i] = true;
+                                        any_finishing_tick = true;
+                                    }
                                 }
-                                req.pos += 1;
-                                req.cur_tok = nt;
-                                if (self.acceptToken(req, nt) or self.isRequestCancelled(req)) {
-                                    done_now = true;
-                                    break;
+                            } else {
+                                const t1_sb = std.time.nanoTimestamp();
+                                const ag_ep_after_ex = if (any_async_grammar_active) self.asyncGrammarReqEpoch() else 0;
+                                const confirm_ex_epoch: u64 = if (ag_ep_after_ex == ag_ep_before_ex + 1) ag_ep_after_ex else 0;
+                                self.recordCostDecode(B, @as(f64, @floatFromInt(t1_sb - t0_sb)) / 1_000.0);
+                                batch_telem_steps += 1;
+                                for (gpu_slice, 0..) |req, idx| {
+                                    const orig_i = plan.gpu_indices[idx];
+                                    self.branch_mgr.recordSlotDecodeStep(req.slot_id);
+                                    if (use_batched_mtp and dk > 0) req.spec_used = true;
+                                    var done_now = false;
+                                    const cnt: usize = @intCast(@max(@as(i32, 0), out_counts[idx]));
+                                    const slot_forced_dk0 = (self.lib.strata_slot_spec_step_batch_ex != null and slot_params[idx].slot_max_k < 0);
+                                    if (dk > 0 and cnt > 0 and !slot_forced_dk0) {
+                                        const eff_dk_i: i32 = if (self.lib.strata_slot_spec_step_batch_ex != null and slot_params[idx].slot_max_k > 0)
+                                            @min(dk, slot_params[idx].slot_max_k)
+                                        else
+                                            dk;
+                                        const dk_u: usize = @intCast(@max(@as(i32, 1), eff_dk_i));
+                                        const acc_u: usize = @min(cnt - 1, dk_u);
+                                        const trials_u: usize = @min(dk_u, acc_u + 1);
+                                        req.spec_ema_acc = 0.90 * req.spec_ema_acc + @as(f32, @floatFromInt(acc_u));
+                                        req.spec_ema_trials = 0.90 * req.spec_ema_trials + @as(f32, @floatFromInt(trials_u));
+                                        if (req.spec_ema_trials > 1e-4) {
+                                            req.spec_ema_alpha = @max(0.05, @min(0.995, req.spec_ema_acc / req.spec_ema_trials));
+                                        }
+                                    }
+                                    self.beginBurstDeltaCoalesce(req);
+                                    {
+                                        defer self.endBurstDeltaCoalesce(req);
+                                        for (0..cnt) |j| {
+                                            var nt = out_emitted[idx * stride + j];
+                                            if (j + 1 == cnt and !req.ignore_eos and self.isEos(nt) and
+                                                shouldBlockPrematureEos(req) and eos_alt[idx] >= 0)
+                                            {
+                                                nt = eos_alt[idx];
+                                                if (!req.in_thinking) req.eos_guard_saves += 1;
+                                            }
+                                            req.pos += 1;
+                                            req.cur_tok = nt;
+                                            if (self.acceptToken(req, nt) or self.isRequestCancelled(req)) {
+                                                done_now = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (done_now or self.isRequestCancelled(req)) {
+                                        active_done[orig_i] = true;
+                                        any_finishing_tick = true;
+                                    } else if (was_async_armed[idx] and confirm_ex_epoch > 0 and cnt > 0) {
+                                        self.confirmAsyncGrammarCommitted(req, confirm_ex_epoch, out_emitted[idx * stride .. idx * stride + cnt]);
+                                    }
                                 }
                             }
                         }
-                        if (done_now or self.isRequestCancelled(req)) {
-                            done_flags[idx] = true;
-                            any_finishing = true;
-                        }
                     }
-                    // Audit GPU telemetry on every finishing request or every 16 batch steps (0 per-step D2H stalls; still 100% fail-closed!)
-                    var unsafe_tot: f64 = 0.0;
-                    if (any_finishing or (batch_telem_steps & 15) == 0) {
-                        unsafe_tot = self.auditTelemetry() catch |err| {
-                            for (active.items) |r| {
-                                self.pushError(r, err);
-                                self.releaseSlot(r);
-                                r.release();
-                            }
-                            active.clearRetainingCapacity();
-                            self.updatePriorityActiveCounters(active.items, prefilling.items);
-                            continue;
-                        };
-                    }
-                    var w: usize = 0;
-                    for (active.items, 0..) |req, idx| {
-                        if (done_flags[idx]) {
-                            self.finishRequest(req, unsafe_tot);
-                            self.releaseSlot(req);
-                            req.release();
-                        } else {
-                            active.items[w] = req;
-                            w += 1;
-                        }
-                    }
-                    active.items.len = w;
-                    self.updatePriorityActiveCounters(active.items, prefilling.items);
-                    if (any_finishing and (self.interactive_waiting.load(.acquire) > 0 or self.background_waiting.load(.acquire) > 0)) {
-                        self.waiting_flag.store(true, .release);
-                    }
-                    for (active.items) |req| self.tickPhotonLazy(req);
-                    continue;
                 }
 
-                var next_toks: [MAX_SLOTS]i32 = undefined;
-                const lptr: ?[*]f32 = if (need_host_guard_logits) batch_logits.ptr else null;
-                const t0_ar = std.time.nanoTimestamp();
-                _ = self.lib.strata_slot_step_batch(
-                    self.eng_handle,
-                    @intCast(B),
-                    &slot_ids,
-                    &toks,
-                    &positions,
-                    &next_toks,
-                    lptr,
-                );
-                const t1_ar = std.time.nanoTimestamp();
-                self.recordCostDecode(B, @as(f64, @floatFromInt(t1_ar - t0_ar)) / 1_000.0);
-                batch_telem_steps += 1;
-                var any_finishing = false;
-                var done_flags: [MAX_SLOTS]bool = [_]bool{false} ** MAX_SLOTS;
-                for (active.items, 0..) |req, idx| {
-                    self.branch_mgr.recordSlotDecodeStep(req.slot_id);
-                    req.pos += 1;
-                    var nt = next_toks[idx];
-                    if (needsHostGuardLogits(req)) {
-                        const row = batch_logits[idx * vocab_n .. (idx + 1) * vocab_n];
-                        nt = self.selectTokenFromLogits(req, row) catch |err| {
-                            self.pushError(req, err);
-                            done_flags[idx] = true;
-                            req.cancelled.store(true, .release);
-                            continue;
-                        };
+                if (plan.host_len > 0) {
+                    const B_host = plan.host_len;
+                    var host_slot_ids: [MAX_SLOTS]i32 = undefined;
+                    var host_toks: [MAX_SLOTS]i32 = undefined;
+                    var host_positions: [MAX_SLOTS]i32 = undefined;
+                    var host_need_guard = false;
+                    for (0..B_host) |idx| {
+                        const r = active.items[plan.host_indices[idx]];
+                        std.debug.assert(!r.async_grammar_armed);
+                        host_slot_ids[idx] = r.slot_id;
+                        host_toks[idx] = r.cur_tok;
+                        host_positions[idx] = r.pos;
+                        if (needsHostGuardLogits(r)) host_need_guard = true;
                     }
-                    req.cur_tok = nt;
-                    if (req.needs_sampling and req.repetition_penalty != 1.0) {
-                        req.seen_tokens.put(nt, {}) catch {};
-                    }
-                    const done_now = self.acceptToken(req, nt);
-                    if (done_now or self.isRequestCancelled(req)) {
-                        done_flags[idx] = true;
-                        any_finishing = true;
+                    var next_toks: [MAX_SLOTS]i32 = undefined;
+                    const lptr: ?[*]f32 = if (host_need_guard) batch_logits.ptr else null;
+                    const t0_ar = std.time.nanoTimestamp();
+                    _ = self.lib.strata_slot_step_batch(
+                        self.eng_handle,
+                        @intCast(B_host),
+                        &host_slot_ids,
+                        &host_toks,
+                        &host_positions,
+                        &next_toks,
+                        lptr,
+                    );
+                    const t1_ar = std.time.nanoTimestamp();
+                    self.recordCostDecode(B_host, @as(f64, @floatFromInt(t1_ar - t0_ar)) / 1_000.0);
+                    batch_telem_steps += 1;
+                    for (0..B_host) |idx| {
+                        const orig_i = plan.host_indices[idx];
+                        const req = active.items[orig_i];
+                        self.branch_mgr.recordSlotDecodeStep(req.slot_id);
+                        req.pos += 1;
+                        var nt = next_toks[idx];
+                        if (needsHostGuardLogits(req)) {
+                            const row = batch_logits[idx * vocab_n .. (idx + 1) * vocab_n];
+                            nt = self.selectTokenFromLogits(req, row) catch |err| {
+                                self.pushError(req, err);
+                                active_done[orig_i] = true;
+                                active_errored[orig_i] = true;
+                                any_finishing_tick = true;
+                                req.cancelled.store(true, .release);
+                                continue;
+                            };
+                        }
+                        req.cur_tok = nt;
+                        if (req.needs_sampling and req.repetition_penalty != 1.0) {
+                            req.seen_tokens.put(nt, {}) catch {};
+                        }
+                        const done_now = self.acceptToken(req, nt);
+                        if (done_now or self.isRequestCancelled(req)) {
+                            active_done[orig_i] = true;
+                            any_finishing_tick = true;
+                        }
                     }
                 }
+
                 var unsafe_tot: f64 = 0.0;
-                if (any_finishing or (batch_telem_steps & 15) == 0) {
+                if (any_finishing_tick or (batch_telem_steps & 15) == 0) {
                     unsafe_tot = self.auditTelemetry() catch |err| {
-                        for (active.items) |r| {
-                            self.pushError(r, err);
+                        for (active.items, 0..) |r, idx| {
+                            if (!active_errored[idx]) self.pushError(r, err);
                             self.releaseSlot(r);
                             r.release();
                         }
@@ -9677,7 +10815,10 @@ pub const NeuTRServingEngine = struct {
                 }
                 var w: usize = 0;
                 for (active.items, 0..) |req, idx| {
-                    if (done_flags[idx]) {
+                    if (active_errored[idx]) {
+                        self.releaseSlot(req);
+                        req.release();
+                    } else if (active_done[idx]) {
                         self.finishRequest(req, unsafe_tot);
                         self.releaseSlot(req);
                         req.release();
@@ -9688,7 +10829,7 @@ pub const NeuTRServingEngine = struct {
                 }
                 active.items.len = w;
                 self.updatePriorityActiveCounters(active.items, prefilling.items);
-                if (any_finishing and (self.interactive_waiting.load(.acquire) > 0 or self.background_waiting.load(.acquire) > 0)) {
+                if (any_finishing_tick and (self.interactive_waiting.load(.acquire) > 0 or self.background_waiting.load(.acquire) > 0)) {
                     self.waiting_flag.store(true, .release);
                 }
                 for (active.items) |req| self.tickPhotonLazy(req);
@@ -11114,6 +12255,9 @@ test "Lane W1: engine acceptToken emits .tool_call_open/.tool_call_close and fin
 
     const MockFree = struct {
         fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
     };
     var dummy: u8 = 0;
     var mock_lib: cabi.StrataLib = undefined;
@@ -11998,6 +13142,9 @@ test "v16.0 burst delta coalescing collapses contiguous deltas and flushes befor
 
     const MockFree = struct {
         fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
     };
     var dummy: u8 = 0;
     var mock_lib: cabi.StrataLib = undefined;
@@ -12306,6 +13453,9 @@ test "v17 devloop stop-sequence bursts trim multi-token stops and </tool_call> w
 
     const MockFree = struct {
         fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
     };
     var dummy: u8 = 0;
     var mock_lib: cabi.StrataLib = undefined;
@@ -12867,4 +14017,896 @@ test "PrefixCache exact-hit resume, ephemeral-first eviction, and DELETE evictEn
     try std.testing.expectEqual(@as(usize, 2), ev2.evicted);
     try std.testing.expectEqual(@as(usize, 1), pc.entries.items.len);
     try std.testing.expectEqual(@as(i32, 4), pc.entries.items[0].snap_id);
+}
+
+test "require_exact_prefix fails closed with zero prefill layers and zero cache mutations before noteAdmitted" {
+    const alloc = std.testing.allocator;
+    const Mock = struct {
+        prefill_calls: usize = 0,
+        restore_calls: usize = 0,
+        reset_calls: usize = 0,
+        resume_ret: i32 = 55,
+
+        fn resetFn(h: *anyopaque) callconv(.c) void {
+            const m: *@This() = @ptrCast(@alignCast(h));
+            m.reset_calls += 1;
+        }
+        fn prefillFn(h: *anyopaque, _: [*]const i32, _: i32, _: i32, logits: ?[*]f32) callconv(.c) i32 {
+            const m: *@This() = @ptrCast(@alignCast(h));
+            m.prefill_calls += 1;
+            if (logits) |lp| {
+                for (0..8) |i| lp[i] = 0.0;
+                lp[2] = 10.0;
+            }
+            return 2;
+        }
+        fn prefixSaveFn(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return 99;
+        }
+        fn prefixRestoreFn(h: *anyopaque, _: i32) callconv(.c) i32 {
+            const m: *@This() = @ptrCast(@alignCast(h));
+            m.restore_calls += 1;
+            return 0;
+        }
+        fn prefixFreeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn singleToSlotFn(_: *anyopaque, _: i32, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn telemFn(_: *anyopaque, ex: *[cabi.CH_COUNT]f32, tl: *[cabi.CH_COUNT]f32) callconv(.c) void {
+            @memset(ex, 0.0);
+            @memset(tl, 0.0);
+        }
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
+        fn resumeLmHeadFn(h: *anyopaque, logits: ?[*]f32) callconv(.c) i32 {
+            const m: *@This() = @ptrCast(@alignCast(h));
+            if (m.resume_ret < 0) return -1;
+            if (logits) |lp| {
+                for (0..8) |i| lp[i] = 0.0;
+                lp[@intCast(m.resume_ret)] = 10.0;
+            }
+            return m.resume_ret;
+        }
+    };
+
+    var m = Mock{};
+    var lib: cabi.StrataLib = undefined;
+    lib.strata_reset = &Mock.resetFn;
+    lib.strata_prefill = &Mock.prefillFn;
+    lib.strata_prefix_save = &Mock.prefixSaveFn;
+    lib.strata_prefix_restore = &Mock.prefixRestoreFn;
+    lib.strata_prefix_free = &Mock.prefixFreeFn;
+    lib.strata_single_to_slot = &Mock.singleToSlotFn;
+    lib.strata_get_telemetry = &Mock.telemFn;
+    lib.strata_get_stats = &Mock.statsFn;
+    lib.strata_get_vmm_stats = null;
+    lib.strata_get_vmm_warm_cap = null;
+    lib.strata_get_fern_dual_bank_stats = null;
+    lib.strata_set_single_loop_passes = null;
+    lib.strata_set_single_loop_cd_omega = null;
+    lib.strata_set_single_yarn = null;
+    lib.strata_prefill_interruptible = null;
+    lib.strata_slot_prefill_photon = null;
+    lib.strata_slot_prefill_photon_ex = null;
+    lib.strata_slot_prefix_state_bytes = null;
+    lib.strata_slot_export_prefix_state = null;
+    lib.strata_slot_import_prefix_state = null;
+    lib.strata_slot_release = null;
+    lib.strata_slot_set_cpu_suffix_hints = null;
+    lib.strata_slot_set_cpu_suffix_hints_ex = null;
+    lib.strata_get_cached_argmax = null;
+    lib.strata_resume_lm_head = &Mock.resumeLmHeadFn;
+    lib.strata_slot_spec_step_batch_ex = null;
+
+    const tok_json =
+        \\{"model":{"vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7},"merges":[]},"added_tokens":[]}
+    ;
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tok_json);
+    defer tok.deinit();
+
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 4, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+    var vg = try tool_gram.VocabGrammarIndex.init(alloc, &tok, 8);
+    defer vg.deinit();
+    const scratch_bm = try alloc.alloc(u32, vg.bitmap_words);
+    defer alloc.free(scratch_bm);
+
+    var eng = NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&m),
+        .model_cfg = .{ .n_layers = 40, .vocab = 8, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 },
+        .tokenizer = &tok,
+        .cfg = .{ .served_models = &.{"m"}, .prefill_chunk = 256, .min_prefix_tokens = 2 },
+        .created_ts = 0,
+        .max_slots = 4,
+        .prefix_cache = PrefixCache.init(alloc, &lib, @ptrCast(&m), 8, 2, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = vg,
+        .host_grammar_scratch = scratch_bm,
+    };
+    defer {
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+    try eng.free_slots.append(0);
+    try eng.free_slots.append(1);
+
+    const parent_hash = http_common.hashPrefixTag("parent-a");
+    const p_parent = [_]i32{ 0, 1, 2, 3 };
+    const p_no_resume = [_]i32{ 4, 5, 6, 7 };
+    try std.testing.expect(eng.prefix_cache.putVisEx(&p_parent, 11, false, 1, 1, 0, &.{}, .{
+        .has_last_hidden = true,
+        .cached_argmax_tok = 2,
+        .tag_hash = parent_hash,
+    }));
+    try std.testing.expect(eng.prefix_cache.putVisEx(&p_no_resume, 12, false, 1, 1, 0, &.{}, .{
+        .has_last_hidden = false,
+        .cached_argmax_tok = -1,
+    }));
+
+    const mkReq = struct {
+        fn build(a: std.mem.Allocator, toks_in: []const i32, opts: http_common.ExactPrefixReqOpts, needs_samp: bool) !*GenRequest {
+            const r = try a.create(GenRequest);
+            r.* = .{
+                .allocator = a,
+                .ref_count = std.atomic.Value(u32).init(1),
+                .prompt_tokens = try a.dupe(i32, toks_in),
+                .n_gen = 4,
+                .temperature = if (needs_samp) 0.5 else 0.0,
+                .top_p = 1.0,
+                .top_k = 0,
+                .min_p = 0.0,
+                .repetition_penalty = 1.0,
+                .stops = try a.alloc([]u8, 0),
+                .is_chat = false,
+                .started_in_think = false,
+                .in_thinking = false,
+                .think_guard_enabled = false,
+                .want_spec = false,
+                .needs_sampling = needs_samp,
+                .prng = std.Random.DefaultPrng.init(1),
+                .event_q = EventQueue.init(a),
+                .cancelled = std.atomic.Value(bool).init(false),
+                .gen_ids = std.ArrayList(i32).init(a),
+                .seen_tokens = std.AutoHashMap(i32, void).init(a),
+                .pending_raw = std.ArrayList(u8).init(a),
+                .decoded_text = std.ArrayList(u8).init(a),
+                .emitted_text = std.ArrayList(u8).init(a),
+                .exact_prefix_opts = opts,
+            };
+            return r;
+        }
+    }.build;
+
+    var scratch_logits: [8]f32 = [_]f32{0.0} ** 8;
+
+    // 1. Cold batch prefill bypasses BatchPrefill whenever exact-prefix is enforced
+    {
+        const r_enf = try mkReq(alloc, &.{ 5, 5, 5, 5 }, .{ .require_exact_prefix = true }, false);
+        defer r_enf.release();
+        try std.testing.expect(!eng.isEligibleForBatchPrefill(r_enf));
+
+        const r_free = try mkReq(alloc, &.{ 5, 5, 5, 5 }, .{}, false);
+        defer r_free.release();
+        try std.testing.expect(eng.isEligibleForBatchPrefill(r_free));
+    }
+
+    // 2. Complete miss fails closed BEFORE noteAdmitted on BOTH admitRequest and admitChunkedStart
+    {
+        const hits_before = eng.prefix_cache.hits;
+        const misses_before = eng.prefix_cache.misses;
+        const r1 = try mkReq(alloc, &.{ 7, 7, 7, 7 }, .{ .require_exact_prefix = true }, false);
+        defer r1.release();
+        try std.testing.expect(!eng.admitRequest(r1, false, &scratch_logits));
+        const ev1 = r1.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev1 == .prefix_miss);
+        try std.testing.expectEqual(@as(usize, 0), ev1.prefix_miss.matched_tokens);
+        try std.testing.expectEqual(@as(usize, 4), ev1.prefix_miss.required_tokens);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+        try std.testing.expectEqual(@as(usize, 0), m.restore_calls);
+        try std.testing.expectEqual(hits_before, eng.prefix_cache.hits);
+        try std.testing.expectEqual(misses_before, eng.prefix_cache.misses);
+
+        const r2 = try mkReq(alloc, &.{ 7, 7, 7, 7 }, .{ .require_exact_prefix = true }, false);
+        defer r2.release();
+        try std.testing.expectEqual(NeuTRServingEngine.AdmitResult.finished, eng.admitChunkedStart(r2, false, 0, &scratch_logits));
+        const ev2 = r2.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev2 == .prefix_miss);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+        try std.testing.expectEqual(@as(usize, 0), m.restore_calls);
+    }
+
+    // 3. Partial hit (4/6 matched) fails closed when bare require_exact_prefix=true
+    {
+        const r = try mkReq(alloc, &.{ 0, 1, 2, 3, 4, 5 }, .{ .require_exact_prefix = true }, false);
+        defer r.release();
+        try std.testing.expect(!eng.admitRequest(r, false, &scratch_logits));
+        const ev = r.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .prefix_miss);
+        try std.testing.expectEqual(@as(usize, 4), ev.prefix_miss.matched_tokens);
+        try std.testing.expectEqual(@as(usize, 6), ev.prefix_miss.required_tokens);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+        try std.testing.expectEqual(@as(usize, 0), m.restore_calls);
+    }
+
+    // 4. Missing parent_prefix_id fails closed with parent_not_found=true
+    {
+        const r = try mkReq(alloc, &.{ 0, 1, 2, 3, 4 }, .{
+            .require_exact_prefix = true,
+            .parent_prefix_hash = http_common.hashPrefixTag("missing-parent"),
+        }, false);
+        defer r.release();
+        try std.testing.expectEqual(NeuTRServingEngine.AdmitResult.finished, eng.admitChunkedStart(r, false, 0, &scratch_logits));
+        const ev = r.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .prefix_miss);
+        try std.testing.expect(ev.prefix_miss.parent_not_found);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+        try std.testing.expectEqual(@as(usize, 0), m.restore_calls);
+    }
+
+    // 5. Exact-resume unavailable: both missing has_last_hidden AND runtime resume failure (-1) fail closed with 0 prefill layers
+    {
+        const r_no_lh = try mkReq(alloc, &p_no_resume, .{ .require_exact_prefix = true }, false);
+        defer r_no_lh.release();
+        try std.testing.expect(!eng.admitRequest(r_no_lh, false, &scratch_logits));
+        const ev = r_no_lh.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .prefix_miss);
+        try std.testing.expect(ev.prefix_miss.exact_resume_unavailable);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+
+        m.resume_ret = -1;
+        defer m.resume_ret = 2;
+        const r_rt = try mkReq(alloc, &p_parent, .{ .require_exact_prefix = true }, true);
+        defer r_rt.release();
+        try std.testing.expectEqual(NeuTRServingEngine.AdmitResult.finished, eng.admitChunkedStart(r_rt, false, 0, &scratch_logits));
+        const ev_rt = r_rt.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev_rt == .prefix_miss);
+        try std.testing.expect(ev_rt.prefix_miss.exact_resume_unavailable);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+    }
+
+    // 6. Exact hit succeeds with 0 prefill layers and emits .admitted
+    {
+        m.prefill_calls = 0;
+        const r = try mkReq(alloc, &p_parent, .{ .require_exact_prefix = true }, false);
+        defer r.release();
+        try std.testing.expect(eng.admitRequest(r, false, &scratch_logits));
+        const ev = r.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .admitted);
+        try std.testing.expectEqual(@as(usize, 0), m.prefill_calls);
+        try std.testing.expectEqual(@as(usize, 4), r.prefix_cached_tokens);
+        try std.testing.expect(r.exact_prefix_hit);
+    }
+
+    // 7. Matching parent_prefix_id succeeds and prefills suffix
+    {
+        m.prefill_calls = 0;
+        const r = try mkReq(alloc, &.{ 0, 1, 2, 3, 4, 5 }, .{
+            .require_exact_prefix = true,
+            .parent_prefix_hash = parent_hash,
+        }, false);
+        defer r.release();
+        try std.testing.expect(eng.admitRequest(r, false, &scratch_logits));
+        const ev = r.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .admitted);
+        try std.testing.expectEqual(@as(usize, 4), r.prefix_cached_tokens);
+        try std.testing.expectEqual(@as(usize, 1), m.prefill_calls);
+    }
+
+    // 8. require_exact_prefix_tokens=4 succeeds on 6-token prompt sharing 4-token prefix, and K > prompt_len fails in submitTokens
+    {
+        m.prefill_calls = 0;
+        const r = try mkReq(alloc, &.{ 0, 1, 2, 3, 6, 7 }, .{
+            .require_exact_prefix = true,
+            .require_exact_prefix_tokens = 4,
+        }, false);
+        defer r.release();
+        try std.testing.expect(eng.admitRequest(r, false, &scratch_logits));
+        const ev = r.event_q.popTimeout(0) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .admitted);
+        try std.testing.expectEqual(@as(usize, 4), r.prefix_cached_tokens);
+        try std.testing.expectEqual(@as(usize, 1), m.prefill_calls);
+
+        try std.testing.expectError(error.ExactPrefixTokensExceedPrompt, eng.submitTokens(&.{ 0, 1, 2, 3 }, .{
+            .exact_prefix_opts = .{
+                .require_exact_prefix = true,
+                .require_exact_prefix_tokens = 5,
+            },
+        }));
+    }
+}
+
+test "maybeEnqueueDiskPrefixSave shrinks variable-length NTLK compressed payload cleanly" {
+    const alloc = std.testing.allocator;
+    const MockExport = struct {
+        need_bytes: i64 = 16384,
+        written_bytes: i64 = 3127,
+
+        fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
+        fn stateBytesFn(h: *anyopaque, _: i32, _: i32) callconv(.c) i64 {
+            const m: *@This() = @ptrCast(@alignCast(h));
+            return m.need_bytes;
+        }
+        fn exportFn(h: *anyopaque, _: i32, _: i32, out_ptr: [*]u8, cap_bytes: i64) callconv(.c) i64 {
+            const m: *@This() = @ptrCast(@alignCast(h));
+            if (m.written_bytes <= 0 or m.written_bytes > cap_bytes) return m.written_bytes;
+            const n: usize = @intCast(m.written_bytes);
+            out_ptr[0] = 'N';
+            out_ptr[1] = 'T';
+            out_ptr[2] = 'L';
+            out_ptr[3] = 'K';
+            for (4..n) |i| out_ptr[i] = @intCast((i * 31) & 0xFF);
+            return m.written_bytes;
+        }
+    };
+
+    var m = MockExport{};
+    var lib: cabi.StrataLib = undefined;
+    lib.strata_prefix_free = &MockExport.freeFn;
+    lib.strata_slot_prefix_state_bytes = &MockExport.stateBytesFn;
+    lib.strata_slot_export_prefix_state = &MockExport.exportFn;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const model_cfg = cabi.Qwen38Config{ .n_layers = 40, .vocab = 16, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 };
+    const id = nvme_pck.ModelIdentity.fromConfig(model_cfg, .fp16, false, false, 0, "codec-test");
+    const dpc = try nvme_pck.NvmePrefixCache.init(alloc, .{
+        .dir_path = dir_path,
+        .max_disk_gb = 1.0,
+        .min_tokens = 4,
+        .spawn_writer_thread = true,
+    }, id);
+    defer dpc.deinit();
+
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 2, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+
+    var eng = NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&m),
+        .model_cfg = model_cfg,
+        .tokenizer = undefined,
+        .cfg = .{ .served_models = &.{"m"} },
+        .created_ts = 0,
+        .max_slots = 2,
+        .prefix_cache = PrefixCache.init(alloc, &lib, @ptrCast(&m), 4, 2, 0, 100, 100),
+        .disk_prefix_cache = dpc,
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = undefined,
+        .host_grammar_scratch = &.{},
+    };
+    defer {
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    const p_toks = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var req = GenRequest{
+        .allocator = alloc,
+        .ref_count = std.atomic.Value(u32).init(1),
+        .prompt_tokens = try alloc.dupe(i32, &p_toks),
+        .n_gen = 4,
+        .temperature = 0.0,
+        .top_p = 1.0,
+        .top_k = 0,
+        .min_p = 0.0,
+        .repetition_penalty = 1.0,
+        .stops = try alloc.alloc([]u8, 0),
+        .is_chat = false,
+        .started_in_think = false,
+        .in_thinking = false,
+        .want_spec = false,
+        .needs_sampling = false,
+        .prng = std.Random.DefaultPrng.init(1),
+        .event_q = EventQueue.init(alloc),
+        .cancelled = std.atomic.Value(bool).init(false),
+        .gen_ids = std.ArrayList(i32).init(alloc),
+        .seen_tokens = std.AutoHashMap(i32, void).init(alloc),
+        .pending_raw = std.ArrayList(u8).init(alloc),
+        .decoded_text = std.ArrayList(u8).init(alloc),
+        .emitted_text = std.ArrayList(u8).init(alloc),
+    };
+    defer {
+        alloc.free(req.prompt_tokens);
+        alloc.free(req.stops);
+        req.event_q.deinit();
+        req.gen_ids.deinit();
+        req.seen_tokens.deinit();
+        req.pending_raw.deinit();
+        req.decoded_text.deinit();
+        req.emitted_text.deinit();
+    }
+
+    // 1. Variable-length NTLK payload (3127 < 16384) shrinks cleanly & persists exact compressed length
+    eng.maybeEnqueueDiskPrefixSave(&req, 0, 8);
+    dpc.flushPending();
+    const st = dpc.stats();
+    try std.testing.expectEqual(@as(u64, 1), st.saves);
+    try std.testing.expect(st.bytes_saved < 16384);
+
+    var hit = dpc.findAndLoadLongestPrefixVis(&p_toks, 1, 1, 0, &.{}, true, 0) orelse return error.TestUnexpectedResult;
+    defer hit.deinit(alloc);
+    try std.testing.expect(hit.isCompressedNtlk());
+    try std.testing.expectEqual(@as(usize, 3127), hit.payload.len);
+    try std.testing.expectEqualStrings("NTLK", hit.payload[0..4]);
+
+    // 2. Invalid written <= 0 or written > need_b is rejected cleanly without leak
+    m.written_bytes = 0;
+    eng.maybeEnqueueDiskPrefixSave(&req, 0, 6);
+    m.written_bytes = 20000;
+    eng.maybeEnqueueDiskPrefixSave(&req, 0, 6);
+    dpc.flushPending();
+    try std.testing.expectEqual(@as(u64, 1), dpc.stats().saves);
+}
+
+test "async grammar routing, MASK_BIT_ASYNC_GRAMMAR flags, W>1 DevLoop eligibility, and mailbox worker lifecycle" {
+    const alloc = std.testing.allocator;
+    const MockMb = struct {
+        arena: []align(64) u8,
+        set_calls: usize = 0,
+        last_slot: i32 = -1,
+        last_gen: u64 = 0,
+        last_enable: i32 = -1,
+        clear_calls: usize = 0,
+
+        fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
+        fn getMbPtr(h: ?*anyopaque, out_bytes: *u64) callconv(.c) ?*anyopaque {
+            const m: *@This() = @ptrCast(@alignCast(h.?));
+            out_bytes.* = @intCast(m.arena.len);
+            return @ptrCast(m.arena.ptr);
+        }
+        fn setAsyncGram(h: ?*anyopaque, slot_id: i32, gen: u64, enable: i32) callconv(.c) i32 {
+            const m: *@This() = @ptrCast(@alignCast(h.?));
+            m.set_calls += 1;
+            m.last_slot = slot_id;
+            m.last_gen = gen;
+            m.last_enable = enable;
+            return 0;
+        }
+        fn clearCarry(h: ?*anyopaque, _: i32) callconv(.c) i32 {
+            const m: *@This() = @ptrCast(@alignCast(h.?));
+            m.clear_calls += 1;
+            return 0;
+        }
+        fn getMbStats(h: ?*anyopaque, out: *cabi.StrataAsyncGrammarStats) callconv(.c) i32 {
+            const m: *@This() = @ptrCast(@alignCast(h.?));
+            const hdr: *const grammar_worker.NeutrGmHeader = @ptrCast(@alignCast(m.arena.ptr));
+            out.* = .{
+                .initialized = 1,
+                .active_slots = 1,
+                .last_fail_closed = @intCast(hdr.gpu_last_fail_closed),
+                .max_compact_rows = hdr.max_compact_rows,
+                .req_epoch = hdr.req_epoch,
+                .resp_epoch = hdr.resp_epoch,
+                .gpu_wait_hits = hdr.gpu_wait_hits,
+                .gpu_wait_stalls = hdr.gpu_wait_stalls,
+                .gpu_timeouts = hdr.gpu_timeouts,
+                .gpu_wait_ns_total = hdr.gpu_wait_ns_total,
+            };
+            return 0;
+        }
+    };
+
+    const layout = grammar_worker.computeMailboxLayout(16, 16, 8) orelse return error.TestUnexpectedResult;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    grammar_worker.initMailboxArena(arena, layout, 200_000_000);
+
+    var m = MockMb{ .arena = arena };
+    var lib: cabi.StrataLib = undefined;
+    lib.strata_prefix_free = &MockMb.freeFn;
+    lib.strata_slot_spec_step_batch_ex = null;
+    lib.strata_get_grammar_mailbox_ptr = &MockMb.getMbPtr;
+    lib.strata_slot_set_async_grammar = &MockMb.setAsyncGram;
+    lib.strata_slot_clear_async_grammar_carryover = &MockMb.clearCarry;
+    lib.strata_get_grammar_mailbox_stats = &MockMb.getMbStats;
+    lib.strata_slot_release = null;
+    lib.strata_slot_set_cpu_suffix_hints = null;
+    lib.strata_slot_set_cpu_suffix_hints_ex = null;
+    lib.strata_get_stats = &MockMb.statsFn;
+    lib.strata_get_vmm_stats = null;
+    lib.strata_get_fern_dual_bank_stats = null;
+    lib.strata_get_vision_info = null;
+    lib.strata_get_vision_mode = null;
+    lib.strata_get_hyperdrive_stats = null;
+
+    const tok_json =
+        \\{"model":{"vocab":{"{":0,"}":1,"\"":2,"a":3,":":4,"1":5," ":6,"<|im_end|>":7},"merges":[]},"added_tokens":[{"id":7,"content":"<|im_end|>","special":true}]}
+    ;
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tok_json);
+    defer tok.deinit();
+    var vg = try tool_gram.VocabGrammarIndex.init(alloc, &tok, 16);
+    defer vg.deinit();
+    const scratch_bm = try alloc.alloc(u32, vg.bitmap_words);
+    defer alloc.free(scratch_bm);
+
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 4, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+
+    var eng = NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&m),
+        .model_cfg = .{ .n_layers = 40, .vocab = 16, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 },
+        .tokenizer = &tok,
+        .cfg = .{ .served_models = &.{"m"}, .async_grammar = .auto },
+        .created_ts = 0,
+        .max_slots = 4,
+        .prefix_cache = PrefixCache.init(alloc, &lib, @ptrCast(&m), 4, 2, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = vg,
+        .host_grammar_scratch = scratch_bm,
+        .async_grammar_cabi_enabled = true,
+        .async_grammar_stats_poll_enabled = true,
+    };
+    defer {
+        if (eng.async_grammar_worker) |w| {
+            w.stop();
+            w.deinit();
+            alloc.destroy(w);
+            eng.async_grammar_worker = null;
+        }
+        for (eng.waiting.items) |wr| wr.release();
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    // 1. Flag and W>1 DevLoop eligibility invariants
+    const f_think = computeAsyncGrammarFlags(true, true, false);
+    try std.testing.expectEqual(@as(i32, 16), f_think.extra_flags);
+    try std.testing.expectEqual(@as(i32, -1), f_think.row_base);
+    const f_armed = computeAsyncGrammarFlags(false, true, true);
+    try std.testing.expectEqual(MASK_BIT_ASYNC_GRAMMAR, f_armed.extra_flags);
+    try std.testing.expectEqual(@as(i32, -1), f_armed.row_base);
+    try std.testing.expect(f_armed.allow_full_k);
+    try std.testing.expect(isDevloopEligibleForGrammar(false, true));
+    try std.testing.expect(!isDevloopEligibleForGrammar(true, false));
+
+    // 2. async_grammar=.off rejects constrained response_format cleanly
+    eng.cfg.async_grammar = .off;
+    try std.testing.expectError(error.AsyncGrammarDisabled, eng.submitTokens(&.{ 0, 1 }, .{
+        .grammar_spec = .json_object,
+    }));
+
+    // 3. async_grammar=.auto routes response_format to async mailbox & arms slot 0
+    eng.cfg.async_grammar = .auto;
+    const req_json = try eng.submitTokens(&.{ 0, 1 }, .{
+        .grammar_spec = .json_object,
+    });
+    defer req_json.release();
+    try std.testing.expect(req_json.async_grammar_wanted);
+    try std.testing.expect(req_json.pending_async_eval != null);
+    try std.testing.expect(req_json.tool_grammar == null);
+    try std.testing.expect(NeuTRServingEngine.reqRequiresUnifiedSlotSpec(req_json));
+
+    req_json.slot_id = 0;
+    eng.armAsyncGrammarForSlot(req_json);
+    try std.testing.expect(req_json.async_grammar_armed);
+    try std.testing.expect(req_json.pending_async_eval == null);
+    try std.testing.expectEqual(@as(i32, 0), m.last_slot);
+    try std.testing.expectEqual(@as(i32, 1), m.last_enable);
+    try std.testing.expect(m.last_gen > 0);
+    try std.testing.expect(eng.async_grammar_worker != null);
+
+    // Trigger a live epoch on the mailbox arena and verify worker responds with resp_epoch == 1
+    const hdr: *grammar_worker.NeutrGmHeader = @ptrCast(@alignCast(arena.ptr));
+    const lanes: [*]grammar_worker.NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + hdr.lanes_offset));
+    lanes[0] = std.mem.zeroes(grammar_worker.NeutrGmLaneReq);
+    lanes[0].slot_id = 0;
+    lanes[0].lane_flags = grammar_worker.NEUTR_GM_LANE_CONSTRAINED;
+    lanes[0].generation = req_json.async_grammar_gen;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 1;
+    lanes[0].verify_toks[0] = 0;
+    hdr.lane_count = 1;
+    hdr.packed_rows = 1;
+    @atomicStore(u64, &hdr.req_epoch, 1, .release);
+
+    var spins: usize = 0;
+    while (@atomicLoad(u64, &hdr.resp_epoch, .acquire) < 1 and spins < 10_000) : (spins += 1) {
+        std.time.sleep(100 * std.time.ns_per_us);
+    }
+    try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &hdr.resp_epoch, .acquire));
+    try std.testing.expectEqual(grammar_worker.NEUTR_GM_STATUS_OK, hdr.resp_status);
+
+    // Poll telemetry and disarm cleanly
+    eng.pollCodecAndGrammarTelemetry();
+    const h = eng.healthSnapshot();
+    try std.testing.expect(h.async_grammar != null);
+    try std.testing.expectEqual(@as(i32, 1), h.async_grammar.?.initialized);
+
+    eng.disarmAsyncGrammarForSlot(req_json);
+    try std.testing.expect(!req_json.async_grammar_armed);
+    try std.testing.expectEqual(@as(i32, 0), m.last_enable);
+
+    // 4. async_grammar=.on routes XML tool grammar through ToolGrammarAsyncAdapter
+    eng.cfg.async_grammar = .on;
+    var parsed_tools = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]",
+        .{},
+    );
+    defer parsed_tools.deinit();
+    const req_tool = try eng.submitTokens(&.{ 0, 1 }, .{
+        .tools_json = parsed_tools.value.array.items,
+        .tool_choice = .required,
+    });
+    defer req_tool.release();
+    try std.testing.expect(req_tool.async_grammar_wanted);
+    try std.testing.expect(req_tool.async_grammar_is_tool);
+    try std.testing.expect(req_tool.pending_async_eval != null);
+    try std.testing.expect(req_tool.tool_grammar == null);
+
+    // 5. Conflicting response_format + required tool_choice rejected cleanly
+    try std.testing.expectError(error.ConflictingGrammarConstraints, eng.submitTokens(&.{ 0, 1 }, .{
+        .tools_json = parsed_tools.value.array.items,
+        .tool_choice = .required,
+        .grammar_spec = .json_object,
+    }));
+}
+
+test "planBatchDispatch never routes async_grammar_armed slots to strata_slot_step_batch" {
+    // 1. Greedy Pure AR (draft_k == 0) with async_grammar_armed -> batched_gpu_ar (never host AR)
+    {
+        const slots = [_]BatchSlotDispatchFlags{
+            .{ .want_spec = false, .async_grammar_armed = true },
+        };
+        const p = planBatchDispatch(&slots, true, true, 0, false);
+        try std.testing.expectEqual(BatchDispatchMode.batched_gpu_ar, p.mode);
+        try std.testing.expectEqual(@as(usize, 1), p.gpu_len);
+        try std.testing.expectEqual(@as(usize, 0), p.host_len);
+    }
+
+    // 2. Mixed batch: async_grammar_armed + repetition_penalty != 1.0 -> splits cleanly
+    {
+        const slots = [_]BatchSlotDispatchFlags{
+            .{ .want_spec = true, .async_grammar_armed = true },
+            .{ .want_spec = false, .needs_sampling = true, .needs_host_guard_logits = true, .repetition_penalty_non_unit = true },
+        };
+        const p = planBatchDispatch(&slots, true, true, 4, true);
+        try std.testing.expectEqual(BatchDispatchMode.split_async_and_host, p.mode);
+        try std.testing.expectEqual(@as(usize, 1), p.gpu_len);
+        try std.testing.expectEqual(@as(usize, 0), p.gpu_indices[0]);
+        try std.testing.expectEqual(@as(usize, 1), p.host_len);
+        try std.testing.expectEqual(@as(usize, 1), p.host_indices[0]);
+    }
+
+    // 3. Mixed batch: async_grammar_armed + host-only grammar + unconstrained -> async stays on GPU
+    {
+        const slots = [_]BatchSlotDispatchFlags{
+            .{ .want_spec = true, .host_grammar_active = true, .needs_host_guard_logits = true },
+            .{ .want_spec = true, .async_grammar_armed = true },
+            .{ .want_spec = true, .legacy_grammar_active = true },
+        };
+        const p = planBatchDispatch(&slots, true, true, 4, true);
+        try std.testing.expectEqual(BatchDispatchMode.split_async_and_host, p.mode);
+        try std.testing.expectEqual(@as(usize, 1), p.gpu_len);
+        try std.testing.expectEqual(@as(usize, 1), p.gpu_indices[0]);
+        try std.testing.expectEqual(@as(usize, 2), p.host_len);
+        for (p.host_indices[0..p.host_len]) |hi| {
+            try std.testing.expect(!slots[hi].async_grammar_armed);
+        }
+    }
+
+    // 4. async_grammar_armed with strata_slot_spec_step_batch_ex unavailable -> fail closed
+    {
+        const slots = [_]BatchSlotDispatchFlags{
+            .{ .want_spec = true, .async_grammar_armed = true },
+        };
+        const p = planBatchDispatch(&slots, false, true, 4, true);
+        try std.testing.expectEqual(BatchDispatchMode.fail_closed_async_unavailable, p.mode);
+        try std.testing.expectEqual(@as(usize, 0), p.host_len);
+    }
+
+    // 5. Unconstrained greedy AR without async grammar keeps fast batched_host_ar path
+    {
+        const slots = [_]BatchSlotDispatchFlags{
+            .{ .want_spec = false },
+        };
+        const p = planBatchDispatch(&slots, true, true, 0, false);
+        try std.testing.expectEqual(BatchDispatchMode.batched_host_ar, p.mode);
+        try std.testing.expectEqual(@as(usize, 1), p.host_len);
+    }
+}
+
+test "applyAnyEvalHostLogitsMask fails closed on evaluator error and zero-allowed deadlock" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{ "a", "b", "<eos>" };
+    const specials = [_]bool{ false, false, true };
+    const eos_ids = [_]u32{2};
+    var vocab = try grammar_rx.TokenVocabView.initFromSlices(alloc, 3, &pieces, &specials, &eos_ids);
+    defer vocab.deinit(alloc);
+
+    const ErrCustom = struct {
+        mode: enum { err_limit, zero_allowed, allow_zero },
+
+        fn cloneFn(raw: *anyopaque, a: std.mem.Allocator) anyerror!*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const cp = try a.create(@This());
+            cp.* = self.*;
+            return @ptrCast(cp);
+        }
+        fn advFn(_: *anyopaque, _: *const grammar_rx.TokenVocabView, _: i32) anyerror!grammar_worker.StepOutcome {
+            return .advanced;
+        }
+        fn fillFn(raw: *anyopaque, _: *const grammar_rx.TokenVocabView, out_words: []u32) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return switch (self.mode) {
+                .err_limit => error.RegexStateLimitExceeded,
+                .zero_allowed => 0,
+                .allow_zero => blk: {
+                    out_words[0] = 1;
+                    break :blk 1;
+                },
+            };
+        }
+        fn allOnesFn(_: *const anyopaque, _: *const grammar_rx.TokenVocabView) bool {
+            return false;
+        }
+        fn deinitFn(_: *anyopaque, _: std.mem.Allocator) void {}
+
+        const VT = grammar_worker.CustomVTable{
+            .clone_fn = cloneFn,
+            .advance_token_fn = advFn,
+            .fill_mask_fn = fillFn,
+            .is_all_ones_fn = allOnesFn,
+            .deinit_fn = deinitFn,
+        };
+    };
+
+    var scratch = [_]u32{0} ** 4;
+
+    // 1. Evaluator error -> returns false (fail closed)
+    var err_ctx = ErrCustom{ .mode = .err_limit };
+    var ev_err = grammar_worker.AnyGrammarEvaluator{
+        .custom = .{ .ctx = @ptrCast(&err_ctx), .vtable = &ErrCustom.VT },
+    };
+    var logits_err = [_]f32{ 1.0, 2.0, 3.0 };
+    try std.testing.expect(!applyAnyEvalHostLogitsMask(&ev_err, &vocab, &logits_err, &scratch));
+
+    // 2. Zero allowed tokens (deadlock) -> returns false (fail closed)
+    var zero_ctx = ErrCustom{ .mode = .zero_allowed };
+    var ev_zero = grammar_worker.AnyGrammarEvaluator{
+        .custom = .{ .ctx = @ptrCast(&zero_ctx), .vtable = &ErrCustom.VT },
+    };
+    var logits_zero = [_]f32{ 1.0, 2.0, 3.0 };
+    try std.testing.expect(!applyAnyEvalHostLogitsMask(&ev_zero, &vocab, &logits_zero, &scratch));
+
+    // 3. Undersized scratch -> returns false (fail closed)
+    var ok_ctx = ErrCustom{ .mode = .allow_zero };
+    var ev_ok = grammar_worker.AnyGrammarEvaluator{
+        .custom = .{ .ctx = @ptrCast(&ok_ctx), .vtable = &ErrCustom.VT },
+    };
+    var logits_ok = [_]f32{ 1.0, 2.0, 3.0 };
+    try std.testing.expect(!applyAnyEvalHostLogitsMask(&ev_ok, &vocab, &logits_ok, scratch[0..0]));
+
+    // 4. Valid mask -> returns true and masks disallowed tokens
+    try std.testing.expect(applyAnyEvalHostLogitsMask(&ev_ok, &vocab, &logits_ok, &scratch));
+    try std.testing.expectEqual(@as(f32, 1.0), logits_ok[0]);
+    try std.testing.expect(logits_ok[1] <= -1.0e29);
+    try std.testing.expect(logits_ok[2] <= -1.0e29);
+
+    // 5. selectTokenFromLogits fails closed on evaluator error/deadlock and forces EOS when finished
+    const tok_json =
+        \\{"model":{"vocab":{"a":0,"b":1,"<|im_end|>":2},"merges":[]},"added_tokens":[{"id":2,"content":"<|im_end|>","special":true}]}
+    ;
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tok_json);
+    defer tok.deinit();
+    var vg = try tool_gram.VocabGrammarIndex.init(alloc, &tok, 3);
+    defer vg.deinit();
+    const scratch_bm = try alloc.alloc(u32, vg.bitmap_words);
+    defer alloc.free(scratch_bm);
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 1, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+    var dummy_lib: cabi.StrataLib = undefined;
+    var dummy_eng_h: u8 = 0;
+
+    var eng = NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &dummy_lib,
+        .eng_handle = @ptrCast(&dummy_eng_h),
+        .model_cfg = .{ .n_layers = 1, .vocab = 3, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 64 },
+        .tokenizer = &tok,
+        .cfg = .{ .served_models = &.{"m"}, .async_grammar = .auto },
+        .created_ts = 0,
+        .max_slots = 1,
+        .prefix_cache = PrefixCache.init(alloc, &dummy_lib, @ptrCast(&dummy_eng_h), 1, 1, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = vg,
+        .host_grammar_scratch = scratch_bm,
+    };
+    defer {
+        for (eng.waiting.items) |wr| wr.release();
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    var pat_a = [_]u8{'a'};
+    const req = try eng.submitTokens(&.{0}, .{ .grammar_spec = .{ .regex = &pat_a } });
+    defer req.release();
+    // Replace evaluator with error-returning custom evaluator -> selectTokenFromLogits must fail closed
+    if (req.pending_async_eval) |*old_ev| old_ev.deinit(alloc);
+    req.pending_async_eval = null;
+    req.async_grammar_host_eval = .{
+        .custom = .{ .ctx = @ptrCast(&err_ctx), .vtable = &ErrCustom.VT },
+    };
+    var l_fail = [_]f32{ 1.0, 5.0, 0.2 };
+    try std.testing.expectError(error.GrammarMaskFailedClosed, eng.selectTokenFromLogits(req, &l_fail));
+
+    // When evaluator is cleanly finished and EOS is allowed -> selectTokenFromLogits forces EOS
+    req.async_grammar_host_eval = try grammar_worker.AnyGrammarEvaluator.fromParsedSpec(alloc, .{ .regex = &pat_a });
+    const v_view = eng.ensureTokenVocabView();
+    try std.testing.expectEqual(grammar_worker.StepOutcome.advanced, try req.async_grammar_host_eval.?.advanceCommitted(v_view, 0));
+    try std.testing.expectEqual(grammar_worker.StepOutcome.finished, try req.async_grammar_host_eval.?.advanceCommitted(v_view, 2));
+    var l_fin = [_]f32{ 5.0, 4.0, -2.0 };
+    try std.testing.expectEqual(@as(i32, 2), try eng.selectTokenFromLogits(req, &l_fin));
 }

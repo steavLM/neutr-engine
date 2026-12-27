@@ -61,6 +61,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace strata {
@@ -457,6 +458,236 @@ static inline Plan build_export_plan(const Qwen38Engine* eng, int32_t slot_id, i
   return p;
 }
 
+static inline uint64_t compute_max_import_raw_bytes(const Qwen38Engine* eng, int32_t slot_id) {
+  if (!eng || eng->cfg.max_context <= 0) return 0ULL;
+  Plan p = build_export_plan(eng, slot_id, eng->cfg.max_context);
+  if (!p.valid) return 0ULL;
+
+  // Account for worst-case optional sections that may be present in an imported checkpoint
+  // even when importing into a freshly reset slot.
+  const uint32_t max_hist = static_cast<uint32_t>(eng->cfg.max_context) + 1024u;
+  if (p.tok_hist_len < max_hist) p.tok_hist_len = max_hist;
+  if (p.mtp_tok_hist_len < max_hist) p.mtp_tok_hist_len = max_hist;
+  if (p.flags & kCkptFlagHasMtp) {
+    if (p.tail_rows < Qwen38Engine::kMtpRinRing) p.tail_rows = Qwen38Engine::kMtpRinRing;
+  }
+#ifdef STRATA_GPU
+  if (p.use_cuda) {
+    if (eng->df2.loaded && eng->df2.enabled) {
+      const uint64_t df2_max_el = static_cast<uint64_t>(eng->df2.snapshot_kv_elems(eng->cfg.max_context));
+      if (df2_max_el > 0ULL) {
+        p.flags |= kCkptFlagHasDf2;
+        if (p.df2_elems < df2_max_el) p.df2_elems = df2_max_el;
+      }
+    }
+    if (eng->loop_pack.loaded) {
+      int32_t max_ready_ep = 0;
+      for (int32_t ep = 0; ep < kMaxLoopExtraPasses; ++ep) {
+        const bool ep_ready = p.is_batch ? eng->loop_batch_state[ep].ready : eng->loop_single_state[ep].ready;
+        if (ep_ready) max_ready_ep = ep + 1;
+        else break;
+      }
+      if (max_ready_ep > 0) {
+        p.flags |= kCkptFlagHasLoopExtra;
+        if (p.loop_n_extra < max_ready_ep) p.loop_n_extra = max_ready_ep;
+        p.loop_n_core_lin = eng->loop_n_core_lin;
+        p.loop_n_core_full = eng->loop_n_core_full;
+      }
+    }
+  }
+#endif
+  return compute_total_bytes_ex(p, eng->cfg.n_full);
+}
+
+static inline void append_ntlk_span(
+    std::vector<neutr_kv_codec::NeutrSpanDesc>& descs,
+    uint64_t& cursor,
+    uint64_t len,
+    neutr_kv_codec::SpanKind kind) {
+  if (len == 0u) return;
+  const uint8_t k_u8 = static_cast<uint8_t>(kind);
+  if (!descs.empty() &&
+      kind == neutr_kv_codec::SpanKind::Bytes &&
+      descs.back().kind == k_u8 &&
+      descs.back().byte_offset + descs.back().byte_len == cursor) {
+    descs.back().byte_len += len;
+  } else {
+    neutr_kv_codec::NeutrSpanDesc d{};
+    d.byte_offset = cursor;
+    d.byte_len    = len;
+    d.kind        = k_u8;
+    descs.push_back(d);
+  }
+  cursor += len;
+}
+
+static inline void append_ntlk_aligned(
+    std::vector<neutr_kv_codec::NeutrSpanDesc>& descs,
+    uint64_t& cursor,
+    uint64_t len,
+    neutr_kv_codec::SpanKind kind) {
+  if (len == 0u) return;
+  append_ntlk_span(descs, cursor, len, kind);
+  const uint64_t aligned = ckpt_align64(cursor);
+  if (aligned > cursor) {
+    append_ntlk_span(descs, cursor, aligned - cursor, neutr_kv_codec::SpanKind::Bytes);
+  }
+}
+
+static inline neutr_kv_codec::SpanKind gdn_s_span_kind(
+    const Qwen38Engine* eng,
+    const Plan& p,
+    uint64_t bytes) {
+  const bool is_bf16 = (p.flags & kCkptFlagGdnSIsBf16) != 0u;
+  const bool is_128x128 = (eng->cfg.gdn_key_dim == 128 && eng->cfg.gdn_value_dim == 128);
+  if (is_bf16) {
+    if (is_128x128 && bytes > 0u && (bytes % neutr_kv_codec::kMatBf16RawBytes) == 0u) {
+      return neutr_kv_codec::SpanKind::MatrixBF16_128;
+    }
+    return neutr_kv_codec::SpanKind::ByteShuffle2;
+  }
+  if (is_128x128 && bytes > 0u && (bytes % neutr_kv_codec::kMatF32RawBytes) == 0u) {
+    return neutr_kv_codec::SpanKind::MatrixF32_128;
+  }
+  return neutr_kv_codec::SpanKind::ByteShuffle4;
+}
+
+static inline void append_kv_group_descs(
+    std::vector<neutr_kv_codec::NeutrSpanDesc>& descs,
+    uint64_t& cursor,
+    size_t n_layers,
+    const Plan& p) {
+  if (n_layers == 0u || p.kv_copy == 0u) return;
+  const uint64_t data_bytes = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(p.kv_copy) * p.kv_elem_bytes;
+  neutr_kv_codec::SpanKind data_kind = neutr_kv_codec::SpanKind::ByteShuffle4;
+  if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+    data_kind = neutr_kv_codec::SpanKind::Bytes;
+  } else if (p.kv_dtype == kCkptKvDtypeFp16) {
+    data_kind = neutr_kv_codec::SpanKind::ByteShuffle2;
+  }
+  append_ntlk_aligned(descs, cursor, data_bytes, data_kind);  // K
+  append_ntlk_aligned(descs, cursor, data_bytes, data_kind);  // V
+  if (p.kv_dtype == kCkptKvDtypeNvfp4) {
+    const uint64_t bsc_bytes = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(p.kv_bsc_copy);
+    const uint64_t sc_bytes  = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(p.kv_sc_copy) * sizeof(float);
+    append_ntlk_aligned(descs, cursor, bsc_bytes, neutr_kv_codec::SpanKind::Bytes);        // ksc_f4
+    append_ntlk_aligned(descs, cursor, bsc_bytes, neutr_kv_codec::SpanKind::Bytes);        // vsc_f4
+    append_ntlk_aligned(descs, cursor, sc_bytes,  neutr_kv_codec::SpanKind::ByteShuffle4); // ks_f8
+    append_ntlk_aligned(descs, cursor, sc_bytes,  neutr_kv_codec::SpanKind::ByteShuffle4); // vs_f8
+  } else if (p.kv_dtype == kCkptKvDtypeFp8) {
+    const uint64_t sc_bytes = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(p.kv_sc_copy) * sizeof(float);
+    append_ntlk_aligned(descs, cursor, sc_bytes, neutr_kv_codec::SpanKind::ByteShuffle4);  // ks_f8
+    append_ntlk_aligned(descs, cursor, sc_bytes, neutr_kv_codec::SpanKind::ByteShuffle4);  // vs_f8
+  }
+}
+
+static inline std::vector<neutr_kv_codec::NeutrSpanDesc> build_ntlk_span_descs(
+    const Qwen38Engine* eng,
+    const Plan& p) {
+  std::vector<neutr_kv_codec::NeutrSpanDesc> descs;
+  descs.reserve(64u + static_cast<size_t>(std::max<int32_t>(0, p.loop_n_extra)) * 16u);
+  uint64_t cursor = 0u;
+
+  // 0. Fixed header
+  append_ntlk_aligned(descs, cursor, sizeof(StrataCkptPayloadHeader), neutr_kv_codec::SpanKind::Bytes);
+
+  // 1. Token histories
+  if (p.tok_hist_len > 0u) {
+    append_ntlk_aligned(descs, cursor, static_cast<uint64_t>(p.tok_hist_len) * sizeof(int32_t),
+                        neutr_kv_codec::SpanKind::ByteShuffle4);
+  }
+  if (p.mtp_tok_hist_len > 0u) {
+    append_ntlk_aligned(descs, cursor, static_cast<uint64_t>(p.mtp_tok_hist_len) * sizeof(int32_t),
+                        neutr_kv_codec::SpanKind::ByteShuffle4);
+  }
+
+  // 2. PLE conv state
+  if ((p.flags & kCkptFlagHasPle) && p.ple_elems > 0u) {
+    append_ntlk_aligned(descs, cursor, static_cast<uint64_t>(p.ple_elems) * sizeof(float),
+                        neutr_kv_codec::SpanKind::ByteShuffle4);
+  }
+
+  // 3. GDN conv + S
+  if (p.gdn_c_seq > 0u) {
+    append_ntlk_aligned(descs, cursor, static_cast<uint64_t>(p.gdn_c_seq) * sizeof(float),
+                        neutr_kv_codec::SpanKind::ByteShuffle4);
+  }
+  if (p.gdn_s_seq > 0u) {
+    const uint64_t gdn_s_bytes = static_cast<uint64_t>(p.gdn_s_seq) * p.gdn_s_elem_bytes;
+    append_ntlk_aligned(descs, cursor, gdn_s_bytes, gdn_s_span_kind(eng, p, gdn_s_bytes));
+  }
+
+  // 4. Full-attention KV
+  append_kv_group_descs(descs, cursor, static_cast<size_t>(std::max<int32_t>(0, eng->cfg.n_full)), p);
+
+  // 5. MTP KV + rin_tail
+  if (p.flags & kCkptFlagHasMtp) {
+    append_kv_group_descs(descs, cursor, 1u, p);
+    if (p.tail_rows > 0 && p.hc_dim > 0) {
+      const uint64_t tail_b = static_cast<uint64_t>(p.tail_rows) * static_cast<uint64_t>(p.hc_dim) * sizeof(float);
+      append_ntlk_aligned(descs, cursor, tail_b, neutr_kv_codec::SpanKind::ByteShuffle4);
+    }
+  }
+
+  // 6. QSA blk_k + blk_k_L2 + raw_k tail
+  if ((p.flags & kCkptFlagHasQsa) && p.qsa_n_full > 0) {
+    if (p.qsa_blks > 0) {
+      const uint64_t blk_bytes = static_cast<uint64_t>(p.qsa_n_full) * static_cast<uint64_t>(p.qsa_blks) * 128u * sizeof(uint16_t);
+      append_ntlk_aligned(descs, cursor, blk_bytes, neutr_kv_codec::SpanKind::ByteShuffle2);
+      if ((p.flags & kCkptFlagHasQsaL2) && p.qsa_l2_sbs > 0 && p.qsa_l2_sb_bytes > 0) {
+        const uint64_t l2_bytes = static_cast<uint64_t>(p.qsa_n_full) * static_cast<uint64_t>(p.qsa_l2_sbs) * static_cast<uint64_t>(p.qsa_l2_sb_bytes);
+        append_ntlk_aligned(descs, cursor, l2_bytes, neutr_kv_codec::SpanKind::Bytes);
+      }
+    }
+    const uint64_t raw_bytes = static_cast<uint64_t>(p.qsa_n_full) * 4u * 128u * sizeof(uint16_t);
+    append_ntlk_aligned(descs, cursor, raw_bytes, neutr_kv_codec::SpanKind::ByteShuffle2);
+  }
+
+  // 7. DFlash2 KV + DynCtx
+  if ((p.flags & kCkptFlagHasDf2) && p.df2_elems > 0u) {
+    const uint64_t df2_b = p.df2_elems * sizeof(uint16_t);
+    append_ntlk_aligned(descs, cursor, df2_b, neutr_kv_codec::SpanKind::ByteShuffle2);  // df2_kc
+    append_ntlk_aligned(descs, cursor, df2_b, neutr_kv_codec::SpanKind::ByteShuffle2);  // df2_vc
+  }
+  if (p.flags & kCkptFlagHasDf2DynCtx) {
+    append_ntlk_aligned(descs, cursor, static_cast<uint64_t>(kDf2DynCtxMax) * sizeof(int32_t),
+                        neutr_kv_codec::SpanKind::ByteShuffle4);
+  }
+
+  // 8. Looped-core extra passes
+  if ((p.flags & kCkptFlagHasLoopExtra) && p.loop_n_extra > 0) {
+    for (int32_t ep = 0; ep < p.loop_n_extra; ++ep) {
+      if (p.loop_n_core_lin > 0) {
+        const uint64_t cb = static_cast<uint64_t>(p.loop_n_core_lin) * static_cast<uint64_t>(p.gdn_c_layer) * sizeof(float);
+        const uint64_t sb = static_cast<uint64_t>(p.loop_n_core_lin) * static_cast<uint64_t>(p.gdn_s_layer) * p.gdn_s_elem_bytes;
+        append_ntlk_aligned(descs, cursor, cb, neutr_kv_codec::SpanKind::ByteShuffle4);
+        append_ntlk_aligned(descs, cursor, sb, gdn_s_span_kind(eng, p, sb));
+      }
+      if (p.loop_n_core_full > 0) {
+        append_kv_group_descs(descs, cursor, static_cast<size_t>(p.loop_n_core_full), p);
+        if (p.flags & kCkptFlagHasQsa) {
+          if (p.qsa_blks > 0) {
+            const uint64_t ep_blk_b = static_cast<uint64_t>(p.loop_n_core_full) * static_cast<uint64_t>(p.qsa_blks) * 128u * sizeof(uint16_t);
+            append_ntlk_aligned(descs, cursor, ep_blk_b, neutr_kv_codec::SpanKind::ByteShuffle2);
+            if ((p.flags & kCkptFlagHasQsaL2) && p.qsa_l2_sbs > 0 && p.qsa_l2_sb_bytes > 0) {
+              const uint64_t ep_l2_b = static_cast<uint64_t>(p.loop_n_core_full) * static_cast<uint64_t>(p.qsa_l2_sbs) * static_cast<uint64_t>(p.qsa_l2_sb_bytes);
+              append_ntlk_aligned(descs, cursor, ep_l2_b, neutr_kv_codec::SpanKind::Bytes);
+            }
+          }
+          const uint64_t ep_raw_b = static_cast<uint64_t>(p.loop_n_core_full) * 4u * 128u * sizeof(uint16_t);
+          append_ntlk_aligned(descs, cursor, ep_raw_b, neutr_kv_codec::SpanKind::ByteShuffle2);
+        }
+      }
+    }
+  }
+
+  // Cover any trailing bytes cleanly so [0, p.total_bytes) has zero gaps.
+  if (cursor < p.total_bytes) {
+    append_ntlk_span(descs, cursor, p.total_bytes - cursor, neutr_kv_codec::SpanKind::Bytes);
+  }
+  return descs;
+}
+
 }  // namespace ckpt_detail
 
 // -----------------------------------------------------------------------------
@@ -468,21 +699,25 @@ static inline int64_t strata_slot_prefix_state_bytes_impl(
     int32_t kv_len) {
   const auto p = ckpt_detail::build_export_plan(eng, slot_id, kv_len);
   if (!p.valid) return -1;
-  return static_cast<int64_t>(p.total_bytes);
+  uint64_t total = p.total_bytes;
+  if (eng->kv_codec.mode() != neutr_kv_codec::CodecMode::OFF) {
+    const uint32_t max_descs =
+        std::max<uint32_t>(64u, 64u + static_cast<uint32_t>(std::max<int32_t>(0, p.loop_n_extra)) * 16u);
+    total += static_cast<uint64_t>(neutr_kv_codec::max_packet_overhead_bytes(max_descs));
+  }
+  return static_cast<int64_t>(total);
 }
 
 // -----------------------------------------------------------------------------
 // Tier 5B API #2: Export bit-exact slot/single-seq prefix state into host buffer
 // -----------------------------------------------------------------------------
-static inline int64_t strata_slot_export_prefix_state_impl(
+static inline int64_t strata_slot_export_raw_ntst_impl(
     Qwen38Engine* eng,
     int32_t slot_id,
-    int32_t kv_len,
+    const ckpt_detail::Plan& p,
     uint8_t* out_buf,
     int64_t buf_cap) {
-  if (!eng || !out_buf || buf_cap <= 0) return -1;
-  const auto p = ckpt_detail::build_export_plan(eng, slot_id, kv_len);
-  if (!p.valid) return -2;
+  if (!eng || !out_buf || buf_cap <= 0 || !p.valid) return -1;
   if (static_cast<uint64_t>(buf_cap) < p.total_bytes) return -3;
 
   StrataCkptPayloadHeader hdr{};
@@ -1116,12 +1351,50 @@ static inline int64_t strata_slot_export_prefix_state_impl(
   return static_cast<int64_t>(off);
 }
 
+static inline int64_t strata_slot_export_prefix_state_impl(
+    Qwen38Engine* eng,
+    int32_t slot_id,
+    int32_t kv_len,
+    uint8_t* out_buf,
+    int64_t buf_cap) {
+  if (!eng || !out_buf || buf_cap <= 0) return -1;
+  const auto p = ckpt_detail::build_export_plan(eng, slot_id, kv_len);
+  if (!p.valid) return -2;
+
+  if (eng->kv_codec.mode() == neutr_kv_codec::CodecMode::OFF) {
+    return strata_slot_export_raw_ntst_impl(eng, slot_id, p, out_buf, buf_cap);
+  }
+
+  try {
+    std::vector<uint8_t> raw(static_cast<size_t>(p.total_bytes));
+    const int64_t raw_written = strata_slot_export_raw_ntst_impl(
+        eng, slot_id, p, raw.data(), static_cast<int64_t>(raw.size()));
+    if (raw_written < 0) return raw_written;
+
+    const auto descs = ckpt_detail::build_ntlk_span_descs(eng, p);
+    size_t out_written = 0u;
+    void* primary_stream = nullptr;
+#ifdef STRATA_GPU
+    if (eng->cfg.use_cuda) primary_stream = static_cast<void*>(eng->stream);
+#endif
+    const int32_t rc = eng->kv_codec.encode_bytes(
+        raw.data(), static_cast<size_t>(raw_written),
+        descs.data(), static_cast<uint32_t>(descs.size()),
+        out_buf, static_cast<size_t>(buf_cap), &out_written, primary_stream);
+    if (rc == neutr_kv_codec::kErrBufSmall) return -3;
+    if (rc != neutr_kv_codec::kOk) return -5;
+    return static_cast<int64_t>(out_written);
+  } catch (const std::bad_alloc&) {
+    return -12;
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Tier 5B API #3: Import bit-exact prefix state into single-seq (slot_id < 0)
 // or batch slot (slot_id >= 0). Strictly validates dimensions, KV dtype, QSA,
 // and bounds; maps VMM KV pages before H2D copy. Returns restored kv_len or <0.
 // -----------------------------------------------------------------------------
-static inline int32_t strata_slot_import_prefix_state_impl(
+static inline int32_t strata_slot_import_raw_ntst_impl(
     Qwen38Engine* eng,
     int32_t slot_id,
     const uint8_t* in_buf,
@@ -1913,6 +2186,49 @@ static inline int32_t strata_slot_import_prefix_state_impl(
   }
 
   return p.klen;
+}
+
+static inline int32_t strata_slot_import_prefix_state_impl(
+    Qwen38Engine* eng,
+    int32_t slot_id,
+    const uint8_t* in_buf,
+    int64_t in_bytes) {
+  if (!eng || !in_buf || in_bytes <= 0) return -1;
+
+  try {
+    // Auto-decode bit-exact NTLK compressed packets even when kv_codec mode is OFF.
+    // Fail closed (-13) on any header/format/CRC32 tamper BEFORE allocating or touching GPU KV/GDN state.
+    if (neutr_kv_codec::is_ntlk_packet(in_buf, static_cast<size_t>(in_bytes))) {
+      neutr_kv_codec::NeutrLosslessHeader nhdr{};
+      const int32_t hrc = neutr_kv_codec::validate_ntlk_envelope(
+          in_buf, static_cast<size_t>(in_bytes), &nhdr);
+      if (hrc != neutr_kv_codec::kOk) return -13;
+      const uint64_t max_raw_bytes = ckpt_detail::compute_max_import_raw_bytes(eng, slot_id);
+      if (max_raw_bytes < sizeof(StrataCkptPayloadHeader) ||
+          nhdr.orig_bytes < sizeof(StrataCkptPayloadHeader) ||
+          nhdr.orig_bytes > max_raw_bytes) {
+        return -13;
+      }
+      std::vector<uint8_t> raw(static_cast<size_t>(nhdr.orig_bytes));
+      size_t raw_written = 0u;
+      void* primary_stream = nullptr;
+#ifdef STRATA_GPU
+      if (eng->cfg.use_cuda) primary_stream = static_cast<void*>(eng->stream);
+#endif
+      const int32_t drc = eng->kv_codec.decode_bytes(
+          in_buf, static_cast<size_t>(in_bytes),
+          raw.data(), raw.size(), &raw_written, primary_stream);
+      if (drc != neutr_kv_codec::kOk || raw_written != raw.size()) {
+        return -13;
+      }
+      return strata_slot_import_raw_ntst_impl(
+          eng, slot_id, raw.data(), static_cast<int64_t>(raw_written));
+    }
+
+    return strata_slot_import_raw_ntst_impl(eng, slot_id, in_buf, in_bytes);
+  } catch (const std::bad_alloc&) {
+    return -12;
+  }
 }
 
 // =============================================================================

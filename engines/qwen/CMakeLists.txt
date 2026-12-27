@@ -129,6 +129,7 @@ if(QWEN_MODULAR_BUILD)
     "${QWEN_DIR}/qwen_device_tu.cu"
     "${QWEN_DIR}/qwen_loader_io.cu"
     "${QWEN_DIR}/qwen_runtime.cu"
+    "${COMMON_DIR}/neutr_lossless_kv_codec_gpu.cu"
   )
   set(_qwen_missing_tus "")
   foreach(_tu IN LISTS QWEN_MODULAR_TUS)
@@ -156,8 +157,11 @@ if(QWEN_MODULAR_BUILD)
     COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcicc>;$<$<COMPILE_LANGUAGE:CUDA>:--Xopt=-inline-total-budget=50000000>"
   )
 else()
-  # Legacy unity-shim mode (compiles thin strata_qwen38_flash.cu aggregator).
-  add_library(strata_qwen38_cuda SHARED "${QWEN_DIR}/strata_qwen38_flash.cu")
+  # Legacy unity-shim mode (compiles thin strata_qwen38_flash.cu aggregator + KV codec TU).
+  add_library(strata_qwen38_cuda SHARED
+    "${QWEN_DIR}/strata_qwen38_flash.cu"
+    "${COMMON_DIR}/neutr_lossless_kv_codec_gpu.cu"
+  )
   set_target_properties(strata_qwen38_cuda PROPERTIES
     OUTPUT_NAME "strata_qwen38_cuda"
     CXX_STANDARD 17
@@ -167,14 +171,19 @@ else()
     CUDA_ARCHITECTURES OFF
     POSITION_INDEPENDENT_CODE ON
   )
-  target_compile_options(strata_qwen38_cuda PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcicc>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:--Xopt=-inline-total-budget=50000000>"
+  set_source_files_properties("${QWEN_DIR}/strata_qwen38_flash.cu" PROPERTIES
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcicc>;$<$<COMPILE_LANGUAGE:CUDA>:--Xopt=-inline-total-budget=50000000>"
   )
 endif()
 
+# Enforce strict IEEE-754 rounding on the standalone KV codec TU so user-supplied
+# --use_fast_math cannot break bit-exact FP32/BF16 Schur complement parity.
+set_source_files_properties("${COMMON_DIR}/neutr_lossless_kv_codec_gpu.cu" PROPERTIES
+  COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--prec-div=true;--prec-sqrt=true;--fmad=true>"
+)
+
 target_include_directories(strata_qwen38_cuda PRIVATE "${QWEN_DIR}" "${COMMON_DIR}")
-target_compile_definitions(strata_qwen38_cuda PRIVATE ${_qwen_fp4_defs})
+target_compile_definitions(strata_qwen38_cuda PRIVATE ${_qwen_fp4_defs} NEUTR_KV_CODEC_HAS_CUDA_TU=1)
 target_compile_options(strata_qwen38_cuda PRIVATE ${_qwen_cuda_opts})
 target_link_libraries(strata_qwen38_cuda PRIVATE
   CUDA::cudart
@@ -183,6 +192,7 @@ target_link_libraries(strata_qwen38_cuda PRIVATE
   CUDA::cublasLt
   "-Wl,--as-needed"
   Threads::Threads
+  ${CMAKE_DL_LIBS}
 )
 set_target_properties(strata_qwen38_cuda PROPERTIES
   BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}"

@@ -42,6 +42,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -49,6 +50,9 @@
 
 #include "../common/strata_arch_macros.h"
 #include "../common/neutr_selective_kv_cert.h"
+#include "../common/neutr_lossless_kv_codec.cuh"
+#define NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS
+#include "../common/neutr_grammar_mailbox.cuh"
 #include "glimmer_config.h"
 #include "glimmer_cabi.h"
 #include "glimmer_safetensors.h"
@@ -141,6 +145,22 @@ static_assert(sizeof(GlimmerWave8SlotPenaltyConfig) == sizeof(glimmer_penalties:
               "Wave 8 SlotPenaltyConfig C-ABI size mismatch");
 static_assert(GLIMMER_W8_WARP_PDA_TABLE_BYTES == sizeof(glimmer_warp_pda::WarpPdaTable),
               "Wave 8 WarpPdaTable C-ABI size mismatch");
+static_assert(sizeof(GlimmerKvCodecStats) == sizeof(neutr_kv_codec::CodecStats),
+              "GlimmerKvCodecStats C-ABI size mismatch");
+static_assert(offsetof(GlimmerKvCodecStats, encode_calls) ==
+                  offsetof(neutr_kv_codec::CodecStats, encode_calls),
+              "GlimmerKvCodecStats.encode_calls offset mismatch");
+static_assert(offsetof(GlimmerKvCodecStats, decode_ms_total) ==
+                  offsetof(neutr_kv_codec::CodecStats, decode_ms_total),
+              "GlimmerKvCodecStats.decode_ms_total offset mismatch");
+static_assert(sizeof(GlimmerAsyncGrammarStats) == sizeof(neutr_grammar::NeutrGmStatsPod),
+              "GlimmerAsyncGrammarStats C-ABI size mismatch");
+static_assert(offsetof(GlimmerAsyncGrammarStats, req_epoch) ==
+                  offsetof(neutr_grammar::NeutrGmStatsPod, req_epoch),
+              "GlimmerAsyncGrammarStats.req_epoch offset mismatch");
+static_assert(offsetof(GlimmerAsyncGrammarStats, gpu_wait_ns_total) ==
+                  offsetof(neutr_grammar::NeutrGmStatsPod, gpu_wait_ns_total),
+              "GlimmerAsyncGrammarStats.gpu_wait_ns_total offset mismatch");
 
 
 // =============================================================================

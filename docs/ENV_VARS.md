@@ -5,8 +5,8 @@ Runtime `STRATA_*`, `NEUTR_*`, and `GLIMMER_*` environment variable inventory (e
 
 ## Summary
 
-- **Total documented runtime variables:** **760** (`622` `STRATA_*`, `129` `NEUTR_*`, `9` `GLIMMER_*`)
-- **Directly scanned by `tools/audit_env_vars.py`:** **744** unique variables (**1212** references across **260** source files)
+- **Total documented runtime variables:** **774** (`627` `STRATA_*`, `138` `NEUTR_*`, `9` `GLIMMER_*`)
+- **Directly scanned by `tools/audit_env_vars.py`:** **758** unique variables (**1248** references across **274** source files)
 - **Wrapper-only & indirect/table-driven keys:** **16** (11 local typed wrappers + 5 indirect/table-driven keys)
 - **Safety classes:** each entry is classified into one of four tiers:
   - `lossless`: preserves strict `0.000000 KL` / exact parity or configures server/path plumbing.
@@ -34,14 +34,14 @@ Per `AGENTS.md` Section 4, runtime configuration should be parsed **once** at en
 | [Attention/GDN/QSA](#attentiongdnqsa) | 90 | 61 | 29 | 0 |
 | [LM-Head/CertSkip](#lm-headcertskip) | 31 | 22 | 9 | 0 |
 | [DFlash-2/DevLoop](#dflash-2devloop) | 167 | 144 | 23 | 0 |
-| [Zig Server](#zig-server) | 39 | 28 | 11 | 0 |
+| [Zig Server](#zig-server) | 41 | 30 | 11 | 0 |
 | [Debug/Profile](#debugprofile) | 15 | 9 | 6 | 0 |
 | [AMD HIP](#amd-hip) | 82 | 82 | 0 | 0 |
 | [Additional Runtime Variables](#additional-runtime-variables-synced-with-auditenvvarspy---check-docs) | 131 | 112 | 10 | 9 |
 | [V16 Runtime Tuning Keys](#v16-runtime-tuning-keys-lossless-0000000-kl) | 22 | 22 | 0 | 0 |
-| [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 28 | 26 | 2 | 0 |
+| [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 40 | 29 | 11 | 0 |
 | [Indirect / Table-Driven Keys](#indirect-table-driven-keys-not-literal-in-getenv) | 5 | 5 | 0 | 0 |
-| **Total** | **760** | **622** | **129** | **9** |
+| **Total** | **774** | **627** | **138** | **9** |
 
 ## Loader/Quant
 
@@ -525,7 +525,7 @@ Total: **167** variable(s).
 
 ## Zig Server
 
-Total: **39** variable(s).
+Total: **41** variable(s).
 
 | Env Var | Default | Safety Class | Refs | First Definition Site |
 |---|---|---|---:|---|
@@ -851,7 +851,7 @@ Total: **22** variable(s).
 
 ## V17 Runtime Tuning Keys (Lossless 0.000000 KL)
 
-Total: **28** variable(s).
+Total: **40** variable(s).
 
 | Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
 |---|---|---|---:|---|---|
@@ -889,6 +889,12 @@ Total: **28** variable(s).
 | `STRATA_WIDE_VERIFY` | `1` | `lossless` | 1 | `engines/qwen/qwen_engine_state.cuh:2686` | Host-orchestrated `B = 1` wide target verify (`W = 32 / 64`) when `WideVerifyPolicy` authorizes escalation on long Shadow Suffix continuations |
 | `NEUTR_SLEEP_ON_IDLE_SEC` | `0` | `lossless` | 1 | `zig/src/cli_config.zig:812` | Auto-sleep idle timeout in seconds (`0` disables; overridden by `--sleep-on-idle <sec>`) for zero-recapture VMM GPU sleep |
 | `NEUTR_SLEEP_LEVEL` | `1` (`1..2`) | `lossless` | 1 | `zig/src/cli_config.zig:820` | Default VMM GPU sleep level (`1` = host RAM weight backup + instant wake; `2` = discard backing; overridden by `--sleep-level <1|2>`) |
+| `NEUTR_KV_CODEC` | `off` (`off\|cpu\|gpu`) | `lossless` | 6 | `engines/qwen/qwen_config.h:307` | Bit-exact `NTLK` lossless KV and GDN recurrent-state compression mode (`0.000000 KL`, permitted on `:8085` and `:8086`; overridden by `--lossless-kv-compression`) |
+| `NEUTR_KV_CODEC_GREEN_CTX` | `0 (off)` | `lossless` | 6 | `engines/qwen/qwen_config.h:320` | Enable disjoint CUDA 13 Green Context SM partition for GPU `NTLK` codec stream (falls back cleanly to low-priority non-blocking stream when unsupported; overridden by `--kv-codec-green-ctx`) |
+| `NEUTR_KV_CODEC_SMS` | `8` (`1..256`) | `lossless` | 6 | `engines/qwen/qwen_config.h:321` | Requested SM count for disjoint CUDA 13 Green Context KV codec partition (clamped to device alignment and headroom; overridden by `--kv-codec-sms`) |
+| `NEUTR_ASYNC_GRAMMAR` | `auto` (`off\|auto\|on`) | `lossless` | 2 | `zig/src/cli_config.zig:837` | Async mid-graph `MappedHost` grammar delivery mode at full `W > 1` (`auto` = arbitrary regex/CFG/Lark/GBNF/JSON-Schema and Glimmer complex-schema fallback; `on` = also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through mailbox; `off` = disabled; overridden by `--async-grammar`) |
+| `NEUTR_GRAMMAR_TIMEOUT_MS` | `500` (`10..30000`) | `lossless` | 2 | `engines/qwen/qwen_config.h:322` | GPU watchdog timeout in milliseconds for async `MappedHost` grammar mailbox response before fail-closed stop |
+| `NEUTR_GRAMMAR_MAX_COMPACT_ROWS` | `128` (`16..512`) | `lossless` | 2 | `engines/qwen/qwen_config.h:323` | Maximum deduplicated compact bitmask rows per staging frame in the async `MappedHost` grammar mailbox |
 
 ## Indirect / Table-Driven Keys (Not Literal in `getenv`)
 
@@ -904,6 +910,6 @@ These 5 variables appear as string constants/tables passed indirectly to `getenv
 
 ## Build-Script & Non-Prefixed Env Vars (Out of Primary Count)
 
-For reference, the following build-time and toolchain variables are excluded from the 760-variable runtime count above:
+For reference, the following build-time and toolchain variables are excluded from the 774-variable runtime count above:
 
 - **Build scripts (`build_cuda.sh`, `build_glimmer_cuda.sh`, `build_hip.sh`):** `STRATA_CUDA_ARCH`, `STRATA_HIP_ARCH`, `STRATA_SPILL_AUDIT`, `STRATA_SPILL_AUDIT_MAX_SPILLS`, `STRATA_SPILL_BASELINE`, `STRATA_REQUIRE_CABI_EXPORTS`, `NVCC`, `HIPCC`, `ROCM_PATH`, `ROCM_LIB`, `CLANG_OFFLOAD_BUNDLER`, `LLVM_READOBJ`, `LLVM_OBJDUMP`.

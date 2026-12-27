@@ -134,7 +134,42 @@ pub fn sendErrorJson(
     msg: []const u8,
     err_type: []const u8,
 ) !void {
-    try http_common.writeErrorJson(allocator, writer, status, msg, err_type, null, false);
+    try sendErrorJsonWithCode(allocator, writer, status, msg, err_type, null);
+}
+
+pub fn sendErrorJsonWithCode(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    status: u16,
+    msg: []const u8,
+    err_type: []const u8,
+    code: ?[]const u8,
+) !void {
+    try sendErrorJsonWithCodeMaybeHead(allocator, writer, status, msg, err_type, code, false);
+}
+
+pub fn sendErrorJsonWithCodeMaybeHead(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    status: u16,
+    msg: []const u8,
+    err_type: []const u8,
+    code: ?[]const u8,
+    is_head: bool,
+) !void {
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try http_common.writeOpenAiErrorBody(body.writer(), status, msg, err_type, code);
+    try writer.print(
+        "HTTP/1.1 {d} {s}\r\n" ++
+            "Content-Type: application/json; charset=utf-8\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Connection: close\r\n\r\n",
+        .{ status, http_common.statusText(status), body.items.len },
+    );
+    if (!is_head) {
+        try writer.writeAll(body.items);
+    }
 }
 
 pub fn sendAnthropicErrorJson(
@@ -986,5 +1021,58 @@ test "Lane W1: sanitizeToolRoleMessages blocks forged ChatML/tool_call tags and 
         try std.testing.expect(std.mem.indexOf(u8, tool_body, "<|im_start|>") == null);
         try std.testing.expect(std.mem.indexOf(u8, tool_body, "<tool_call>") == null);
         try std.testing.expect(std.mem.indexOf(u8, tool_body, "</tool_call>") == null);
+    }
+}
+
+test "sendErrorJsonWithCode emits string/numeric error code and preserves HEAD bodyless invariant" {
+    const alloc = std.testing.allocator;
+
+    // 1. Explicit string error code (e.g. exact_prefix_miss)
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try sendErrorJsonWithCode(
+            alloc,
+            out.writer(),
+            409,
+            "Exact prefix cache miss: matched 0 of 128 required tokens (prompt_tokens=128)",
+            "conflict_error",
+            "exact_prefix_miss",
+        );
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 409 Conflict\r\n"));
+        const sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const body = out.items[sep + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("exact_prefix_miss", err_obj.get("code").?.string);
+        try std.testing.expectEqualStrings("conflict_error", err_obj.get("type").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "matched 0 of 128") != null);
+    }
+
+    // 2. Null code falls back to numeric status code
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try sendErrorJsonWithCode(alloc, out.writer(), 400, "bad input", "invalid_request_error", null);
+        const sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[sep + 4 ..], .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 400), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
+
+    // 3. HEAD response writes exact Content-Length header and zero body bytes
+    {
+        var full = std.ArrayList(u8).init(alloc);
+        defer full.deinit();
+        try sendErrorJsonWithCodeMaybeHead(alloc, full.writer(), 409, "miss", "conflict_error", "exact_prefix_miss", false);
+        const sep_full = std.mem.indexOf(u8, full.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const expected_headers = full.items[0 .. sep_full + 4];
+        try std.testing.expect(full.items.len > expected_headers.len);
+
+        var head = std.ArrayList(u8).init(alloc);
+        defer head.deinit();
+        try sendErrorJsonWithCodeMaybeHead(alloc, head.writer(), 409, "miss", "conflict_error", "exact_prefix_miss", true);
+        try std.testing.expectEqualStrings(expected_headers, head.items);
     }
 }

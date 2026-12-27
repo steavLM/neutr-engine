@@ -544,4 +544,28 @@ int32_t strata_qwen_orbital_disable(void* handle) {
   return strata::cabi_impl::strata_qwen_orbital_disable(handle);
 }
 
+int32_t strata_set_kv_codec_mode(void* handle, int32_t mode, int32_t codec_sms) {
+  return strata::cabi_impl::strata_set_kv_codec_mode(handle, mode, codec_sms);
+}
+
+int32_t strata_get_kv_codec_stats(void* handle, StrataKvCodecStats* out_stats) {
+  return strata::cabi_impl::strata_get_kv_codec_stats(handle, out_stats);
+}
+
+void* strata_get_grammar_mailbox_ptr(void* handle, uint64_t* out_bytes) {
+  return strata::cabi_impl::strata_get_grammar_mailbox_ptr(handle, out_bytes);
+}
+
+int32_t strata_slot_set_async_grammar(void* handle, int32_t slot_id, uint64_t generation, int32_t enable) {
+  return strata::cabi_impl::strata_slot_set_async_grammar(handle, slot_id, generation, enable);
+}
+
+int32_t strata_slot_clear_async_grammar_carryover(void* handle, int32_t slot_id) {
+  return strata::cabi_impl::strata_slot_clear_async_grammar_carryover(handle, slot_id);
+}
+
+int32_t strata_get_grammar_mailbox_stats(void* handle, StrataAsyncGrammarStats* out_stats) {
+  return strata::cabi_impl::strata_get_grammar_mailbox_stats(handle, out_stats);
+}
+
 }  // extern "C"

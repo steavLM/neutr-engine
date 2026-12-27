@@ -331,6 +331,39 @@ pub fn formatHealthJsonEx(allocator: std.mem.Allocator, ctx: *ServerCtx, include
         );
         try w.writeByte(',');
     }
+    if (h.kv_codec) |kc| {
+        const mode_str: []const u8 = switch (kc.mode) {
+            1 => "cpu",
+            2 => "gpu",
+            else => "off",
+        };
+        try w.print(
+            "\"kv_codec\":{{\"mode\":\"{s}\",\"green_ctx_active\":{s},\"codec_sms\":{d},\"encode_calls\":{d},\"decode_calls\":{d},\"raw_bytes_total\":{d},\"compressed_bytes_total\":{d},\"crc_errors\":{d}}},",
+            .{
+                mode_str,
+                if (kc.green_ctx_active != 0) "true" else "false",
+                kc.codec_sms,
+                kc.encode_calls,
+                kc.decode_calls,
+                kc.raw_bytes_total,
+                kc.compressed_bytes_total,
+                kc.crc_errors,
+            },
+        );
+    }
+    if (h.async_grammar) |ag| {
+        try w.print(
+            "\"async_grammar\":{{\"initialized\":{s},\"active_slots\":{d},\"gpu_wait_hits\":{d},\"gpu_wait_stalls\":{d},\"gpu_timeouts\":{d},\"last_fail_closed\":{d}}},",
+            .{
+                if (ag.initialized != 0) "true" else "false",
+                ag.active_slots,
+                ag.gpu_wait_hits,
+                ag.gpu_wait_stalls,
+                ag.gpu_timeouts,
+                ag.last_fail_closed,
+            },
+        );
+    }
     try w.print(
         "\"ple_io\":\"{s}\",\"qsa\":{s},\"kv_dtype\":\"{s}\",\"device_loop\":{s}," ++
             "\"has_mtp\":{s},\"has_dflash2\":{s},\"has_vision\":{s},\"draft_k\":{d},\"batch_draft_k\":{d},\"adaptive_batch_draft_k\":{s},\"mtp_draft_vocab\":{d},\"tree_spec\":{d},\"suffix_lookup\":{s}," ++
@@ -447,15 +480,50 @@ pub fn formatMetricsPrometheus(allocator: std.mem.Allocator, ctx: *ServerCtx) ![
             h.unsafe_excess_total,
         },
     );
+    if (h.kv_codec) |kc| {
+        try w.print(
+            "# HELP neutr_kv_codec_mode Active lossless KV prefix codec mode (0=off, 1=cpu, 2=gpu)\n" ++
+                "# TYPE neutr_kv_codec_mode gauge\n" ++
+                "neutr_kv_codec_mode {d}\n" ++
+                "# HELP neutr_kv_codec_green_ctx_active Whether CUDA Green Context is active for KV codec (1=active, 0=inactive)\n" ++
+                "# TYPE neutr_kv_codec_green_ctx_active gauge\n" ++
+                "neutr_kv_codec_green_ctx_active {d}\n" ++
+                "# HELP neutr_kv_codec_sms Configured SM partition count for KV codec\n" ++
+                "# TYPE neutr_kv_codec_sms gauge\n" ++
+                "neutr_kv_codec_sms {d}\n" ++
+                "# HELP neutr_kv_codec_encode_calls_total Total KV prefix codec encode calls\n" ++
+                "# TYPE neutr_kv_codec_encode_calls_total counter\n" ++
+                "neutr_kv_codec_encode_calls_total {d}\n" ++
+                "# HELP neutr_kv_codec_decode_calls_total Total KV prefix codec decode calls\n" ++
+                "# TYPE neutr_kv_codec_decode_calls_total counter\n" ++
+                "neutr_kv_codec_decode_calls_total {d}\n" ++
+                "# HELP neutr_kv_codec_raw_bytes_total Total uncompressed KV prefix bytes processed by codec\n" ++
+                "# TYPE neutr_kv_codec_raw_bytes_total counter\n" ++
+                "neutr_kv_codec_raw_bytes_total {d}\n" ++
+                "# HELP neutr_kv_codec_compressed_bytes_total Total compressed KV prefix bytes produced by codec\n" ++
+                "# TYPE neutr_kv_codec_compressed_bytes_total counter\n" ++
+                "neutr_kv_codec_compressed_bytes_total {d}\n" ++
+                "# HELP neutr_kv_codec_crc_errors_total Total KV prefix codec CRC verification errors\n" ++
+                "# TYPE neutr_kv_codec_crc_errors_total counter\n" ++
+                "neutr_kv_codec_crc_errors_total {d}\n",
+            .{
+                kc.mode,
+                @as(u8, if (kc.green_ctx_active != 0) 1 else 0),
+                kc.codec_sms,
+                kc.encode_calls,
+                kc.decode_calls,
+                kc.raw_bytes_total,
+                kc.compressed_bytes_total,
+                kc.crc_errors,
+            },
+        );
+    }
     return buf.toOwnedSlice();
 }
 
 pub fn hashPrefixId(raw_opt: ?[]const u8) u64 {
     const raw = raw_opt orelse return 0;
-    const t = std.mem.trim(u8, raw, " \t\r\n");
-    if (t.len == 0) return 0;
-    const h = std.hash.Wyhash.hash(0x517cc1b727220a95, t);
-    return if (h == 0) 1 else h;
+    return http_common.hashPrefixTag(raw);
 }
 
 pub fn parseSleepLevelFromRequest(allocator: std.mem.Allocator, raw_target: []const u8, body_buf: []const u8) error{ InvalidSleepLevel, InvalidJsonBody }!i32 {
@@ -758,6 +826,19 @@ pub fn tryHandlePrefillRoute(
         sendErrorJson(allocator, writer, 400, "POST /v1/prefill requires messages, prompt, or tokens", "invalid_request_error") catch {};
         return true;
     }
+    const extra_obj: ?std.json.ObjectMap = if (obj.get("extra_body")) |eb|
+        (if (eb == .object) eb.object else null)
+    else
+        null;
+    const exact_prefix_opts = http_common.parseExactPrefixOpts(obj, extra_obj, null) catch |err| {
+        const emsg = switch (err) {
+            error.InvalidRequireExactPrefix => "Invalid require_exact_prefix: expected boolean",
+            error.InvalidParentPrefixId => "Invalid parent_prefix_id: expected non-empty string (<= 256 bytes)",
+            error.InvalidRequireExactPrefixTokens => "Invalid require_exact_prefix_tokens: expected positive integer >= 1",
+        };
+        sendErrorJson(allocator, writer, 400, emsg, "invalid_request_error") catch {};
+        return true;
+    };
     const ephemeral = server_ctx.jsonBool(obj, "ephemeral", false);
     const t0_ns = std.time.nanoTimestamp();
     const submit_params = eng_mod.SamplingParams{
@@ -766,13 +847,18 @@ pub fn tryHandlePrefillRoute(
         .force_prefix_save = true,
         .ephemeral_prefix = ephemeral,
         .prefix_tag_hash = tag_hash,
+        .exact_prefix_opts = exact_prefix_opts,
         .media_items = media.items,
     };
     const req = (if (owned_tokens) |ot|
         ctx.engine.submitTokens(ot, submit_params)
     else
         ctx.engine.submit(prompt_text.?, submit_params)) catch |err| {
-        sendErrorJson(allocator, writer, 400, server_ctx.visionErrorMessage(err), "invalid_request_error") catch {};
+        const emsg = if (err == error.ExactPrefixTokensExceedPrompt)
+            "require_exact_prefix_tokens exceeds prompt token count"
+        else
+            server_ctx.visionErrorMessage(err);
+        sendErrorJson(allocator, writer, 400, emsg, "invalid_request_error") catch {};
         return true;
     };
     defer {
@@ -790,6 +876,12 @@ pub fn tryHandlePrefillRoute(
         switch (ev) {
             .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close => {},
             .delta => |s| allocator.free(s),
+            .prefix_miss => |miss| {
+                var msg_buf: [256]u8 = undefined;
+                const msg = http_common.formatPrefixMissMessage(&msg_buf, miss);
+                server_ctx.sendErrorJsonWithCode(allocator, writer, 409, msg, "conflict_error", "prefix_cache_miss") catch {};
+                return true;
+            },
             .err => |msg| {
                 defer allocator.free(msg);
                 sendErrorJson(allocator, writer, 500, msg, "server_error") catch {};
@@ -1769,4 +1861,183 @@ test "admin_routes: parseSleepLevelFromRequest and hashPrefixId" {
     try std.testing.expectEqual(@as(u64, 0), hashPrefixId("   "));
     try std.testing.expect(hashPrefixId("sess-42") != 0);
     try std.testing.expectEqual(hashPrefixId("sess-42"), hashPrefixId(" sess-42 "));
+    try std.testing.expectEqual(http_common.hashPrefixTag("sess-42"), hashPrefixId("sess-42"));
+    try std.testing.expectEqual(http_common.hashPrefixTag("  sess-42 \n"), hashPrefixId("sess-42"));
+}
+
+test "admin_routes: kv_codec and async_grammar telemetry in authenticated health and metrics, and /v1/prefill exact-prefix 409" {
+    const alloc = std.testing.allocator;
+    const Mock = struct {
+        fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn resetFn(_: *anyopaque) callconv(.c) void {}
+        fn prefillFn(_: *anyopaque, _: [*]const i32, _: i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+            return 0;
+        }
+        fn prefixSaveFn(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return 1;
+        }
+        fn prefixRestoreFn(_: *anyopaque, _: i32) callconv(.c) i32 {
+            return 0;
+        }
+        fn telemFn(_: *anyopaque, ex: *[cabi.CH_COUNT]f32, tl: *[cabi.CH_COUNT]f32) callconv(.c) void {
+            @memset(ex, 0.0);
+            @memset(tl, 0.0);
+        }
+        fn statsFn(_: *anyopaque, out: *cabi.RuntimeStats) callconv(.c) void {
+            out.* = .{};
+        }
+    };
+    var dummy: u8 = 0;
+    var lib: cabi.StrataLib = undefined;
+    lib.strata_prefix_free = &Mock.freeFn;
+    lib.strata_reset = &Mock.resetFn;
+    lib.strata_prefill = &Mock.prefillFn;
+    lib.strata_prefix_save = &Mock.prefixSaveFn;
+    lib.strata_prefix_restore = &Mock.prefixRestoreFn;
+    lib.strata_get_telemetry = &Mock.telemFn;
+    lib.strata_get_stats = &Mock.statsFn;
+    lib.strata_get_vision_info = null;
+    lib.strata_get_vision_mode = null;
+    lib.strata_get_hyperdrive_stats = null;
+    lib.strata_get_solospec_status = null;
+    lib.strata_get_vmm_stats = null;
+    lib.strata_get_vmm_warm_cap = null;
+    lib.strata_get_fern_dual_bank_stats = null;
+    lib.strata_slot_spec_step_batch_ex = null;
+    lib.strata_resume_lm_head = null;
+
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 2, false, 1);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", 0, false);
+    defer grace_ple.deinit();
+
+    var eng = eng_mod.NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&dummy),
+        .model_cfg = .{ .n_layers = 40, .vocab = 16, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 },
+        .tokenizer = undefined,
+        .cfg = .{ .served_models = &.{"qwen4"} },
+        .created_ts = 0,
+        .max_slots = 4,
+        .prefix_cache = eng_mod.PrefixCache.init(alloc, &lib, @ptrCast(&dummy), 8, 2, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{ .max_pinned_sessions = 8 }),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*eng_mod.GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = undefined,
+        .host_grammar_scratch = &.{},
+        .cached_kv_codec_stats = .{
+            .mode = 2,
+            .green_ctx_active = 1,
+            .codec_sms = 4,
+            .encode_calls = 10,
+            .decode_calls = 8,
+            .raw_bytes_total = 1_000_000,
+            .compressed_bytes_total = 420_000,
+            .crc_errors = 0,
+        },
+        .kv_codec_stats_valid = true,
+        .cached_async_grammar_stats = .{
+            .initialized = 1,
+            .active_slots = 2,
+            .last_fail_closed = 0,
+            .gpu_wait_hits = 64,
+            .gpu_wait_stalls = 3,
+            .gpu_timeouts = 0,
+        },
+        .async_grammar_stats_valid = true,
+    };
+    defer {
+        for (eng.waiting.items) |wr| wr.release();
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    var ctx = ServerCtx{
+        .allocator = alloc,
+        .engine = &eng,
+        .valid_keys = &.{"k1"},
+        .admin_keys = &.{},
+        .req_counter = std.atomic.Value(u64).init(1),
+    };
+
+    // 1. Authenticated /health includes kv_codec and async_grammar; unauthenticated hides them
+    const min_h = try formatHealthJsonEx(alloc, &ctx, false);
+    defer alloc.free(min_h.json);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", min_h.json);
+
+    const full_h = try formatHealthJsonEx(alloc, &ctx, true);
+    defer alloc.free(full_h.json);
+    var hp = try std.json.parseFromSlice(std.json.Value, alloc, full_h.json, .{});
+    defer hp.deinit();
+    const kc = hp.value.object.get("kv_codec").?.object;
+    try std.testing.expectEqualStrings("gpu", kc.get("mode").?.string);
+    try std.testing.expect(kc.get("green_ctx_active").?.bool);
+    try std.testing.expectEqual(@as(i64, 4), kc.get("codec_sms").?.integer);
+    try std.testing.expectEqual(@as(i64, 420_000), kc.get("compressed_bytes_total").?.integer);
+    const ag = hp.value.object.get("async_grammar").?.object;
+    try std.testing.expect(ag.get("initialized").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), ag.get("active_slots").?.integer);
+    try std.testing.expectEqual(@as(i64, 64), ag.get("gpu_wait_hits").?.integer);
+
+    // 2. /metrics exposes kv_codec gauges and counters
+    const prom = try formatMetricsPrometheus(alloc, &ctx);
+    defer alloc.free(prom);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "neutr_kv_codec_mode 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "neutr_kv_codec_green_ctx_active 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "neutr_kv_codec_compressed_bytes_total 420000\n") != null);
+
+    // 3. POST /v1/prefill validates require_exact_prefix types (400) and returns 409 prefix_cache_miss on miss
+    const sock = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    defer std.posix.close(sock);
+    const conn = std.net.Server.Connection{
+        .stream = .{ .handle = sock },
+        .address = undefined,
+    };
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const bad_body = "{\"tokens\":[1,2,3],\"require_exact_prefix\":\"true\"}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, conn, resp.writer(), "POST", "/v1/prefill", "Bearer k1", null, bad_body.len, false, bad_body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+    {
+        const DrainWorker = struct {
+            fn run(e: *eng_mod.NeuTRServingEngine) void {
+                var scratch: [16]f32 = [_]f32{0.0} ** 16;
+                var tries: usize = 0;
+                while (tries < 200) : (tries += 1) {
+                    e.cond_mu.lock();
+                    const req_opt: ?*eng_mod.GenRequest = if (e.waiting.items.len > 0) e.waiting.orderedRemove(0) else null;
+                    e.cond_mu.unlock();
+                    if (req_opt) |r| {
+                        _ = e.admitRequest(r, false, &scratch);
+                        r.release();
+                        return;
+                    }
+                    std.time.sleep(1 * std.time.ns_per_ms);
+                }
+            }
+        };
+        const th = try std.Thread.spawn(.{}, DrainWorker.run, .{&eng});
+        defer th.join();
+
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"tokens\":[1,2,3,4],\"require_exact_prefix\":true}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, conn, resp.writer(), "POST", "/v1/prefill", "Bearer k1", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 409 Conflict\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"conflict_error\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"prefix_cache_miss\"") != null);
+    }
 }

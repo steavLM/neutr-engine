@@ -761,6 +761,14 @@ pub const CliOptions = struct {
     reserve_interactive_slots: usize = 1,
     sleep_on_idle_sec: u64 = 0,
     sleep_level: i32 = 1,
+    lossless_kv_compression: http_common.KvCodecMode = .off,
+    lossless_kv_compression_set: bool = false,
+    kv_codec_sms: ?i32 = null,
+    kv_codec_sms_set: bool = false,
+    kv_codec_green_ctx: bool = false,
+    kv_codec_green_ctx_set: bool = false,
+    async_grammar: http_common.AsyncGrammarMode = .auto,
+    async_grammar_set: bool = false,
     arch_arg: []const u8 = "auto",
     cuda_lib_arg: []const u8 = "",
     glimmer_tp_size: i32 = 1,
@@ -821,6 +829,13 @@ pub const CliOptions = struct {
         if (env_sleep_level == 1 or env_sleep_level == 2) {
             opts.sleep_level = env_sleep_level;
         }
+        applyCodecAndGrammarEnv(
+            &opts,
+            http_common.envStr("NEUTR_KV_CODEC"),
+            http_common.envI32("NEUTR_KV_CODEC_SMS", 0),
+            http_common.envBool("NEUTR_KV_CODEC_GREEN_CTX", false),
+            http_common.envStr("NEUTR_ASYNC_GRAMMAR"),
+        );
         return opts;
     }
 
@@ -831,6 +846,33 @@ pub const CliOptions = struct {
         self.inline_admin_keys.deinit();
     }
 };
+
+pub fn resolveKvCodecSms(val: i32) ?i32 {
+    return if (val >= 1 and val <= 256) val else null;
+}
+
+pub fn applyCodecAndGrammarEnv(
+    opts: *CliOptions,
+    raw_kv_codec: ?[]const u8,
+    env_kv_codec_sms: i32,
+    env_kv_codec_green_ctx: bool,
+    raw_async_grammar: ?[]const u8,
+) void {
+    if (raw_kv_codec) |ev| {
+        if (http_common.parseKvCodecMode(ev)) |mode| {
+            opts.lossless_kv_compression = mode;
+        }
+    }
+    if (resolveKvCodecSms(env_kv_codec_sms)) |sms| {
+        opts.kv_codec_sms = sms;
+    }
+    opts.kv_codec_green_ctx = env_kv_codec_green_ctx;
+    if (raw_async_grammar) |ev| {
+        if (http_common.parseAsyncGrammarMode(ev)) |mode| {
+            opts.async_grammar = mode;
+        }
+    }
+}
 
 fn nextArgVal(args: []const []const u8, idx: *usize) ![]const u8 {
     if (idx.* + 1 >= args.len) return error.MissingArgumentValue;
@@ -886,6 +928,9 @@ pub fn printHelp() void {
             "  --prefix-cache-disk-gb 24 | --prefix-cache-disk-min-tokens 4096\n" ++
             "  --prefix-checkpoint-prompt-end every|off\n" ++
             "  --prefix-checkpoint-turn-end | --no-prefix-checkpoint-turn-end\n" ++
+            "  --lossless-kv-compression off|cpu|gpu Bit-exact 0.0 KL KV prefix codec (default: off, env: NEUTR_KV_CODEC)\n" ++
+            "  --kv-codec-sms <1..256>               SM cap for GPU KV codec green context (env: NEUTR_KV_CODEC_SMS)\n" ++
+            "  --kv-codec-green-ctx | --no-kv-codec-green-ctx  Use CUDA green context for GPU KV codec (env: NEUTR_KV_CODEC_GREEN_CTX)\n" ++
             "  --segment-cache-mb <mb>               Segment cache size\n" ++
             "  --grace-corpus-dir <dir> [--grace-corpus-max-mb <mb>] [--grace-corpus-mmap]\n" ++
             "  --ple-io <mode> | --ple-cache-mb <mb>\n\n" ++
@@ -893,6 +938,7 @@ pub fn printHelp() void {
             "  --max-slots 8 | --reserve-interactive-slots <n> | --max-queue-depth <n>\n" ++
             "  --sleep-on-idle <sec>                 Auto-sleep GPU via VMM after <sec> idle (0=off, env: NEUTR_SLEEP_ON_IDLE_SEC)\n" ++
             "  --sleep-level <1|2>                   GPU sleep level: 1=CPU offload, 2=discard weights (default: 1, env: NEUTR_SLEEP_LEVEL)\n" ++
+            "  --async-grammar off|auto|on           Async C2C grammar mask mailbox mode (default: auto, env: NEUTR_ASYNC_GRAMMAR)\n" ++
             "  --prefill-chunk 512 | --max-chunk 4096\n" ++
             "  --devloop-rounds <n> | --stream-rounds, --stream-devloop-rounds <n>\n" ++
             "  --tp <n> | --tp-devices <0,1,...>     Tensor parallelism config\n" ++
@@ -1618,6 +1664,38 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
                 return error.InvalidArgument;
             }
             opts.sleep_level = lvl;
+        } else if (std.mem.eql(u8, a, "--lossless-kv-compression")) {
+            const raw_kc = try nextArgVal(args, &i);
+            opts.lossless_kv_compression = http_common.parseKvCodecMode(raw_kc) orelse {
+                if (!builtin.is_test) std.log.err("Invalid --lossless-kv-compression '{s}': expected off, cpu, or gpu", .{raw_kc});
+                return error.InvalidArgument;
+            };
+            opts.lossless_kv_compression_set = true;
+        } else if (std.mem.eql(u8, a, "--kv-codec-sms")) {
+            const raw_sms = try nextArgVal(args, &i);
+            const sms_v = std.fmt.parseInt(i32, std.mem.trim(u8, raw_sms, " \t\r\n"), 10) catch {
+                if (!builtin.is_test) std.log.err("Invalid --kv-codec-sms '{s}': expected integer in 1..256", .{raw_sms});
+                return error.InvalidArgument;
+            };
+            if (sms_v < 1 or sms_v > 256) {
+                if (!builtin.is_test) std.log.err("Invalid --kv-codec-sms {d}: expected integer in 1..256", .{sms_v});
+                return error.InvalidArgument;
+            }
+            opts.kv_codec_sms = sms_v;
+            opts.kv_codec_sms_set = true;
+        } else if (std.mem.eql(u8, a, "--kv-codec-green-ctx")) {
+            opts.kv_codec_green_ctx = true;
+            opts.kv_codec_green_ctx_set = true;
+        } else if (std.mem.eql(u8, a, "--no-kv-codec-green-ctx")) {
+            opts.kv_codec_green_ctx = false;
+            opts.kv_codec_green_ctx_set = true;
+        } else if (std.mem.eql(u8, a, "--async-grammar")) {
+            const raw_ag = try nextArgVal(args, &i);
+            opts.async_grammar = http_common.parseAsyncGrammarMode(raw_ag) orelse {
+                if (!builtin.is_test) std.log.err("Invalid --async-grammar '{s}': expected off, auto, or on", .{raw_ag});
+                return error.InvalidArgument;
+            };
+            opts.async_grammar_set = true;
         } else if (std.mem.eql(u8, a, "--arch")) {
             opts.arch_arg = try nextArgVal(args, &i);
         } else if (std.mem.eql(u8, a, "--deterministic")) {
@@ -2518,6 +2596,138 @@ test "parseCliArgs parses and validates --sleep-on-idle and --sleep-level" {
         var opts = CliOptions.init(alloc);
         defer opts.deinit();
         const argv = [_][]const u8{ "strata-openai-server", "--sleep-level", bad_lvl };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+}
+
+test "parseCliArgs parses and validates lossless KV codec & async grammar flags, env fallbacks, and :8085 lossless policy" {
+    const alloc = std.testing.allocator;
+
+    // 1. Defaults match contract
+    {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        try std.testing.expectEqual(http_common.KvCodecMode.off, opts.lossless_kv_compression);
+        try std.testing.expect(!opts.lossless_kv_compression_set);
+        try std.testing.expectEqual(@as(?i32, null), opts.kv_codec_sms);
+        try std.testing.expect(!opts.kv_codec_sms_set);
+        try std.testing.expect(!opts.kv_codec_green_ctx);
+        try std.testing.expect(!opts.kv_codec_green_ctx_set);
+        try std.testing.expectEqual(http_common.AsyncGrammarMode.auto, opts.async_grammar);
+        try std.testing.expect(!opts.async_grammar_set);
+    }
+
+    // 2. Env fallbacks populate defaults without marking *_set = true, and CLI overrides them cleanly
+    {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        applyCodecAndGrammarEnv(&opts, "gpu", 16, true, "on");
+        try std.testing.expectEqual(http_common.KvCodecMode.gpu, opts.lossless_kv_compression);
+        try std.testing.expect(!opts.lossless_kv_compression_set);
+        try std.testing.expectEqual(@as(?i32, 16), opts.kv_codec_sms);
+        try std.testing.expect(!opts.kv_codec_sms_set);
+        try std.testing.expect(opts.kv_codec_green_ctx);
+        try std.testing.expect(!opts.kv_codec_green_ctx_set);
+        try std.testing.expectEqual(http_common.AsyncGrammarMode.on, opts.async_grammar);
+        try std.testing.expect(!opts.async_grammar_set);
+
+        // Out-of-range env values are ignored
+        var opts_bad_env = CliOptions.init(alloc);
+        defer opts_bad_env.deinit();
+        applyCodecAndGrammarEnv(&opts_bad_env, "bogus", 512, false, "invalid");
+        try std.testing.expectEqual(http_common.KvCodecMode.off, opts_bad_env.lossless_kv_compression);
+        try std.testing.expectEqual(@as(?i32, null), opts_bad_env.kv_codec_sms);
+        try std.testing.expect(!opts_bad_env.kv_codec_green_ctx);
+        try std.testing.expectEqual(http_common.AsyncGrammarMode.auto, opts_bad_env.async_grammar);
+
+        // Explicit CLI overrides env values and flips *_set = true
+        const argv = [_][]const u8{
+            "strata-openai-server",
+            "--lossless-kv-compression",
+            "cpu",
+            "--kv-codec-sms",
+            "8",
+            "--no-kv-codec-green-ctx",
+            "--async-grammar",
+            "off",
+        };
+        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
+        try std.testing.expectEqual(http_common.KvCodecMode.cpu, opts.lossless_kv_compression);
+        try std.testing.expect(opts.lossless_kv_compression_set);
+        try std.testing.expectEqual(@as(?i32, 8), opts.kv_codec_sms);
+        try std.testing.expect(opts.kv_codec_sms_set);
+        try std.testing.expect(!opts.kv_codec_green_ctx);
+        try std.testing.expect(opts.kv_codec_green_ctx_set);
+        try std.testing.expectEqual(http_common.AsyncGrammarMode.off, opts.async_grammar);
+        try std.testing.expect(opts.async_grammar_set);
+    }
+
+    // 3. All valid combinations pass strictly lossless :8085 firewall
+    inline for ([_][]const u8{ "off", "cpu", "gpu" }) |codec_mode| {
+        inline for ([_][]const u8{ "off", "auto", "on" }) |grammar_mode| {
+            var opts = CliOptions.init(alloc);
+            defer opts.deinit();
+            const argv = [_][]const u8{
+                "strata-openai-server",
+                "--hyperdrive",
+                "lossless",
+                "--port",
+                "8085",
+                "--lossless-kv-compression",
+                codec_mode,
+                "--kv-codec-sms",
+                "16",
+                "--kv-codec-green-ctx",
+                "--async-grammar",
+                grammar_mode,
+            };
+            try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
+            try std.testing.expect(opts.lossless_kv_compression_set);
+            try std.testing.expect(opts.kv_codec_sms_set);
+            try std.testing.expectEqual(@as(?i32, 16), opts.kv_codec_sms);
+            try std.testing.expect(opts.kv_codec_green_ctx);
+            try std.testing.expect(opts.kv_codec_green_ctx_set);
+            try std.testing.expect(opts.async_grammar_set);
+            try validateWave5CliPolicy(opts.hyperdrive_tier, .{
+                .port = opts.common.port,
+                .kv_mode = opts.wave5_cli.kv_mode,
+            }, opts.common.max_context);
+            try validateQwenLosslessCliPolicy(
+                opts.hyperdrive_tier,
+                opts.common.port,
+                opts.allow_request_hotswap,
+                opts.q3_alias,
+                opts.q3_pruned_alias,
+            );
+        }
+    }
+
+    // 4. Boundary values for --kv-codec-sms (1 and 256 allowed)
+    for ([_][]const u8{ "1", "256" }) |good_sms| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--kv-codec-sms", good_sms };
+        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
+        try std.testing.expect(opts.kv_codec_sms_set);
+    }
+
+    // 5. Invalid values fail cleanly
+    for ([_][]const u8{ "", "auto", "lz4", "3", "-1" }) |bad_codec| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--lossless-kv-compression", bad_codec };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+    for ([_][]const u8{ "0", "-1", "257", "abc", "16.5" }) |bad_sms| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--kv-codec-sms", bad_sms };
+        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
+    }
+    for ([_][]const u8{ "", "cpu", "gpu", "2", "never" }) |bad_ag| {
+        var opts = CliOptions.init(alloc);
+        defer opts.deinit();
+        const argv = [_][]const u8{ "strata-openai-server", "--async-grammar", bad_ag };
         try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
     }
 }

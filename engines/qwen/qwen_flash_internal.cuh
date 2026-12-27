@@ -36,6 +36,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -73,6 +74,34 @@ struct alignas(8) StrataQwenOrbitalStats {
   int32_t  qsa_blk_tokens;
 };
 
+struct alignas(8) StrataKvCodecStats {
+  int32_t  mode;
+  int32_t  green_ctx_active;
+  int32_t  codec_sms;
+  int32_t  reserved0;
+  uint64_t encode_calls;
+  uint64_t decode_calls;
+  uint64_t raw_bytes_total;
+  uint64_t compressed_bytes_total;
+  uint64_t literal_fallbacks;
+  uint64_t crc_errors;
+  double   encode_ms_total;
+  double   decode_ms_total;
+};
+
+struct alignas(8) StrataAsyncGrammarStats {
+  int32_t  initialized;
+  int32_t  active_slots;
+  int32_t  last_fail_closed;
+  int32_t  max_compact_rows;
+  uint64_t req_epoch;
+  uint64_t resp_epoch;
+  uint64_t gpu_wait_hits;
+  uint64_t gpu_wait_stalls;
+  uint64_t gpu_timeouts;
+  uint64_t gpu_wait_ns_total;
+};
+
 // Option A1 post-draft grammar FSM validation callback (mirrors qwen_cabi.h).
 typedef int32_t (*StrataGrammarDraftCb)(
     void* ctx,
@@ -86,6 +115,8 @@ typedef int32_t (*StrataGrammarDraftCb)(
     const uint32_t** out_host_bitmaps);
 #endif  // STRATA_QWEN_CABI_H
 static_assert(sizeof(StrataHyperdriveCStats) == 56, "StrataHyperdriveCStats must be 56 bytes (Zig ABI match)");
+static_assert(sizeof(StrataKvCodecStats) == 80, "StrataKvCodecStats must be 80 bytes (Zig ABI match)");
+static_assert(sizeof(StrataAsyncGrammarStats) == 64, "StrataAsyncGrammarStats must be 64 bytes (Zig ABI match)");
 
 namespace strata {
 
@@ -774,6 +805,12 @@ int32_t strata_qwen_orbital_set_forced_blocks(void* handle, int32_t slot_id, uin
 int32_t strata_qwen_orbital_clear_slot(void* handle, int32_t slot_id);
 int32_t strata_qwen_orbital_get_stats(void* handle, StrataQwenOrbitalStats* out_stats);
 int32_t strata_qwen_orbital_disable(void* handle);
+int32_t strata_set_kv_codec_mode(void* handle, int32_t mode, int32_t codec_sms);
+int32_t strata_get_kv_codec_stats(void* handle, StrataKvCodecStats* out_stats);
+void*   strata_get_grammar_mailbox_ptr(void* handle, uint64_t* out_bytes);
+int32_t strata_slot_set_async_grammar(void* handle, int32_t slot_id, uint64_t generation, int32_t enable);
+int32_t strata_slot_clear_async_grammar_carryover(void* handle, int32_t slot_id);
+int32_t strata_get_grammar_mailbox_stats(void* handle, StrataAsyncGrammarStats* out_stats);
 }  // namespace cabi_impl
 
 }  // namespace strata

@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../common/strata_env.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -667,6 +669,51 @@ static inline int32_t glimmer_config_load_dir(
   }
 
   return 0;
+}
+
+/* ============================================================================
+ * Runtime Configuration Parsed Once From Environment via strata_env.h
+ * ============================================================================ */
+
+typedef struct GlimmerRuntimeConfig {
+  int32_t kv_codec_mode;             /* 0=off, 1=cpu, 2=gpu */
+  int32_t kv_codec_green_ctx;        /* 0 or 1 */
+  int32_t kv_codec_sms;              /* clamped [1, 256], default 8 */
+  int32_t grammar_timeout_ms;        /* clamped [10, 30000], default 500 */
+  int32_t grammar_max_compact_rows;  /* clamped [16, 512], default 128 */
+} GlimmerRuntimeConfig;
+
+static inline GlimmerRuntimeConfig glimmer_runtime_config_default(void) {
+  GlimmerRuntimeConfig rc;
+  rc.kv_codec_mode            = 0;
+  rc.kv_codec_green_ctx       = 0;
+  rc.kv_codec_sms             = 8;
+  rc.grammar_timeout_ms       = 500;
+  rc.grammar_max_compact_rows = 128;
+  return rc;
+}
+
+static inline GlimmerRuntimeConfig glimmer_runtime_config_from_env(void) {
+  GlimmerRuntimeConfig rc = glimmer_runtime_config_default();
+  const char* mode_raw = strata_env_str("NEUTR_KV_CODEC", "off");
+  const char* mode_span = NULL;
+  size_t mode_len = 0u;
+  if (strata_env_trim_span_(mode_raw, &mode_span, &mode_len)) {
+    if (strata_env_ieq_span_(mode_span, mode_len, "gpu") ||
+        strata_env_ieq_span_(mode_span, mode_len, "2")) {
+      rc.kv_codec_mode = 2;
+    } else if (strata_env_ieq_span_(mode_span, mode_len, "cpu") ||
+               strata_env_ieq_span_(mode_span, mode_len, "1")) {
+      rc.kv_codec_mode = 1;
+    } else {
+      rc.kv_codec_mode = 0;
+    }
+  }
+  rc.kv_codec_green_ctx       = strata_env_bool("NEUTR_KV_CODEC_GREEN_CTX", false) ? 1 : 0;
+  rc.kv_codec_sms             = strata_env_int("NEUTR_KV_CODEC_SMS", 8, 1, 256);
+  rc.grammar_timeout_ms       = strata_env_int("NEUTR_GRAMMAR_TIMEOUT_MS", 500, 10, 30000);
+  rc.grammar_max_compact_rows = strata_env_int("NEUTR_GRAMMAR_MAX_COMPACT_ROWS", 128, 16, 512);
+  return rc;
 }
 
 #ifdef __cplusplus

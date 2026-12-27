@@ -140,6 +140,13 @@ pub const HEADER_FLAG_HAS_QSA: u32 = 1 << 0;
 pub const HEADER_FLAG_HAS_MTP: u32 = 1 << 1;
 pub const HEADER_FLAG_HAS_DFLASH2: u32 = 1 << 2;
 pub const HEADER_FLAG_HAS_VISION: u32 = 1 << 3;
+pub const HEADER_FLAG_COMPRESSED_NTLK: u32 = 1 << 4;
+
+pub const NTLK_MAGIC: [4]u8 = "NTLK".*;
+
+pub fn isNtlkPayload(payload: []const u8) bool {
+    return payload.len >= NTLK_MAGIC.len and std.mem.eql(u8, payload[0..NTLK_MAGIC.len], &NTLK_MAGIC);
+}
 
 pub const ModelIdentity = struct {
     n_layers: u32 = 0,
@@ -490,6 +497,11 @@ pub const DiskHit = struct {
     n_tokens: usize,
     payload: []align(PAGE_ALIGN) u8,
     restore_ms: f64,
+    header_flags: u32 = 0,
+
+    pub fn isCompressedNtlk(self: DiskHit) bool {
+        return (self.header_flags & HEADER_FLAG_COMPRESSED_NTLK) != 0;
+    }
 
     pub fn deinit(self: *DiskHit, allocator: std.mem.Allocator) void {
         allocator.free(self.payload);
@@ -501,6 +513,7 @@ const DiskEntry = struct {
     tokens: []i32,
     tokens_blake3: [32]u8,
     vision_hash: [32]u8,
+    header_flags: u32 = 0,
     yarn_tier: u16,
     loop_passes: u8,
     loop_cd_key: u16,
@@ -787,6 +800,7 @@ pub const NvmePrefixCache = struct {
                 .tokens = tok_buf,
                 .tokens_blake3 = hdr.tokens_blake3,
                 .vision_hash = hdr.vision_hash,
+                .header_flags = hdr.flags,
                 .yarn_tier = hdr.yarn_tier,
                 .loop_passes = hdr.loop_passes,
                 .loop_cd_key = hdr.loop_cd_key,
@@ -964,17 +978,18 @@ pub const NvmePrefixCache = struct {
             const fname = cand_name.?;
             defer self.allocator.free(fname);
 
-            if (self.readAndVerifyFile(fname, &id_snap, &fp_snap, cand_n_tok, &cand_expected_tb3, &cand_expected_vh, yarn_tier, loop_passes, loop_cd_key)) |payload| {
+            if (self.readAndVerifyFile(fname, &id_snap, &fp_snap, cand_n_tok, &cand_expected_tb3, &cand_expected_vh, yarn_tier, loop_passes, loop_cd_key)) |verified| {
                 const elapsed_ms = @as(f64, @floatFromInt(std.time.nanoTimestamp() - t0)) / 1_000_000.0;
                 self.mu.lock();
                 self.hits += 1;
-                self.bytes_loaded += payload.len;
+                self.bytes_loaded += verified.payload.len;
                 self.last_restore_ms = elapsed_ms;
                 self.mu.unlock();
                 return .{
                     .n_tokens = cand_n_tok,
-                    .payload = payload,
+                    .payload = verified.payload,
                     .restore_ms = elapsed_ms,
+                    .header_flags = verified.header_flags,
                 };
             } else |err| {
                 // Corrupt or mismatched file: purge from catalog & retry next-best prefix!
@@ -1009,6 +1024,11 @@ pub const NvmePrefixCache = struct {
         return self.findAndLoadLongestPrefixVis(tokens, yarn_tier, loop_passes, loop_cd_key, &.{}, allow_exact, 0);
     }
 
+    const VerifiedPayload = struct {
+        payload: []align(PAGE_ALIGN) u8,
+        header_flags: u32,
+    };
+
     fn readAndVerifyFile(
         self: *NvmePrefixCache,
         file_name: []const u8,
@@ -1020,7 +1040,7 @@ pub const NvmePrefixCache = struct {
         yarn_tier: u16,
         loop_passes: u8,
         loop_cd_key: u16,
-    ) ![]align(PAGE_ALIGN) u8 {
+    ) !VerifiedPayload {
         const dir_fd = try openSecureCacheDir(self.dir_path, false);
         defer std.posix.close(dir_fd);
         var file = try openRegularFileInDir(dir_fd, file_name);
@@ -1048,7 +1068,13 @@ pub const NvmePrefixCache = struct {
         if (digests.xxh64 != hdr.payload_xxh64 or !std.mem.eql(u8, &digests.blake3, &hdr.payload_blake3)) {
             return error.PayloadChecksumMismatch;
         }
-        return payload_buf;
+        if ((hdr.flags & HEADER_FLAG_COMPRESSED_NTLK) != 0 and !isNtlkPayload(payload_buf)) {
+            return error.InvalidCompressedPayload;
+        }
+        return .{
+            .payload = payload_buf,
+            .header_flags = hdr.flags,
+        };
     }
 
     fn makeFileName(
@@ -1112,10 +1138,14 @@ pub const NvmePrefixCache = struct {
         const tmp_name = try std.fmt.allocPrint(self.allocator, "{s}.{d}.tmp", .{ final_name, seq });
         defer self.allocator.free(tmp_name);
 
+        var hdr_flags = id.headerFlags(has_vision);
+        if (isNtlkPayload(payload)) {
+            hdr_flags |= HEADER_FLAG_COMPRESSED_NTLK;
+        }
         var hdr = CheckpointHeader{
             .magic = MAGIC,
             .version = FORMAT_VERSION,
-            .flags = id.headerFlags(has_vision),
+            .flags = hdr_flags,
             .model_fingerprint_hash = fp.*,
             .kv_dtype = @intFromEnum(id.kv_dtype),
             .has_qsa = @intFromBool(id.has_qsa),
@@ -1208,6 +1238,7 @@ pub const NvmePrefixCache = struct {
             .tokens = toks_copy,
             .tokens_blake3 = tokens_b3,
             .vision_hash = vision_hash,
+            .header_flags = hdr.flags,
             .yarn_tier = yarn_tier,
             .loop_passes = loop_passes,
             .loop_cd_key = loop_cd_key,
@@ -1843,4 +1874,105 @@ test "NvmePrefixCache enforces secure directory ownership/mode/O_NOFOLLOW and 0o
         }
     }
     try std.testing.expect(found_pck);
+}
+
+test "NvmePrefixCache auto-sets and preserves HEADER_FLAG_COMPRESSED_NTLK on NTLK payloads across restart" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    try std.testing.expectEqual(@as(u32, 1 << 4), HEADER_FLAG_COMPRESSED_NTLK);
+    try std.testing.expectEqual(@as(u32, 0), HEADER_FLAG_COMPRESSED_NTLK & (HEADER_FLAG_HAS_QSA | HEADER_FLAG_HAS_MTP | HEADER_FLAG_HAS_DFLASH2 | HEADER_FLAG_HAS_VISION));
+
+    const id = makeTestIdentity(.nvfp4, true, 0);
+    var ntlk_toks: [64]i32 = undefined;
+    var raw_toks: [64]i32 = undefined;
+    for (0..64) |i| {
+        ntlk_toks[i] = @intCast(100 + i);
+        raw_toks[i] = @intCast(500 + i);
+    }
+
+    var ntlk_payload: [4096]u8 = undefined;
+    @memcpy(ntlk_payload[0..4], "NTLK");
+    for (ntlk_payload[4..], 0..) |*b, i| b.* = @truncate((i *% 29) ^ 0x3C);
+
+    var raw_payload: [4096]u8 = undefined;
+    for (&raw_payload, 0..) |*b, i| b.* = @truncate((i *% 17) ^ 0x7E);
+    raw_payload[0] = 'R';
+
+    try std.testing.expect(isNtlkPayload(&ntlk_payload));
+    try std.testing.expect(!isNtlkPayload(&raw_payload));
+    try std.testing.expect(!isNtlkPayload("NTL"));
+
+    // 1. Save both NTLK-compressed and raw payloads, verify flags on load
+    {
+        const cache = try NvmePrefixCache.init(alloc, .{
+            .dir_path = dir_path,
+            .max_disk_gb = 1.0,
+            .min_tokens = 32,
+            .spawn_writer_thread = false,
+        }, id);
+        defer cache.deinit();
+
+        try std.testing.expect(try cache.saveSync(&ntlk_toks, &ntlk_payload, 1, 1, 0));
+        try std.testing.expect(try cache.saveSync(&raw_toks, &raw_payload, 1, 1, 0));
+
+        var hit_ntlk = cache.findAndLoadLongestPrefix(&ntlk_toks, 1, 1, 0, true) orelse return error.ExpectedNtlkHit;
+        defer hit_ntlk.deinit(alloc);
+        try std.testing.expect(hit_ntlk.isCompressedNtlk());
+        try std.testing.expect((hit_ntlk.header_flags & HEADER_FLAG_COMPRESSED_NTLK) != 0);
+        try std.testing.expect((hit_ntlk.header_flags & HEADER_FLAG_HAS_QSA) != 0);
+        try std.testing.expectEqualSlices(u8, &ntlk_payload, hit_ntlk.payload);
+
+        var hit_raw = cache.findAndLoadLongestPrefix(&raw_toks, 1, 1, 0, true) orelse return error.ExpectedRawHit;
+        defer hit_raw.deinit(alloc);
+        try std.testing.expect(!hit_raw.isCompressedNtlk());
+        try std.testing.expectEqual(@as(u32, 0), hit_raw.header_flags & HEADER_FLAG_COMPRESSED_NTLK);
+        try std.testing.expectEqualSlices(u8, &raw_payload, hit_raw.payload);
+    }
+
+    // 2. Inspect on-disk CheckpointHeader directly to confirm HEADER_FLAG_COMPRESSED_NTLK persisted in CRC64-verified header
+    {
+        var ntlk_headers_found: usize = 0;
+        var raw_headers_found: usize = 0;
+        var it = tmp_dir.dir.iterate();
+        while (try it.next()) |e| {
+            if (!std.mem.endsWith(u8, e.name, FILE_EXT)) continue;
+            var f = try tmp_dir.dir.openFile(e.name, .{});
+            defer f.close();
+            var hdr_raw: [HEADER_SIZE]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, HEADER_SIZE), try f.readAll(&hdr_raw));
+            const hdr = try CheckpointHeader.deserializeAndVerify(&hdr_raw);
+            if ((hdr.flags & HEADER_FLAG_COMPRESSED_NTLK) != 0) {
+                ntlk_headers_found += 1;
+            } else {
+                raw_headers_found += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), ntlk_headers_found);
+        try std.testing.expectEqual(@as(usize, 1), raw_headers_found);
+    }
+
+    // 3. Reopen cache from disk -> HEADER_FLAG_COMPRESSED_NTLK and BLAKE3/XXH64 payload integrity survive restart
+    {
+        const cache2 = try NvmePrefixCache.init(alloc, .{
+            .dir_path = dir_path,
+            .max_disk_gb = 1.0,
+            .min_tokens = 32,
+            .spawn_writer_thread = false,
+        }, id);
+        defer cache2.deinit();
+
+        var hit_ntlk2 = cache2.findAndLoadLongestPrefix(&ntlk_toks, 1, 1, 0, true) orelse return error.ExpectedNtlkRestartHit;
+        defer hit_ntlk2.deinit(alloc);
+        try std.testing.expect(hit_ntlk2.isCompressedNtlk());
+        try std.testing.expectEqualSlices(u8, &ntlk_payload, hit_ntlk2.payload);
+
+        var hit_raw2 = cache2.findAndLoadLongestPrefix(&raw_toks, 1, 1, 0, true) orelse return error.ExpectedRawRestartHit;
+        defer hit_raw2.deinit(alloc);
+        try std.testing.expect(!hit_raw2.isCompressedNtlk());
+        try std.testing.expectEqualSlices(u8, &raw_payload, hit_raw2.payload);
+    }
 }

@@ -571,6 +571,14 @@ pub const StrataLib = struct {
     strata_qwen_orbital_get_stats: ?*const fn (*anyopaque, *StrataQwenOrbitalStats) callconv(.c) i32 = null,
     strata_qwen_orbital_disable: ?*const fn (*anyopaque) callconv(.c) i32 = null,
 
+    // Optional lossless KV prefix codec & async grammar mailbox symbols
+    strata_set_kv_codec_mode: ?*const fn (?*anyopaque, i32, i32) callconv(.c) i32 = null,
+    strata_get_kv_codec_stats: ?*const fn (?*anyopaque, *StrataKvCodecStats) callconv(.c) i32 = null,
+    strata_get_grammar_mailbox_ptr: ?*const fn (?*anyopaque, *u64) callconv(.c) ?*anyopaque = null,
+    strata_slot_set_async_grammar: ?*const fn (?*anyopaque, i32, u64, i32) callconv(.c) i32 = null,
+    strata_slot_clear_async_grammar_carryover: ?*const fn (?*anyopaque, i32) callconv(.c) i32 = null,
+    strata_get_grammar_mailbox_stats: ?*const fn (?*anyopaque, *StrataAsyncGrammarStats) callconv(.c) i32 = null,
+
     // Optional Wave 16-E Core-JEPA (INTACT + SADL + FlexiWorld) symbols
 
     // Optional Wave 23 Core-JEPA / SADL v2 + Cross-View INTACT symbols
@@ -751,6 +759,12 @@ pub const StrataLib = struct {
             .strata_qwen_orbital_clear_slot = lib.lookup(*const fn (*anyopaque, i32) callconv(.c) i32, "strata_qwen_orbital_clear_slot"),
             .strata_qwen_orbital_get_stats = lib.lookup(*const fn (*anyopaque, *StrataQwenOrbitalStats) callconv(.c) i32, "strata_qwen_orbital_get_stats"),
             .strata_qwen_orbital_disable = lib.lookup(*const fn (*anyopaque) callconv(.c) i32, "strata_qwen_orbital_disable"),
+            .strata_set_kv_codec_mode = lib.lookup(*const fn (?*anyopaque, i32, i32) callconv(.c) i32, "strata_set_kv_codec_mode"),
+            .strata_get_kv_codec_stats = lib.lookup(*const fn (?*anyopaque, *StrataKvCodecStats) callconv(.c) i32, "strata_get_kv_codec_stats"),
+            .strata_get_grammar_mailbox_ptr = lib.lookup(*const fn (?*anyopaque, *u64) callconv(.c) ?*anyopaque, "strata_get_grammar_mailbox_ptr"),
+            .strata_slot_set_async_grammar = lib.lookup(*const fn (?*anyopaque, i32, u64, i32) callconv(.c) i32, "strata_slot_set_async_grammar"),
+            .strata_slot_clear_async_grammar_carryover = lib.lookup(*const fn (?*anyopaque, i32) callconv(.c) i32, "strata_slot_clear_async_grammar_carryover"),
+            .strata_get_grammar_mailbox_stats = lib.lookup(*const fn (?*anyopaque, *StrataAsyncGrammarStats) callconv(.c) i32, "strata_get_grammar_mailbox_stats"),
         };
     }
 
@@ -758,6 +772,77 @@ pub const StrataLib = struct {
         self.handle.close();
     }
 };
+
+/// 80 B, align 8 — lossless KV prefix codec telemetry matching `engines/qwen/qwen_cabi.h`
+/// and `engines/glimmer/glimmer_cabi.h`.
+pub const StrataKvCodecStats = extern struct {
+    mode: i32 align(8) = 0,
+    green_ctx_active: i32 = 0,
+    codec_sms: i32 = 0,
+    reserved0: i32 = 0,
+    encode_calls: u64 = 0,
+    decode_calls: u64 = 0,
+    raw_bytes_total: u64 = 0,
+    compressed_bytes_total: u64 = 0,
+    literal_fallbacks: u64 = 0,
+    crc_errors: u64 = 0,
+    encode_ms_total: f64 = 0.0,
+    decode_ms_total: f64 = 0.0,
+};
+
+pub const GlimmerKvCodecStats = StrataKvCodecStats;
+
+/// 64 B, align 8 — async C2C grammar mask mailbox telemetry matching
+/// `engines/qwen/qwen_cabi.h` and `engines/glimmer/glimmer_wave8_cabi.h`.
+pub const StrataAsyncGrammarStats = extern struct {
+    initialized: i32 align(8) = 0,
+    active_slots: i32 = 0,
+    last_fail_closed: i32 = 0,
+    max_compact_rows: i32 = 0,
+    req_epoch: u64 = 0,
+    resp_epoch: u64 = 0,
+    gpu_wait_hits: u64 = 0,
+    gpu_wait_stalls: u64 = 0,
+    gpu_timeouts: u64 = 0,
+    gpu_wait_ns_total: u64 = 0,
+};
+
+pub const GlimmerAsyncGrammarStats = StrataAsyncGrammarStats;
+
+comptime {
+    if (@sizeOf(StrataKvCodecStats) != 80 or
+        @alignOf(StrataKvCodecStats) != 8 or
+        @offsetOf(StrataKvCodecStats, "mode") != 0 or
+        @offsetOf(StrataKvCodecStats, "green_ctx_active") != 4 or
+        @offsetOf(StrataKvCodecStats, "codec_sms") != 8 or
+        @offsetOf(StrataKvCodecStats, "reserved0") != 12 or
+        @offsetOf(StrataKvCodecStats, "encode_calls") != 16 or
+        @offsetOf(StrataKvCodecStats, "decode_calls") != 24 or
+        @offsetOf(StrataKvCodecStats, "raw_bytes_total") != 32 or
+        @offsetOf(StrataKvCodecStats, "compressed_bytes_total") != 40 or
+        @offsetOf(StrataKvCodecStats, "literal_fallbacks") != 48 or
+        @offsetOf(StrataKvCodecStats, "crc_errors") != 56 or
+        @offsetOf(StrataKvCodecStats, "encode_ms_total") != 64 or
+        @offsetOf(StrataKvCodecStats, "decode_ms_total") != 72)
+    {
+        @compileError("StrataKvCodecStats ABI layout mismatch vs engines/qwen/qwen_cabi.h");
+    }
+    if (@sizeOf(StrataAsyncGrammarStats) != 64 or
+        @alignOf(StrataAsyncGrammarStats) != 8 or
+        @offsetOf(StrataAsyncGrammarStats, "initialized") != 0 or
+        @offsetOf(StrataAsyncGrammarStats, "active_slots") != 4 or
+        @offsetOf(StrataAsyncGrammarStats, "last_fail_closed") != 8 or
+        @offsetOf(StrataAsyncGrammarStats, "max_compact_rows") != 12 or
+        @offsetOf(StrataAsyncGrammarStats, "req_epoch") != 16 or
+        @offsetOf(StrataAsyncGrammarStats, "resp_epoch") != 24 or
+        @offsetOf(StrataAsyncGrammarStats, "gpu_wait_hits") != 32 or
+        @offsetOf(StrataAsyncGrammarStats, "gpu_wait_stalls") != 40 or
+        @offsetOf(StrataAsyncGrammarStats, "gpu_timeouts") != 48 or
+        @offsetOf(StrataAsyncGrammarStats, "gpu_wait_ns_total") != 56)
+    {
+        @compileError("StrataAsyncGrammarStats ABI layout mismatch vs engines/qwen/qwen_cabi.h");
+    }
+}
 
 test "C ABI struct layout assertions" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TensorSpec));
@@ -1004,6 +1089,7 @@ pub const GLIMMER_W8_FLAG_TREE64_OMNITRIE: u64 = 1 << 4;
 pub const GLIMMER_W8_FLAG_CHUNKED_BATCH_B64: u64 = 1 << 5;
 pub const GLIMMER_W8_FLAG_WARP_PDA_SPLICE: u64 = 1 << 6;
 pub const GLIMMER_W8_FLAG_GPU_PENALTIES: u64 = 1 << 7;
+pub const GLIMMER_W8_FLAG_ASYNC_GRAMMAR: u64 = 1 << 8;
 
 pub const GLIMMER_W8_LOSSLESS_MASK: u64 = 0x0000_0000_0000_FFFF;
 pub const GLIMMER_W8_DEFAULT_LOSSLESS_FLAGS: u64 =
@@ -1324,6 +1410,11 @@ pub const GlimmerSelectiveKvTelemetry = extern struct {
 comptime {
     if ((GLIMMER_W11_ALL_SUPER_FLAGS & GLIMMER_W8_LOSSLESS_MASK) != 0) {
         @compileError("HARD DUAL-PORT FIREWALL: Wave 11 flags MUST NEVER intersect GLIMMER_W8_LOSSLESS_MASK");
+    }
+    if ((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_LOSSLESS_MASK) == 0 or
+        (GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_SUPERLUMINAL_MASK) != 0)
+    {
+        @compileError("GLIMMER_W8_FLAG_ASYNC_GRAMMAR must lie strictly inside GLIMMER_W8_LOSSLESS_MASK");
     }
     if ((GLIMMER_W11_ALL_SUPER_FLAGS & ~GLIMMER_W8_SUPERLUMINAL_MASK) != 0) {
         @compileError("HARD DUAL-PORT FIREWALL: Wave 11 flags MUST lie strictly inside GLIMMER_W8_SUPERLUMINAL_MASK");
@@ -1744,6 +1835,14 @@ pub const GlimmerCabi = struct {
     glimmer_slot_resume_lm_head: ?*const fn (*anyopaque, i32, ?[*]f32) callconv(.c) i32 = null,
     glimmer_slot_cached_argmax: ?*const fn (*const anyopaque, i32) callconv(.c) i32 = null,
 
+    // 15. Lossless KV prefix codec & async C2C grammar mask mailbox (nullable)
+    glimmer_set_kv_codec_mode: ?*const fn (?*anyopaque, i32, i32) callconv(.c) i32 = null,
+    glimmer_get_kv_codec_stats: ?*const fn (?*const anyopaque, *GlimmerKvCodecStats) callconv(.c) i32 = null,
+    glimmer_wave8_get_grammar_mailbox_ptr: ?*const fn (?*anyopaque, *u64) callconv(.c) ?*anyopaque = null,
+    glimmer_wave8_set_slot_async_grammar: ?*const fn (?*anyopaque, i32, u64, i32) callconv(.c) i32 = null,
+    glimmer_wave8_move_slot_async_grammar: ?*const fn (?*anyopaque, i32, i32) callconv(.c) i32 = null,
+    glimmer_wave8_get_grammar_mailbox_stats: ?*const fn (?*const anyopaque, *GlimmerAsyncGrammarStats) callconv(.c) i32 = null,
+
     pub fn open(path: []const u8) !GlimmerCabi {
         if (builtin.os.tag == .linux) {
             const c = @cImport({
@@ -1835,6 +1934,12 @@ pub const GlimmerCabi = struct {
             .glimmer_is_sleeping = lib.lookup(*const fn (*const anyopaque) callconv(.c) i32, "glimmer_is_sleeping"),
             .glimmer_slot_resume_lm_head = lib.lookup(*const fn (*anyopaque, i32, ?[*]f32) callconv(.c) i32, "glimmer_slot_resume_lm_head"),
             .glimmer_slot_cached_argmax = lib.lookup(*const fn (*const anyopaque, i32) callconv(.c) i32, "glimmer_slot_cached_argmax"),
+            .glimmer_set_kv_codec_mode = lib.lookup(*const fn (?*anyopaque, i32, i32) callconv(.c) i32, "glimmer_set_kv_codec_mode"),
+            .glimmer_get_kv_codec_stats = lib.lookup(*const fn (?*const anyopaque, *GlimmerKvCodecStats) callconv(.c) i32, "glimmer_get_kv_codec_stats"),
+            .glimmer_wave8_get_grammar_mailbox_ptr = lib.lookup(*const fn (?*anyopaque, *u64) callconv(.c) ?*anyopaque, "glimmer_wave8_get_grammar_mailbox_ptr"),
+            .glimmer_wave8_set_slot_async_grammar = lib.lookup(*const fn (?*anyopaque, i32, u64, i32) callconv(.c) i32, "glimmer_wave8_set_slot_async_grammar"),
+            .glimmer_wave8_move_slot_async_grammar = lib.lookup(*const fn (?*anyopaque, i32, i32) callconv(.c) i32, "glimmer_wave8_move_slot_async_grammar"),
+            .glimmer_wave8_get_grammar_mailbox_stats = lib.lookup(*const fn (?*const anyopaque, *GlimmerAsyncGrammarStats) callconv(.c) i32, "glimmer_wave8_get_grammar_mailbox_stats"),
         };
     }
 
@@ -1959,6 +2064,41 @@ test "Glimmer C ABI struct layout assertions" {
     try std.testing.expectEqual(@as(usize, 8), @alignOf(StrataQwenOrbitalStats));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(StrataQwenOrbitalForcedBlocks, "blk_ids"));
     try std.testing.expectEqual(@as(usize, 60), @offsetOf(StrataQwenOrbitalStats, "qsa_blk_tokens"));
+
+    // Lossless KV prefix codec & async grammar mailbox ABI parity assertions
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(StrataKvCodecStats));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(GlimmerKvCodecStats));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(StrataKvCodecStats));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(StrataKvCodecStats, "mode"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(StrataKvCodecStats, "green_ctx_active"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(StrataKvCodecStats, "codec_sms"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(StrataKvCodecStats, "reserved0"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(StrataKvCodecStats, "encode_calls"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(StrataKvCodecStats, "decode_calls"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(StrataKvCodecStats, "raw_bytes_total"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(StrataKvCodecStats, "compressed_bytes_total"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(StrataKvCodecStats, "literal_fallbacks"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(StrataKvCodecStats, "crc_errors"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(StrataKvCodecStats, "encode_ms_total"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(StrataKvCodecStats, "decode_ms_total"));
+
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(StrataAsyncGrammarStats));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(GlimmerAsyncGrammarStats));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(StrataAsyncGrammarStats));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(StrataAsyncGrammarStats, "initialized"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(StrataAsyncGrammarStats, "active_slots"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(StrataAsyncGrammarStats, "last_fail_closed"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(StrataAsyncGrammarStats, "max_compact_rows"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(StrataAsyncGrammarStats, "req_epoch"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(StrataAsyncGrammarStats, "resp_epoch"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(StrataAsyncGrammarStats, "gpu_wait_hits"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(StrataAsyncGrammarStats, "gpu_wait_stalls"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(StrataAsyncGrammarStats, "gpu_timeouts"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(StrataAsyncGrammarStats, "gpu_wait_ns_total"));
+
+    try std.testing.expectEqual(@as(u64, 1 << 8), GLIMMER_W8_FLAG_ASYNC_GRAMMAR);
+    try std.testing.expect((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_LOSSLESS_MASK) != 0);
+    try std.testing.expectEqual(@as(u64, 0), GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_SUPERLUMINAL_MASK);
 }
 
 test "findGlimmerLibraryFromExeDir supports installed lib/neutr and engines/glimmer with trusted-file checks" {

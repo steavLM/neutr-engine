@@ -4296,6 +4296,7 @@ void k_sdl_hist_append_step_batch(
     bool any_spec_ex = false;
     bool any_sampled = false;
     bool any_gram_early = false;
+    bool any_async_gram = false;
     for (int32_t b = 0; b < B; ++b) {
       if (slot_params != nullptr) {
         eff_params[b] = slot_params[b];
@@ -4317,6 +4318,7 @@ void k_sdl_hist_append_step_batch(
       }
       if (eff_params[b].temp > 0.0f) any_sampled = true;
       if (eff_params[b].grammar_row_base >= 0) any_gram_early = true;
+      if ((eff_params[b].think_mask_flags & kMaskBitAsyncGrammar) != 0) any_async_gram = true;
       if (eff_params[b].temp > 0.0f || eff_params[b].accept_top_k > 1 ||
           eff_params[b].accept_margin > 0.0f || eff_params[b].accept_soft > 0.0f ||
           eff_params[b].think_mask_flags != 0 || (slot_params != nullptr && draft_k == 0)) {
@@ -4324,8 +4326,101 @@ void k_sdl_hist_append_step_batch(
       }
     }
     const bool use_spec_ex = any_spec_ex && (d_slot_spec_params != nullptr && d_ver_accepted != nullptr && d_ver_corr_tok != nullptr);
-
     const int32_t out_stride = draft_k + 1;
+    if (any_async_gram) {
+      if (!use_spec_ex || !gm_rt.initialized || d_logits == nullptr ||
+          d_gm_slot_ids == nullptr || d_gm_row_offsets == nullptr ||
+          d_gm_row_counts == nullptr || d_gm_ar_toks == nullptr || h_gm_ar_toks == nullptr ||
+          d_gm_emitted_counts == nullptr || d_gm_emitted_toks == nullptr) {
+        for (int32_t b = 0; b < B; ++b) out_counts[b] = 0;
+        return -13;
+      }
+      if (any_gram_early) {
+        if (B <= 1) {
+          out_counts[0] = 0;
+          return -13;
+        }
+        // Split mixed async-grammar and legacy-grammar slots into separate sub-batches
+        // so neither group drops its grammar constraints.
+        int32_t noeos_saved[kMaxBatchSlots]{};
+        for (int32_t b = 0; b < B; ++b) noeos_saved[b] = -1;
+        int32_t done_b = 0;
+        for (int32_t pass = 0; pass < 2; ++pass) {
+          const bool want_async = (pass == 0);
+          int32_t sub_idx[kMaxBatchSlots]{};
+          int32_t sub_sids[kMaxBatchSlots]{};
+          int32_t sub_toks[kMaxBatchSlots]{};
+          int32_t sub_pos[kMaxBatchSlots]{};
+          SlotSpecParams sub_params[kMaxBatchSlots]{};
+          int32_t nb = 0;
+          for (int32_t b = 0; b < B; ++b) {
+            const bool is_ag = ((eff_params[b].think_mask_flags & kMaskBitAsyncGrammar) != 0);
+            if (is_ag != want_async) continue;
+            if (is_ag && eff_params[b].grammar_row_base >= 0) {
+              for (int32_t k = 0; k < B; ++k) out_counts[k] = 0;
+              return -13;
+            }
+            sub_idx[nb]    = b;
+            sub_sids[nb]   = slot_ids[b];
+            sub_toks[nb]   = cur_toks[b];
+            sub_pos[nb]    = positions[b];
+            sub_params[nb] = eff_params[b];
+            ++nb;
+          }
+          if (nb == 0) continue;
+          int32_t sub_counts[kMaxBatchSlots]{};
+          std::vector<int32_t> sub_out;
+          try {
+            sub_out.assign(static_cast<size_t>(nb) * static_cast<size_t>(out_stride), 0);
+          } catch (const std::bad_alloc&) {
+            for (int32_t k = 0; k < B; ++k) out_counts[k] = 0;
+            return -12;
+          }
+          const int32_t rc = cuda_slot_spec_step_batch(
+              nb, sub_sids, sub_toks, sub_pos, draft_k,
+              sub_out.data(), sub_counts, sub_params);
+          if (rc < 0) {
+            for (int32_t k = 0; k < B; ++k) out_counts[k] = 0;
+            return rc;
+          }
+          for (int32_t i = 0; i < rc; ++i) {
+            const int32_t orig_b = sub_idx[i];
+            out_counts[orig_b] = sub_counts[i];
+            memcpy(out_emitted + static_cast<size_t>(orig_b) * out_stride,
+                   sub_out.data() + static_cast<size_t>(i) * out_stride,
+                   static_cast<size_t>(out_stride) * sizeof(int32_t));
+            noeos_saved[orig_b] = h_last_spec_noeos[i];
+          }
+          done_b += rc;
+          if (rc < nb) break;
+        }
+        for (int32_t b = 0; b < B; ++b) h_last_spec_noeos[b] = noeos_saved[b];
+        return done_b;
+      }
+    }
+    const bool use_async_gram = any_async_gram;
+
+    // Chunk batches > NEUTR_GM_MAX_LANES (32) when async grammar mailbox is active.
+    if (use_async_gram && B > neutr_grammar::NEUTR_GM_MAX_LANES) {
+      int32_t noeos_saved[kMaxBatchSlots]{};
+      for (int32_t b = 0; b < B; ++b) noeos_saved[b] = -1;
+      int32_t done_b = 0;
+      for (int32_t b0 = 0; b0 < B; b0 += neutr_grammar::NEUTR_GM_MAX_LANES) {
+        const int32_t nb = std::min<int32_t>(neutr_grammar::NEUTR_GM_MAX_LANES, B - b0);
+        const int32_t rc = cuda_slot_spec_step_batch(
+            nb, slot_ids + b0, cur_toks + b0, positions + b0, draft_k,
+            out_emitted + b0 * out_stride, out_counts + b0, eff_params + b0);
+        if (rc < 0) {
+          for (int32_t k = 0; k < B; ++k) out_counts[k] = 0;
+          return rc;
+        }
+        if (rc == 0) break;
+        for (int32_t i = 0; i < rc; ++i) noeos_saved[b0 + i] = h_last_spec_noeos[i];
+        done_b += rc;
+      }
+      for (int32_t b = 0; b < B; ++b) h_last_spec_noeos[b] = noeos_saved[b];
+      return done_b;
+    }
     // Mixed-T batch split: if active slots have different loop_passes, dispatch per-slot B=1 cleanly
     // so every slot preserves full DFlash2/MTP speculative decoding + exact d_logits verification!
     const int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
@@ -4341,7 +4436,11 @@ void k_sdl_hist_append_step_batch(
         const int32_t rc = cuda_slot_spec_step_batch(
             1, &slot_ids[b], &cur_toks[b], &positions[b], draft_k,
             out_emitted + b * out_stride, &out_counts[b], &eff_params[b]);
-        if (rc <= 0) break;
+        if (rc < 0) {
+          for (int32_t k = 0; k < B; ++k) out_counts[k] = 0;
+          return rc;
+        }
+        if (rc == 0) break;
         noeos_saved[b] = h_last_spec_noeos[0];
         done_b += rc;
       }
@@ -4356,6 +4455,12 @@ void k_sdl_hist_append_step_batch(
 
     const int32_t eff_ver_cap = (batch_ver_cap > 0) ? batch_ver_cap : kMaxBatchVerM;
     int32_t K = all_forced_ar ? 0 : std::min(draft_k, std::min(kMaxBatchDraftK, std::max<int32_t>(0, eff_ver_cap / B - 1)));
+    if (use_async_gram && K > 0) {
+      const int32_t gm_k_cap = std::min<int32_t>(
+          neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS - 1,
+          std::max<int32_t>(0, gm_rt.layout.max_packed_rows / B - 1));
+      if (K > gm_k_cap) K = gm_k_cap;
+    }
 
     // --- Check Batched + Sampled + Looped (T=1/2/3) DFlash2 readiness ---
     const bool has_ver_bufs = (d_b_gdn_S_bak != nullptr && d_b_ver_qkv != nullptr && d_b_m_acc != nullptr);
@@ -4409,9 +4514,41 @@ void k_sdl_hist_append_step_batch(
 
     for (int32_t b = 0; b < B; ++b) h_last_spec_noeos[b] = -1;
     if ((!df2_ready && !mtp_ready) || K <= 0) {
+      if (use_async_gram) {
+        if (batch_async_tail_pending) {
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          batch_async_tail_pending = false;
+        }
+        for (int32_t b = 0; b < B; ++b) {
+          h_gm_slot_ids[b]    = slot_ids[b];
+          h_gm_row_offsets[b] = b;
+          h_gm_row_counts[b]  = 1;
+          h_gm_ar_toks[b]     = cur_toks[b];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_gm_slot_ids, h_gm_slot_ids, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_gm_row_offsets, h_gm_row_offsets, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_gm_row_counts, h_gm_row_counts, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_gm_ar_toks, h_gm_ar_toks, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(B), 64, 0, stream>>>(
+            gm_rt.arena_dev_ptr(), B, d_gm_slot_ids,
+            gm_rt.d_slot_active, gm_rt.d_slot_gen,
+            d_gm_row_offsets, d_gm_row_counts,
+            d_gm_ar_toks, nullptr, nullptr,
+            gm_rt.d_slot_commit_seq, gm_rt.d_slot_emitted_count, gm_rt.d_slot_emitted_toks);
+        neutr_grammar::k_neutr_grammar_publish_release<<<1, 32, 0, stream>>>(
+            gm_rt.arena_dev_ptr(), gm_rt.d_cur_epoch, B, B, nullptr);
+      }
       int32_t tmp[kMaxBatchSlots]{};
       const int32_t rc = cuda_slot_step_batch(B, slot_ids, cur_toks, positions, tmp, nullptr, use_spec_ex);
       if (rc == B && use_spec_ex) {
+        if (use_async_gram) {
+          neutr_grammar::k_neutr_grammar_wait_ready<<<1, 32, 0, stream>>>(
+              gm_rt.arena_dev_ptr(), gm_rt.d_cur_epoch, gm_rt.d_fail_closed, d_gm_step_force_stop,
+              gm_rt.wall_clock_khz);
+          neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((cfg.vocab + 255) / 256), static_cast<unsigned>(B)), 256, 0, stream>>>(
+              d_logits, cfg.vocab, cfg.vocab, 0,
+              gm_rt.arena_dev_ptr(), gm_rt.d_cur_epoch, gm_rt.d_fail_closed, -1.0e30f, d_gm_step_force_stop);
+        }
         memcpy(h_slot_spec_params, eff_params, static_cast<size_t>(B) * sizeof(SlotSpecParams));
         for (int32_t b = 0; b < B; ++b) {
           h_ver_row_draft_tok[b] = -1;
@@ -4424,16 +4561,44 @@ void k_sdl_hist_append_step_batch(
             d_logits, cfg.vocab, B, 1, nullptr, nullptr, d_slot_spec_params,
             d_ver_row_draft_tok, d_ver_row_draft_q, nullptr, nullptr, d_ver_accepted, d_ver_corr_tok,
             nullptr, nullptr, nullptr, d_ver_noeos_tok,
-            d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap);
+            use_async_gram ? nullptr : d_grammar_bitmaps,
+            use_async_gram ? 0 : grammar_bitmap_words,
+            use_async_gram ? 0 : grammar_bitmap_cap);
         CUDA_CHECK(cudaMemcpyAsync(h_ver_corr_tok, d_ver_corr_tok, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         if (d_ver_noeos_tok != nullptr) {
           CUDA_CHECK(cudaMemcpyAsync(h_ver_noeos_tok, d_ver_noeos_tok, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         }
+        uint32_t h_gm_fc_ar = 0u;
+        if (use_async_gram) {
+          CUDA_CHECK(cudaMemcpyAsync(&h_gm_fc_ar, gm_rt.d_fail_closed, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (use_async_gram && h_gm_fc_ar != 0u) {
+          for (int32_t b = 0; b < B; ++b) {
+            out_counts[b] = 0;
+          }
+          return -13;
+        }
         for (int32_t b = 0; b < rc; ++b) {
           out_emitted[b * out_stride] = h_ver_corr_tok[b];
           out_counts[b] = 1;
           if (d_ver_noeos_tok != nullptr) h_last_spec_noeos[b] = h_ver_noeos_tok[b];
+        }
+        if (use_async_gram) {
+          for (int32_t b = 0; b < B; ++b) {
+            h_gm_emitted_counts[b] = 1;
+            h_gm_emitted_toks[b * neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS] = h_ver_corr_tok[b];
+          }
+          CUDA_CHECK(cudaMemcpyAsync(d_gm_emitted_counts, h_gm_emitted_counts, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(d_gm_emitted_toks, h_gm_emitted_toks,
+                                     static_cast<size_t>(B) * static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, stream));
+          neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(B), 64, 0, stream>>>(
+              gm_rt.d_cur_epoch, B, d_gm_slot_ids,
+              d_gm_emitted_counts, d_gm_emitted_toks, neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS,
+              gm_rt.d_slot_commit_seq, gm_rt.d_slot_emitted_count, gm_rt.d_slot_emitted_toks,
+              0, gm_rt.d_fail_closed);
+          batch_async_tail_pending = true;
         }
         return rc;
       }
@@ -5142,7 +5307,7 @@ void k_sdl_hist_append_step_batch(
     int32_t batch_tree_alt_raw = 0;
     int32_t batch_tree_alt_k = 0;
     int32_t batch_tree_alt_toks[4]{};
-    if (B == 1 && batch_T == 1 && !any_sampled && !any_gram_early && df2_ready && !slot_used_suffix[0] &&
+    if (B == 1 && batch_T == 1 && !any_sampled && !any_gram_early && !use_async_gram && df2_ready && !slot_used_suffix[0] &&
         slot_k[0] == slot_df2_k[0] &&
         cfg.tree_spec > 0 && df2_alt_k[0] > 0 && slot_k[0] >= 1 && (1 + slot_k[0]) <= 15) {
       batch_tree_alt_k = std::min<int32_t>(2, df2_alt_k[0]);
@@ -5204,6 +5369,24 @@ void k_sdl_hist_append_step_batch(
       CUDA_CHECK(cudaMemcpyAsync(d_b_tok_off, h_b_tok_off_pinned, static_cast<size_t>(B + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaMemcpyAsync(d_b_tok_bi, h_b_tok_bi_pinned, static_cast<size_t>(M_pad) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaMemcpyAsync(d_b_tok_s, h_b_tok_s_pinned, static_cast<size_t>(M_pad) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
+    if (use_async_gram) {
+      for (int32_t b = 0; b < B; ++b) {
+        h_gm_slot_ids[b]    = slot_ids[b];
+        h_gm_row_offsets[b] = h_b_tok_off_pinned[b];
+        h_gm_row_counts[b]  = slot_k[b] + 1;
+      }
+      CUDA_CHECK(cudaMemcpyAsync(d_gm_slot_ids, h_gm_slot_ids, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_gm_row_offsets, h_gm_row_offsets, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_gm_row_counts, h_gm_row_counts, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(B), 64, 0, stream>>>(
+          gm_rt.arena_dev_ptr(), B, d_gm_slot_ids,
+          gm_rt.d_slot_active, gm_rt.d_slot_gen,
+          d_gm_row_offsets, d_gm_row_counts,
+          d_step_toks, nullptr, nullptr,
+          gm_rt.d_slot_commit_seq, gm_rt.d_slot_emitted_count, gm_rt.d_slot_emitted_toks);
+      neutr_grammar::k_neutr_grammar_publish_release<<<1, 32, 0, stream>>>(
+          gm_rt.arena_dev_ptr(), gm_rt.d_cur_epoch, B, M_eff, nullptr);
     }
 
     const bool do_spec_prof = (decode_profile_mode > 0 && decode_prof_spec_cnt[B] == 3);
@@ -5306,12 +5489,12 @@ void k_sdl_hist_append_step_batch(
          M_ver >= (fused_lm_m1_enabled() ? 1 : 4) && M_ver <= kDf2MaxBatchM &&
          !(has_blackwell_fp4_tc && M_ver >= dense_nvfp4_mma_min_m));
     const bool hd_lenient_on =
-        (hd_spec_rt.cfg.is_lenient_active() && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
+        (!use_async_gram && hd_spec_rt.cfg.is_lenient_active() && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
          hd_spec_rt.d_ver_log_z != nullptr && hd_spec_rt.d_ver_draft_l != nullptr &&
          d_ver_p1_max_l != nullptr && d_ver_p1_argmax != nullptr &&
          M_ver <= hd_spec_rt.max_ver_m);
     const bool hd_short_direct =
-        (use_spec_ex && !any_sampled && !any_fast_topk &&
+        (!use_async_gram && use_spec_ex && !any_sampled && !any_fast_topk &&
          target_lm_shortlist.active && lm_head_target_short.ptr != nullptr &&
          M_ver <= target_lm_shortlist.max_M &&
          hd_spec_rt.d_ver_log_z != nullptr && hd_spec_rt.d_ver_draft_l != nullptr &&
@@ -5319,17 +5502,17 @@ void k_sdl_hist_append_step_batch(
          M_ver <= hd_spec_rt.max_ver_m &&
          !any_gram && grammar_bitmap_cap == 0);
     const bool can_fused_greedy =
-        (!hd_lenient_on && lm_fused_geom_ok && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
+        (!use_async_gram && !hd_lenient_on && lm_fused_geom_ok && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
          !(target_lm_shortlist.active && any_think_mask));
-    const bool can_fused_plain  = (lm_fused_geom_ok && !use_spec_ex);
+    const bool can_fused_plain  = (!use_async_gram && lm_fused_geom_ok && !use_spec_ex);
 #else
     const bool hd_lenient_on =
-        (hd_spec_rt.cfg.is_lenient_active() && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
+        (!use_async_gram && hd_spec_rt.cfg.is_lenient_active() && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
          hd_spec_rt.d_ver_log_z != nullptr && hd_spec_rt.d_ver_draft_l != nullptr &&
          d_ver_p1_max_l != nullptr && d_ver_p1_argmax != nullptr &&
          M_ver <= hd_spec_rt.max_ver_m);
     const bool hd_short_direct =
-        (!cfg.use_cuda_graph && use_spec_ex && !any_sampled && !any_fast_topk &&
+        (!use_async_gram && !cfg.use_cuda_graph && use_spec_ex && !any_sampled && !any_fast_topk &&
          target_lm_shortlist.active && lm_head_target_short.ptr != nullptr &&
          M_ver <= target_lm_shortlist.max_M &&
          hd_spec_rt.d_ver_log_z != nullptr && hd_spec_rt.d_ver_draft_l != nullptr &&
@@ -5341,11 +5524,11 @@ void k_sdl_hist_append_step_batch(
         (!no_fused_lm && lm_head.qtype == GGML_NVFP4 && (lm_head.cols & 127) == 0 && (lm_head.row_bytes & 15) == 0 &&
          d_fp16_x != nullptr && d_flm_val != nullptr && M_ver >= 1 && M_ver <= 8);
     const bool can_fused_greedy =
-        (!hd_lenient_on && lm_fused_geom_ok && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
+        (!use_async_gram && !hd_lenient_on && lm_fused_geom_ok && use_spec_ex && !any_sampled && !any_fast_topk && !any_gram &&
          !(target_lm_shortlist.active && any_think_mask));
-    const bool can_fused_plain  = (lm_fused_geom_ok && !use_spec_ex);
+    const bool can_fused_plain  = (!use_async_gram && lm_fused_geom_ok && !use_spec_ex);
 #endif
-    const int32_t ver_lm_mode = hd_short_direct ? 7 : (can_fused_greedy ? 5 : (can_fused_plain ? 6 : (use_spec_ex ? 4 : 0)));
+    const int32_t ver_lm_mode = use_async_gram ? 4 : (hd_short_direct ? 7 : (can_fused_greedy ? 5 : (can_fused_plain ? 6 : (use_spec_ex ? 4 : 0))));
     const int32_t ver_half_mode = (hv_capture_t1_active && B == 1 && batch_T == 1 && loop_pack.loaded) ? 1 : 0;
 
     // [M9-1A] Pin B=1 slot GDN recurrent state S in 18 MiB persisting L2 BEFORE graph launch; reset for B>=2!
@@ -5422,7 +5605,16 @@ void k_sdl_hist_append_step_batch(
       else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
     }
 
+    uint32_t h_gm_fc = 0u;
     if (use_spec_ex) {
+      if (use_async_gram) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1, 32, 0, stream>>>(
+            gm_rt.arena_dev_ptr(), gm_rt.d_cur_epoch, gm_rt.d_fail_closed, d_gm_step_force_stop,
+            gm_rt.wall_clock_khz);
+        neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((cfg.vocab + 255) / 256), static_cast<unsigned>(M_eff)), 256, 0, stream>>>(
+            d_logits, cfg.vocab, cfg.vocab, 0,
+            gm_rt.arena_dev_ptr(), gm_rt.d_cur_epoch, gm_rt.d_fail_closed, -1.0e30f, d_gm_step_force_stop);
+      }
       const bool want_blk_export = ((block_verify_enabled || exp_race_spec_enabled()) && any_sampled &&
                                     d_ver_p_ids != nullptr && d_ver_p_probs != nullptr && d_ver_p_nkeep != nullptr);
       if (ver_lm_mode != 5 && (ver_lm_mode != 7 || hd_lenient_on)) {
@@ -5448,13 +5640,16 @@ void k_sdl_hist_append_step_batch(
         } else
 #endif
         {
+        const uint32_t* eff_gram_bm = use_async_gram ? nullptr : d_grammar_bitmaps;
+        const int32_t   eff_gram_w  = use_async_gram ? 0 : grammar_bitmap_words;
+        const int32_t   eff_gram_c  = use_async_gram ? 0 : grammar_bitmap_cap;
         const bool use_splitv_p1 = (M_eff <= 24 && d_flm_val != nullptr && d_ver_p1_max_l != nullptr);
         const bool use_splitv_p2 = (use_splitv_p1 && any_sampled && splitv_pass2_enabled() && has_splitv_p2_bufs());
         if (use_splitv_p1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_eff)), 256, 0, stream>>>(
               d_logits, cfg.vocab, M_eff, S,
               is_ragged ? d_b_tok_bi : nullptr, is_ragged ? d_b_tok_s : nullptr,
-              d_slot_spec_params, d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
+              d_slot_spec_params, eff_gram_bm, eff_gram_w, eff_gram_c,
               d_flm_val, d_flm_idx, d_flm_ne_val, d_flm_ne_idx);
           k_spec_verify_pass1_reduce<<<static_cast<unsigned>(M_eff), 32, 0, stream>>>(
               d_flm_val, d_flm_idx, d_flm_ne_val, d_flm_ne_idx, M_eff,
@@ -5464,7 +5659,7 @@ void k_sdl_hist_append_step_batch(
             k_spec_verify_pass2_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_eff)), 256, 0, stream>>>(
                 d_logits, cfg.vocab, M_eff, S,
                 is_ragged ? d_b_tok_bi : nullptr, is_ragged ? d_b_tok_s : nullptr,
-                d_slot_spec_params, d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
+                d_slot_spec_params, eff_gram_bm, eff_gram_w, eff_gram_c,
                 d_ver_p1_max_l,
                 d_ver_p2_part_z, d_ver_p2_filt_cnt, d_ver_p2_filt_l, d_ver_p2_filt_i);
           }
@@ -5479,7 +5674,7 @@ void k_sdl_hist_append_step_batch(
             want_blk_export ? d_ver_p_probs : nullptr,
             want_blk_export ? d_ver_p_nkeep : nullptr,
             d_ver_noeos_tok,
-            d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
+            eff_gram_bm, eff_gram_w, eff_gram_c,
             use_splitv_p1 ? d_ver_p1_max_l : nullptr,
             use_splitv_p1 ? d_ver_p1_argmax : nullptr,
             use_splitv_p1 ? d_ver_p1_noeos : nullptr,
@@ -5488,6 +5683,9 @@ void k_sdl_hist_append_step_batch(
             use_splitv_p2 ? d_ver_p2_filt_l : nullptr,
             use_splitv_p2 ? d_ver_p2_filt_i : nullptr);
         }
+      }
+      if (use_async_gram) {
+        CUDA_CHECK(cudaMemcpyAsync(&h_gm_fc, gm_rt.d_fail_closed, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
       }
       CUDA_CHECK(cudaMemcpyAsync(h_ver_accepted, d_ver_accepted, static_cast<size_t>(M_eff) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
       CUDA_CHECK(cudaMemcpyAsync(h_ver_corr_tok, d_ver_corr_tok, static_cast<size_t>(M_eff) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -5519,6 +5717,17 @@ void k_sdl_hist_append_step_batch(
       ++b8_prof_cnt;
     }
     batch_async_tail_pending = false;
+
+    if (use_async_gram && h_gm_fc != 0u) {
+      for (int32_t b = 0; b < B; ++b) {
+        const int32_t sid = slot_ids[b];
+        if (static_cast<size_t>(sid) < slot_tok_hists.size()) {
+          slot_tok_hists[static_cast<size_t>(sid)].resize(pre_hist_len[b]);
+        }
+        out_counts[b] = 0;
+      }
+      return -13;
+    }
 
     // --- Step 3: Exact / Sampled / Fast per-slot prefix acceptance + selective in-kernel rollback! ---
     bool any_reject = false;
@@ -5961,6 +6170,27 @@ void k_sdl_hist_append_step_batch(
       } else if (static_cast<size_t>(sid) < slot_mtp_kv_len.size()) {
         slot_mtp_kv_len[static_cast<size_t>(sid)] = -1;
       }
+    }
+
+    if (use_async_gram && h_gm_fc == 0u) {
+      for (int32_t b = 0; b < B; ++b) {
+        const int32_t n_em = std::max<int32_t>(
+            0, std::min<int32_t>(out_counts[b], neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS));
+        h_gm_emitted_counts[b] = n_em;
+        int32_t* dst_e = h_gm_emitted_toks + b * neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS;
+        if (n_em > 0) {
+          memcpy(dst_e, out_emitted + b * out_stride, static_cast<size_t>(n_em) * sizeof(int32_t));
+        }
+      }
+      CUDA_CHECK(cudaMemcpyAsync(d_gm_emitted_counts, h_gm_emitted_counts, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_gm_emitted_toks, h_gm_emitted_toks,
+                                 static_cast<size_t>(B) * static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream));
+      neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(B), 64, 0, stream>>>(
+          gm_rt.d_cur_epoch, B, d_gm_slot_ids,
+          d_gm_emitted_counts, d_gm_emitted_toks, neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS,
+          gm_rt.d_slot_commit_seq, gm_rt.d_slot_emitted_count, gm_rt.d_slot_emitted_toks,
+          0, gm_rt.d_fail_closed);
     }
 
     bool any_gt_pend = false;
@@ -8588,6 +8818,42 @@ void k_sdl_hist_append_step_batch(
   int32_t prefix_save(int32_t kv_len) {
     const int32_t klen = std::max<int32_t>(0, std::min<int32_t>(kv_len, cfg.max_context));
     if (klen <= 0) return 0;
+    if (kv_codec.mode() != neutr_kv_codec::CodecMode::OFF) {
+      const int64_t cap = strata_slot_prefix_state_bytes_impl(this, -1, klen);
+      if (cap > 0) {
+        std::vector<uint8_t> tmp_ntlk(static_cast<size_t>(cap));
+        const int64_t written = strata_slot_export_prefix_state_impl(
+            this, -1, klen, tmp_ntlk.data(), cap);
+        if (written > 0) {
+          PrefixSnapshot snap;
+          snap.kv_len = klen;
+          snap.compressed_ntlk.assign(tmp_ntlk.data(), tmp_ntlk.data() + static_cast<size_t>(written));
+          snap.compressed_ntlk.shrink_to_fit();
+          const int hc_dim = cfg.hc_count * cfg.hidden;
+#ifdef STRATA_GPU
+          if (cfg.use_cuda) {
+            if (single_last_res_hc_valid && d_single_last_res_hc) {
+              snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+              CUDA_CHECK(cudaMemcpyAsync(snap.last_res_hc.data(), d_single_last_res_hc,
+                                         static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+              CUDA_CHECK(cudaStreamSynchronize(stream));
+              snap.last_argmax_tok = single_last_argmax_tok;
+            }
+          } else
+#endif
+          {
+            if (single_last_res_hc_valid && static_cast<int>(cpu_last_res_hc.size()) == hc_dim) {
+              snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+              memcpy(snap.last_res_hc.data(), cpu_last_res_hc.data(), static_cast<size_t>(hc_dim) * sizeof(float));
+              snap.last_argmax_tok = single_last_argmax_tok;
+            }
+          }
+          const int32_t id = next_snap_id++;
+          prefix_snapshots.emplace(id, std::move(snap));
+          return id;
+        }
+      }
+    }
     PrefixSnapshot snap;
     snap.kv_len = klen;
     snap.mtp_kv_len = mtp_kv_len;
@@ -8897,6 +9163,37 @@ void k_sdl_hist_append_step_batch(
     auto it = prefix_snapshots.find(snap_id);
     if (it == prefix_snapshots.end()) return -1;
     const auto& snap = it->second;
+    if (!snap.compressed_ntlk.empty()) {
+      const int32_t rc = strata_slot_import_prefix_state_impl(
+          this, -1, snap.compressed_ntlk.data(), static_cast<int64_t>(snap.compressed_ntlk.size()));
+      if (rc < 0) return rc;
+      const int hc_dim = cfg.hc_count * cfg.hidden;
+#ifdef STRATA_GPU
+      if (cfg.use_cuda) {
+        if (static_cast<int>(snap.last_res_hc.size()) == hc_dim && d_single_last_res_hc) {
+          CUDA_CHECK(cudaMemcpyAsync(d_single_last_res_hc, snap.last_res_hc.data(),
+                                     static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          single_last_res_hc_valid = true;
+          single_last_argmax_tok = snap.last_argmax_tok;
+        } else {
+          single_last_res_hc_valid = false;
+          single_last_argmax_tok = -1;
+        }
+      } else
+#endif
+      {
+        if (static_cast<int>(snap.last_res_hc.size()) == hc_dim) {
+          cpu_last_res_hc.assign(snap.last_res_hc.data(), snap.last_res_hc.data() + hc_dim);
+          single_last_res_hc_valid = true;
+          single_last_argmax_tok = snap.last_argmax_tok;
+        } else {
+          single_last_res_hc_valid = false;
+          single_last_argmax_tok = -1;
+        }
+      }
+      return rc;
+    }
     const int32_t klen = snap.kv_len;
     const int hc_dim = cfg.hc_count * cfg.hidden;
     const int conv_dim = 2 * cfg.gdn_key_heads * cfg.gdn_key_dim + cfg.gdn_value_heads * cfg.gdn_value_dim;
@@ -9216,6 +9513,39 @@ void k_sdl_hist_append_step_batch(
 #ifdef STRATA_GPU
     if (cfg.use_cuda) {
       if (slot_id >= batch_pool_cap) return 0;
+      if (kv_codec.mode() != neutr_kv_codec::CodecMode::OFF) {
+        const int64_t cap = strata_slot_prefix_state_bytes_impl(this, slot_id, klen);
+        if (cap > 0) {
+          std::vector<uint8_t> tmp_ntlk(static_cast<size_t>(cap));
+          const int64_t written = strata_slot_export_prefix_state_impl(
+              this, slot_id, klen, tmp_ntlk.data(), cap);
+          if (written > 0) {
+            PrefixSnapshot snap;
+            snap.kv_len = klen;
+            snap.compressed_ntlk.assign(tmp_ntlk.data(), tmp_ntlk.data() + static_cast<size_t>(written));
+            snap.compressed_ntlk.shrink_to_fit();
+            const int hc_dim = cfg.hc_count * cfg.hidden;
+            const bool mtp_ok = has_mtp && static_cast<size_t>(slot_id) < slot_mtp_kv_len.size() &&
+                                slot_mtp_kv_len[static_cast<size_t>(slot_id)] == klen - 1;
+            if (slot_id == 0 && single_last_res_hc_valid && d_single_last_res_hc) {
+              snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+              CUDA_CHECK(cudaMemcpyAsync(snap.last_res_hc.data(), d_single_last_res_hc,
+                                         static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+              CUDA_CHECK(cudaStreamSynchronize(stream));
+              snap.last_argmax_tok = single_last_argmax_tok;
+            } else if (mtp_ok && d_b_mtp_rin_last) {
+              snap.last_res_hc.resize(static_cast<size_t>(hc_dim));
+              CUDA_CHECK(cudaMemcpyAsync(snap.last_res_hc.data(), d_b_mtp_rin_last + static_cast<size_t>(slot_id) * hc_dim,
+                                         static_cast<size_t>(hc_dim) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+              CUDA_CHECK(cudaStreamSynchronize(stream));
+              snap.last_argmax_tok = -1;
+            }
+            const int32_t id = next_snap_id++;
+            prefix_snapshots.emplace(id, std::move(snap));
+            return id;
+          }
+        }
+      }
       if (batch_async_tail_pending) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         batch_async_tail_pending = false;

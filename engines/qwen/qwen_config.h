@@ -178,33 +178,65 @@ struct QwenEngineConfig {
    *   stderr at completion.
    *   Safety: DEBUG. Seen in strata_spec_devloop.cuh:6013,6210. */
   bool tree_stats = false;
+
+  /* Lossless KV + GDN Codec
+   * NEUTR_KV_CODEC: default "off" (0=off, 1=cpu, 2=gpu). Bit-exact lossless
+   *   NTLK compression for prefix checkpoint export/import and snapshots.
+   *   Safety: LOSSLESS. */
+  int32_t kv_codec_mode = 0;
+
+  /* NEUTR_KV_CODEC_GREEN_CTX: default 0 (false). Allocate a disjoint CUDA 13
+   *   Green Context SM partition for GPU KV codec work when NEUTR_KV_CODEC=gpu.
+   *   Safety: LOSSLESS. */
+  bool kv_codec_green_ctx = false;
+
+  /* NEUTR_KV_CODEC_SMS: default 8 (clamped to [1, 256]). SM count assigned to
+   *   the GPU KV codec partition when Green Context partitioning is enabled.
+   *   Safety: LOSSLESS. */
+  int32_t kv_codec_sms = 8;
+
+  /* Async Mid-Graph Grammar Mailbox
+   * NEUTR_GRAMMAR_TIMEOUT_MS: default 500 (clamped to [10, 30000]). GPU wait
+   *   watchdog budget in milliseconds before fail-closed abort.
+   *   Safety: LOSSLESS. */
+  int32_t grammar_timeout_ms = 500;
+
+  /* NEUTR_GRAMMAR_MAX_COMPACT_ROWS: default 128 (clamped to [16, 512]). Maximum
+   *   deduplicated bitmask rows per MappedHost staging frame.
+   *   Safety: LOSSLESS. */
+  int32_t grammar_max_compact_rows = 128;
 };
 
-inline constexpr size_t kQwenConfigFieldCount = 22;
+inline constexpr size_t kQwenConfigFieldCount = 27;
 
 inline constexpr QwenConfigFieldMeta kQwenConfigFields[kQwenConfigFieldCount] = {
-  { "STRATA_DF2_FULL_VOCAB",      "df2_full_vocab",      "0",    QwenConfigSafety::LOSSLESS,     true  },
-  { "STRATA_DF2_P6",              "df2_p6",              "0",    QwenConfigSafety::EXPERIMENTAL, true  },
-  { "STRATA_B32_TC_MIN_CNT",      "b32_tc_min_cnt",      "3",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_OVERLAP_DRAFT",       "overlap_draft",       "0",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_NO_DF2_OVERLAP",      "no_df2_overlap",      "0",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_FUSED_COMBINE",       "fused_combine",       "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_NO_GDN_CONV_L2_FUSE", "no_gdn_conv_l2_fuse", "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_ROUTER_FUSE_BATCH",   "router_fuse_batch",   "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_ROUTER_BLK",          "router_blk",          "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_HC_DOWN_1PASS",       "hc_down_1pass",       "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_SHEXP_KS4",           "shexp_ks4",           "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_SHEXP_LATE_JOIN",     "shexp_late_join",     "1",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_V7_DENSE_KS4",        "v7_dense_ks4",        "0",    QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_GQA8_SPLITK",         "gqa8_splitk",         "0",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_PREFILL_CHUNK",       "prefill_chunk",       "0",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_VER_SWITCH_PMIN",     "ver_switch_pmin",     "0.58", QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_ADAPTIVE_DEVLOOP_K",  "adaptive_devloop_k",  "2",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_DECODE_PROFILE",      "decode_profile",      "0",    QwenConfigSafety::DEBUG,        true  },
-  { "STRATA_DEVLOOP_TIMING",      "devloop_timing",      "0",    QwenConfigSafety::DEBUG,        true  },
-  { "STRATA_TREE_STATS",          "tree_stats",          "0",    QwenConfigSafety::DEBUG,        true  },
-  { "NEUTR_QWEN_FUSED_LM_M1",     "fused_lm_m1",         "1",    QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_NO_FUSED_LM",         "no_fused_lm",         "-1",   QwenConfigSafety::LOSSLESS,     true  },
+  { "STRATA_DF2_FULL_VOCAB",          "df2_full_vocab",           "0",   QwenConfigSafety::LOSSLESS,     true  },
+  { "STRATA_DF2_P6",                  "df2_p6",                   "0",   QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_B32_TC_MIN_CNT",          "b32_tc_min_cnt",           "3",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_OVERLAP_DRAFT",           "overlap_draft",            "0",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_NO_DF2_OVERLAP",          "no_df2_overlap",           "0",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_FUSED_COMBINE",           "fused_combine",            "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_NO_GDN_CONV_L2_FUSE",     "no_gdn_conv_l2_fuse",      "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_ROUTER_FUSE_BATCH",       "router_fuse_batch",        "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_ROUTER_BLK",              "router_blk",               "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_HC_DOWN_1PASS",           "hc_down_1pass",            "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_SHEXP_KS4",               "shexp_ks4",                "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_SHEXP_LATE_JOIN",         "shexp_late_join",          "1",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_V7_DENSE_KS4",            "v7_dense_ks4",             "0",   QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_GQA8_SPLITK",             "gqa8_splitk",              "0",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_PREFILL_CHUNK",           "prefill_chunk",            "0",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_VER_SWITCH_PMIN",         "ver_switch_pmin",          "0.58",QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_ADAPTIVE_DEVLOOP_K",      "adaptive_devloop_k",       "2",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_DECODE_PROFILE",          "decode_profile",           "0",   QwenConfigSafety::DEBUG,        true  },
+  { "STRATA_DEVLOOP_TIMING",          "devloop_timing",           "0",   QwenConfigSafety::DEBUG,        true  },
+  { "STRATA_TREE_STATS",              "tree_stats",               "0",   QwenConfigSafety::DEBUG,        true  },
+  { "NEUTR_QWEN_FUSED_LM_M1",         "fused_lm_m1",              "1",   QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_NO_FUSED_LM",             "no_fused_lm",              "-1",  QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_KV_CODEC",                 "kv_codec_mode",            "off", QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_KV_CODEC_GREEN_CTX",       "kv_codec_green_ctx",       "0",   QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_KV_CODEC_SMS",             "kv_codec_sms",             "8",   QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_GRAMMAR_TIMEOUT_MS",       "grammar_timeout_ms",       "500", QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_GRAMMAR_MAX_COMPACT_ROWS", "grammar_max_compact_rows", "128", QwenConfigSafety::LOSSLESS,     true  },
 };
 
 inline QwenEngineConfig qwen_config_default() {
@@ -271,10 +303,33 @@ inline QwenEngineConfig qwen_config_load_from_env() {
     cfg.no_fused_lm = (v0 == v1) ? v0 : -1;
   }
 
+  {
+    const char* mode_raw = strata_env_str("NEUTR_KV_CODEC", "off");
+    const char* mode_span = nullptr;
+    size_t mode_len = 0u;
+    if (strata_env_trim_span_(mode_raw, &mode_span, &mode_len)) {
+      if (strata_env_ieq_span_(mode_span, mode_len, "gpu") ||
+          strata_env_ieq_span_(mode_span, mode_len, "2")) {
+        cfg.kv_codec_mode = 2;
+      } else if (strata_env_ieq_span_(mode_span, mode_len, "cpu") ||
+                 strata_env_ieq_span_(mode_span, mode_len, "1")) {
+        cfg.kv_codec_mode = 1;
+      } else {
+        cfg.kv_codec_mode = 0;
+      }
+    }
+  }
+  cfg.kv_codec_green_ctx       = strata_env_bool("NEUTR_KV_CODEC_GREEN_CTX", cfg.kv_codec_green_ctx);
+  cfg.kv_codec_sms             = strata_env_int("NEUTR_KV_CODEC_SMS", cfg.kv_codec_sms, 1, 256);
+  cfg.grammar_timeout_ms       = strata_env_int("NEUTR_GRAMMAR_TIMEOUT_MS", cfg.grammar_timeout_ms, 10, 30000);
+  cfg.grammar_max_compact_rows = strata_env_int("NEUTR_GRAMMAR_MAX_COMPACT_ROWS", cfg.grammar_max_compact_rows, 16, 512);
+
   return cfg;
 }
 
 inline int qwen_config_to_json(const QwenEngineConfig& cfg, char* buf, size_t cap) {
+  const char* kv_codec_str = (cfg.kv_codec_mode == 2) ? "gpu" :
+                             (cfg.kv_codec_mode == 1) ? "cpu" : "off";
   return std::snprintf(
       buf,
       cap,
@@ -301,7 +356,12 @@ inline int qwen_config_to_json(const QwenEngineConfig& cfg, char* buf, size_t ca
       "\"STRATA_DEVLOOP_TIMING\":%s,"
       "\"STRATA_TREE_STATS\":%s,"
       "\"NEUTR_QWEN_FUSED_LM_M1\":%s,"
-      "\"STRATA_NO_FUSED_LM\":%d"
+      "\"STRATA_NO_FUSED_LM\":%d,"
+      "\"NEUTR_KV_CODEC\":\"%s\","
+      "\"NEUTR_KV_CODEC_GREEN_CTX\":%s,"
+      "\"NEUTR_KV_CODEC_SMS\":%d,"
+      "\"NEUTR_GRAMMAR_TIMEOUT_MS\":%d,"
+      "\"NEUTR_GRAMMAR_MAX_COMPACT_ROWS\":%d"
       "}",
       cfg.df2_full_vocab ? "true" : "false",
       cfg.df2_p6 ? "true" : "false",
@@ -325,7 +385,12 @@ inline int qwen_config_to_json(const QwenEngineConfig& cfg, char* buf, size_t ca
       cfg.devloop_timing ? "true" : "false",
       cfg.tree_stats ? "true" : "false",
       cfg.fused_lm_m1 ? "true" : "false",
-      static_cast<int>(cfg.no_fused_lm));
+      static_cast<int>(cfg.no_fused_lm),
+      kv_codec_str,
+      cfg.kv_codec_green_ctx ? "true" : "false",
+      static_cast<int>(cfg.kv_codec_sms),
+      static_cast<int>(cfg.grammar_timeout_ms),
+      static_cast<int>(cfg.grammar_max_compact_rows));
 }
 
 inline std::string qwen_config_to_json(const QwenEngineConfig& cfg) {

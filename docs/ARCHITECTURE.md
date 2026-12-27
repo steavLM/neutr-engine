@@ -25,7 +25,7 @@ certificates (excluding generated docs/assets and `__pycache__`).
 | `tests/glimmer/` (`.cu/.cuh/.h/.cpp/.py/.sh`) | 36 | 42,640 | `test_glimmer_tree64_spec.cu` (2,890), `test_glimmer_parity.cu` (2,562), `test_glimmer_dflash2.cu` (2,537), `test_glimmer_okc_spec.cu` (1,932) |
 | `tests/qwen/` (`.cu/.cuh/.h/.cpp/.py/.sh`) | 7 | 5,076 | `test_strix_w16_hyperdrive_rocm.cu` (2,342), `test_pack_qwen38_nvfp4.py` (772), `test_sbm1_v2_diag_fisher.cu` (650), `test_q38_cpu_moe.cpp` (505) |
 | `tests/common/` (`.cu/.cuh/.h/.cpp/.py/.sh`) | 15 | 4,459 | `test_verify_parity_and_determinism.py` (663), `test_safetensors_json.cpp` (453), `test_p6_format.cpp` (372), `test_manifest_contract.cpp` (354), `test_strata_env.cpp` (324), `test_audit_env_vars.py` (275), `test_dflash2_core.cpp` (266), `test_tp2_orbital_gpu.cu` (258), `test_tp2_tcp_crossnode.cu` (255), `test_check_cabi_exports.py` (247), `test_lm_cert_core.cpp` (233), `test_fp_host_math.cpp` (207), `test_orbital_tp_sync.cpp` (184), `test_mix1_e8p_primitives.cpp` (132), `test_dist_group_orbital_tp.cpp` (72) |
-| `formal/lean/` (`.lean`) | 5 | 14,394 | `NeuTRGlimmerWave9Cert.lean` (4,841), `NeuTRGlimmerWave8Cert.lean` (4,757), `NeuTRGlimmerWave5Cert.lean` (2,134), `NeuTRGlimmerWave11Cert.lean` (1,901), `NeuTRGlimmerCert.lean` (761) |
+| `formal/lean/` (`.lean`) | 6 | 14,951 | `NeuTRGlimmerWave9Cert.lean` (4,841), `NeuTRGlimmerWave8Cert.lean` (4,757), `NeuTRGlimmerWave5Cert.lean` (2,134), `NeuTRGlimmerWave11Cert.lean` (1,901), `NeuTRGlimmerCert.lean` (761), `NeuTRGlimmerSelectiveKvCert.lean` (557) |
 | `tools/` (`.py/.sh/.zig/.cpp/.h`) | 13 | 14,511 | `moe_convert/export_exl3_52l_multigpu.py` (3,764), `factorize_shared_basis_moe.py` (2,220), `pack_qwen38_nvfp4.py` (1,865), `moe_convert/quantize_glimmer_exl3_h128.py` (1,784), `verify_parity_and_determinism.py` (1,388) |
 
 Total code, scripts, tests, and formal certificates across the categories above:
@@ -49,22 +49,26 @@ Total code, scripts, tests, and formal certificates across the categories above:
   - `qwen_loader_io.cu` (769 L): standalone pure-host TU (`PleIoRing` raw Linux
     `io_uring` `O_DIRECT`, `PleNvmeReader`, `CountMinSketch4`,
     `LayerExpertCache`, `SuffixNgramCache`).
-  - `qwen_runtime.cu` (523 L): standalone pure-host C ABI TU exporting all
-    **128** `extern "C"` functions matching `qwen_cabi.h` (the other **8** of
-    **136** live in `strata_ondevice_loop.cuh`).
-  - `engines/qwen/build_cuda.sh` compiles those 3 TUs in parallel and keeps
+  - `qwen_runtime.cu` (571 L): standalone pure-host C ABI TU exporting all
+    **140** `extern "C"` functions matching `qwen_cabi.h` (the other **8** of
+    **148** live in `strata_ondevice_loop.cuh`).
+  - `engines/qwen/build_cuda.sh` compiles the **4** CUDA TUs in parallel
+    (`qwen_device_tu.cu`, `qwen_loader_io.cu`, `qwen_runtime.cu`, and
+    `engines/common/neutr_lossless_kv_codec_gpu.cu`) and keeps
     `-Xcicc --Xopt=-inline-total-budget=50000000` scoped to `qwen_device_tu.cu`.
     `engines/qwen/CMakeLists.txt` defaults to `QWEN_MODULAR_BUILD=ON` (opt-in
-    3-TU parallel CMake build). `engines/qwen/build_hip.sh` compiles the
+    4-TU parallel CMake build). `engines/qwen/build_hip.sh` compiles the
     `strata_qwen38_flash.cu` unity shim with `-I "$HERE/hip"` and the HIP
     header flags (`STRATA_RDNA35_KERNELS_HEADER`,
     `STRATA_RDNA35_SCALE_HIP_HEADERS=1`, `STRATA_W3_HIP_HEADERS=1`).
-- **Glimmer (`engines/glimmer/`):** `strata_glimmer_flash.cu` is a **153-line**
-  umbrella including 9 `glimmer_flash_*.cuh` subsystem modules (13,949 L total),
-  kept as a single CUDA device TU while Glimmer headers still define
-  non-template `__global__` kernels and `neutr_splines.cuh` uses single-TU
-  `c_spline_meta` by default. Nine former `>4K`-line headers are split into
-  umbrella headers plus subdirectories (`dflash2`, `tp`, `spec_devloop`,
+- **Glimmer (`engines/glimmer/`):** `engines/glimmer/build_glimmer_cuda.sh`
+  compiles a **2-TU** CUDA build (`strata_glimmer_flash.cu` +
+  `engines/common/neutr_lossless_kv_codec_gpu.cu`). `strata_glimmer_flash.cu`
+  is a **153-line** umbrella including 9 `glimmer_flash_*.cuh` subsystem modules
+  (13,949 L total), kept as a single core CUDA device TU while Glimmer headers
+  still define non-template `__global__` kernels and `neutr_splines.cuh` uses
+  single-TU `c_spline_meta` by default. Nine former `>4K`-line headers are split
+  into umbrella headers plus subdirectories (`dflash2`, `tp`, `spec_devloop`,
   `nvfp4_tc`, `cublaslt_nvfp4`, `tma_fast`, `pdl_attn`, `streamk_gemm`,
   `okc_spec`).
 - **Common (`engines/common/`):** `ggml_quant_kernels.cuh` is a **19-line**
@@ -475,10 +479,10 @@ modules:
 
 ## 6. Formal Certificates, Tests & Tooling
 
-- **Lean 4.35 formal specification certificates (`formal/lean/`, `Init` only, zero `sorry`, standard axioms):**
-  `NeuTRGlimmerCert.lean` (755 L), `NeuTRGlimmerWave5Cert.lean` (2,142 L),
-  `NeuTRGlimmerWave8Cert.lean` (4,752 L), `NeuTRGlimmerWave9Cert.lean` (4,837 L),
-  `NeuTRGlimmerWave11Cert.lean` (1,893 L).
+- **Lean 4.35 formal specification certificates (`formal/lean/`, `Init` only, zero `sorry`, standard axioms — 6 certificates):**
+  `NeuTRGlimmerCert.lean` (761 L), `NeuTRGlimmerSelectiveKvCert.lean` (557 L),
+  `NeuTRGlimmerWave5Cert.lean` (2,134 L), `NeuTRGlimmerWave8Cert.lean` (4,757 L),
+  `NeuTRGlimmerWave9Cert.lean` (4,841 L), `NeuTRGlimmerWave11Cert.lean` (1,901 L).
 - **Tests:**
   - `tests/glimmer/`: 36 files (42,640 L)
   - `tests/qwen/`: 7 files (5,076 L)
@@ -517,10 +521,10 @@ neutr-engine/
   engines/
     common/        Umbrella ggml_quant_kernels.cuh + quant/ (14 files), pure-host contracts, shared core primitives, splines, VMM KV, TP comm (32 files)
     experimental/  Quarantined headers (glimmer/strata_glimmer_top4_branch_trie64.cuh)
-    glimmer/       153-L umbrella + 9 glimmer_flash_*.cuh modules + 9 split subdirs + header-driven C ABI (118 files)
-    qwen/          21-L unity shim, 3 parallel TUs, 6 domain .cu files, hip/ (7 files), qwen_cabi.h, qwen_config.h (59 files)
+    glimmer/       2-TU CUDA build (strata_glimmer_flash.cu + neutr_lossless_kv_codec_gpu.cu), 9 glimmer_flash_*.cuh modules, 9 split subdirs, header-driven C ABI
+    qwen/          21-L unity shim, 4-TU CUDA build (+ neutr_lossless_kv_codec_gpu.cu), 6 domain .cu files, hip/ (7 files), qwen_cabi.h, qwen_config.h
   zig/             Native Zig HTTP server, split Qwen routes/config/VTable, shared HTTP/env helpers (54 .zig files)
-  formal/lean/     5 Lean 4.35 formal specification certificates (zero sorry, Init only)
+  formal/lean/     6 Lean 4.35 formal specification certificates (zero sorry, Init only)
   tests/
     common/        10 host C++20 contract/primitive tests + 2 CUDA TP tests + 3 Python tooling tests (15 files)
     glimmer/       Glimmer CUDA & host unit and parity tests (36 files)

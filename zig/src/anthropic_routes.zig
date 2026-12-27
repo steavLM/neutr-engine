@@ -19,10 +19,28 @@ const anthropic = @import("anthropic.zig");
 const tool_shield = @import("tool_id_shield.zig");
 const orbital_sessions = @import("glimmer_orbital_sessions.zig");
 const orbital_routes = @import("orbital_routes.zig");
+const grammar_req = @import("grammar_request.zig");
 
 const ServerCtx = server_ctx.ServerCtx;
 const sendJson = server_ctx.sendJson;
 const sendAnthropicErrorJson = server_ctx.sendAnthropicErrorJson;
+
+fn exactPrefixParseErrMsg(err: http_common.ExactPrefixParseError) []const u8 {
+    return switch (err) {
+        error.InvalidRequireExactPrefix => "Invalid require_exact_prefix: expected boolean",
+        error.InvalidParentPrefixId => "Invalid parent_prefix_id: expected non-empty string (<= 256 bytes)",
+        error.InvalidRequireExactPrefixTokens => "Invalid require_exact_prefix_tokens: expected positive integer >= 1",
+    };
+}
+
+fn submitErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ExactPrefixTokensExceedPrompt => "require_exact_prefix_tokens exceeds prompt token count",
+        error.ConflictingGrammarConstraints => "Conflicting output_config.format and tool grammar constraints",
+        error.AsyncGrammarDisabled => "Structured output grammar is disabled (--async-grammar off)",
+        else => server_ctx.visionErrorMessage(err),
+    };
+}
 
 fn ownerHashFromMetaHeaders(req_hdrs: server_ctx.RequestMetaHeaders) [32]u8 {
     if (comptime @hasField(server_ctx.RequestMetaHeaders, "owner_hash")) {
@@ -203,13 +221,35 @@ pub fn handleMessages(
     var req_prefill_only = server_ctx.jsonBool(obj, "prefill_only", false);
     var req_ephemeral_prefix = server_ctx.jsonBool(obj, "ephemeral", false);
     var req_prefix_id: ?[]const u8 = server_ctx.jsonNonEmptyStr(obj, "prefix_id");
-    if (obj.get("metadata")) |mv_meta| {
-        if (mv_meta == .object) {
-            if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(mv_meta.object, "prefill_only", false);
-            if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(mv_meta.object, "ephemeral", false);
-            if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(mv_meta.object, "prefix_id");
-        }
+    const extra_obj: ?std.json.ObjectMap = if (obj.get("extra_body")) |eb|
+        (if (eb == .object) eb.object else null)
+    else
+        null;
+    const metadata_obj: ?std.json.ObjectMap = if (obj.get("metadata")) |mv_meta|
+        (if (mv_meta == .object) mv_meta.object else null)
+    else
+        null;
+    if (extra_obj) |ebo| {
+        if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(ebo, "prefill_only", false);
+        if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(ebo, "ephemeral", false);
+        if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(ebo, "prefix_id");
     }
+    if (metadata_obj) |mo| {
+        if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(mo, "prefill_only", false);
+        if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(mo, "ephemeral", false);
+        if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(mo, "prefix_id");
+    }
+    const exact_prefix_opts = http_common.parseExactPrefixOpts(obj, extra_obj, metadata_obj) catch |err| {
+        sendAnthropicErrorJson(allocator, writer, 400, exactPrefixParseErrMsg(err), "invalid_request_error") catch {};
+        return;
+    };
+    var grammar_spec = grammar_req.parseAnthropicMessagesRequest(allocator, obj) catch |err| {
+        const st: u16 = if (err == error.OutOfMemory) 500 else 400;
+        const etype = if (st == 500) "api_error" else "invalid_request_error";
+        sendAnthropicErrorJson(allocator, writer, st, grammar_req.errorMessage(err), etype) catch {};
+        return;
+    };
+    defer grammar_spec.deinit(allocator);
     const prefill_only = req_prefill_only or (max_tokens_i64 == 0);
     const prefix_tag_hash = admin_routes.hashPrefixId(req_prefix_id);
 
@@ -391,6 +431,8 @@ pub fn handleMessages(
         .prefill_only = prefill_only,
         .ephemeral_prefix = req_ephemeral_prefix,
         .prefix_tag_hash = prefix_tag_hash,
+        .exact_prefix_opts = exact_prefix_opts,
+        .grammar_spec = grammar_spec,
         .team_hash = agent_meta.team_hash,
         .session_id = anth_session_id,
         .park = anth_park,
@@ -403,7 +445,7 @@ pub fn handleMessages(
             .mem_prov_spans = if (orb_rw) |rw| rw.prov_spans else &.{},
         } else null,
     }) catch |err| {
-        sendAnthropicErrorJson(allocator, writer, 400, server_ctx.visionErrorMessage(err), "invalid_request_error") catch {};
+        sendAnthropicErrorJson(allocator, writer, 400, submitErrorMessage(err), "invalid_request_error") catch {};
         return;
     };
     defer {
@@ -418,83 +460,121 @@ pub fn handleMessages(
     const prompt_tok_count = req.prompt_tokens.len;
 
     if (!stream) {
-        var done_stats: ?eng_mod.DoneStats = null;
-        defer if (done_stats) |*ds| ds.deinit(allocator);
+        writeMessagesNonStreaming(allocator, ctx, conn, writer, req, msg_id, req_model, hex_id, eff_tools, allowed_tools_slice);
+        return;
+    }
 
-        while (true) {
-            const ev = req.event_q.popTimeout(500 * std.time.ns_per_ms) orelse {
-                if (http_common.isClientDisconnected(conn.stream.handle)) return;
-                continue;
-            };
-            switch (ev) {
-                .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close => {},
-                .delta => |s| allocator.free(s),
-                .err => |msg| {
-                    defer allocator.free(msg);
-                    const err_code: u16 = if (std.mem.eql(u8, msg, "HotswapDisabled")) 409 else 500;
-                    const err_type = if (err_code == 409) "invalid_request_error" else "api_error";
-                    sendAnthropicErrorJson(allocator, writer, err_code, msg, err_type) catch {};
-                    return;
-                },
-                .done => |ds| {
-                    done_stats = ds;
-                    break;
-                },
-            }
+    writeMessagesStreaming(allocator, ctx, conn, writer, req, msg_id, req_model, hex_id, prompt_tok_count, tr.enable_thinking, eff_tools, allowed_tools_slice);
+}
+
+fn writeMessagesNonStreaming(
+    allocator: std.mem.Allocator,
+    ctx: *ServerCtx,
+    conn: std.net.Server.Connection,
+    writer: anytype,
+    req: *eng_mod.GenRequest,
+    msg_id: []const u8,
+    req_model: []const u8,
+    hex_id: []const u8,
+    eff_tools: ?[]const std.json.Value,
+    allowed_tools_slice: ?[]const []const u8,
+) void {
+    var done_stats: ?eng_mod.DoneStats = null;
+    defer if (done_stats) |*ds| ds.deinit(allocator);
+
+    while (true) {
+        const ev = req.event_q.popTimeout(500 * std.time.ns_per_ms) orelse {
+            if (http_common.isClientDisconnected(conn.stream.handle)) return;
+            continue;
+        };
+        switch (ev) {
+            .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close => {},
+            .delta => |s| allocator.free(s),
+            .prefix_miss => |miss| {
+                var msg_buf: [256]u8 = undefined;
+                const msg = http_common.formatPrefixMissMessage(&msg_buf, miss);
+                sendAnthropicErrorJson(allocator, writer, 409, msg, "prefix_cache_miss") catch {};
+                return;
+            },
+            .err => |msg| {
+                defer allocator.free(msg);
+                const err_code: u16 = if (std.mem.eql(u8, msg, "HotswapDisabled")) 409 else 500;
+                const err_type = if (err_code == 409) "invalid_request_error" else "api_error";
+                sendAnthropicErrorJson(allocator, writer, err_code, msg, err_type) catch {};
+                return;
+            },
+            .done => |ds| {
+                done_stats = ds;
+                break;
+            },
         }
-        const ds = done_stats.?;
-        const use_token_id_shield = (ds.token_ids != null and ctx.engine.tool_ids.hasToolCallTokens());
-        var pa = if (use_token_id_shield) blk_ash: {
-            const sp = tool_shield.parseAssistantFromTokenIds(
-                allocator,
-                ctx.engine.tokenizer,
-                ds.token_ids.?,
-                ctx.engine.tool_ids,
-                eff_tools != null,
-                eff_tools,
-                hex_id[0..12],
-                ds.started_in_think,
-            ) catch return;
-            ctx.engine.recordSpoofAttemptsBlocked(sp.spoof_attempts_detected);
-            break :blk_ash sp.parsed;
-        } else tok_mod.parseAssistantOutputByToken(
+    }
+    const ds = done_stats.?;
+    const use_token_id_shield = (ds.token_ids != null and ctx.engine.tool_ids.hasToolCallTokens());
+    var pa = if (use_token_id_shield) blk_ash: {
+        const sp = tool_shield.parseAssistantFromTokenIds(
             allocator,
-            ds.full_text,
+            ctx.engine.tokenizer,
+            ds.token_ids.?,
+            ctx.engine.tool_ids,
             eff_tools != null,
             eff_tools,
             hex_id[0..12],
             ds.started_in_think,
-            ds.think_open_byte_pos,
-            ds.think_close_byte_pos,
-            allowed_tools_slice,
         ) catch return;
-        defer pa.deinit();
-        if (use_token_id_shield) {
-            tok_mod.filterParsedAssistantAllowedTools(&pa, allowed_tools_slice);
-        }
-
-        const resp_json = anthropic.formatMessageResponse(
-            allocator,
-            msg_id,
-            req_model,
-            pa,
-            ds.finish_reason,
-            ds.prompt_tokens,
-            ds.prefix_cached_tokens,
-            ds.completion_tokens,
-        ) catch return;
-        defer allocator.free(resp_json);
-
-        var hdr_extra_buf: [256]u8 = undefined;
-        const hdr_extra = std.fmt.bufPrint(
-            &hdr_extra_buf,
-            "X-NeuTR-Mode: {s}\r\nX-NeuTR-MoE-Precision: {s}\r\nX-NeuTR-Unsafe-Excess: {d:.6}\r\n",
-            .{ ctx.engine.cfg.mode.asStr(), ds.moe_mode.asStr(), ds.unsafe_excess_total },
-        ) catch "";
-        sendJson(writer, 200, resp_json, hdr_extra) catch {};
-        return;
+        ctx.engine.recordSpoofAttemptsBlocked(sp.spoof_attempts_detected);
+        break :blk_ash sp.parsed;
+    } else tok_mod.parseAssistantOutputByToken(
+        allocator,
+        ds.full_text,
+        eff_tools != null,
+        eff_tools,
+        hex_id[0..12],
+        ds.started_in_think,
+        ds.think_open_byte_pos,
+        ds.think_close_byte_pos,
+        allowed_tools_slice,
+    ) catch return;
+    defer pa.deinit();
+    if (use_token_id_shield) {
+        tok_mod.filterParsedAssistantAllowedTools(&pa, allowed_tools_slice);
     }
 
+    const resp_json = anthropic.formatMessageResponse(
+        allocator,
+        msg_id,
+        req_model,
+        pa,
+        ds.finish_reason,
+        ds.prompt_tokens,
+        ds.prefix_cached_tokens,
+        ds.completion_tokens,
+    ) catch return;
+    defer allocator.free(resp_json);
+
+    var hdr_extra_buf: [256]u8 = undefined;
+    const hdr_extra = std.fmt.bufPrint(
+        &hdr_extra_buf,
+        "X-NeuTR-Mode: {s}\r\nX-NeuTR-MoE-Precision: {s}\r\nX-NeuTR-Unsafe-Excess: {d:.6}\r\n",
+        .{ ctx.engine.cfg.mode.asStr(), ds.moe_mode.asStr(), ds.unsafe_excess_total },
+    ) catch "";
+    sendJson(writer, 200, resp_json, hdr_extra) catch {};
+}
+
+fn writeMessagesStreaming(
+    allocator: std.mem.Allocator,
+    ctx: *ServerCtx,
+    conn: std.net.Server.Connection,
+    writer: anytype,
+    req: *eng_mod.GenRequest,
+    msg_id: []const u8,
+    req_model: []const u8,
+    hex_id: []const u8,
+    prompt_tok_count: usize,
+    enable_thinking: bool,
+    eff_tools: ?[]const std.json.Value,
+    allowed_tools_slice: ?[]const []const u8,
+) void {
     const tcp_nodelay: c_int = 1;
     std.posix.setsockopt(conn.stream.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&tcp_nodelay)) catch {};
 
@@ -505,6 +585,12 @@ pub fn handleMessages(
             break;
         }
         if (http_common.isClientDisconnected(conn.stream.handle)) return;
+    }
+    if (first_ev == .prefix_miss) {
+        var msg_buf: [256]u8 = undefined;
+        const msg = http_common.formatPrefixMissMessage(&msg_buf, first_ev.prefix_miss);
+        sendAnthropicErrorJson(allocator, writer, 409, msg, "prefix_cache_miss") catch {};
+        return;
     }
     if (first_ev == .err) {
         defer allocator.free(first_ev.err);
@@ -539,7 +625,7 @@ pub fn handleMessages(
 
     var stream_parser = tok_mod.StreamChatParser.initTokenIdShielded(
         allocator,
-        tr.enable_thinking,
+        enable_thinking,
         eff_tools != null,
         eff_tools,
         hex_id[0..12],
@@ -562,6 +648,7 @@ pub fn handleMessages(
         .tool_call_open => stream_parser.onToolCallOpen(&emitter) catch return,
         .tool_call_close => stream_parser.onToolCallClose(&emitter) catch return,
         .done => |ds| done_stats = ds,
+        .prefix_miss => unreachable,
         .err => unreachable,
     }
 
@@ -590,6 +677,17 @@ pub fn handleMessages(
             .done => |ds| {
                 done_stats = ds;
                 break;
+            },
+            .prefix_miss => |miss| {
+                var msg_buf: [256]u8 = undefined;
+                const msg = http_common.formatPrefixMissMessage(&msg_buf, miss);
+                sse_buf.clearRetainingCapacity();
+                const sw = sse_buf.writer();
+                sw.writeAll("{\"type\":\"error\",\"error\":{\"type\":\"prefix_cache_miss\",\"message\":") catch return;
+                std.json.stringify(msg, .{}, sw) catch return;
+                sw.writeAll("}}") catch return;
+                http_common.writeSseEvent(writer, "error", sse_buf.items) catch {};
+                return;
             },
             .err => |msg| {
                 defer allocator.free(msg);
@@ -627,5 +725,188 @@ test "anthropic_routes: handleCountTokens rejects orbital_session_id on :8085 lo
         handleCountTokens(alloc, &fake_ctx, out.writer(), p.value.object);
         try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 403"));
         try std.testing.expect(std.mem.indexOf(u8, out.items, "\"permission_error\"") != null);
+    }
+}
+
+test "anthropic_routes: prefix_miss returns HTTP 409 prefix_cache_miss before SSE 200 headers and output_config.format parses" {
+    const alloc = std.testing.allocator;
+    const MockFree = struct {
+        fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    var lib: @import("cabi.zig").StrataLib = undefined;
+    lib.strata_prefix_free = &MockFree.freeFn;
+
+    var grace_suf = try @import("grace_soc.zig").GraceSlotSuffixPool.init(alloc, 2, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try @import("grace_soc.zig").GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+
+    var eng = eng_mod.NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&dummy),
+        .model_cfg = .{ .n_layers = 40, .vocab = 16, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 },
+        .tokenizer = undefined,
+        .cfg = .{ .served_models = &.{"qwen4"} },
+        .created_ts = 0,
+        .max_slots = 2,
+        .prefix_cache = eng_mod.PrefixCache.init(alloc, &lib, @ptrCast(&dummy), 4, 2, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = @import("agent_park_branch.zig").AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = @import("agent_park_branch.zig").BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*eng_mod.GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = undefined,
+        .host_grammar_scratch = &.{},
+    };
+    defer {
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    var ctx = ServerCtx{
+        .allocator = alloc,
+        .engine = &eng,
+        .valid_keys = &.{},
+        .req_counter = std.atomic.Value(u64).init(1),
+    };
+
+    const sock = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    defer std.posix.close(sock);
+    const conn = std.net.Server.Connection{
+        .stream = .{ .handle = sock },
+        .address = undefined,
+    };
+
+    // 1. Non-stream HTTP 409 with Anthropic error.type = prefix_cache_miss
+    {
+        const req = try alloc.create(eng_mod.GenRequest);
+        req.* = .{
+            .allocator = alloc,
+            .ref_count = std.atomic.Value(u32).init(1),
+            .prompt_tokens = try alloc.dupe(i32, &.{ 1, 2, 3 }),
+            .n_gen = 8,
+            .temperature = 0.0,
+            .top_p = 1.0,
+            .top_k = 0,
+            .min_p = 0.0,
+            .repetition_penalty = 1.0,
+            .stops = try alloc.alloc([]u8, 0),
+            .is_chat = true,
+            .started_in_think = false,
+            .in_thinking = false,
+            .want_spec = false,
+            .needs_sampling = false,
+            .prng = std.Random.DefaultPrng.init(1),
+            .event_q = eng_mod.EventQueue.init(alloc),
+            .cancelled = std.atomic.Value(bool).init(false),
+            .gen_ids = std.ArrayList(i32).init(alloc),
+            .seen_tokens = std.AutoHashMap(i32, void).init(alloc),
+            .pending_raw = std.ArrayList(u8).init(alloc),
+            .decoded_text = std.ArrayList(u8).init(alloc),
+            .emitted_text = std.ArrayList(u8).init(alloc),
+        };
+        defer req.release();
+        req.event_q.push(.{ .prefix_miss = .{
+            .matched_tokens = 1,
+            .required_tokens = 3,
+            .prompt_tokens = 3,
+        } });
+
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        writeMessagesNonStreaming(alloc, &ctx, conn, out.writer(), req, "msg_1", "qwen4", "0123456789ab", null, null);
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 409 Conflict\r\n"));
+        const sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[sep + 4 ..], .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("error", parsed.value.object.get("type").?.string);
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("prefix_cache_miss", err_obj.get("type").?.string);
+    }
+
+    // 2. Streaming HTTP 409 BEFORE SSE 200 headers
+    {
+        const req = try alloc.create(eng_mod.GenRequest);
+        req.* = .{
+            .allocator = alloc,
+            .ref_count = std.atomic.Value(u32).init(1),
+            .prompt_tokens = try alloc.dupe(i32, &.{ 1, 2, 3 }),
+            .n_gen = 8,
+            .temperature = 0.0,
+            .top_p = 1.0,
+            .top_k = 0,
+            .min_p = 0.0,
+            .repetition_penalty = 1.0,
+            .stops = try alloc.alloc([]u8, 0),
+            .is_chat = true,
+            .started_in_think = false,
+            .in_thinking = false,
+            .want_spec = false,
+            .needs_sampling = false,
+            .prng = std.Random.DefaultPrng.init(1),
+            .event_q = eng_mod.EventQueue.init(alloc),
+            .cancelled = std.atomic.Value(bool).init(false),
+            .gen_ids = std.ArrayList(i32).init(alloc),
+            .seen_tokens = std.AutoHashMap(i32, void).init(alloc),
+            .pending_raw = std.ArrayList(u8).init(alloc),
+            .decoded_text = std.ArrayList(u8).init(alloc),
+            .emitted_text = std.ArrayList(u8).init(alloc),
+        };
+        defer req.release();
+        req.event_q.push(.{ .prefix_miss = .{
+            .exact_resume_unavailable = true,
+            .matched_tokens = 3,
+            .required_tokens = 3,
+            .prompt_tokens = 3,
+        } });
+
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        writeMessagesStreaming(alloc, &ctx, conn, out.writer(), req, "msg_2", "qwen4", "0123456789ab", 3, false, null, null);
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 409 Conflict\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "200 OK") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "text/event-stream") == null);
+        const sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[sep + 4 ..], .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("prefix_cache_miss", parsed.value.object.get("error").?.object.get("type").?.string);
+    }
+
+    // 3. Invalid metadata require_exact_prefix and malformed output_config.format -> HTTP 400
+    for ([_][]const u8{
+        "{\"model\":\"qwen4\",\"max_tokens\":16,\"metadata\":{\"require_exact_prefix\":123},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"model\":\"qwen4\",\"max_tokens\":16,\"output_config\":{\"format\":{\"type\":\"bogus\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+    }) |bad_body| {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, bad_body, .{});
+        defer p.deinit();
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        handleMessages(alloc, &ctx, conn, out.writer(), p.value.object, .{});
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"invalid_request_error\"") != null);
+    }
+
+    // 4. Valid Anthropic output_config.format variants parse cleanly
+    {
+        var p = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}}",
+            .{},
+        );
+        defer p.deinit();
+        var spec = try grammar_req.parseAnthropicMessagesRequest(alloc, p.value.object);
+        defer spec.deinit(alloc);
+        try std.testing.expectEqual(std.meta.Tag(grammar_req.ParsedGrammarSpec).json_schema, std.meta.activeTag(spec));
     }
 }

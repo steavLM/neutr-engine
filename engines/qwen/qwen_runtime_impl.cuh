@@ -1924,8 +1924,11 @@ void strata_get_scale_info(void* handle, strata::StrataScaleInfo* out_info) {
 #endif
 
 void strata_destroy(void* handle) {
-  strata_sdl_invalidate_or_destroy(handle, true);
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+#ifdef STRATA_GPU
+  if (eng) eng->gm_rt.abort_for_teardown();
+#endif
+  strata_sdl_invalidate_or_destroy(handle, true);
   STRATA_SET_DEV(eng);
 #ifdef STRATA_GPU
   if (eng) eng->reset_l2_pin_cache();
@@ -1939,6 +1942,20 @@ void strata_reset(void* handle) {
 #ifdef STRATA_GPU
   if (eng) eng->reset_l2_pin_cache();
 #endif
+  if (eng) {
+    std::lock_guard<std::mutex> gm_lk(eng->gm_mu);
+    for (int32_t s = 0; s < strata::kMaxBatchSlots; ++s) {
+      eng->slot_async_gram_active[s] = 0u;
+      eng->slot_async_gram_gen[s] = 0ULL;
+#ifdef STRATA_GPU
+      if (eng->gm_rt.initialized && eng->stream != nullptr) {
+        (void)eng->gm_rt.set_slot_state(s, 0ULL, false, eng->stream);
+        (void)eng->gm_rt.clear_slot_carryover(s, eng->stream);
+      }
+#endif
+    }
+    eng->async_gram_active_count = 0;
+  }
   eng->reset_state();
 }
 
@@ -3191,11 +3208,16 @@ int32_t strata_slot_set_grammar_bitmaps(void* handle, const uint32_t* host_bitma
 
 int32_t strata_slot_set_grammar_draft_cb(void* handle, ::StrataGrammarDraftCb cb, void* ctx) {
   if (!handle) return -1;
+#ifdef STRATA_GPU
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
   std::lock_guard<std::mutex> lk(eng->grammar_draft_cb_mu);
   eng->grammar_draft_cb = cb;
   eng->grammar_draft_cb_ctx = ctx;
   return 0;
+#else
+  (void)cb; (void)ctx;
+  return -1;
+#endif
 }
 
 int32_t strata_cuda_device_name(char* buf, int32_t max_len) {
@@ -3653,6 +3675,7 @@ int32_t strata_slot_spec_devloop(
     const size_t gdn_s_seq = static_cast<size_t>(eng->cfg.n_linear) * eng->cfg.gdn_value_heads * eng->cfg.gdn_key_dim * eng->cfg.gdn_value_dim;
     eng->pin_gdn_state_cached(slot_id, eng->d_b_gdn_S + static_cast<size_t>(slot_id) * gdn_s_seq, gdn_s_seq * sizeof(__nv_bfloat16));
   }
+  const bool async_gram_flag = ((sp->think_mask_flags & strata::kMaskBitAsyncGrammar) != 0);
   // Looped Self-Speculation with 28L/44L Half-Verify (strictly lossless):
   //   STRATA_LOOP_SELF_SPEC=0 -> disabled (direct SpecDevLoop / host loop for all T)
   //   STRATA_LOOP_SELF_SPEC=1 -> Cascaded (DFlash2 -> T=1 -> Half-Verify) for T >= 2
@@ -3665,7 +3688,7 @@ int32_t strata_slot_spec_devloop(
     const char* ev = getenv("STRATA_LOOPD_PIPE");
     return ev ? atoi(ev) : 0;
   }();
-  if (loopd_pipe_en > 0 && eng->loop_pack.loaded) {
+  if (!async_gram_flag && loopd_pipe_en > 0 && eng->loop_pack.loaded) {
     const int32_t sl_T = eng->get_slot_loop_passes(slot_id);
     if (sl_T >= 2 && sl_T <= eng->loop_pack.trained_max_passes && !eng->loop_pack.adaptive_halt_active(sl_T)) {
       const int32_t rc_ld = strata_slot_loopd_pipeline(
@@ -3690,7 +3713,7 @@ int32_t strata_slot_spec_devloop(
     const char* ev = getenv("STRATA_PONDER_OMEGA");
     return (ev && ev[0]) ? static_cast<float>(atof(ev)) : 0.0f;
   }();
-  if (ponder_on_fork_en > 0 && eng->loop_pack.loaded) {
+  if (!async_gram_flag && ponder_on_fork_en > 0 && eng->loop_pack.loaded) {
     const int32_t sl_T = eng->get_slot_loop_passes(slot_id);
     if (sl_T >= 2 && sl_T <= eng->loop_pack.trained_max_passes && !eng->loop_pack.adaptive_halt_active(sl_T)) {
       const int32_t rc_pf = strata_slot_ponder_on_fork(
@@ -3704,7 +3727,7 @@ int32_t strata_slot_spec_devloop(
     const char* ev = getenv("STRATA_LOOP_SELF_SPEC");
     return ev ? atoi(ev) : 3;
   }();
-  if (loop_self_spec_mode > 0 && eng->loop_pack.loaded) {
+  if (!async_gram_flag && loop_self_spec_mode > 0 && eng->loop_pack.loaded) {
     const int32_t sl_T = eng->get_slot_loop_passes(slot_id);
     const bool has_df2 = (eng->df2.loaded && eng->df2.enabled && eng->df2.batch_cap > 0);
     const bool match_T = (loop_self_spec_mode == 3)
@@ -3726,7 +3749,7 @@ int32_t strata_slot_spec_devloop(
     const char* ev = getenv("STRATA_SPARSE_SELF_SPEC");
     return (ev && atoi(ev) != 0);
   }();
-  if (sparse_self_spec_en && eng->get_slot_loop_passes(slot_id) == 1) {
+  if (!async_gram_flag && sparse_self_spec_en && eng->get_slot_loop_passes(slot_id) == 1) {
     strata::SparseSelfSpecState* sp_st = nullptr;
     {
       std::lock_guard<std::mutex> slk(g_sparse_mu);
@@ -3844,7 +3867,8 @@ int32_t strata_slot_spec_devloop(
 
     // Host-orchestrated B = 1 Wide Target Verify (W = 32 / 64, 0 B extra VRAM, strictly 0.000000 KL!):
     // Reuses existing kMaxBatchVerM = 256 target verify buffers when WideVerifyPolicy authorizes W >= 32.
-    if (eng->wide_verify_enabled() &&
+    if (!async_gram_flag &&
+        eng->wide_verify_enabled() &&
         best_len >= 18 && eff_tier >= static_cast<int32_t>(neutr_spec::WIDE_VERIFY_32) &&
         token_budget >= 18 &&
         eng->cfg.use_cuda && eng->cfg.exec_mode == 0 &&
@@ -5694,6 +5718,142 @@ int32_t strata_get_cached_argmax(void* handle) {
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
   if (eng->sleep_level != 0 || !eng->single_last_res_hc_valid) return -1;
   return eng->single_last_argmax_tok;
+}
+
+// =============================================================================
+// Lossless KV + GDN Codec & Async Grammar Mailbox C-ABI Implementations
+// =============================================================================
+
+static_assert(sizeof(StrataKvCodecStats) == 80, "StrataKvCodecStats must be 80 bytes");
+static_assert(sizeof(StrataAsyncGrammarStats) == 64, "StrataAsyncGrammarStats must be 64 bytes");
+static_assert(sizeof(StrataKvCodecStats) == sizeof(neutr_kv_codec::CodecStats),
+              "StrataKvCodecStats must match neutr_kv_codec::CodecStats");
+static_assert(sizeof(StrataAsyncGrammarStats) == sizeof(neutr_grammar::NeutrGmStatsPod),
+              "StrataAsyncGrammarStats must match neutr_grammar::NeutrGmStatsPod");
+
+int32_t strata_set_kv_codec_mode(void* handle, int32_t mode, int32_t codec_sms) {
+  if (!handle || mode < 0 || mode > 2) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  const int32_t eff_sms = (codec_sms > 0)
+      ? std::min<int32_t>(codec_sms, 256)
+      : eng->engine_cfg.kv_codec_sms;
+  if (mode == 0) {
+    eng->kv_codec.destroy();
+    return 0;
+  }
+  auto cm = neutr_kv_codec::mode_from_int(mode);
+  int32_t dev_id = 0;
+#ifdef STRATA_GPU
+  if (eng->cfg.use_cuda) {
+    STRATA_SET_DEV(eng);
+    dev_id = (eng->dist_device_id >= 0) ? eng->dist_device_id : 0;
+    (void)cudaGetDevice(&dev_id);
+  } else if (cm == neutr_kv_codec::CodecMode::GPU) {
+    cm = neutr_kv_codec::CodecMode::CPU;
+  }
+#else
+  if (cm == neutr_kv_codec::CodecMode::GPU) {
+    cm = neutr_kv_codec::CodecMode::CPU;
+  }
+#endif
+  const int32_t rc = eng->kv_codec.configure(
+      cm, eng->engine_cfg.kv_codec_green_ctx, eff_sms, dev_id);
+  if (rc != neutr_kv_codec::kOk && cm == neutr_kv_codec::CodecMode::GPU) {
+    return (eng->kv_codec.configure(neutr_kv_codec::CodecMode::CPU, false, eff_sms, dev_id) == neutr_kv_codec::kOk)
+        ? 0 : -2;
+  }
+  return (rc == neutr_kv_codec::kOk) ? 0 : -2;
+}
+
+int32_t strata_get_kv_codec_stats(void* handle, StrataKvCodecStats* out_stats) {
+  if (!handle || !out_stats) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  const neutr_kv_codec::CodecStats st = eng->kv_codec.stats();
+  memcpy(out_stats, &st, sizeof(StrataKvCodecStats));
+  return 0;
+}
+
+void* strata_get_grammar_mailbox_ptr(void* handle, uint64_t* out_bytes) {
+  if (out_bytes) *out_bytes = 0ULL;
+  if (!handle) return nullptr;
+#ifdef STRATA_GPU
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (!eng->cfg.use_cuda) return nullptr;
+  STRATA_SET_DEV(eng);
+  if (!eng->ensure_gm_initialized()) return nullptr;
+  if (out_bytes) *out_bytes = static_cast<uint64_t>(eng->gm_rt.total_bytes());
+  return eng->gm_rt.arena_host_ptr();
+#else
+  (void)handle;
+  return nullptr;
+#endif
+}
+
+int32_t strata_slot_set_async_grammar(void* handle, int32_t slot_id, uint64_t generation, int32_t enable) {
+  if (!handle || slot_id < 0 || slot_id >= strata::kMaxBatchSlots) return -1;
+#ifdef STRATA_GPU
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (!eng->cfg.use_cuda) return -1;
+  STRATA_SET_DEV(eng);
+  const bool now_active = (enable != 0);
+  if (now_active && !eng->ensure_gm_initialized()) return -2;
+  std::lock_guard<std::mutex> lk(eng->gm_mu);
+  const bool was_active = (eng->slot_async_gram_active[slot_id] != 0u);
+  const uint64_t prev_gen = eng->slot_async_gram_gen[slot_id];
+  if (now_active && !was_active) {
+    eng->slot_async_gram_active[slot_id] = 1u;
+    eng->async_gram_active_count += 1;
+  } else if (!now_active && was_active) {
+    eng->slot_async_gram_active[slot_id] = 0u;
+    if (eng->async_gram_active_count > 0) eng->async_gram_active_count -= 1;
+  }
+  eng->slot_async_gram_gen[slot_id] = now_active ? generation : 0ULL;
+  if (eng->gm_rt.initialized && eng->stream != nullptr) {
+    if (!eng->gm_rt.set_slot_state(slot_id, now_active ? generation : 0ULL, now_active, eng->stream)) {
+      return -3;
+    }
+    if (!now_active || !was_active || generation != prev_gen) {
+      if (!eng->gm_rt.clear_slot_carryover(slot_id, eng->stream)) return -4;
+    }
+  }
+  return 0;
+#else
+  (void)handle; (void)slot_id; (void)generation; (void)enable;
+  return -1;
+#endif
+}
+
+int32_t strata_slot_clear_async_grammar_carryover(void* handle, int32_t slot_id) {
+  if (!handle || slot_id < 0 || slot_id >= strata::kMaxBatchSlots) return -1;
+#ifdef STRATA_GPU
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  if (!eng->cfg.use_cuda) return 0;
+  STRATA_SET_DEV(eng);
+  std::lock_guard<std::mutex> lk(eng->gm_mu);
+  if (eng->gm_rt.initialized && eng->stream != nullptr) {
+    if (!eng->gm_rt.clear_slot_carryover(slot_id, eng->stream)) return -2;
+  }
+  return 0;
+#else
+  (void)handle; (void)slot_id;
+  return 0;
+#endif
+}
+
+int32_t strata_get_grammar_mailbox_stats(void* handle, StrataAsyncGrammarStats* out_stats) {
+  if (!handle || !out_stats) return -1;
+  auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  memset(out_stats, 0, sizeof(StrataAsyncGrammarStats));
+  std::lock_guard<std::mutex> lk(eng->gm_mu);
+  const int32_t act = eng->async_gram_active_count;
+#ifdef STRATA_GPU
+  neutr_grammar::NeutrGmStatsPod pod{};
+  eng->gm_rt.read_stats(&pod, act);
+  memcpy(out_stats, &pod, sizeof(StrataAsyncGrammarStats));
+#else
+  out_stats->active_slots = act;
+#endif
+  return 0;
 }
 
 // [end namespace strata::cabi_impl] }  // extern "C"

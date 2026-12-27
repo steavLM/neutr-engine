@@ -82,6 +82,10 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
 
   void cleanup() {
 #ifdef STRATA_GPU
+    // Signal any active GPU async grammar waiter to exit fail-closed before stream teardown.
+    gm_rt.abort_for_teardown();
+    if (stream) { (void)cudaStreamSynchronize(stream); }
+    destroy_gm_runtime();
     if (decode_graph_b1_lm6_exec) { cudaGraphExecDestroy(decode_graph_b1_lm6_exec); decode_graph_b1_lm6_exec = nullptr; }
     if (decode_graph_b1_lm6) { cudaGraphDestroy(decode_graph_b1_lm6); decode_graph_b1_lm6 = nullptr; }
     graph_b1_lm6_captured = false;
@@ -510,6 +514,8 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     if (ev_df2_ovl_done) { cudaEventDestroy(ev_df2_ovl_done); ev_df2_ovl_done = nullptr; }
     if (ev_df2_preproj_done) { cudaEventDestroy(ev_df2_preproj_done); ev_df2_preproj_done = nullptr; }
     if (ev_df2_tap_ready) { cudaEventDestroy(ev_df2_tap_ready); ev_df2_tap_ready = nullptr; }
+    // Destroy lossless KV codec workspace (and any Green Context codec stream) BEFORE primary stream teardown.
+    kv_codec.destroy();
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_GREEN_CTX_ENABLED
     if (galaxy_green_ctx.active) {
       // [Galaxy G1.3] GreenCtxPartitioner owns primary_stream (`stream`) and aux_stream (`df2_proj_stream`)
@@ -531,6 +537,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     // [LANE-B] Destroy optional CUDA Green Contexts AFTER bound streams are destroyed
     green_ctx.destroy();
 #endif
+    kv_codec.destroy();
 #if STRATA_ENABLE_DENSE_INT8_ENABLED
     dense_int8.cleanup();  // [W6-C]
 #endif
@@ -3525,6 +3532,10 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
       eng->dense_int8.load_into_engine(eng, si8_ev);
     }
 #endif
+    if (eng->engine_cfg.kv_codec_mode != 0) {
+      (void)eng->kv_codec.configure(
+          neutr_kv_codec::CodecMode::CPU, false, eng->engine_cfg.kv_codec_sms, 0);
+    }
     return true;
   }
 
@@ -3559,6 +3570,18 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
 #ifdef STRATA_GPU
     CUDA_CHECK(cudaStreamCreateWithFlags(&eng->hd_short_fb_cap_stream, cudaStreamNonBlocking));
 #endif
+    if (eng->engine_cfg.kv_codec_mode != 0) {
+      const auto cm = neutr_kv_codec::mode_from_int(eng->engine_cfg.kv_codec_mode);
+      const int32_t crc = eng->kv_codec.configure(
+          cm, eng->engine_cfg.kv_codec_green_ctx, eng->engine_cfg.kv_codec_sms, cur_dev);
+      if (crc != neutr_kv_codec::kOk) {
+        fprintf(stderr,
+                "[qwen] lossless KV codec requested mode=%s failed (rc=%d), falling back to cpu\n",
+                neutr_kv_codec::mode_name(cm), crc);
+        (void)eng->kv_codec.configure(
+            neutr_kv_codec::CodecMode::CPU, false, eng->engine_cfg.kv_codec_sms, cur_dev);
+      }
+    }
   }
   CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_df2_tap_ready, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_df2_preproj_done, cudaEventDisableTiming));

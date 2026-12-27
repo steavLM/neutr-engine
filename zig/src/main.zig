@@ -104,6 +104,11 @@ comptime {
     _ = json_util;
     _ = tool_shield;
     _ = agent_pb;
+    _ = @import("grammar_request.zig");
+    _ = @import("grammar_regex.zig");
+    _ = @import("grammar_cfg.zig");
+    _ = @import("grammar_json_schema.zig");
+    _ = @import("grammar_mailbox_worker.zig");
 }
 
 // Re-export public API surface previously defined in `main.zig`
@@ -604,7 +609,15 @@ fn handleConnection(ctx: *server_ctx.ServerCtx, conn: std.net.Server.Connection)
     }
 
     if (!std.mem.eql(u8, method, "POST")) {
-        server_ctx.sendErrorJson(allocator, writer, 405, "Method not allowed", "invalid_request_error") catch {};
+        server_ctx.sendErrorJsonWithCodeMaybeHead(
+            allocator,
+            writer,
+            405,
+            "Method not allowed",
+            "invalid_request_error",
+            null,
+            std.mem.eql(u8, method, "HEAD"),
+        ) catch {};
         return;
     }
 
@@ -1126,6 +1139,22 @@ fn runGlimmerBackend(
     const gl_dflash_k: i32 = if (opts.draft_k_explicit) |dk| @max(@as(i32, 1), @min(@as(i32, 15), dk)) else 15;
     const gl_batch_draft_k: i32 = if (opts.batch_draft_k_explicit) |bk| (if (bk <= 0) @as(i32, -1) else @min(@as(i32, 15), bk)) else 0;
 
+    if (opts.lossless_kv_compression_set) {
+        var kc_buf: [16]u8 = undefined;
+        const kc_z = try std.fmt.bufPrintZ(&kc_buf, "{s}", .{opts.lossless_kv_compression.asStr()});
+        _ = setenv("NEUTR_KV_CODEC", kc_z.ptr, 1);
+    }
+    if (opts.kv_codec_green_ctx_set) {
+        _ = setenv("NEUTR_KV_CODEC_GREEN_CTX", if (opts.kv_codec_green_ctx) "1" else "0", 1);
+    }
+    if (opts.kv_codec_sms_set) {
+        if (opts.kv_codec_sms) |sms| {
+            var sms_buf: [16]u8 = undefined;
+            const sms_z = try std.fmt.bufPrintZ(&sms_buf, "{d}", .{sms});
+            _ = setenv("NEUTR_KV_CODEC_SMS", sms_z.ptr, 1);
+        }
+    }
+
     try glimmer_srv.run(allocator, .{
         .model_dir = opts.model_dir,
         .tokenizer_json = opts.tokenizer_json,
@@ -1217,6 +1246,13 @@ fn runGlimmerBackend(
         .grace_corpus_mmap = opts.grace_corpus_mmap,
         .sleep_on_idle_sec = opts.sleep_on_idle_sec,
         .sleep_level = opts.sleep_level,
+        .lossless_kv_compression = opts.lossless_kv_compression,
+        .lossless_kv_compression_set = opts.lossless_kv_compression_set,
+        .kv_codec_sms = opts.kv_codec_sms,
+        .kv_codec_green_ctx = opts.kv_codec_green_ctx,
+        .kv_codec_green_ctx_set = opts.kv_codec_green_ctx_set,
+        .async_grammar = opts.async_grammar,
+        .async_grammar_set = opts.async_grammar_set,
         .shutdown_flag = &g_shutdown_requested,
     });
 }
@@ -1321,6 +1357,21 @@ fn runQwenBackend(
         const fc_z = try allocator.dupeZ(u8, opts.dflash2_fc_override);
         defer allocator.free(fc_z);
         _ = setenv("STRATA_DF2_FC_OVERRIDE", fc_z.ptr, 1);
+    }
+    if (opts.lossless_kv_compression_set) {
+        var kc_buf: [16]u8 = undefined;
+        const kc_z = try std.fmt.bufPrintZ(&kc_buf, "{s}", .{opts.lossless_kv_compression.asStr()});
+        _ = setenv("NEUTR_KV_CODEC", kc_z.ptr, 1);
+    }
+    if (opts.kv_codec_green_ctx_set) {
+        _ = setenv("NEUTR_KV_CODEC_GREEN_CTX", if (opts.kv_codec_green_ctx) "1" else "0", 1);
+    }
+    if (opts.kv_codec_sms_set) {
+        if (opts.kv_codec_sms) |sms| {
+            var sms_buf: [16]u8 = undefined;
+            const sms_z = try std.fmt.bufPrintZ(&sms_buf, "{d}", .{sms});
+            _ = setenv("NEUTR_KV_CODEC_SMS", sms_z.ptr, 1);
+        }
     }
 
     const hd_preset = hyperdrive.forTier(opts.hyperdrive_tier);
@@ -1535,6 +1586,11 @@ fn runQwenBackend(
             .orbital_tier_commit_hash = qwen_orb_c2c.tier_commit_hash,
             .sleep_on_idle_sec = opts.sleep_on_idle_sec,
             .sleep_level = opts.sleep_level,
+            .lossless_kv_compression = opts.lossless_kv_compression,
+            .kv_codec_sms = opts.kv_codec_sms,
+            .kv_codec_green_ctx = opts.kv_codec_green_ctx,
+            .kv_codec_green_ctx_set = opts.kv_codec_green_ctx_set,
+            .async_grammar = opts.async_grammar,
         },
     );
     defer engine.deinit();
@@ -1977,4 +2033,23 @@ test "Qwen HTTP parser validates headers and detects Transfer-Encoding for frami
     try std.testing.expect(hasTransferEncodingHeader("Host: localhost\r\nTransfer-Encoding: chunked"));
     try std.testing.expect(hasTransferEncodingHeader("Content-Length: 5\r\ntransfer-encoding: gzip"));
     try std.testing.expect(!hasTransferEncodingHeader("Host: localhost\r\nContent-Length: 42\r\nContent-Type: application/json"));
+}
+
+test "405 Method Not Allowed fallback suppresses response body for HEAD requests" {
+    const alloc = std.testing.allocator;
+    var buf = std.ArrayList(u8).init(alloc);
+    defer buf.deinit();
+
+    try server_ctx.sendErrorJsonWithCodeMaybeHead(
+        alloc,
+        buf.writer(),
+        405,
+        "Method not allowed",
+        "invalid_request_error",
+        null,
+        true,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, buf.items, "HTTP/1.1 405 "));
+    const hdr_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), buf.items.len - (hdr_end + 4));
 }
