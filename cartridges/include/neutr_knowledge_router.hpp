@@ -32,6 +32,27 @@
 namespace neutr {
 namespace knowledge {
 
+using neutr::cartridge::utf8_safe_truncate;
+
+// Wrap payload inside open_tag + payload + close_tag while strictly bounding total bytes
+// to max_bytes, truncating ONLY the inner payload on a valid UTF-8 boundary BEFORE appending
+// close_tag so closing fences are never chopped.
+inline std::string wrap_tagged_block_bounded(
+    const std::string& open_tag,
+    const std::string& payload,
+    const std::string& close_tag,
+    size_t max_bytes) {
+  const size_t overhead = open_tag.size() + close_tag.size();
+  if (max_bytes <= overhead) return "";
+  const size_t budget = max_bytes - overhead;
+  std::string inner = payload;
+  if (inner.size() > budget) {
+    inner = utf8_safe_truncate(inner, budget > 0 ? (budget - 1) : 0);
+    if (inner.empty() || inner.back() != '\n') inner.push_back('\n');
+  }
+  return open_tag + inner + close_tag;
+}
+
 enum class EpistemicRoute {
   PureReasoning,
   CartridgeDomain,
@@ -58,9 +79,12 @@ struct RouterConfig {
   std::string embed_api_key;
   std::vector<std::string> local_doc_dirs;
   bool enable_web_lookup = false;  // Explicit opt-in for live Wikipedia/arXiv lookup
-  double cartridge_threshold = 0.30;
+  double cartridge_threshold = 0.30;          // Default threshold when dense embeddings are active
+  double lexical_cartridge_threshold = 0.24;  // Aligned default threshold for lexical-only routing
+  bool threshold_explicit = false;
   int top_k_cards = 3;
   int max_cartridges = 2;
+  size_t max_cartridge_chars = 0;  // 0 = unlimited; when >0 truncates inner KV payload before closing tag
   size_t max_verified_chars = 3400;
   size_t max_external_chars = 2400;
 };
@@ -228,10 +252,15 @@ inline std::pair<std::vector<std::string>, std::string> scan_local_docs(
           size_t p = low_c.find(qt);
           if (p != std::string::npos) {
             best_pos = (p > 120) ? (p - 120) : 0;
+            while (best_pos < content.size() &&
+                   (static_cast<unsigned char>(content[best_pos]) & 0xC0u) == 0x80u) {
+              ++best_pos;
+            }
             break;
           }
         }
-        ranked.push_back({s, ent.path().filename().string(), content.substr(best_pos, 600)});
+        ranked.push_back({s, ent.path().filename().string(),
+                          utf8_safe_truncate(content.substr(best_pos), 600)});
       }
     }
   }
@@ -365,7 +394,7 @@ inline std::pair<std::vector<std::string>, std::string> fetch_external_wikipedia
       std::string title = arr.arr[i].get("title").as_string();
       std::string snip = strip_html_tags(arr.arr[i].get("snippet").as_string());
       if (title.empty()) continue;
-      hits.push_back("wiki:" + title.substr(0, 60));
+      hits.push_back("wiki:" + utf8_safe_truncate(title, 60));
 
       std::string extract = snip;
       if (i == 0) {
@@ -377,7 +406,7 @@ inline std::pair<std::vector<std::string>, std::string> fetch_external_wikipedia
           try {
             auto sd = json::parse(sr.body);
             std::string ex = http::trim(sd.get("extract").as_string());
-            if (!ex.empty()) extract = ex.substr(0, 750);
+            if (!ex.empty()) extract = utf8_safe_truncate(ex, 750);
           } catch (...) {}
         }
       }
@@ -390,7 +419,7 @@ inline std::pair<std::vector<std::string>, std::string> fetch_external_wikipedia
 inline std::pair<std::vector<std::string>, std::string> fetch_external_arxiv(const std::string& search_q) {
   if (search_q.empty()) return {{}, ""};
   const std::map<std::string, std::string> hdrs = {{"User-Agent", "NeuTRCartridge/1.0 (local-router)"}};
-  std::string q = search_q.size() > 80 ? search_q.substr(0, 80) : search_q;
+  std::string q = utf8_safe_truncate(search_q, 80);
   std::string url = "https://export.arxiv.org/api/query?search_query=all:" + url_encode(q) + "&start=0&max_results=2";
   auto r = http::get_url(url, "", 3, hdrs);
   if (r.status != 200 || r.body.empty()) return {{}, ""};
@@ -414,8 +443,8 @@ inline std::pair<std::vector<std::string>, std::string> fetch_external_arxiv(con
     std::string title = tag_val("title");
     std::string sum = tag_val("summary");
     if (!title.empty()) {
-      hits.push_back("arxiv:" + title.substr(0, 60));
-      oss << "[arXiv] " << title << "\n" << sum.substr(0, 500) << "\n\n";
+      hits.push_back("arxiv:" + utf8_safe_truncate(title, 60));
+      oss << "[arXiv] " << title << "\n" << utf8_safe_truncate(sum, 500) << "\n\n";
       ++found;
     }
     pos = e1 + 8;
@@ -495,7 +524,7 @@ inline void inject_into_openai_request(json::Value& req_body, const KnowledgeDec
     if (!injected_sys) {
       json::Value sys = json::Value::object();
       sys["role"] = "system";
-      sys["content"] = dec.system_kv_cartridge;
+      sys["content"] = cartridge::format_cartridge_system_prompt(dec.system_kv_cartridge);
       msgs.insert(msgs.begin(), std::move(sys));
     }
   }
@@ -551,9 +580,18 @@ class KnowledgeRouter {
       return dec;
     }
 
+    library_.maybe_hot_sync();
+    const bool has_dense = library_.has_dense_embeddings() &&
+                           (!cfg_.embed_url.empty() || !precomputed_query_emb.empty());
+    const double effective_threshold =
+        (cfg_.threshold_explicit || std::fabs(cfg_.cartridge_threshold - 0.30) > 1e-9)
+            ? cfg_.cartridge_threshold
+            : (has_dense ? cfg_.cartridge_threshold : cfg_.lexical_cartridge_threshold);
+
     auto f_cart = std::async(std::launch::async, [&]() {
       return library_.route(prompt, requested_cartridge, cfg_.top_k_cards,
-                            cfg_.cartridge_threshold, cfg_.max_cartridges, precomputed_query_emb);
+                            effective_threshold, cfg_.max_cartridges,
+                            precomputed_query_emb, cfg_.max_cartridge_chars);
     });
     auto f_oracle = std::async(std::launch::async, [&]() {
       if (knowledge_mode == "cartridge_only") {
@@ -586,7 +624,6 @@ class KnowledgeRouter {
       e_txt = std::move(er.second);
     }
 
-    std::ostringstream ver_oss;
     if (cm.matched) {
       dec.cartridge_id = cm.cartridge_id;
       dec.cartridge_title = cm.cartridge_title;
@@ -596,24 +633,49 @@ class KnowledgeRouter {
       dec.cartridge_cards = cm.card_ids;
       dec.system_kv_cartridge = cm.canonical_kv_prefix;
     }
-    if (!o_hits.empty()) {
-      dec.oracle_hits = std::move(o_hits);
-      ver_oss << "[DETERMINISTIC_SCIENCE_ORACLE]\n" << o_txt << "[/DETERMINISTIC_SCIENCE_ORACLE]\n";
-    }
-    if (!d_hits.empty()) {
-      dec.local_doc_hits = std::move(d_hits);
-      ver_oss << "[LOCAL_DOCS]\n" << d_txt << "[/LOCAL_DOCS]\n";
+
+    const std::string kOracleOpen = "[DETERMINISTIC_SCIENCE_ORACLE]\n";
+    const std::string kOracleClose = "[/DETERMINISTIC_SCIENCE_ORACLE]\n";
+    const std::string kDocsOpen = "[LOCAL_DOCS]\n";
+    const std::string kDocsClose = "[/LOCAL_DOCS]\n";
+    const std::string kExtOpen = "[EXTERNAL_RETRIEVAL_UNTRUSTED]\n";
+    const std::string kExtClose = "[/EXTERNAL_RETRIEVAL_UNTRUSTED]";
+
+    std::string oracle_block;
+    std::string docs_block;
+    const bool has_oracle = !o_hits.empty();
+    const bool has_docs = !d_hits.empty();
+    if (has_oracle && has_docs) {
+      const size_t full_oracle_len = kOracleOpen.size() + o_txt.size() + kOracleClose.size();
+      const size_t min_docs_reserve = kDocsOpen.size() + kDocsClose.size() + 64;
+      size_t oracle_budget = (cfg_.max_verified_chars > min_docs_reserve &&
+                              full_oracle_len <= cfg_.max_verified_chars - min_docs_reserve)
+                                 ? full_oracle_len
+                                 : (cfg_.max_verified_chars / 2);
+      oracle_block = wrap_tagged_block_bounded(kOracleOpen, o_txt, kOracleClose, oracle_budget);
+      size_t docs_budget = (cfg_.max_verified_chars > oracle_block.size())
+                               ? (cfg_.max_verified_chars - oracle_block.size())
+                               : 0;
+      docs_block = wrap_tagged_block_bounded(kDocsOpen, d_txt, kDocsClose, docs_budget);
+    } else if (has_oracle) {
+      oracle_block = wrap_tagged_block_bounded(kOracleOpen, o_txt, kOracleClose, cfg_.max_verified_chars);
+    } else if (has_docs) {
+      docs_block = wrap_tagged_block_bounded(kDocsOpen, d_txt, kDocsClose, cfg_.max_verified_chars);
     }
 
-    dec.verified_context = ver_oss.str();
-    if (dec.verified_context.size() > cfg_.max_verified_chars) {
-      dec.verified_context.resize(cfg_.max_verified_chars);
+    if (!oracle_block.empty()) {
+      dec.oracle_hits = std::move(o_hits);
+      dec.verified_context += oracle_block;
+    }
+    if (!docs_block.empty()) {
+      dec.local_doc_hits = std::move(d_hits);
+      dec.verified_context += docs_block;
     }
     if (!e_hits.empty()) {
-      dec.external_hits = std::move(e_hits);
-      dec.external_context = "[EXTERNAL_RETRIEVAL_UNTRUSTED]\n" + e_txt + "[/EXTERNAL_RETRIEVAL_UNTRUSTED]";
-      if (dec.external_context.size() > cfg_.max_external_chars) {
-        dec.external_context.resize(cfg_.max_external_chars);
+      std::string ext_block = wrap_tagged_block_bounded(kExtOpen, e_txt, kExtClose, cfg_.max_external_chars);
+      if (!ext_block.empty()) {
+        dec.external_hits = std::move(e_hits);
+        dec.external_context = std::move(ext_block);
       }
     }
 

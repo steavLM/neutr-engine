@@ -147,15 +147,41 @@ inline ParsedUrl parse_url(const std::string& url) {
   size_t slash = s.find('/');
   std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
   u.path = (slash == std::string::npos) ? "/" : s.substr(slash);
-  size_t colon = hostport.rfind(':');
-  if (colon != std::string::npos) {
-    u.host = hostport.substr(0, colon);
-    u.port = std::atoi(hostport.substr(colon + 1).c_str());
+
+  auto parse_port = [](const std::string& ps) -> int {
+    if (ps.empty() || ps.size() > 5) return -1;
+    for (unsigned char c : ps) {
+      if (!std::isdigit(c)) return -1;
+    }
+    int p = std::atoi(ps.c_str());
+    return (p > 0 && p <= 65535) ? p : -1;
+  };
+
+  if (!hostport.empty() && hostport.front() == '[') {
+    size_t rbr = hostport.find(']');
+    if (rbr == std::string::npos) return u;
+    u.host = hostport.substr(1, rbr - 1);
+    if (rbr + 1 < hostport.size()) {
+      if (hostport[rbr + 1] != ':') return u;
+      u.port = parse_port(hostport.substr(rbr + 2));
+    }
   } else {
-    u.host = hostport;
+    size_t colon = hostport.rfind(':');
+    if (colon != std::string::npos) {
+      if (hostport.find(':') != colon) return u;
+      u.host = hostport.substr(0, colon);
+      u.port = parse_port(hostport.substr(colon + 1));
+    } else {
+      u.host = hostport;
+    }
   }
   u.valid = !u.host.empty() && u.port > 0 && u.port <= 65535;
   return u;
+}
+
+inline std::string format_host_header(const ParsedUrl& u) {
+  std::string h = (u.host.find(':') != std::string::npos) ? ("[" + u.host + "]") : u.host;
+  return h + ":" + std::to_string(u.port);
 }
 
 inline bool write_all(int fd, const char* data, size_t len, int timeout_ms) {
@@ -395,7 +421,7 @@ inline Response request_http(
 
   std::ostringstream req;
   req << method << " " << u.path << " HTTP/1.1\r\n"
-      << "Host: " << u.host << ":" << u.port << "\r\n";
+      << "Host: " << format_host_header(u) << "\r\n";
   if (method == "POST") {
     req << "Content-Type: application/json\r\n"
         << "Content-Length: " << json_body.size() << "\r\n";
@@ -559,7 +585,7 @@ inline bool relay_http_post_streaming(
 
   std::ostringstream req;
   req << "POST " << u.path << " HTTP/1.1\r\n"
-      << "Host: " << u.host << ":" << u.port << "\r\n"
+      << "Host: " << format_host_header(u) << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << json_body.size() << "\r\n"
       << "Connection: close\r\n";

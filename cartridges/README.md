@@ -23,16 +23,19 @@ CRC32-verified `.ncrt` binary packs (`NCRT0002`) with:
   user queries, maximizing GPU/RAM/NVMe KV prefix-cache reuse on
   `strata-openai-server`.
 - **Two-Zone Governance (`Zone A` vs. `Zone B`):**
-  - **Zone A (`0`, immutable canon):** Human-curated reference cards. Automated
-    `upsert` operations cannot overwrite a Zone-A card (they stage a
-    `*.proposal.json` sidecar for human review), and TTL/low-lift pruning always
-    preserves Zone-A cards.
+  - **Zone A (`0`, immutable canon):** Human-curated reference cards. `upsert`
+    operations cannot silently overwrite a Zone-A card (even if `--card-json`
+    contains `"zone": 0`) without the explicit `--allow-zone-a-write` flag —
+    otherwise they stage a `*.proposal.json` sidecar for human review, and
+    TTL/low-lift pruning always preserves Zone-A cards.
   - **Zone B (`1`, living cards):** Operational cards with optional Unix-epoch
     `valid_until_ts` TTL expiration and per-card hit/pass/fail lift telemetry.
 - **Hybrid Dense + Lexical Routing:** Combines L2-normalized dense embeddings
   (any OpenAI-compatible `/v1/embeddings` endpoint, e.g. `bge-small-en-v1.5`)
-  with a fast BM25-like lexical scorer and automatic zero-network lexical
-  fallback when `--no-embed` is used.
+  with a fast BM25-like lexical scorer (`0.68 * dense_cosine + 0.32 * lexical`
+  for card scoring; `0.30` dense / `0.24` lexical-only default router
+  thresholds) and automatic zero-network lexical fallback when `--no-embed` is
+  used.
 - **Zero-Restart Hot-Sync:** `neutr::cartridge::CartridgeLibrary` uses
   `std::shared_mutex` and a sub-millisecond directory fingerprint scan to hot-load
   added, updated, or removed `.ncrt` packs without restarting callers.

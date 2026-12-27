@@ -4,6 +4,7 @@
 // Includes strict UTF-8 / \uXXXX surrogate pair decoding and nesting-depth guard.
 
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -211,6 +212,9 @@ class Parser {
     skip_ws();
     Value v = parse_value();
     skip_ws();
+    if (pos_ != src_.size()) {
+      throw std::runtime_error("JSON: unexpected trailing data");
+    }
     return v;
   }
 
@@ -269,13 +273,22 @@ class Parser {
           case 't':  out.push_back('\t'); break;
           case 'u': {
             uint32_t cp = parse_hex4();
-            if (cp >= 0xD800u && cp <= 0xDBFFu && pos_ + 2 <= src_.size() &&
-                src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
-              pos_ += 2;
-              uint32_t lo = parse_hex4();
-              if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+              size_t saved_pos = pos_;
+              bool paired = false;
+              if (pos_ + 6 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                pos_ += 2;
+                uint32_t lo = parse_hex4();
+                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                  cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                  paired = true;
+                } else {
+                  pos_ = saved_pos;
+                }
               }
+              if (!paired) cp = 0xFFFDu;
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+              cp = 0xFFFDu;
             }
             append_utf8(out, cp);
             break;
@@ -294,26 +307,55 @@ class Parser {
   Value parse_number() {
     size_t start = pos_;
     if (peek() == '-') ++pos_;
+    if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+      throw std::runtime_error("JSON: invalid number (expected digit)");
+    }
+    if (src_[pos_] == '0') {
+      ++pos_;
+      if (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        throw std::runtime_error("JSON: invalid number (leading zero)");
+      }
+    } else {
+      while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+    }
     bool is_float = false;
-    while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
     if (peek() == '.') {
       is_float = true;
       ++pos_;
+      if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        throw std::runtime_error("JSON: invalid number (expected digit after '.')");
+      }
       while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
     }
     if (peek() == 'e' || peek() == 'E') {
       is_float = true;
       ++pos_;
       if (peek() == '+' || peek() == '-') ++pos_;
+      if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        throw std::runtime_error("JSON: invalid number (expected digit in exponent)");
+      }
       while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+    }
+    if (pos_ < src_.size()) {
+      unsigned char next = static_cast<unsigned char>(src_[pos_]);
+      if (next == '.' || next == 'e' || next == 'E' || std::isalnum(next)) {
+        throw std::runtime_error("JSON: invalid number suffix");
+      }
     }
     std::string tok(src_.substr(start, pos_ - start));
     if (!is_float) {
+      errno = 0;
       char* end = nullptr;
       long long v = std::strtoll(tok.c_str(), &end, 10);
-      if (end && *end == '\0') return Value(static_cast<int64_t>(v));
+      if (errno == 0 && end && *end == '\0') return Value(static_cast<int64_t>(v));
     }
-    return Value(std::strtod(tok.c_str(), nullptr));
+    errno = 0;
+    char* end = nullptr;
+    double dv = std::strtod(tok.c_str(), &end);
+    if (!end || *end != '\0' || !std::isfinite(dv)) {
+      throw std::runtime_error("JSON: invalid or out-of-range float");
+    }
+    return Value(dv);
   }
 
   Value parse_array() {

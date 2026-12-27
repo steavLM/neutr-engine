@@ -42,6 +42,71 @@
 namespace neutr {
 namespace cartridge {
 
+// Shared default system preamble used by both `prewarm-kv` and `inject_into_openai_request`
+// so default KV pre-warming and `neutr-cartridge serve` produce a byte-identical RadixCoW prefix.
+inline constexpr const char* kDefaultCartridgeSystemPreamble =
+    "You are a precise technical assistant. Ground factual answers in the mounted knowledge cartridge below.";
+
+// Validate cartridge IDs and card IDs against path traversal and control/whitespace injection.
+// Allows [A-Za-z0-9._-] with non-leading '.', no "..", and length 1..128.
+inline bool is_safe_id(const std::string& id) {
+  if (id.empty() || id.size() > 128) return false;
+  if (id.front() == '.') return false;
+  if (id.find("..") != std::string::npos) return false;
+  for (unsigned char c : id) {
+    bool ok = (c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+inline void require_safe_id(const std::string& id, const char* label) {
+  if (!is_safe_id(id)) {
+    throw std::runtime_error(
+        std::string("Unsafe ") + (label ? label : "id") +
+        " (must match [A-Za-z0-9._-], non-leading '.', no '..', len 1..128): '" + id + "'");
+  }
+}
+
+// Truncate UTF-8 text to at most max_bytes without ever splitting a multi-byte UTF-8 sequence.
+inline std::string utf8_safe_truncate(const std::string& s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return s;
+  if (max_bytes == 0) return "";
+  size_t n = max_bytes;
+  while (n > 0 && (static_cast<unsigned char>(s[n - 1]) & 0xC0u) == 0x80u) {
+    --n;
+  }
+  if (n == 0) return "";
+  unsigned char lead = static_cast<unsigned char>(s[n - 1]);
+  size_t seq_len = 1;
+  if ((lead & 0x80u) == 0x00u) seq_len = 1;
+  else if ((lead & 0xE0u) == 0xC0u) seq_len = 2;
+  else if ((lead & 0xF0u) == 0xE0u) seq_len = 3;
+  else if ((lead & 0xF8u) == 0xF0u) seq_len = 4;
+  else return s.substr(0, n - 1);
+  if ((n - 1) + seq_len <= max_bytes) {
+    return s.substr(0, (n - 1) + seq_len);
+  }
+  return s.substr(0, n - 1);
+}
+
+// Assemble system message content from an optional preamble and a canonical KV cartridge block.
+// When preamble_explicit is false, uses kDefaultCartridgeSystemPreamble.
+// When preamble_explicit is true and system_preamble is empty, emits kv_block verbatim.
+inline std::string format_cartridge_system_prompt(
+    const std::string& kv_block,
+    const std::string& system_preamble = "",
+    bool preamble_explicit = false) {
+  const std::string preamble = preamble_explicit
+      ? system_preamble
+      : std::string(kDefaultCartridgeSystemPreamble);
+  if (kv_block.empty()) return preamble;
+  return preamble.empty() ? kv_block : (preamble + "\n\n" + kv_block);
+}
+
 // IEEE 802.3 CRC32 (matches zlib.crc32 and NeuTR NEUTRPRV binary integrity checks).
 inline uint32_t ieee_crc32(const void* data, size_t len, uint32_t seed = 0u) {
   static const std::array<uint32_t, 256> table = []() {
@@ -107,6 +172,7 @@ struct KnowledgeCard {
   uint32_t hit_count = 0;
   uint32_t verified_pass_hits = 0;
   uint32_t verified_fail_hits = 0;
+  int64_t last_hit_ts = 0;       // Optional JSON telemetry timestamp (not part of NCRT0002 wire header)
 };
 
 struct Cartridge {
@@ -146,7 +212,10 @@ inline bool is_card_expired(const KnowledgeCard& card, int64_t now_ts) {
 // Render 100% deterministic, score-free canonical KV block for a cartridge (sorted by card_id).
 // Score-free formatting guarantees byte-identical system prefixes across distinct user queries,
 // enabling zero-prefill RadixCoW GPU/RAM/NVMe prefix-cache hits on NeuTR Engine.
-inline std::string render_canonical_kv_block(const Cartridge& c, int64_t now_ts = 0) {
+// When max_bytes > 0, truncates the inner payload on a UTF-8 boundary BEFORE appending the
+// closing [/NEUTR_KV_CARTRIDGE] tag so the closing fence is never chopped.
+inline std::string render_canonical_kv_block(
+    const Cartridge& c, int64_t now_ts = 0, size_t max_bytes = 0) {
   if (now_ts <= 0) now_ts = static_cast<int64_t>(std::time(nullptr));
   std::vector<const KnowledgeCard*> sorted_cards;
   sorted_cards.reserve(c.cards.size());
@@ -156,16 +225,30 @@ inline std::string render_canonical_kv_block(const Cartridge& c, int64_t now_ts 
   std::sort(sorted_cards.begin(), sorted_cards.end(),
             [](const KnowledgeCard* a, const KnowledgeCard* b) { return a->card_id < b->card_id; });
 
-  std::ostringstream oss;
   char crc_buf[16];
   std::snprintf(crc_buf, sizeof(crc_buf), "%08x", c.crc32);
-  oss << "[NEUTR_KV_CARTRIDGE id=" << c.id << " ver=" << c.version
+  std::ostringstream hdr;
+  hdr << "[NEUTR_KV_CARTRIDGE id=" << c.id << " ver=" << c.version
       << " crc=0x" << crc_buf << " title=\"" << c.title << "\"]\n";
+  std::string open_tag = hdr.str();
+  const std::string close_tag = "[/NEUTR_KV_CARTRIDGE]";
+
+  std::ostringstream body;
   for (const auto* card : sorted_cards) {
-    oss << "## " << card->topic << " [" << card->card_id << "]\n" << card->content << "\n\n";
+    body << "## " << card->topic << " [" << card->card_id << "]\n" << card->content << "\n\n";
   }
-  oss << "[/NEUTR_KV_CARTRIDGE]";
-  return oss.str();
+  std::string inner = body.str();
+  if (max_bytes > 0 && open_tag.size() + inner.size() + close_tag.size() > max_bytes) {
+    const size_t overhead = open_tag.size() + close_tag.size();
+    if (max_bytes <= overhead) {
+      inner.clear();
+    } else {
+      size_t budget = max_bytes - overhead;
+      inner = utf8_safe_truncate(inner, budget > 0 ? (budget - 1) : 0);
+      if (!inner.empty() && inner.back() != '\n') inner.push_back('\n');
+    }
+  }
+  return open_tag + inner + close_tag;
 }
 
 // ============================================================================
@@ -287,10 +370,7 @@ inline std::vector<float> fetch_embedding(
   // Retry at a shorter cap if dense technical/math text exceeds a 512-token embedding window.
   const size_t caps[2] = {950, 520};
   for (size_t cap : caps) {
-    std::string clipped = text.size() > cap ? text.substr(0, cap) : text;
-    while (!clipped.empty() && (static_cast<unsigned char>(clipped.back()) & 0xC0u) == 0x80u) {
-      clipped.pop_back();
-    }
+    std::string clipped = utf8_safe_truncate(text, cap);
     if (clipped.empty()) return {};
     json::Value body = json::Value::object();
     body["model"] = model;
@@ -403,6 +483,10 @@ struct Reader {
 }  // namespace detail
 
 inline void save_ncrt(const Cartridge& c, const std::string& path) {
+  require_safe_id(c.id, "cartridge.id");
+  for (const auto& card : c.cards) {
+    require_safe_id(card.card_id, "card_id");
+  }
   std::vector<uint8_t> payload;
   payload.reserve(65536);
   detail::push_str(payload, c.id);
@@ -501,7 +585,78 @@ inline Cartridge load_ncrt_fail_closed(const std::string& path) {
   }
   c.crc32 = actual_crc;
   c.source_file = path;
+  require_safe_id(c.id, "cartridge.id");
+  for (const auto& card : c.cards) {
+    require_safe_id(card.card_id, "card_id");
+  }
   return c;
+}
+
+// 64-bit FNV-1a hash over the embedded text fields (cartridge title, card topic, card content)
+// used to ensure dense embeddings are preserved on --no-embed repacks only when card text is unchanged.
+inline uint64_t card_text_hash(const std::string& cart_title, const KnowledgeCard& card) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](const std::string& s) {
+    for (unsigned char ch : s) {
+      h ^= static_cast<uint64_t>(ch);
+      h *= 1099511628211ULL;
+    }
+    h ^= 0xFFULL;
+    h *= 1099511628211ULL;
+  };
+  mix(cart_title);
+  mix(card.topic);
+  mix(card.content);
+  return h;
+}
+
+// Preserve dense embeddings from an existing valid .ncrt binary during --no-embed repacks
+// (apply-telemetry, prune-low-lift, upsert). Copies per-card embeddings matched by card_id
+// only when (cartridge.title, card.topic, card.content) text hash & content are unchanged,
+// and recomputes the L2-normalized centroid strictly from surviving embedded cards.
+inline size_t preserve_existing_embeddings(Cartridge& target, const std::string& existing_ncrt_path) {
+  if (!std::filesystem::exists(existing_ncrt_path)) return 0;
+  try {
+    auto existing = load_ncrt_fail_closed(existing_ncrt_path);
+    if (existing.embed_dim == 0) return 0;
+    std::map<std::string, const KnowledgeCard*> prev_by_id;
+    for (const auto& oc : existing.cards) {
+      if (!oc.embedding.empty() && oc.embedding.size() == existing.embed_dim) {
+        prev_by_id[oc.card_id] = &oc;
+      }
+    }
+    std::vector<float> sum_vec(existing.embed_dim, 0.0f);
+    size_t n_emb = 0;
+    for (auto& card : target.cards) {
+      auto it = prev_by_id.find(card.card_id);
+      if (it == prev_by_id.end()) {
+        card.embedding.clear();
+        continue;
+      }
+      const KnowledgeCard* oc = it->second;
+      if (card_text_hash(existing.title, *oc) == card_text_hash(target.title, card) &&
+          existing.title == target.title &&
+          oc->topic == card.topic &&
+          oc->content == card.content) {
+        card.embedding = oc->embedding;
+        for (size_t i = 0; i < existing.embed_dim; ++i) sum_vec[i] += card.embedding[i];
+        ++n_emb;
+      } else {
+        card.embedding.clear();
+      }
+    }
+    if (n_emb > 0) {
+      target.embed_dim = existing.embed_dim;
+      target.centroid = std::move(sum_vec);
+      l2_normalize(target.centroid);
+    } else {
+      target.embed_dim = 0;
+      target.centroid.clear();
+    }
+    return n_emb;
+  } catch (...) {
+    return 0;
+  }
 }
 
 inline Cartridge load_source_json(const std::string& json_path) {
@@ -539,18 +694,25 @@ inline Cartridge load_source_json(const std::string& json_path) {
       card.hit_count = static_cast<uint32_t>(x.get("hit_count").as_int(0));
       card.verified_pass_hits = static_cast<uint32_t>(x.get("verified_pass_hits").as_int(0));
       card.verified_fail_hits = static_cast<uint32_t>(x.get("verified_fail_hits").as_int(0));
+      card.last_hit_ts = x.get("last_hit_ts").as_int(0);
       const auto& ts = x.get("tags");
       if (ts.is_array()) {
         for (const auto& t : ts.arr) card.tags.push_back(t.as_string());
       }
+      require_safe_id(card.card_id, "card_id");
       c.cards.push_back(std::move(card));
     }
   }
+  require_safe_id(c.id, "cartridge.id");
   c.source_file = json_path;
   return c;
 }
 
 inline void save_source_json(const Cartridge& c, const std::string& path) {
+  require_safe_id(c.id, "cartridge.id");
+  for (const auto& card : c.cards) {
+    require_safe_id(card.card_id, "card_id");
+  }
   json::Value root = json::Value::object();
   root["id"] = c.id;
   root["title"] = c.title;
@@ -576,6 +738,7 @@ inline void save_source_json(const Cartridge& c, const std::string& path) {
     if (card.hit_count > 0) co["hit_count"] = static_cast<int64_t>(card.hit_count);
     if (card.verified_pass_hits > 0) co["verified_pass_hits"] = static_cast<int64_t>(card.verified_pass_hits);
     if (card.verified_fail_hits > 0) co["verified_fail_hits"] = static_cast<int64_t>(card.verified_fail_hits);
+    if (card.last_hit_ts > 0) co["last_hit_ts"] = card.last_hit_ts;
     cards.push_back(std::move(co));
   }
   root["cards"] = std::move(cards);
@@ -646,13 +809,20 @@ class CartridgeLibrary {
     return dir_path_;
   }
 
+  bool has_dense_embeddings() const {
+    std::shared_lock<std::shared_mutex> rlk(mu_);
+    return std::any_of(cartridges_.begin(), cartridges_.end(),
+                       [](const Cartridge& c) { return c.embed_dim > 0 && !c.centroid.empty(); });
+  }
+
   RouteMatch route(
       const std::string& query,
       const std::string& requested_id = "auto",
       int top_k_cards = 3,
       double min_threshold = 0.24,
       int max_cartridges = 2,
-      const std::vector<float>& precomputed_query_emb = {}) {
+      const std::vector<float>& precomputed_query_emb = {},
+      size_t max_kv_bytes = 0) {
     maybe_hot_sync();
 
     RouteMatch out;
@@ -724,8 +894,17 @@ class CartridgeLibrary {
       size_t cart_idx = 0;
       double score = 0.0;
     };
+    constexpr double kCardDenseWeight = 0.68;
+    constexpr double kCardLexWeight = 0.32;
     std::vector<ScoredCart> ranked_carts;
     int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+
+    auto has_active_cards = [&](const Cartridge& c) -> bool {
+      for (const auto& card : c.cards) {
+        if (!is_card_expired(card, now_ts)) return true;
+      }
+      return false;
+    };
 
     if (!requested_id.empty() && requested_id != "auto") {
       std::istringstream iss(requested_id);
@@ -733,7 +912,9 @@ class CartridgeLibrary {
       while (std::getline(iss, tok, ',')) {
         for (size_t ci = 0; ci < cartridges_.size(); ++ci) {
           if (cartridges_[ci].id == tok) {
-            ranked_carts.push_back({&cartridges_[ci], ci, 1.0});
+            if (has_active_cards(cartridges_[ci])) {
+              ranked_carts.push_back({&cartridges_[ci], ci, 1.0});
+            }
             break;
           }
         }
@@ -741,16 +922,21 @@ class CartridgeLibrary {
     } else {
       for (size_t ci = 0; ci < cartridges_.size(); ++ci) {
         const auto& c = cartridges_[ci];
-        double lex = lexical_score(q_terms, c.title + " " + c.description, c.keywords);
+        int active_cards = 0;
         double max_card_score = 0.0;
         for (size_t ki = 0; ki < c.cards.size(); ++ki) {
           const auto& card = c.cards[ki];
           if (is_card_expired(card, now_ts)) continue;
+          ++active_cards;
           double c_lex = lexical_score(q_terms, card.topic + " " + card.content, card.tags);
           double c_den = card_dense_cos(ci, ki, card);
-          double cs = (!q_emb.empty() && !card.embedding.empty()) ? (0.68 * c_den + 0.32 * c_lex) : c_lex;
+          double cs = (!q_emb.empty() && !card.embedding.empty())
+                          ? (kCardDenseWeight * c_den + kCardLexWeight * c_lex)
+                          : c_lex;
           if (cs > max_card_score) max_card_score = cs;
         }
+        if (active_cards == 0) continue;
+        double lex = lexical_score(q_terms, c.title + " " + c.description, c.keywords);
         double cent_den = cent_dense_cos(ci, c);
         double score = (!q_emb.empty() && !c.centroid.empty())
                            ? std::max(0.55 * cent_den + 0.45 * max_card_score, 0.30 * cent_den + 0.70 * lex)
@@ -794,7 +980,9 @@ class CartridgeLibrary {
         if (is_card_expired(card, now_ts)) continue;
         double c_lex = lexical_score(q_terms, card.topic + " " + card.content, card.tags);
         double c_den = card_dense_cos(mc.cart_idx, ki, card);
-        double s = (!q_emb.empty() && !card.embedding.empty()) ? (0.65 * c_den + 0.35 * c_lex) : c_lex;
+        double s = (!q_emb.empty() && !card.embedding.empty())
+                       ? (kCardDenseWeight * c_den + kCardLexWeight * c_lex)
+                       : c_lex;
         local.push_back({mc.ptr, &card, s});
       }
       std::sort(local.begin(), local.end(), [](const ScoredCard& a, const ScoredCard& b) { return a.score > b.score; });
@@ -843,6 +1031,18 @@ class CartridgeLibrary {
       kv_oss << render_canonical_kv_block(*canonical_order[i], now_ts);
     }
     out.canonical_kv_prefix = kv_oss.str();
+    if (max_kv_bytes > 0 && out.canonical_kv_prefix.size() > max_kv_bytes && !canonical_order.empty()) {
+      const size_t sep_bytes = 2 * (canonical_order.size() - 1);
+      const size_t per_cart_cap = (max_kv_bytes > sep_bytes)
+                                      ? ((max_kv_bytes - sep_bytes) / canonical_order.size())
+                                      : 1;
+      std::ostringstream bounded_oss;
+      for (size_t i = 0; i < canonical_order.size(); ++i) {
+        if (i) bounded_oss << "\n\n";
+        bounded_oss << render_canonical_kv_block(*canonical_order[i], now_ts, per_cart_cap);
+      }
+      out.canonical_kv_prefix = bounded_oss.str();
+    }
 
     rlk.unlock();
     {

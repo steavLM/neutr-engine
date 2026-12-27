@@ -8,7 +8,8 @@
 //   neutr-cartridge route <cartridge_dir> "<query>" [--id auto|<id>] [--top-k 3] [--min-threshold 0.24]
 //                         [--max-cartridges 2] [--embed-url <url> | --no-embed] [--show-context] [--show-kv-block]
 //   neutr-cartridge upsert <src_dir> <out_dir> --card-json <file> [--merge-threshold 0.58]
-//                          [--new-id <id>] [--new-title <title>] [--embed-url <url> | --no-embed]
+//                          [--new-id <id>] [--new-title <title>] [--allow-zone-a-write]
+//                          [--embed-url <url> | --no-embed]
 //   neutr-cartridge audit-ttl <cartridge_dir>
 //   neutr-cartridge apply-telemetry <src_dir> <out_dir> --log <hits.jsonl> [--keep-log] [--embed-url <url> | --no-embed]
 //   neutr-cartridge prune-low-lift <src_dir> <out_dir> [--min-hits 20] [--min-lift 0.05] [--dry-run] [--embed-url <url> | --no-embed]
@@ -16,13 +17,13 @@
 //                              [--model <model>] [--api-key <k>] [--system-preamble <text>] [--no-verify]
 //   neutr-cartridge kv-status [--server-url http://127.0.0.1:8085] [--api-key <k>]
 //   neutr-cartridge resolve <cartridge_dir> "<query>" [--mode auto|none|cartridge_only|full]
-//                           [--cartridge auto|<id>|none] [--threshold 0.30] [--max-cartridges 2]
+//                           [--cartridge auto|<id>|none] [--threshold 0.30] [--top-k 3] [--max-cartridges 2]
 //                           [--local-doc-dir <dir>] [--enable-web-lookup] [--embed-url <url> | --no-embed]
 //                           [--show-context]
 //   neutr-cartridge serve <cartridge_dir> [--host 127.0.0.1] [--port 8094]
 //                         [--upstream-url http://127.0.0.1:8085/v1] [--upstream-api-key <k>]
 //                         [--embed-url <url> | --no-embed] [--embed-model <m>] [--local-doc-dir <dir>]
-//                         [--threshold 0.30] [--max-cartridges 2] [--enable-web-lookup]
+//                         [--threshold 0.30] [--top-k 3] [--max-cartridges 2] [--enable-web-lookup]
 //                         [--api-key <k>] [--admin-key <k>] [--workers 16]
 //   neutr-cartridge self-test
 
@@ -38,6 +39,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -56,6 +58,57 @@ std::string resolve_api_key(const std::string& explicit_key) {
   }
   return "";
 }
+
+bool is_proposal_sidecar(const std::string& filename) {
+  static const std::string kSuffix = ".proposal.json";
+  return filename.size() >= kSuffix.size() &&
+         filename.compare(filename.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+}
+
+// Acquire POSIX advisory flocks on src_dir/.neutr_cartridge.lock and (when distinct)
+// out_dir/.neutr_cartridge.lock in deterministic sorted canonical-path order to prevent
+// lost-update races and AB-BA deadlocks across concurrent writers.
+class ScopedDirLocks {
+ public:
+  ScopedDirLocks(const std::string& src_dir, const std::string& out_dir, bool create_out = true) {
+    std::filesystem::create_directories(src_dir);
+    if (create_out) std::filesystem::create_directories(out_dir);
+
+    auto canon_dir = [](const std::string& d) -> std::string {
+      std::error_code ec;
+      auto c = std::filesystem::weakly_canonical(d, ec);
+      return ec ? d : c.string();
+    };
+
+    std::vector<std::string> lock_paths;
+    std::string src_c = canon_dir(src_dir);
+    lock_paths.push_back(src_c + "/.neutr_cartridge.lock");
+
+    bool need_out = create_out || std::filesystem::exists(out_dir);
+    if (need_out) {
+      std::error_code ec;
+      bool same = std::filesystem::exists(out_dir, ec) &&
+                  std::filesystem::equivalent(src_dir, out_dir, ec) && !ec;
+      if (!same) {
+        std::string out_c = canon_dir(out_dir);
+        if (out_c != src_c) {
+          lock_paths.push_back(out_c + "/.neutr_cartridge.lock");
+        }
+      }
+    }
+    std::sort(lock_paths.begin(), lock_paths.end());
+    for (const auto& lp : lock_paths) {
+      auto lk = std::make_unique<http::ScopedFileLock>(lp);
+      if (!lk->locked()) {
+        throw std::runtime_error("Failed to acquire advisory flock on " + lp);
+      }
+      locks_.push_back(std::move(lk));
+    }
+  }
+
+ private:
+  std::vector<std::unique_ptr<http::ScopedFileLock>> locks_;
+};
 
 void embed_cartridge_cards(
     cartridge::Cartridge& c,
@@ -90,11 +143,20 @@ void repack_single_cartridge(
     const std::string& embed_url,
     const std::string& embed_model,
     const std::string& api_key) {
+  cartridge::require_safe_id(target.id, "cartridge.id");
+  for (const auto& card : target.cards) {
+    cartridge::require_safe_id(card.card_id, "card_id");
+  }
+  std::filesystem::create_directories(src_dir);
   std::filesystem::create_directories(out_dir);
   std::string target_json = src_dir + "/" + target.id + ".json";
-  cartridge::save_source_json(target, target_json);
-  embed_cartridge_cards(target, embed_url, embed_model, api_key);
   std::string final_ncrt = out_dir + "/" + target.id + ".ncrt";
+  cartridge::save_source_json(target, target_json);
+  if (!embed_url.empty()) {
+    embed_cartridge_cards(target, embed_url, embed_model, api_key);
+  } else {
+    cartridge::preserve_existing_embeddings(target, final_ncrt);
+  }
   cartridge::save_ncrt(target, final_ncrt);
 }
 
@@ -109,7 +171,7 @@ int cmd_pack(
   for (const auto& ent : std::filesystem::directory_iterator(src_dir)) {
     if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
     std::string fn = ent.path().filename().string();
-    if (fn.find(".proposal.json") != std::string::npos) continue;
+    if (is_proposal_sidecar(fn)) continue;
     files.push_back(ent.path().string());
   }
   std::sort(files.begin(), files.end());
@@ -117,7 +179,7 @@ int cmd_pack(
   int packed = 0;
   for (const auto& jf : files) {
     auto c = cartridge::load_source_json(jf);
-    if (c.id.empty()) continue;
+    cartridge::require_safe_id(c.id, "cartridge.id");
     embed_cartridge_cards(c, embed_url, embed_model, api_key);
     std::string out_ncrt = out_dir + "/" + c.id + ".ncrt";
     cartridge::save_ncrt(c, out_ncrt);
@@ -230,7 +292,8 @@ int cmd_upsert(
     const std::string& new_title,
     const std::string& embed_url,
     const std::string& embed_model,
-    const std::string& api_key) {
+    const std::string& api_key,
+    bool allow_zone_a_write = false) {
   std::ifstream ifs(card_json_path);
   if (!ifs) {
     std::cerr << "[upsert] Cannot open card JSON: " << card_json_path << "\n";
@@ -257,35 +320,128 @@ int cmd_upsert(
     std::cerr << "[upsert] Card requires non-empty id, topic, and content\n";
     return 2;
   }
+  if (!cartridge::is_safe_id(nc.card_id)) {
+    std::cerr << "[upsert] Unsafe card_id: '" << nc.card_id << "'\n";
+    return 2;
+  }
+  if (!new_id.empty() && !cartridge::is_safe_id(new_id)) {
+    std::cerr << "[upsert] Unsafe --new-id: '" << new_id << "'\n";
+    return 2;
+  }
 
-  std::filesystem::create_directories(src_dir);
-  std::filesystem::create_directories(out_dir);
+  ScopedDirLocks dir_locks(src_dir, out_dir, true);
 
-  // Fail-closed Zone-A scan across all cartridges BEFORE routing:
-  // an automated Zone-B upsert cannot bypass Zone-A immutability by targeting another cartridge.
+  // Deterministic scan of src_dir/*.json (excluding *.proposal.json) by card_id BEFORE
+  // routing via .ncrt:
+  //   - Existing Zone-A cards NEVER allow silent overwrite even if --card-json sets "zone": 0;
+  //     they require explicit --allow-zone-a-write, otherwise always stage .proposal.json.
+  //   - Existing Zone-B cards update in-place without duplicating across packs while
+  //     preserving telemetry counters (hit_count, verified_pass_hits, verified_fail_hits, last_hit_ts).
+  std::vector<std::string> src_files;
   for (const auto& ent : std::filesystem::directory_iterator(src_dir)) {
     if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
     std::string fname = ent.path().filename().string();
-    if (fname.find(".proposal.json") != std::string::npos) continue;
+    if (is_proposal_sidecar(fname)) continue;
+    src_files.push_back(ent.path().string());
+  }
+  std::sort(src_files.begin(), src_files.end());
+
+  std::string zone_a_match_path;
+  std::string zone_b_match_path;
+  for (const auto& jf : src_files) {
+    cartridge::Cartridge existing_cart;
     try {
-      auto existing_cart = cartridge::load_source_json(ent.path().string());
-      for (const auto& existing : existing_cart.cards) {
-        if (existing.card_id == nc.card_id &&
-            existing.zone == cartridge::ZONE_A_IMMUTABLE_CANON &&
-            nc.zone != cartridge::ZONE_A_IMMUTABLE_CANON) {
-          std::string prop_path = src_dir + "/" + existing_cart.id + "." + nc.card_id + ".proposal.json";
-          std::ofstream pfs(prop_path, std::ios::trunc);
-          pfs << json::dump(cj) << "\n";
-          json::Value out = json::Value::object();
-          out["action"] = "ZONE_A_IMMUTABLE_PROPOSAL_STAGED";
-          out["cartridge_id"] = existing_cart.id;
-          out["card_id"] = nc.card_id;
-          out["proposal_path"] = prop_path;
-          std::cout << json::dump(out) << "\n";
-          return 0;
-        }
+      existing_cart = cartridge::load_source_json(jf);
+    } catch (...) {
+      continue;
+    }
+    for (const auto& existing : existing_cart.cards) {
+      if (existing.card_id != nc.card_id) continue;
+      if (existing.zone == cartridge::ZONE_A_IMMUTABLE_CANON) {
+        if (zone_a_match_path.empty()) zone_a_match_path = jf;
+      } else {
+        if (zone_b_match_path.empty()) zone_b_match_path = jf;
       }
-    } catch (...) {}
+    }
+  }
+
+  auto merge_tags = [&](cartridge::Cartridge& cart) {
+    for (const auto& t : nc.tags) {
+      if (std::find(cart.keywords.begin(), cart.keywords.end(), t) == cart.keywords.end()) {
+        cart.keywords.push_back(t);
+      }
+    }
+  };
+  auto preserve_telemetry = [](cartridge::KnowledgeCard& dst, const cartridge::KnowledgeCard& prev) {
+    dst.hit_count = prev.hit_count;
+    dst.verified_pass_hits = prev.verified_pass_hits;
+    dst.verified_fail_hits = prev.verified_fail_hits;
+    dst.last_hit_ts = prev.last_hit_ts;
+  };
+
+  if (!zone_a_match_path.empty()) {
+    auto existing_cart = cartridge::load_source_json(zone_a_match_path);
+    cartridge::require_safe_id(existing_cart.id, "cartridge.id");
+    if (!allow_zone_a_write) {
+      std::string prop_path = src_dir + "/" + existing_cart.id + "." + nc.card_id + ".proposal.json";
+      std::string tmp_prop = prop_path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+      {
+        std::ofstream pfs(tmp_prop, std::ios::trunc);
+        if (!pfs) throw std::runtime_error("Cannot write proposal: " + tmp_prop);
+        pfs << json::dump(cj) << "\n";
+        pfs.flush();
+        if (!pfs) throw std::runtime_error("Write failed proposal: " + tmp_prop);
+      }
+      std::filesystem::rename(tmp_prop, prop_path);
+      json::Value out = json::Value::object();
+      out["action"] = "ZONE_A_IMMUTABLE_PROPOSAL_STAGED";
+      out["cartridge_id"] = existing_cart.id;
+      out["card_id"] = nc.card_id;
+      out["proposal_path"] = prop_path;
+      std::cout << json::dump(out) << "\n";
+      return 0;
+    }
+
+    for (auto& existing : existing_cart.cards) {
+      if (existing.card_id == nc.card_id) {
+        cartridge::KnowledgeCard updated = nc;
+        preserve_telemetry(updated, existing);
+        existing = std::move(updated);
+        break;
+      }
+    }
+    merge_tags(existing_cart);
+    repack_single_cartridge(existing_cart, src_dir, out_dir, embed_url, embed_model, api_key);
+    json::Value out = json::Value::object();
+    out["action"] = "UPDATED_EXISTING_CARD";
+    out["cartridge_id"] = existing_cart.id;
+    out["match_score"] = 1.0;
+    out["merge_threshold"] = merge_threshold;
+    out["total_cards"] = static_cast<int64_t>(existing_cart.cards.size());
+    std::cout << json::dump(out) << "\n";
+    return 0;
+  }
+
+  if (!zone_b_match_path.empty()) {
+    auto target = cartridge::load_source_json(zone_b_match_path);
+    for (auto& existing : target.cards) {
+      if (existing.card_id == nc.card_id) {
+        cartridge::KnowledgeCard updated = nc;
+        preserve_telemetry(updated, existing);
+        existing = std::move(updated);
+        break;
+      }
+    }
+    merge_tags(target);
+    repack_single_cartridge(target, src_dir, out_dir, embed_url, embed_model, api_key);
+    json::Value out = json::Value::object();
+    out["action"] = "UPDATED_EXISTING_CARD";
+    out["cartridge_id"] = target.id;
+    out["match_score"] = 1.0;
+    out["merge_threshold"] = merge_threshold;
+    out["total_cards"] = static_cast<int64_t>(target.cards.size());
+    std::cout << json::dump(out) << "\n";
+    return 0;
   }
 
   cartridge::CartridgeLibrary lib;
@@ -298,35 +454,35 @@ int cmd_upsert(
   std::string target_id;
   std::string action;
   cartridge::Cartridge target;
-  if (m.matched && !m.cartridge_id.empty() &&
+  if (m.matched && !m.cartridge_id.empty() && cartridge::is_safe_id(m.cartridge_id) &&
       std::filesystem::exists(src_dir + "/" + m.cartridge_id + ".json")) {
     target_id = m.cartridge_id;
     target = cartridge::load_source_json(src_dir + "/" + target_id + ".json");
-    bool replaced = false;
-    for (auto& existing : target.cards) {
-      if (existing.card_id == nc.card_id) {
-        existing = nc;
-        replaced = true;
-        break;
-      }
-    }
-    if (!replaced) target.cards.push_back(nc);
-    for (const auto& t : nc.tags) {
-      if (std::find(target.keywords.begin(), target.keywords.end(), t) == target.keywords.end()) {
-        target.keywords.push_back(t);
-      }
-    }
-    action = replaced ? "UPDATED_EXISTING_CARD" : "MERGED_INTO_EXISTING";
+    target.cards.push_back(nc);
+    merge_tags(target);
+    action = "MERGED_INTO_EXISTING";
   } else {
     target_id = !new_id.empty() ? new_id : ("custom-" + nc.card_id);
-    target.id = target_id;
-    target.title = !new_title.empty() ? new_title : nc.topic;
-    target.version = "1.0.0";
-    target.description = nc.topic;
-    target.keywords = nc.tags;
-    target.provenance_tag = cartridge::PROV_VERIFIED_TOOL;
-    target.cards.push_back(nc);
-    action = "CREATED_NEW_CARTRIDGE";
+    if (!cartridge::is_safe_id(target_id)) {
+      std::cerr << "[upsert] Unsafe derived cartridge id: '" << target_id << "'\n";
+      return 2;
+    }
+    std::string existing_path = src_dir + "/" + target_id + ".json";
+    if (std::filesystem::exists(existing_path)) {
+      target = cartridge::load_source_json(existing_path);
+      target.cards.push_back(nc);
+      merge_tags(target);
+      action = "MERGED_INTO_EXISTING";
+    } else {
+      target.id = target_id;
+      target.title = !new_title.empty() ? new_title : nc.topic;
+      target.version = "1.0.0";
+      target.description = nc.topic;
+      target.keywords = nc.tags;
+      target.provenance_tag = cartridge::PROV_VERIFIED_TOOL;
+      target.cards.push_back(nc);
+      action = "CREATED_NEW_CARTRIDGE";
+    }
   }
 
   repack_single_cartridge(target, src_dir, out_dir, embed_url, embed_model, api_key);
@@ -394,6 +550,8 @@ int cmd_apply_telemetry(
     const std::string& embed_model,
     const std::string& api_key,
     bool keep_log) {
+  ScopedDirLocks dir_locks(src_dir, out_dir, true);
+
   std::string read_path = log_path;
   std::string proc_path = log_path + ".processing." + std::to_string(static_cast<long long>(::getpid()));
   if (!keep_log) {
@@ -421,37 +579,53 @@ int cmd_apply_telemetry(
     return 0;
   }
 
-  struct Delta { uint32_t hits = 0, pass = 0, fail = 0; };
+  const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+  struct Delta { uint32_t hits = 0, pass = 0, fail = 0; int64_t last_ts = 0; };
   std::map<std::string, std::map<std::string, Delta>> deltas;
   int events = 0;
   std::string line;
   while (std::getline(ifs, line)) {
     line = http::trim(line);
     if (line.empty()) continue;
+    json::Value ev;
     try {
-      auto ev = json::parse(line);
-      bool vp = ev.get("verified_pass").as_bool(false);
-      bool vf = ev.get("verified_fail").as_bool(false);
-      const auto& cards = ev.get("cards");
-      if (!cards.is_array()) continue;
-      ++events;
-      for (const auto& c : cards.arr) {
-        std::string full = c.as_string();
-        size_t col = full.find(':');
-        if (col == std::string::npos || col == 0 || col + 1 >= full.size()) continue;
-        std::string cid = full.substr(0, col);
-        std::string kid = full.substr(col + 1);
-        auto& d = deltas[cid][kid];
-        ++d.hits;
-        if (vp) ++d.pass;
-        if (vf) ++d.fail;
+      ev = json::parse(line);
+    } catch (...) {
+      continue;
+    }
+    bool vp = ev.get("verified_pass").as_bool(false);
+    bool vf = ev.get("verified_fail").as_bool(false);
+    int64_t ev_ts = ev.has("ts") ? ev.get("ts").as_int(now_ts) : now_ts;
+    const auto& cards = ev.get("cards");
+    if (!cards.is_array()) continue;
+    ++events;
+    for (const auto& c : cards.arr) {
+      std::string full = c.as_string();
+      size_t col = full.find(':');
+      if (col == std::string::npos || col == 0 || col + 1 >= full.size()) continue;
+      std::string cid = full.substr(0, col);
+      std::string kid = full.substr(col + 1);
+      if (!cartridge::is_safe_id(cid) || !cartridge::is_safe_id(kid)) {
+        ifs.close();
+        if (!keep_log && read_path == proc_path && !std::filesystem::exists(log_path)) {
+          std::error_code ec;
+          std::filesystem::rename(proc_path, log_path, ec);
+        }
+        std::cerr << "[apply-telemetry] Unsafe cartridge/card id in telemetry log: '" << full << "'\n";
+        return 2;
       }
-    } catch (...) {}
+      auto& d = deltas[cid][kid];
+      ++d.hits;
+      if (vp) ++d.pass;
+      if (vf) ++d.fail;
+      if (ev_ts > d.last_ts) d.last_ts = ev_ts;
+    }
   }
   ifs.close();
 
   int updated_carts = 0, updated_cards = 0;
   for (const auto& [cid, card_map] : deltas) {
+    cartridge::require_safe_id(cid, "cartridge.id");
     std::string jpath = src_dir + "/" + cid + ".json";
     if (!std::filesystem::exists(jpath)) continue;
     auto cart = cartridge::load_source_json(jpath);
@@ -462,6 +636,7 @@ int cmd_apply_telemetry(
         card.hit_count += it->second.hits;
         card.verified_pass_hits += it->second.pass;
         card.verified_fail_hits += it->second.fail;
+        if (it->second.last_ts > card.last_hit_ts) card.last_hit_ts = it->second.last_ts;
         changed = true;
         ++updated_cards;
       }
@@ -499,6 +674,8 @@ int cmd_prune_low_lift(
     const std::string& embed_model,
     const std::string& api_key,
     bool dry_run) {
+  ScopedDirLocks dir_locks(src_dir, out_dir, !dry_run);
+
   int64_t now = static_cast<int64_t>(std::time(nullptr));
   std::string archive_path = src_dir + "/_pruned_zone_b_archive.jsonl";
   int pruned_expired = 0, pruned_low_lift = 0, protected_zone_a = 0, carts_repacked = 0;
@@ -507,9 +684,9 @@ int cmd_prune_low_lift(
   for (const auto& ent : std::filesystem::directory_iterator(src_dir)) {
     if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
     std::string fname = ent.path().filename().string();
-    if (fname.find(".proposal.json") != std::string::npos) continue;
+    if (is_proposal_sidecar(fname)) continue;
     auto cart = cartridge::load_source_json(ent.path().string());
-    if (cart.id.empty()) continue;
+    cartridge::require_safe_id(cart.id, "cartridge.id");
 
     std::vector<cartridge::KnowledgeCard> kept;
     bool changed = false;
@@ -611,6 +788,7 @@ int cmd_prewarm_kv(
     const std::string& model_name,
     const std::string& api_key,
     const std::string& system_preamble,
+    bool preamble_explicit,
     bool verify_hit) {
   std::vector<std::string> targets;
   if (!ids_csv.empty() && ids_csv != "all") {
@@ -618,7 +796,12 @@ int cmd_prewarm_kv(
     std::string tok;
     while (std::getline(iss, tok, ',')) {
       tok = http::trim(tok);
-      if (!tok.empty()) targets.push_back(dir + "/" + tok + ".ncrt");
+      if (tok.empty()) continue;
+      if (!cartridge::is_safe_id(tok)) {
+        std::cerr << "[prewarm-kv] Unsafe cartridge id in --ids: '" << tok << "'\n";
+        return 2;
+      }
+      targets.push_back(dir + "/" + tok + ".ncrt");
     }
   } else {
     for (const auto& ent : std::filesystem::directory_iterator(dir)) {
@@ -666,16 +849,13 @@ int cmd_prewarm_kv(
     return {resp.status == 200, resp.elapsed_sec * 1000.0};
   };
 
-  const std::string preamble = system_preamble.empty()
-      ? "You are a precise technical assistant. Ground factual answers in the mounted knowledge cartridge below."
-      : system_preamble;
-
   json::Value items = json::Value::array();
   for (const auto& f : targets) {
     if (!std::filesystem::exists(f)) continue;
     auto c = cartridge::load_ncrt_fail_closed(f);
     std::string kv_block = cartridge::render_canonical_kv_block(c);
-    std::string sys_prompt = preamble + "\n\n" + kv_block;
+    std::string sys_prompt = cartridge::format_cartridge_system_prompt(
+        kv_block, system_preamble, preamble_explicit);
 
     std::string u1 = "Warm and lock the canonical KV prefix snapshot for cartridge " + c.id +
                      " into GPU VRAM and Host RAM prefix memory for fast reuse. Acknowledge readiness briefly.";
@@ -790,15 +970,17 @@ int cmd_selftest() {
     return fail("Missing canonical KV header");
   }
 
-  // 3. Zone-A immunity + apply-telemetry + prune-low-lift
+  // 3. Zone-A immunity + apply-telemetry + prune-low-lift + dense embedding preservation on --no-embed
   std::string src_td = td + "/src";
   std::string out_td = td + "/out";
   std::filesystem::create_directories(src_td);
   std::filesystem::create_directories(out_td);
+  c1.embed_dim = 4;
   c1.cards[0].zone = cartridge::ZONE_A_IMMUTABLE_CANON;
   c1.cards[0].valid_until_ts = 1000LL;
   c1.cards[0].hit_count = 25;
   c1.cards[0].verified_pass_hits = 0;
+  c1.cards[0].embedding = {1.0f, 0.0f, 0.0f, 0.0f};
   {
     cartridge::KnowledgeCard z_bad;
     z_bad.card_id = "stale_zone_b";
@@ -806,6 +988,7 @@ int cmd_selftest() {
     z_bad.content = "Outdated operational note.";
     z_bad.zone = cartridge::ZONE_B_LIVING;
     z_bad.valid_until_ts = 1000LL;
+    z_bad.embedding = {0.0f, 0.0f, 1.0f, 0.0f};
     c1.cards.push_back(z_bad);
 
     cartridge::KnowledgeCard z_good;
@@ -813,15 +996,18 @@ int cmd_selftest() {
     z_good.topic = "Fresh Fact";
     z_good.content = "Active verified living card.";
     z_good.zone = cartridge::ZONE_B_LIVING;
+    z_good.embedding = {0.0f, 1.0f, 0.0f, 0.0f};
     c1.cards.push_back(z_good);
   }
+  c1.centroid = {1.0f, 1.0f, 1.0f, 0.0f};
+  cartridge::l2_normalize(c1.centroid);
   cartridge::save_source_json(c1, src_td + "/founder-finance.json");
   cartridge::save_ncrt(c1, out_td + "/founder-finance.ncrt");
 
   std::string tlog = td + "/hits.jsonl";
   {
     std::ofstream tf(tlog, std::ios::trunc);
-    tf << "{\"cards\":[\"founder-finance:fresh_zone_b\"],\"verified_pass\":true,\"verified_fail\":false}\n";
+    tf << "{\"cards\":[\"founder-finance:fresh_zone_b\"],\"verified_pass\":true,\"verified_fail\":false,\"ts\":1700000123}\n";
   }
   if (cmd_apply_telemetry(src_td, out_td, tlog, "", "", "", true) != 0) {
     return fail("apply-telemetry failed");
@@ -829,11 +1015,18 @@ int cmd_selftest() {
   auto after_tel = cartridge::load_ncrt_fail_closed(out_td + "/founder-finance.ncrt");
   bool saw_hit = false;
   for (const auto& cc : after_tel.cards) {
-    if (cc.card_id == "fresh_zone_b" && cc.hit_count == 1 && cc.verified_pass_hits == 1) {
+    if (cc.card_id == "fresh_zone_b" && cc.hit_count == 1 && cc.verified_pass_hits == 1 &&
+        cc.embedding.size() == 4u) {
       saw_hit = true;
     }
   }
-  if (!saw_hit) return fail("Telemetry hit not recorded");
+  if (!saw_hit || after_tel.embed_dim != 4u) {
+    return fail("Telemetry hit or dense embedding preservation on --no-embed failed");
+  }
+  if (!std::filesystem::exists(src_td + "/.neutr_cartridge.lock") ||
+      !std::filesystem::exists(out_td + "/.neutr_cartridge.lock")) {
+    return fail("Expected POSIX flock files in both src_dir and out_dir");
+  }
 
   if (cmd_prune_low_lift(src_td, out_td, 20, 0.05, "", "", "", false) != 0) {
     return fail("prune-low-lift failed");
@@ -848,9 +1041,156 @@ int cmd_selftest() {
   if (!has_zone_a || has_stale_b || !has_fresh_b) {
     return fail("Zone-A preservation or Zone-B TTL prune invariant failed");
   }
+  // Surviving centroid must reflect only (1,0,0,0) + (0,1,0,0) normalized -> z component must be 0!
+  if (after_prune.embed_dim != 4u || after_prune.centroid.size() != 4u ||
+      std::fabs(after_prune.centroid[2]) > 1e-5f ||
+      std::fabs(after_prune.centroid[0] - 0.70710678f) > 1e-4f) {
+    return fail("Centroid was not recomputed from surviving embedded cards on --no-embed prune");
+  }
+
+  // 4. Upsert hardening: Zone-A guard even with "zone": 0, Zone-B in-place update + telemetry
+  //    preservation + stale embedding eviction, and cmd_pack skipping *.proposal.json.
+  std::string card_za_spoof = td + "/card_za_spoof.json";
+  {
+    std::ofstream cf(card_za_spoof, std::ios::trunc);
+    cf << "{\"id\":\"formation_83b\",\"topic\":\"Tampered\",\"content\":\"Should stage proposal\",\"zone\":0,\"immutable\":true}\n";
+  }
+  if (cmd_upsert(src_td, out_td, card_za_spoof, 0.58, "", "", "", "", "", false) != 0) {
+    return fail("upsert Zone-A proposal staging failed");
+  }
+  std::string expected_prop = src_td + "/founder-finance.formation_83b.proposal.json";
+  if (!std::filesystem::exists(expected_prop)) {
+    return fail("Zone-A card with zone:0 did not stage .proposal.json without --allow-zone-a-write");
+  }
+  auto verify_za = cartridge::load_source_json(src_td + "/founder-finance.json");
+  if (verify_za.cards[0].topic != "Delaware C-Corp & 83(b) Election") {
+    return fail("Zone-A card was overwritten without --allow-zone-a-write");
+  }
+
+  // Pack must ignore *.proposal.json sidecars cleanly.
+  if (cmd_pack(src_td, td + "/repacked_out", "", "", "") != 0) {
+    return fail("cmd_pack failed when .proposal.json sidecar present");
+  }
+  if (std::filesystem::exists(td + "/repacked_out/formation_83b.ncrt")) {
+    return fail("cmd_pack did not skip .proposal.json sidecar");
+  }
+
+  // Updating existing Zone-B card with totally different text must update in-place (not duplicate),
+  // preserve hit_count/verified_pass_hits/last_hit_ts, and drop its stale embedding while keeping
+  // untouched Zone-A card's embedding!
+  std::string card_zb_upd = td + "/card_zb_upd.json";
+  {
+    std::ofstream cf(card_zb_upd, std::ios::trunc);
+    cf << "{\"id\":\"fresh_zone_b\",\"topic\":\"Unrelated Quantum Gravity Topic\","
+       << "\"content\":\"Completely rewritten body with zero overlap to finance.\",\"zone\":1}\n";
+  }
+  if (cmd_upsert(src_td, out_td, card_zb_upd, 0.99, "", "", "", "", "", false) != 0) {
+    return fail("upsert Zone-B in-place update failed");
+  }
+  if (std::filesystem::exists(src_td + "/custom-fresh_zone_b.json")) {
+    return fail("upsert duplicated existing Zone-B card into a new cartridge");
+  }
+  auto after_zb_json = cartridge::load_source_json(src_td + "/founder-finance.json");
+  auto after_zb_ncrt = cartridge::load_ncrt_fail_closed(out_td + "/founder-finance.ncrt");
+  bool zb_ok = false, za_emb_ok = false;
+  for (const auto& cc : after_zb_json.cards) {
+    if (cc.card_id == "fresh_zone_b" && cc.hit_count == 1 && cc.verified_pass_hits == 1 &&
+        cc.last_hit_ts == 1700000123LL) {
+      zb_ok = true;
+    }
+  }
+  for (const auto& cc : after_zb_ncrt.cards) {
+    if (cc.card_id == "fresh_zone_b" && !cc.embedding.empty()) {
+      return fail("Edited card retained stale embedding after --no-embed upsert");
+    }
+    if (cc.card_id == "formation_83b" && cc.embedding.size() == 4u) za_emb_ok = true;
+  }
+  if (!zb_ok || !za_emb_ok || after_zb_ncrt.embed_dim != 4u ||
+      std::fabs(after_zb_ncrt.centroid[0] - 1.0f) > 1e-5f) {
+    return fail("Zone-B telemetry preservation or centroid recomputation after edit failed");
+  }
+
+  // 5. Path traversal rejection in telemetry log, upsert, and prewarm-kv --ids
+  std::string bad_tlog = td + "/bad_hits.jsonl";
+  {
+    std::ofstream tf(bad_tlog, std::ios::trunc);
+    tf << "{\"cards\":[\"../escape:card1\"],\"verified_pass\":true}\n";
+  }
+  if (cmd_apply_telemetry(src_td, out_td, bad_tlog, "", "", "", true) == 0) {
+    return fail("apply-telemetry failed to reject path traversal id");
+  }
+  if (cmd_prewarm_kv(out_td, "../escape", "http://127.0.0.1:1/v1", "m", "", "", false, false) == 0) {
+    return fail("prewarm-kv failed to reject path traversal in --ids");
+  }
+  std::string bad_card_json = td + "/bad_card.json";
+  {
+    std::ofstream cf(bad_card_json, std::ios::trunc);
+    cf << "{\"id\":\"../escape\",\"topic\":\"T\",\"content\":\"C\"}\n";
+  }
+  if (cmd_upsert(src_td, out_td, bad_card_json, 0.58, "", "", "", "", "", false) == 0) {
+    return fail("upsert failed to reject path traversal card_id");
+  }
+
+  // Explicit --allow-zone-a-write permits updating Zone-A card in place while preserving telemetry.
+  if (cmd_upsert(src_td, out_td, card_za_spoof, 0.58, "", "", "", "", "", true) != 0) {
+    return fail("upsert with --allow-zone-a-write failed");
+  }
+  auto after_za_allow = cartridge::load_source_json(src_td + "/founder-finance.json");
+  bool za_updated_ok = false;
+  for (const auto& cc : after_za_allow.cards) {
+    if (cc.card_id == "formation_83b" && cc.topic == "Tampered" && cc.hit_count == 25) {
+      za_updated_ok = true;
+    }
+  }
+  if (!za_updated_ok) {
+    return fail("upsert --allow-zone-a-write did not update Zone-A card or lost telemetry");
+  }
+
+  // 6. prewarm-kv default preamble vs explicit empty --system-preamble ""
+  {
+    std::vector<std::string> captured_sys;
+    std::mutex cap_mu;
+    http::Server mock_srv(
+        "127.0.0.1", 0,
+        [&](const http::Request& req, int) -> http::ServerResponse {
+          if (req.method == "GET" && req.path == "/health") {
+            return {200, "application/json", "{}", {}, false};
+          }
+          if (req.method == "POST" && req.path == "/v1/prefill") {
+            auto jb = json::parse(req.body);
+            std::lock_guard<std::mutex> lk(cap_mu);
+            captured_sys.push_back(jb.get("messages").arr[0].get("content").as_string());
+            return {200, "application/json", "{\"ok\":true}", {}, false};
+          }
+          return {404, "application/json", "{}", {}, false};
+        },
+        2, 8);
+    if (!mock_srv.bind_and_listen()) return fail("mock prewarm server failed to bind");
+    int mp = mock_srv.bound_port();
+    std::thread mthr([&]() { mock_srv.serve_loop(); });
+    std::string murl = "http://127.0.0.1:" + std::to_string(mp) + "/v1";
+
+    int rc1 = cmd_prewarm_kv(out_td, "founder-finance", murl, "mock-m", "", "", false, false);
+    int rc2 = cmd_prewarm_kv(out_td, "founder-finance", murl, "mock-m", "", "", true, false);
+    mock_srv.stop();
+    mthr.join();
+    if (rc1 != 0 || rc2 != 0 || captured_sys.size() != 2u) {
+      return fail("prewarm-kv mock loopback check failed");
+    }
+    auto loaded_c = cartridge::load_ncrt_fail_closed(out_td + "/founder-finance.ncrt");
+    std::string expected_kv = cartridge::render_canonical_kv_block(loaded_c);
+    std::string expected_default =
+        std::string(cartridge::kDefaultCartridgeSystemPreamble) + "\n\n" + expected_kv;
+    if (captured_sys[0] != expected_default) {
+      return fail("prewarm-kv default preamble did not match kDefaultCartridgeSystemPreamble + kv");
+    }
+    if (captured_sys[1] != expected_kv) {
+      return fail("prewarm-kv explicit empty --system-preamble did not stay truly empty");
+    }
+  }
 
   std::filesystem::remove_all(td);
-  std::cout << "[PASS] neutr-cartridge self-test: NCRT0002 CRC32 + Zone-A/B governance + telemetry + prune + routing ("
+  std::cout << "[PASS] neutr-cartridge self-test: NCRT0002 CRC32 + Zone-A/B governance + embedding preservation + flock + traversal guards + routing ("
             << m1.cartridge_id << "=" << m1.cartridge_score << ", "
             << m2.cartridge_id << "=" << m2.cartridge_score << ")\n";
   return 0;
@@ -862,6 +1202,7 @@ int cmd_resolve(
     const std::string& knowledge_mode,
     const std::string& requested_cartridge,
     double threshold,
+    bool threshold_explicit,
     int top_k,
     int max_cartridges,
     const std::vector<std::string>& local_doc_dirs,
@@ -878,6 +1219,7 @@ int cmd_resolve(
   cfg.local_doc_dirs = local_doc_dirs;
   cfg.enable_web_lookup = enable_web_lookup;
   cfg.cartridge_threshold = threshold;
+  cfg.threshold_explicit = threshold_explicit;
   cfg.top_k_cards = top_k;
   cfg.max_cartridges = max_cartridges;
 
@@ -932,10 +1274,10 @@ void print_usage() {
       << "          [--enable-web-lookup] [--embed-url <url> | --no-embed] [--show-context]\n"
       << "  serve <cartridge_dir> [--host 127.0.0.1] [--port 8094] [--upstream-url http://127.0.0.1:8085/v1]\n"
       << "        [--upstream-api-key <k>] [--embed-url <url> | --no-embed] [--embed-model <m>]\n"
-      << "        [--local-doc-dir <dir>] [--threshold 0.30] [--max-cartridges 2] [--enable-web-lookup]\n"
-      << "        [--api-key <k>] [--admin-key <k>] [--workers 16]\n"
+      << "        [--local-doc-dir <dir>] [--threshold 0.30] [--top-k 3] [--max-cartridges 2]\n"
+      << "        [--enable-web-lookup] [--api-key <k>] [--admin-key <k>] [--workers 16]\n"
       << "  upsert <src_dir> <out_dir> --card-json <file> [--merge-threshold 0.58]\n"
-      << "         [--new-id <id>] [--new-title <title>] [--embed-url <url> | --no-embed]\n"
+      << "         [--new-id <id>] [--new-title <title>] [--allow-zone-a-write] [--embed-url <url> | --no-embed]\n"
       << "  audit-ttl <cartridge_dir>\n"
       << "  apply-telemetry <src_dir> <out_dir> --log <hits.jsonl> [--keep-log] [--embed-url <url> | --no-embed]\n"
       << "  prune-low-lift <src_dir> <out_dir> [--min-hits 20] [--min-lift 0.05] [--dry-run] [--embed-url <url> | --no-embed]\n"
@@ -1000,12 +1342,12 @@ int main(int argc, char** argv) {
       std::vector<std::string> local_doc_dirs;
       int top_k = 3, max_cartridges = 2;
       double threshold = 0.30;
-      bool enable_web = false, show_context = false;
+      bool threshold_explicit = false, enable_web = false, show_context = false;
       for (int i = 4; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) kmode = argv[++i];
         else if (a == "--cartridge" && i + 1 < argc) req_cart = argv[++i];
-        else if (a == "--threshold" && i + 1 < argc) threshold = std::atof(argv[++i]);
+        else if (a == "--threshold" && i + 1 < argc) { threshold = std::atof(argv[++i]); threshold_explicit = true; }
         else if (a == "--top-k" && i + 1 < argc) top_k = std::max(1, std::atoi(argv[++i]));
         else if (a == "--max-cartridges" && i + 1 < argc) max_cartridges = std::max(1, std::atoi(argv[++i]));
         else if (a == "--local-doc-dir" && i + 1 < argc) local_doc_dirs.push_back(argv[++i]);
@@ -1016,8 +1358,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-embed") embed_url.clear();
         else if (a == "--show-context") show_context = true;
       }
-      return cmd_resolve(argv[2], argv[3], kmode, req_cart, threshold, top_k, max_cartridges,
-                         local_doc_dirs, enable_web, embed_url, embed_model, resolve_api_key(api_key), show_context);
+      return cmd_resolve(argv[2], argv[3], kmode, req_cart, threshold, threshold_explicit,
+                         top_k, max_cartridges, local_doc_dirs, enable_web, embed_url, embed_model,
+                         resolve_api_key(api_key), show_context);
     }
     if (cmd == "serve" && argc >= 3) {
       std::string host = "127.0.0.1";
@@ -1038,7 +1381,7 @@ int main(int argc, char** argv) {
         else if (a == "--embed-url" && i + 1 < argc) rcfg.embed_url = argv[++i];
         else if (a == "--embed-model" && i + 1 < argc) rcfg.embed_model = argv[++i];
         else if (a == "--local-doc-dir" && i + 1 < argc) rcfg.local_doc_dirs.push_back(argv[++i]);
-        else if (a == "--threshold" && i + 1 < argc) rcfg.cartridge_threshold = std::atof(argv[++i]);
+        else if (a == "--threshold" && i + 1 < argc) { rcfg.cartridge_threshold = std::atof(argv[++i]); rcfg.threshold_explicit = true; }
         else if (a == "--top-k" && i + 1 < argc) rcfg.top_k_cards = std::max(1, std::atoi(argv[++i]));
         else if (a == "--max-cartridges" && i + 1 < argc) rcfg.max_cartridges = std::max(1, std::atoi(argv[++i]));
         else if (a == "--enable-web-lookup") rcfg.enable_web_lookup = true;
@@ -1051,6 +1394,7 @@ int main(int argc, char** argv) {
     if (cmd == "upsert" && argc >= 4) {
       std::string card_json, new_id, new_title, embed_url, embed_model = "bge-small-en-v1.5", api_key;
       double merge_thr = 0.58;
+      bool allow_zone_a_write = false;
       for (int i = 4; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--card-json" && i + 1 < argc) card_json = argv[++i];
@@ -1061,13 +1405,14 @@ int main(int argc, char** argv) {
         else if (a == "--embed-model" && i + 1 < argc) embed_model = argv[++i];
         else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
         else if (a == "--no-embed") embed_url.clear();
+        else if (a == "--allow-zone-a-write") allow_zone_a_write = true;
       }
       if (card_json.empty()) {
         std::cerr << "[upsert] --card-json is required\n";
         return 2;
       }
       return cmd_upsert(argv[2], argv[3], card_json, merge_thr, new_id, new_title,
-                        embed_url, embed_model, resolve_api_key(api_key));
+                        embed_url, embed_model, resolve_api_key(api_key), allow_zone_a_write);
     }
     if (cmd == "audit-ttl" && argc >= 3) return cmd_audit_ttl(argv[2]);
     if (cmd == "apply-telemetry" && argc >= 4) {
@@ -1119,6 +1464,7 @@ int main(int argc, char** argv) {
     if (cmd == "prewarm-kv" && argc >= 3) {
       std::string ids = "all", url = "http://127.0.0.1:8085/v1", model = "muse-glimmer-1.5-30b-neutr";
       std::string api_key, preamble;
+      bool preamble_explicit = false;
       bool verify = true;
       for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -1127,10 +1473,11 @@ int main(int argc, char** argv) {
         else if (a == "--server-url" && i + 1 < argc) url = argv[++i];
         else if (a == "--model" && i + 1 < argc) model = argv[++i];
         else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
-        else if (a == "--system-preamble" && i + 1 < argc) preamble = argv[++i];
+        else if (a == "--system-preamble" && i + 1 < argc) { preamble = argv[++i]; preamble_explicit = true; }
         else if (a == "--no-verify") verify = false;
       }
-      return cmd_prewarm_kv(argv[2], ids, url, model, resolve_api_key(api_key), preamble, verify);
+      return cmd_prewarm_kv(argv[2], ids, url, model, resolve_api_key(api_key),
+                            preamble, preamble_explicit, verify);
     }
   } catch (const std::exception& e) {
     std::cerr << "[error] " << e.what() << "\n";

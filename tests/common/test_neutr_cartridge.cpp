@@ -46,13 +46,456 @@ void test_json_depth_and_utf8() {
   }
   CHECK(threw);
 
-  // Surrogate pair & escape roundtrip
+  // Escape & scalar roundtrip
   auto v = neutr::json::parse("{\"k\":\"line1\\nline2\",\"n\":42,\"f\":3.5,\"ok\":true}");
   CHECK(v.is_object());
   CHECK(v.get("k").as_string() == "line1\nline2");
   CHECK(v.get("n").as_int() == 42);
   CHECK(std::fabs(v.get("f").as_double() - 3.5) < 1e-9);
   CHECK(v.get("ok").as_bool());
+
+  // Trailing garbage must throw; trailing whitespace must succeed.
+  auto must_throw = [](const char* bad) {
+    bool caught = false;
+    try {
+      (void)neutr::json::parse(bad);
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    return caught;
+  };
+  CHECK(neutr::json::parse("{\"a\":1} \t\r\n ").get("a").as_int() == 1);
+  CHECK(must_throw("{\"a\":1} junk"));
+  CHECK(must_throw("[1,2] extra"));
+  CHECK(must_throw("42 43"));
+  CHECK(must_throw("true false"));
+  CHECK(must_throw("\"ok\"x"));
+
+  // UTF-16 surrogate pair handling: valid pair vs lone high surrogate before \uXXXX.
+  auto sp_ok = neutr::json::parse("\"\\uD83D\\uDE80\"");
+  CHECK(sp_ok.as_string() == "\xF0\x9F\x9A\x80");
+  auto sp_lone_then_ascii = neutr::json::parse("\"\\uD83D\\u0041\"");
+  CHECK(sp_lone_then_ascii.as_string() == "\xEF\xBF\xBD" "A");
+  auto sp_lone_then_pair = neutr::json::parse("\"\\uD83D\\uD83D\\uDE80\"");
+  CHECK(sp_lone_then_pair.as_string() == "\xEF\xBF\xBD\xF0\x9F\x9A\x80");
+  auto sp_lone_low = neutr::json::parse("\"\\uDC00z\"");
+  CHECK(sp_lone_low.as_string() == "\xEF\xBF\xBD" "z");
+  CHECK(must_throw("\"\\uD83D\\u12\""));
+
+  // Strict RFC 8259 number grammar.
+  CHECK(must_throw("-"));
+  CHECK(must_throw("1."));
+  CHECK(must_throw("1e"));
+  CHECK(must_throw("1e+"));
+  CHECK(must_throw("1e-"));
+  CHECK(must_throw("01"));
+  CHECK(must_throw("-01"));
+  CHECK(must_throw("1.2.3"));
+  CHECK(must_throw("[1.2.3]"));
+  CHECK(must_throw("123abc"));
+  CHECK(must_throw("1e99999"));
+  CHECK(neutr::json::parse("0").as_int() == 0);
+  CHECK(neutr::json::parse("-0").as_int() == 0);
+  CHECK(neutr::json::parse("-42").as_int() == -42);
+  CHECK(std::fabs(neutr::json::parse("1.25e-2").as_double() - 0.0125) < 1e-12);
+  CHECK(std::fabs(neutr::json::parse("1E+2").as_double() - 100.0) < 1e-12);
+}
+
+void test_http_ipv6_parse_url() {
+  auto u1 = neutr::http::parse_url("http://[::1]:8080/v1/embeddings");
+  CHECK(u1.valid);
+  CHECK(u1.host == "::1");
+  CHECK(u1.port == 8080);
+  CHECK(u1.path == "/v1/embeddings");
+  CHECK(neutr::http::format_host_header(u1) == "[::1]:8080");
+
+  auto u2 = neutr::http::parse_url("http://[::1]/health");
+  CHECK(u2.valid);
+  CHECK(u2.host == "::1");
+  CHECK(u2.port == 80);
+  CHECK(u2.path == "/health");
+  CHECK(neutr::http::format_host_header(u2) == "[::1]:80");
+
+  auto u3 = neutr::http::parse_url("https://[2001:db8::1]:8443/v1/chat");
+  CHECK(u3.valid);
+  CHECK(u3.host == "2001:db8::1");
+  CHECK(u3.port == 8443);
+  CHECK(u3.path == "/v1/chat");
+
+  auto u4 = neutr::http::parse_url("https://[2001:db8::1]");
+  CHECK(u4.valid);
+  CHECK(u4.host == "2001:db8::1");
+  CHECK(u4.port == 443);
+  CHECK(u4.path == "/");
+
+  auto u5 = neutr::http::parse_url("http://127.0.0.1:8085/v1/models");
+  CHECK(u5.valid);
+  CHECK(u5.host == "127.0.0.1");
+  CHECK(u5.port == 8085);
+  CHECK(neutr::http::format_host_header(u5) == "127.0.0.1:8085");
+
+  CHECK(!neutr::http::parse_url("http://[::1").valid);
+  CHECK(!neutr::http::parse_url("http://[]/v1").valid);
+  CHECK(!neutr::http::parse_url("http://[::1]:abc/v1").valid);
+  CHECK(!neutr::http::parse_url("http://[::1]:99999/v1").valid);
+  CHECK(!neutr::http::parse_url("http://[::1]junk/v1").valid);
+  CHECK(!neutr::http::parse_url("http://::1/v1").valid);
+}
+
+bool is_valid_utf8(const std::string& s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char b = static_cast<unsigned char>(s[i]);
+    if ((b & 0x80u) == 0u) {
+      ++i;
+    } else if ((b & 0xE0u) == 0xC0u) {
+      if (i + 1 >= s.size() || (static_cast<unsigned char>(s[i + 1]) & 0xC0u) != 0x80u) return false;
+      i += 2;
+    } else if ((b & 0xF0u) == 0xE0u) {
+      if (i + 2 >= s.size() ||
+          (static_cast<unsigned char>(s[i + 1]) & 0xC0u) != 0x80u ||
+          (static_cast<unsigned char>(s[i + 2]) & 0xC0u) != 0x80u) return false;
+      i += 3;
+    } else if ((b & 0xF8u) == 0xF0u) {
+      if (i + 3 >= s.size() ||
+          (static_cast<unsigned char>(s[i + 1]) & 0xC0u) != 0x80u ||
+          (static_cast<unsigned char>(s[i + 2]) & 0xC0u) != 0x80u ||
+          (static_cast<unsigned char>(s[i + 3]) & 0xC0u) != 0x80u) return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+void test_safe_id_and_traversal_guards(const std::string& td) {
+  using neutr::cartridge::is_safe_id;
+  CHECK(!is_safe_id(""));
+  CHECK(!is_safe_id("."));
+  CHECK(!is_safe_id(".."));
+  CHECK(!is_safe_id("../escape"));
+  CHECK(!is_safe_id("a/b"));
+  CHECK(!is_safe_id("a\\b"));
+  CHECK(!is_safe_id("a..b"));
+  CHECK(!is_safe_id(".hidden"));
+  CHECK(!is_safe_id("has space"));
+  CHECK(!is_safe_id("has\nnewline"));
+  CHECK(!is_safe_id("has\ttab"));
+  CHECK(!is_safe_id(std::string("nul\0byte", 8)));
+  CHECK(!is_safe_id(std::string(129, 'a')));
+
+  CHECK(is_safe_id("a"));
+  CHECK(is_safe_id("agi-math-formal-proof"));
+  CHECK(is_safe_id("card_v1.2-beta"));
+  CHECK(is_safe_id(std::string(128, 'z')));
+
+  // save_ncrt and save_source_json fail closed on unsafe IDs without creating files.
+  neutr::cartridge::Cartridge bad;
+  bad.id = "../pwn";
+  bad.title = "Bad";
+  bool threw_ncrt = false;
+  try {
+    neutr::cartridge::save_ncrt(bad, td + "/should_not_exist.ncrt");
+  } catch (const std::runtime_error&) {
+    threw_ncrt = true;
+  }
+  CHECK(threw_ncrt);
+  CHECK(!std::filesystem::exists(td + "/should_not_exist.ncrt"));
+
+  bool threw_json = false;
+  try {
+    neutr::cartridge::save_source_json(bad, td + "/should_not_exist.json");
+  } catch (const std::runtime_error&) {
+    threw_json = true;
+  }
+  CHECK(threw_json);
+  CHECK(!std::filesystem::exists(td + "/should_not_exist.json"));
+
+  // load_source_json fails closed when JSON contains a path-traversal id or card_id.
+  std::string evil_jp = td + "/evil_src.json";
+  {
+    std::ofstream ofs(evil_jp, std::ios::trunc);
+    ofs << "{\"id\":\"../evil\",\"title\":\"Evil\",\"cards\":[]}\n";
+  }
+  bool threw_load = false;
+  try {
+    (void)neutr::cartridge::load_source_json(evil_jp);
+  } catch (const std::runtime_error&) {
+    threw_load = true;
+  }
+  CHECK(threw_load);
+}
+
+void test_dense_embedding_preservation_on_no_embed(const std::string& td) {
+  neutr::cartridge::Cartridge orig;
+  orig.id = "emb-pack";
+  orig.title = "Embedding Pack";
+  orig.embed_dim = 4;
+  {
+    neutr::cartridge::KnowledgeCard a;
+    a.card_id = "c_keep_1";
+    a.topic = "Alpha";
+    a.content = "Unchanged content alpha.";
+    a.embedding = {1.0f, 0.0f, 0.0f, 0.0f};
+    orig.cards.push_back(a);
+
+    neutr::cartridge::KnowledgeCard b;
+    b.card_id = "c_keep_2";
+    b.topic = "Beta";
+    b.content = "Unchanged content beta.";
+    b.embedding = {0.0f, 1.0f, 0.0f, 0.0f};
+    orig.cards.push_back(b);
+
+    neutr::cartridge::KnowledgeCard c;
+    c.card_id = "c_edit";
+    c.topic = "Gamma";
+    c.content = "Original content gamma.";
+    c.embedding = {0.0f, 0.0f, 1.0f, 0.0f};
+    orig.cards.push_back(c);
+
+    neutr::cartridge::KnowledgeCard d;
+    d.card_id = "c_pruned";
+    d.topic = "Delta";
+    d.content = "Soon pruned card.";
+    d.embedding = {0.0f, 0.0f, 0.0f, 1.0f};
+    orig.cards.push_back(d);
+  }
+  orig.centroid = {0.5f, 0.5f, 0.5f, 0.5f};
+  std::string ncrt_path = td + "/emb-pack.ncrt";
+  neutr::cartridge::save_ncrt(orig, ncrt_path);
+
+  // Simulate --no-embed repack: c_keep_1 & c_keep_2 unchanged (telemetry updated),
+  // c_edit modified (must drop stale embedding), c_pruned removed.
+  neutr::cartridge::Cartridge repacked;
+  repacked.id = orig.id;
+  repacked.title = orig.title;
+  repacked.cards.push_back(orig.cards[0]);
+  repacked.cards[0].embedding.clear();
+  repacked.cards[0].hit_count = 42;
+  repacked.cards.push_back(orig.cards[1]);
+  repacked.cards[1].embedding.clear();
+  repacked.cards.push_back(orig.cards[2]);
+  repacked.cards[2].embedding.clear();
+  repacked.cards[2].content = "Edited content gamma — old embedding must not survive.";
+
+  size_t preserved = neutr::cartridge::preserve_existing_embeddings(repacked, ncrt_path);
+  CHECK(preserved == 2u);
+  CHECK(repacked.embed_dim == 4u);
+  CHECK(repacked.cards[0].embedding.size() == 4u && std::fabs(repacked.cards[0].embedding[0] - 1.0f) < 1e-6f);
+  CHECK(repacked.cards[1].embedding.size() == 4u && std::fabs(repacked.cards[1].embedding[1] - 1.0f) < 1e-6f);
+  CHECK(repacked.cards[2].embedding.empty());
+  // Recomputed centroid from {1,0,0,0} + {0,1,0,0} normalized -> {0.7071, 0.7071, 0, 0}
+  CHECK(repacked.centroid.size() == 4u);
+  CHECK(std::fabs(repacked.centroid[0] - 0.70710678f) < 1e-5f);
+  CHECK(std::fabs(repacked.centroid[1] - 0.70710678f) < 1e-5f);
+  CHECK(std::fabs(repacked.centroid[2]) < 1e-6f);
+  CHECK(std::fabs(repacked.centroid[3]) < 1e-6f);
+
+  // If zero cards survive with matching text, embed_dim and centroid reset cleanly.
+  neutr::cartridge::Cartridge all_edited;
+  all_edited.id = orig.id;
+  all_edited.title = orig.title;
+  all_edited.cards.push_back(repacked.cards[2]);
+  CHECK(neutr::cartridge::preserve_existing_embeddings(all_edited, ncrt_path) == 0u);
+  CHECK(all_edited.embed_dim == 0u);
+  CHECK(all_edited.centroid.empty());
+}
+
+void test_flock_mutual_exclusion(const std::string& td) {
+  std::string lock_path = td + "/.neutr_cartridge.lock";
+  std::string counter_path = td + "/counter.txt";
+  {
+    std::ofstream ofs(counter_path, std::ios::trunc);
+    ofs << "0\n";
+  }
+
+  constexpr int kThreads = 4;
+  constexpr int kIters = 25;
+  std::vector<std::thread> workers;
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&]() {
+      for (int i = 0; i < kIters; ++i) {
+        neutr::http::ScopedFileLock flk(lock_path);
+        int val = 0;
+        {
+          std::ifstream ifs(counter_path);
+          ifs >> val;
+        }
+        ++val;
+        std::ofstream ofs(counter_path, std::ios::trunc);
+        ofs << val << "\n";
+        ofs.flush();
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+
+  int final_val = 0;
+  {
+    std::ifstream ifs(counter_path);
+    ifs >> final_val;
+  }
+  CHECK(final_val == kThreads * kIters);
+}
+
+void test_utf8_and_closing_tag_safe_truncation(const std::string& td) {
+  // 1) utf8_safe_truncate across 1-, 2-, 3-, and 4-byte UTF-8 sequences at every byte boundary.
+  std::string mixed = "a\xC3\xA9" "b\xE2\x82\xAC" "c\xF0\x9F\x9A\x80" "d";
+  CHECK(is_valid_utf8(mixed));
+  for (size_t cut = 0; cut <= mixed.size() + 2; ++cut) {
+    std::string tr = neutr::knowledge::utf8_safe_truncate(mixed, cut);
+    CHECK(tr.size() <= cut);
+    CHECK(is_valid_utf8(tr));
+  }
+  // Specifically verify dangling lead byte of 3-byte '€' (0xE2) is dropped cleanly:
+  // "a"(1) + "é"(2) + "b"(1) = 4 bytes; cut at 5 lands on 0xE2, cut at 6 on 0x82, cut at 7 keeps full '€'.
+  CHECK(neutr::knowledge::utf8_safe_truncate(mixed, 5) == "a\xC3\xA9" "b");
+  CHECK(neutr::knowledge::utf8_safe_truncate(mixed, 6) == "a\xC3\xA9" "b");
+  CHECK(neutr::knowledge::utf8_safe_truncate(mixed, 7) == "a\xC3\xA9" "b\xE2\x82\xAC");
+
+  // 2) wrap_tagged_block_bounded never chops closing tags or splits UTF-8.
+  std::string utf8_payload;
+  for (int i = 0; i < 40; ++i) utf8_payload += "Euro=\xE2\x82\xAC Rocket=\xF0\x9F\x9A\x80 ";
+  std::string ext = neutr::knowledge::wrap_tagged_block_bounded(
+      "[EXTERNAL_RETRIEVAL_UNTRUSTED]\n", utf8_payload, "[/EXTERNAL_RETRIEVAL_UNTRUSTED]", 120);
+  CHECK(ext.size() <= 120u);
+  CHECK(is_valid_utf8(ext));
+  CHECK(ext.rfind("[/EXTERNAL_RETRIEVAL_UNTRUSTED]") ==
+        ext.size() - std::strlen("[/EXTERNAL_RETRIEVAL_UNTRUSTED]"));
+
+  std::string docs = neutr::knowledge::wrap_tagged_block_bounded(
+      "[LOCAL_DOCS]\n", utf8_payload, "[/LOCAL_DOCS]\n", 95);
+  CHECK(docs.size() <= 95u);
+  CHECK(is_valid_utf8(docs));
+  CHECK(docs.rfind("[/LOCAL_DOCS]\n") == docs.size() - std::strlen("[/LOCAL_DOCS]\n"));
+
+  // 3) render_canonical_kv_block bounded truncation preserves [/NEUTR_KV_CARTRIDGE] and UTF-8.
+  neutr::cartridge::Cartridge c;
+  c.id = "utf8-cart";
+  c.title = "UTF-8 Cartridge";
+  c.keywords = {"euro", "quantum", "photon"};
+  {
+    neutr::cartridge::KnowledgeCard k;
+    k.card_id = "c1";
+    k.topic = "Multibyte Quantum Optics";
+    k.tags = {"quantum", "photon"};
+    k.content = utf8_payload;
+    k.zone = neutr::cartridge::ZONE_A_IMMUTABLE_CANON;
+    c.cards.push_back(std::move(k));
+  }
+  std::string kv_bounded = neutr::cartridge::render_canonical_kv_block(c, 0, 180);
+  CHECK(kv_bounded.size() <= 180u);
+  CHECK(is_valid_utf8(kv_bounded));
+  CHECK(kv_bounded.rfind("[/NEUTR_KV_CARTRIDGE]") ==
+        kv_bounded.size() - std::strlen("[/NEUTR_KV_CARTRIDGE]"));
+
+  // 4) KnowledgeRouter::resolve with tight verified/cartridge caps preserves ALL closing tags.
+  std::string cdir = td + "/trunc_carts";
+  std::string ddir = td + "/trunc_docs";
+  std::filesystem::create_directories(cdir);
+  std::filesystem::create_directories(ddir);
+  neutr::cartridge::save_ncrt(c, cdir + "/utf8-cart.ncrt");
+  {
+    std::ofstream ofs(ddir + "/utf8_notes.md", std::ios::trunc);
+    ofs << "# Quantum Photon Notes\n" << utf8_payload << "\n";
+  }
+  neutr::knowledge::RouterConfig rcfg;
+  rcfg.cartridge_dir = cdir;
+  rcfg.local_doc_dirs = {ddir};
+  rcfg.max_cartridge_chars = 180;
+  rcfg.max_verified_chars = 220;
+  neutr::knowledge::KnowledgeRouter router(rcfg);
+  auto dec = router.resolve("Compute quantum photon energy with the Planck constant from utf8 notes.");
+  CHECK(dec.system_kv_cartridge.size() <= 180u);
+  CHECK(is_valid_utf8(dec.system_kv_cartridge));
+  CHECK(dec.system_kv_cartridge.find("[/NEUTR_KV_CARTRIDGE]") != std::string::npos);
+  CHECK(dec.verified_context.size() <= 220u);
+  CHECK(is_valid_utf8(dec.verified_context));
+  if (dec.verified_context.find("[DETERMINISTIC_SCIENCE_ORACLE]") != std::string::npos) {
+    CHECK(dec.verified_context.find("[/DETERMINISTIC_SCIENCE_ORACLE]") != std::string::npos);
+  }
+  if (dec.verified_context.find("[LOCAL_DOCS]") != std::string::npos) {
+    CHECK(dec.verified_context.find("[/LOCAL_DOCS]") != std::string::npos);
+  }
+}
+
+void test_routing_expired_skip_and_lexical_threshold(const std::string& td) {
+  std::string dir = td + "/route_edge";
+  std::filesystem::create_directories(dir);
+
+  // 1) Cartridge whose only card is an expired Zone-B card must NEVER be mounted.
+  neutr::cartridge::Cartridge expired_only;
+  expired_only.id = "expired-only";
+  expired_only.title = "Expired Telemetry Pack";
+  expired_only.description = "superluminal xylophone calibration";
+  expired_only.keywords = {"superluminal", "xylophone", "calibration"};
+  {
+    neutr::cartridge::KnowledgeCard k;
+    k.card_id = "old_b";
+    k.topic = "Superluminal Xylophone";
+    k.content = "Expired content.";
+    k.zone = neutr::cartridge::ZONE_B_LIVING;
+    k.valid_until_ts = 1000LL;
+    expired_only.cards.push_back(std::move(k));
+  }
+  neutr::cartridge::save_ncrt(expired_only, dir + "/expired-only.ncrt");
+
+  // Empty cartridge (0 cards) must NEVER be mounted.
+  neutr::cartridge::Cartridge empty_cart;
+  empty_cart.id = "empty-pack";
+  empty_cart.title = "Empty Pack";
+  empty_cart.keywords = {"xylophone", "calibration"};
+  neutr::cartridge::save_ncrt(empty_cart, dir + "/empty-pack.ncrt");
+
+  neutr::cartridge::CartridgeLibrary lib;
+  CHECK(lib.load_directory(dir) == 2u);
+  CHECK(!lib.route("superluminal xylophone calibration", "auto", 3, 0.10, 2).matched);
+  CHECK(!lib.route("superluminal xylophone calibration", "expired-only").matched);
+  CHECK(!lib.route("xylophone calibration", "empty-pack").matched);
+
+  // 2) Lexical-only KnowledgeRouter uses aligned 0.24 threshold (while dense keeps 0.30).
+  std::string lex_dir = td + "/lex_thr";
+  std::filesystem::create_directories(lex_dir);
+  neutr::cartridge::Cartridge lex_c;
+  lex_c.id = "lex-pack";
+  lex_c.title = "Quasar";
+  lex_c.description = "Astrophysics";
+  lex_c.embed_dim = 4;
+  lex_c.centroid = {1.0f, 0.0f, 0.0f, 0.0f};
+  {
+    neutr::cartridge::KnowledgeCard k;
+    k.card_id = "c1";
+    k.topic = "Quasar";
+    k.content = "Accretion";
+    k.embedding = {1.0f, 0.0f, 0.0f, 0.0f};
+    k.zone = neutr::cartridge::ZONE_A_IMMUTABLE_CANON;
+    lex_c.cards.push_back(std::move(k));
+  }
+  neutr::cartridge::save_ncrt(lex_c, lex_dir + "/lex-pack.ncrt");
+
+  // Query has 4 unique non-stop tokens; only "quasar" matches once -> lexical score = 1.0 / 4.0 = 0.25.
+  // 0.25 is in [0.24, 0.30): mounts in lexical-only mode (!has_dense), rejected in dense mode (0.30)!
+  neutr::knowledge::RouterConfig default_cfg;
+  default_cfg.cartridge_dir = lex_dir;
+  neutr::knowledge::KnowledgeRouter router(default_cfg);
+  auto lex_dec = router.resolve("quasar zebra dolphin origami", "cartridge_only");
+  CHECK(lex_dec.cartridge_id == "lex-pack");
+  CHECK(lex_dec.cartridge_score >= 0.24 && lex_dec.cartridge_score < 0.30);
+
+  // With a dense query embedding having cosine = 0.20 against centroid/card:
+  // max_card = 0.68*0.20 + 0.32*0.25 = 0.216;
+  // score = max(0.55*0.20 + 0.45*0.216, 0.30*0.20 + 0.70*0.25) = max(0.2072, 0.235) < 0.30 -> not mounted!
+  // With cosine = 0.35: score = max(0.55*0.35 + 0.45*(0.68*0.35 + 0.32*0.25), 0.30*0.35 + 0.70*0.25)
+  //       = max(0.3356, 0.28) >= 0.30 -> mounted!
+  // With cosine = 0.28: score = max(0.55*0.28 + 0.45*(0.68*0.28 + 0.32*0.25), 0.30*0.28 + 0.70*0.25)
+  //       = max(0.27568, 0.259) = 0.2757 (in [0.24, 0.30)) -> rejected because dense threshold is 0.30!
+  auto dense_reject = router.resolve(
+      "quasar zebra dolphin origami", "cartridge_only", "auto", {0.28f, 0.96f, 0.0f, 0.0f});
+  CHECK(dense_reject.cartridge_id.empty());
+  auto dense_accept = router.resolve(
+      "quasar zebra dolphin origami", "cartridge_only", "auto", {0.40f, 0.916515f, 0.0f, 0.0f});
+  CHECK(dense_accept.cartridge_id == "lex-pack");
 }
 
 void test_ncrt_roundtrip_and_crc32(const std::string& td) {
@@ -222,6 +665,10 @@ void test_source_json_roundtrip(const std::string& td) {
     k.tags = {"jarzynski", "nonequilibrium"};
     k.content = "exp(-beta * Delta F) = <exp(-beta * W)> holds for arbitrary driving protocols.";
     k.zone = neutr::cartridge::ZONE_A_IMMUTABLE_CANON;
+    k.hit_count = 11;
+    k.verified_pass_hits = 9;
+    k.verified_fail_hits = 2;
+    k.last_hit_ts = 1700000999LL;
     c.cards.push_back(std::move(k));
   }
   std::string jp = td + "/thermo.json";
@@ -231,6 +678,10 @@ void test_source_json_roundtrip(const std::string& td) {
   CHECK(loaded.cards.size() == 1u);
   CHECK(loaded.cards[0].zone == neutr::cartridge::ZONE_A_IMMUTABLE_CANON);
   CHECK(loaded.cards[0].card_id == "jarzynski");
+  CHECK(loaded.cards[0].hit_count == 11u);
+  CHECK(loaded.cards[0].verified_pass_hits == 9u);
+  CHECK(loaded.cards[0].verified_fail_hits == 2u);
+  CHECK(loaded.cards[0].last_hit_ts == 1700000999LL);
 }
 
 void test_knowledge_router_and_request_injection(const std::string& td) {
@@ -321,6 +772,25 @@ void test_knowledge_router_and_request_injection(const std::string& td) {
   // Per-turn oracle & local doc snippets land cleanly on the user turn
   CHECK(usr_msg.find("[DETERMINISTIC_SCIENCE_ORACLE]") != std::string::npos);
   CHECK(usr_msg.find("[LOCAL_DOCS]") != std::string::npos);
+
+  // 4) RadixCoW byte-for-byte prefix parity between default prewarm-kv and inject_into_openai_request
+  //    when no existing system message is present, plus explicit empty preamble preservation.
+  auto req_no_sys = neutr::json::parse(
+      "{\"model\":\"muse-glimmer-1.5-30b-neutr\","
+      "\"messages\":[{\"role\":\"user\",\"content\":\"Compute Purcell enhancement.\"}]}");
+  neutr::knowledge::inject_into_openai_request(req_no_sys, dec);
+  std::string injected_sys = req_no_sys.get("messages").arr[0].get("content").as_string();
+  std::string prewarm_default =
+      neutr::cartridge::format_cartridge_system_prompt(dec.system_kv_cartridge, "", false);
+  CHECK(injected_sys == prewarm_default);
+  CHECK(injected_sys ==
+        (std::string(neutr::cartridge::kDefaultCartridgeSystemPreamble) + "\n\n" + dec.system_kv_cartridge));
+  std::string prewarm_empty =
+      neutr::cartridge::format_cartridge_system_prompt(dec.system_kv_cartridge, "", true);
+  CHECK(prewarm_empty == dec.system_kv_cartridge);
+  std::string prewarm_custom =
+      neutr::cartridge::format_cartridge_system_prompt(dec.system_kv_cartridge, "Custom.", true);
+  CHECK(prewarm_custom == ("Custom.\n\n" + dec.system_kv_cartridge));
 }
 
 void test_serve_proxy_loopback(const std::string& td) {
@@ -437,8 +907,10 @@ void test_serve_proxy_loopback(const std::string& td) {
     CHECK(fwd.get("orbital_delta_recall").as_bool());
     CHECK(!fwd.has("include_knowledge_telemetry"));
     CHECK(fwd.get("messages").arr[0].get("role").as_string() == "system");
-    CHECK(fwd.get("messages").arr[0].get("content").as_string().find("[NEUTR_KV_CARTRIDGE id=compiler-ssa") !=
-          std::string::npos);
+    auto loaded_ssa = neutr::cartridge::load_ncrt_fail_closed(cdir + "/compiler-ssa.ncrt");
+    std::string expected_sys = neutr::cartridge::format_cartridge_system_prompt(
+        neutr::cartridge::render_canonical_kv_block(loaded_ssa));
+    CHECK(fwd.get("messages").arr[0].get("content").as_string() == expected_sys);
   }
 
   // 5) SSE streaming passthrough ("stream": true)
@@ -465,9 +937,15 @@ int main() {
   std::filesystem::create_directories(td);
 
   test_json_depth_and_utf8();
+  test_http_ipv6_parse_url();
+  test_safe_id_and_traversal_guards(td);
   test_ncrt_roundtrip_and_crc32(td);
+  test_dense_embedding_preservation_on_no_embed(td);
+  test_flock_mutual_exclusion(td);
   test_hybrid_routing_and_hot_sync(td);
   test_source_json_roundtrip(td);
+  test_utf8_and_closing_tag_safe_truncation(td);
+  test_routing_expired_skip_and_lexical_threshold(td);
   test_knowledge_router_and_request_injection(td);
   test_serve_proxy_loopback(td);
 

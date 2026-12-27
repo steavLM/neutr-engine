@@ -69,8 +69,8 @@ concurrent readers executing `maybe_hot_sync()` never observe partial files.
 
 | Zone | Value | Mutability | TTL Expiry | Lift Pruning |
 | --- | ---: | --- | --- | --- |
-| **Zone A (Immutable Canon)** | `0` | Automated Zone-B upserts stage `<cartridge>.<card>.proposal.json` instead of mutating canon | Immune | Always preserved |
-| **Zone B (Living)** | `1` | Consolidation-first `upsert` merges into highest-scoring pack (`>= --merge-threshold`) or creates a new pack | Excluded from routing and KV rendering once `valid_until_ts < now` | Pruned when expired or `hit_count >= min_hits` and `verified_pass_hits / hit_count < min_lift` (archived to `_pruned_zone_b_archive.jsonl`) |
+| **Zone A (Immutable Canon)** | `0` | Automated `upsert` calls stage `<cartridge>.<card>.proposal.json` instead of mutating canon (even if `--card-json` specifies `"zone": 0`); explicit `--allow-zone-a-write` is required to update Zone-A in place | Immune | Always preserved |
+| **Zone B (Living)** | `1` | Consolidation-first `upsert` updates existing `card_id` in place (preserving telemetry), or merges into highest-scoring pack (`>= --merge-threshold`), or creates a new pack | Excluded from routing and KV rendering once `valid_until_ts < now` | Pruned when expired or `hit_count >= min_hits` and `verified_pass_hits / hit_count < min_lift` (archived to `_pruned_zone_b_archive.jsonl`) |
 
 ### Telemetry Loop (Optional)
 
@@ -101,9 +101,12 @@ neutr-cartridge prune-low-lift ./packs ./packed --min-hits 20 --min-lift 0.05 --
 2. **Scoring:**
    - When embeddings are present (via `--embed-url` or caller-supplied
      `precomputed_query_emb`), scores cards with `0.68 * dense_cosine + 0.32 * lexical`
-     using a contiguous flat `float32` matrix across all loaded cartridges.
-   - When no embedding endpoint is configured, falls back seamlessly to pure
-     zero-network BM25-like lexical scoring.
+     for both cartridge selection and per-card ranking using a contiguous flat
+     `float32` matrix across all loaded cartridges (default `KnowledgeRouter`
+     threshold: `0.30`).
+   - When no embedding endpoint is configured (`--no-embed`), falls back
+     seamlessly to pure zero-network BM25-like lexical scoring (aligned default
+     threshold: `0.24`), and skips any cartridge with zero non-expired cards.
 3. **Multi-Cartridge Mounting:** Mounts the primary match plus complementary
    secondary cartridges clearing `max(min_threshold, 0.85 * best_score)` up to
    `max_cartridges`.
@@ -238,5 +241,8 @@ neutr-cartridge serve /var/lib/neutr/packed \
 - **Life Sciences, Chemistry & Medicine:** `agi-bio-chem-materials`, `phd-organic-inorganic-spectroscopy`, `phd-genetics-evolution-ecology`, `phd-medicine-anatomy-biochem`, `phd-neuroscience-cogsci-psych`
 - **Humanities, Law & Operations:** `phd-classics-literature-art-music`, `phd-history-law-geopolitics`, `startup-founder-os`
 
-All starter packs are verified during `make hygiene` and can be compiled locally
-with `make -C cartridges pack-starter`.
+All starter packs can be compiled and CRC32-verified locally with
+`make -C cartridges pack-starter`; the standalone CLI, binary codec, governance
+invariants, and router proxy are tested by `make -C cartridges test` and
+`make test-host` (with `make hygiene` enforcing repository-level SPDX, link,
+path, and secret hygiene).
