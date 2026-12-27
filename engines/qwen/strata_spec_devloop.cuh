@@ -5508,8 +5508,10 @@ struct StrataSpecDevLoop {
     const bool ovl_map_on = (ovl_draft_on && sdl_ovl_map_enabled());
     const int32_t ovl_tree_expl = sdl_ovl_tree_explicit();
     const bool eff_ovl_tree_en = (ovl_tree_expl >= 0) ? (ovl_tree_expl != 0) : ovl_map_on;
-    const uint64_t key = (static_cast<uint64_t>(async_gram_on ? static_cast<uint32_t>(gm_slot_id & 0x7F) : 0u) << 36) |
-                         (static_cast<uint64_t>(async_gram_on ? 1ULL : 0ULL) << 35) |
+    // Slot ID is read dynamically from &d_ctl->slot_id inside the graph so one
+    // captured single-slot graph serves all 64 slots under async grammar.
+    (void)gm_slot_id;
+    const uint64_t key = (static_cast<uint64_t>(async_gram_on ? 1ULL : 0ULL) << 35) |
                          (static_cast<uint64_t>(ovl_map_on ? 1ULL : 0ULL) << 34) |
                          (static_cast<uint64_t>(wide_tree_s16_on ? 1ULL : 0ULL) << 33) |
                          (static_cast<uint64_t>(hop2_selfkv_on ? 1ULL : 0ULL) << 32) |
@@ -5652,7 +5654,7 @@ struct StrataSpecDevLoop {
             E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch,
             E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
             E.gm_rt.d_slot_active, E.gm_rt.d_slot_gen,
-            gm_slot_id, 0ULL, E.d_step_toks, S, nullptr, d_gm_tree_parent, 1);
+            0, 0ULL, E.d_step_toks, S, nullptr, d_gm_tree_parent, 1, &d_ctl->slot_id);
       }
       if (ple_enabled) {
         k_sdl_ple_lookup_batch<<<static_cast<unsigned>(S), 512, 0, st>>>(
@@ -5670,7 +5672,7 @@ struct StrataSpecDevLoop {
             E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
       }
       if (async_gram_on || is_sampled) {
-        const bool use_splitv_p1 = (S <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        const bool use_splitv_p1 = (S <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
         const bool use_splitv_p2 = (is_sampled && use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
         if (use_splitv_p1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(S)), 256, 0, st>>>(
@@ -5754,9 +5756,9 @@ struct StrataSpecDevLoop {
             E.df2.d_b_pos0, E.df2.d_b_inj_slot_id, inj_pad,
             E.d_sdl_hist_len, kMaxBatchSlots + 1);
         neutr_grammar::k_neutr_grammar_record_commit_single<<<1, 64, 0, st>>>(
-            E.gm_rt.d_cur_epoch, gm_slot_id, d_gm_round_n, d_gm_round_toks,
+            E.gm_rt.d_cur_epoch, 0, d_gm_round_n, d_gm_round_toks,
             E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
-            0, E.gm_rt.d_fail_closed);
+            0, E.gm_rt.d_fail_closed, &d_ctl->slot_id);
       }
       if (dyn_on) {
         k_df2_dyn_ctx_append_toks<<<1, 256, 0, st>>>(
@@ -6308,7 +6310,7 @@ struct StrataSpecDevLoop {
                                          nullptr, nullptr, -1, nullptr, nullptr, nullptr, T,
                                          (m_eff == s_br) ? d_tas : nullptr, 0, nullptr, 2);
             if (is_sampled && !use_fused_topk) {
-              const bool use_splitv_p1 = (m_eff <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+              const bool use_splitv_p1 = (m_eff <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
               const bool use_splitv_p2 = (use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
               if (use_splitv_p1) {
                 k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(m_eff)), 256, 0, E.stream>>>(
@@ -6529,7 +6531,7 @@ struct StrataSpecDevLoop {
             E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch,
             E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
             E.gm_rt.d_slot_active, E.gm_rt.d_slot_gen,
-            gm_slot_id, 0ULL, E.d_step_toks, s_br, nullptr, d_gm_tree_parent, 1);
+            0, 0ULL, E.d_step_toks, s_br, nullptr, d_gm_tree_parent, 1, &d_ctl->slot_id);
       }
       if (ple_enabled) {
         if (devloop_tm_on) k_sdl_ts_mark<<<1, 32, 0, E.stream>>>(d_ctl, 0);
@@ -6554,7 +6556,7 @@ struct StrataSpecDevLoop {
             E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
       }
       if (async_gram_on || (is_sampled && !use_fused_topk)) {
-        const bool use_splitv_p1 = (s_br <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        const bool use_splitv_p1 = (s_br <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
         const bool use_splitv_p2 = (is_sampled && use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
         if (use_splitv_p1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(s_br)), 256, 0, E.stream>>>(
@@ -6665,9 +6667,9 @@ struct StrataSpecDevLoop {
             E.df2.d_b_pos0, E.df2.d_b_inj_slot_id, pad_br,
             E.d_sdl_hist_len, kMaxBatchSlots + 1);
         neutr_grammar::k_neutr_grammar_record_commit_single<<<1, 64, 0, E.stream>>>(
-            E.gm_rt.d_cur_epoch, gm_slot_id, d_gm_round_n, d_gm_round_toks,
+            E.gm_rt.d_cur_epoch, 0, d_gm_round_n, d_gm_round_toks,
             E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
-            0, E.gm_rt.d_fail_closed);
+            0, E.gm_rt.d_fail_closed, &d_ctl->slot_id);
       }
       // [Galaxy G2.2] On-device dynamic p_min emit/ms bandit update (0 host sync, opt-in STRATA_DYN_PMIN=1)
       if (dyn_pmin_state.enabled && dyn_pmin_state.d_slots != nullptr) {
@@ -7373,7 +7375,7 @@ struct StrataSpecDevLoop {
         neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((E.cfg.vocab + 255) / 256), static_cast<unsigned>(M_tot)), 256, 0, st>>>(
             E.d_logits, E.cfg.vocab, E.cfg.vocab, 0,
             E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
-        const bool use_splitv_p1_b = (M_tot <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        const bool use_splitv_p1_b = (M_tot <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
         if (use_splitv_p1_b) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_tot)), 256, 0, st>>>(
               E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
@@ -7577,7 +7579,7 @@ struct StrataSpecDevLoop {
         neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((E.cfg.vocab + 255) / 256), static_cast<unsigned>(M_tot)), 256, 0, E.stream>>>(
             E.d_logits, E.cfg.vocab, E.cfg.vocab, 0,
             E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
-        const bool use_splitv_p1_b = (M_tot <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        const bool use_splitv_p1_b = (M_tot <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
         if (use_splitv_p1_b) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_tot)), 256, 0, E.stream>>>(
               E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
@@ -8917,7 +8919,7 @@ struct SparseSelfSpecState {
       const bool use_fused_greedy = (!is_sampled && E.lm_head.qtype == GGML_NVFP4 && E.d_flm_val != nullptr && E.d_hc_gate != nullptr);
       E.enqueue_cuda_forward_batch(S_ver, use_fused_greedy ? 5 : 4, true, false, true, S_ver);
       if (!use_fused_greedy) {
-        const bool use_sp1 = (S_ver <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        const bool use_sp1 = (S_ver <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
         const bool use_sp2 = (use_sp1 && is_sampled && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
         if (use_sp1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(S_ver)), 256, 0, E.stream>>>(

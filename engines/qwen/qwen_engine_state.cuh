@@ -2594,6 +2594,9 @@ struct Qwen38Engine {
 
   // Lossless KV + GDN codec workspace (0 B VRAM when mode == OFF)
   neutr_kv_codec::GpuCodecWorkspace kv_codec{};
+#ifdef STRATA_GPU
+  uint8_t* d_ckpt_zero64 = nullptr;  // Lazy 64-byte zero pad for GPU-gathered checkpoint export
+#endif
 
   // Async mid-graph MappedHost grammar mailbox (0 B idle memory until lazily initialized)
   std::mutex gm_mu;

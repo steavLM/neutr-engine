@@ -351,6 +351,112 @@ GLIMMER_API int32_t glimmer_host_prefix_save(
                               : -1;
 
   try {
+    auto build_glimmer_descs = [&](neutr_kv_codec::NeutrSpanDesc (&descs)[8]) -> uint32_t {
+      uint32_t ndescs = 0u;
+      uint64_t cursor = 0u;
+      auto push_span = [&](uint64_t len, neutr_kv_codec::SpanKind kind,
+                           uint16_t block_bytes = 0u, uint16_t cols = 0u,
+                           uint16_t stride = 0u, uint8_t scale_w = 0u) {
+        if (len == 0u) return;
+        neutr_kv_codec::NeutrSpanDesc& d = descs[ndescs++];
+        d.byte_offset = cursor;
+        d.byte_len    = len;
+        d.kind        = static_cast<uint8_t>(kind);
+        d.scale_w     = scale_w;
+        d.cols        = cols;
+        d.stride      = stride;
+        d.block_bytes = block_bytes;
+        cursor += len;
+      };
+      push_span(static_cast<uint64_t>(sizeof(HostPrefixV3Header)), neutr_kv_codec::SpanKind::Bytes);
+      push_span(static_cast<uint64_t>(swa_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
+      if (glob_bytes > 0ull) {
+        if (eff_gmode == glimmer_attn::GlobalKVMode::NVFP4_UNIT && (glob_bytes % 2304ull) == 0ull) {
+          push_span(static_cast<uint64_t>(glob_bytes), neutr_kv_codec::SpanKind::PageSplit,
+                    /*block_bytes=*/2304u, /*cols=*/2048u, /*stride=*/2304u, /*scale_w=*/1u);
+        } else {
+          push_span(static_cast<uint64_t>(glob_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
+        }
+      }
+      push_span(static_cast<uint64_t>(2ull * df2_one), neutr_kv_codec::SpanKind::ByteShuffle2);
+      push_span(static_cast<uint64_t>(last_hid_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
+      return ndescs;
+    };
+
+    // Direct GPU-gathered NTLK compression for single-GPU mode: avoids host
+    // raw buffer allocation and eliminates D2H + H2D raw staging bounces.
+    if (cmode == neutr_kv_codec::CodecMode::GPU && !h->is_tp()) {
+      neutr_kv_codec::DeviceCopyOp ops[kNumSwaLayers + kNumGlobLayers + 4]{};
+      uint32_t nops = 0u;
+      uint64_t raw_off = static_cast<uint64_t>(sizeof(HostPrefixV3Header));
+
+      const size_t swa_per_layer = swa_bytes / static_cast<size_t>(kNumSwaLayers);
+      for (int32_t s = 0; s < kNumSwaLayers && swa_per_layer > 0; ++s) {
+        const uint8_t* src_s = reinterpret_cast<const uint8_t*>(h->kv.swa_base_ptr()) +
+                               (static_cast<size_t>(slot_id) * kNumSwaLayers + s) * h->kv.swa_layer_bytes;
+        ops[nops++] = neutr_kv_codec::DeviceCopyOp{src_s, raw_off, static_cast<uint64_t>(swa_per_layer)};
+        raw_off += static_cast<uint64_t>(swa_per_layer);
+      }
+
+      const size_t glob_per_layer = glob_bytes / static_cast<size_t>(kNumGlobLayers);
+      for (int32_t g = 0; g < kNumGlobLayers && glob_per_layer > 0; ++g) {
+        const uint8_t* src_g = h->kv.global_base_bytes() +
+                               (static_cast<size_t>(slot_id) * kNumGlobLayers + g) * h->kv.global_layer_bytes;
+        ops[nops++] = neutr_kv_codec::DeviceCopyOp{src_g, raw_off, static_cast<uint64_t>(glob_per_layer)};
+        raw_off += static_cast<uint64_t>(glob_per_layer);
+      }
+
+      if (df2_one > 0) {
+        const size_t df2_slot_elems = static_cast<size_t>(df2_slices) * df2_swa * 128;
+        const __half* src_k = h->dflash.d_kc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
+        const __half* src_v = h->dflash.d_vc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
+        if (df2_toks == df2_swa) {
+          ops[nops++] = neutr_kv_codec::DeviceCopyOp{src_k, raw_off, static_cast<uint64_t>(df2_one)};
+          raw_off += static_cast<uint64_t>(df2_one);
+          ops[nops++] = neutr_kv_codec::DeviceCopyOp{src_v, raw_off, static_cast<uint64_t>(df2_one)};
+          raw_off += static_cast<uint64_t>(df2_one);
+        } else {
+          __half* d_pk_k = reinterpret_cast<__half*>(h->d_df2_taps);
+          __half* d_pk_v = d_pk_k + (df2_one / sizeof(__half));
+          dim3 g_pk(static_cast<unsigned>((df2_toks + 3) / 4), static_cast<unsigned>(df2_slices));
+          k_glimmer_df2_kv_pack_compact<<<g_pk, 64u, 0, h->stream>>>(src_k, d_pk_k, df2_toks, df2_swa);
+          k_glimmer_df2_kv_pack_compact<<<g_pk, 64u, 0, h->stream>>>(src_v, d_pk_v, df2_toks, df2_swa);
+          ops[nops++] = neutr_kv_codec::DeviceCopyOp{d_pk_k, raw_off, static_cast<uint64_t>(2ull * df2_one)};
+          raw_off += static_cast<uint64_t>(2ull * df2_one);
+        }
+      }
+
+      if (has_last_hidden && last_hid_bytes > 0) {
+        ops[nops++] = neutr_kv_codec::DeviceCopyOp{
+            h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
+            raw_off,
+            static_cast<uint64_t>(last_hid_bytes)};
+        raw_off += static_cast<uint64_t>(last_hid_bytes);
+      }
+
+      neutr_kv_codec::NeutrSpanDesc descs[8]{};
+      const uint32_t ndescs = build_glimmer_descs(descs);
+      size_t written = 0u;
+      const int32_t erc = h->kv_codec.encode_gpu_gathered(
+          reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr),
+          ops, nops, raw_total,
+          descs, ndescs,
+          static_cast<uint8_t*>(host_buf), buf_cap, &written,
+          static_cast<void*>(h->stream));
+      if (erc == neutr_kv_codec::kOk) {
+        *out_bytes = written;
+        return GLIMMER_OK;
+      }
+      if (erc != neutr_kv_codec::kErrUnsupported) {
+        *out_bytes = 0u;
+        if (erc == neutr_kv_codec::kErrBufSmall) return GLIMMER_ERR_BUFFER_SMALL;
+        if (erc == neutr_kv_codec::kErrInvalidArg || erc == neutr_kv_codec::kErrBadDescs) {
+          return GLIMMER_ERR_INVALID_ARG;
+        }
+        return GLIMMER_ERR_CUDA;
+      }
+    }
+
     std::vector<uint8_t> raw_vec;
     uint8_t* dst = nullptr;
     if (cmode == neutr_kv_codec::CodecMode::OFF) {
@@ -400,7 +506,7 @@ GLIMMER_API int32_t glimmer_host_prefix_save(
         cudaMemcpyAsync(dst, src_k, df2_one, cudaMemcpyDeviceToHost, h->stream);
         cudaMemcpyAsync(dst + df2_one, src_v, df2_one, cudaMemcpyDeviceToHost, h->stream);
       } else {
-        // Reuse d_df2_taps (136 MiB scratch >> 40 MiB max) as contiguous pack buffer -> ZERO cudaMalloc!
+        // Reuse d_df2_taps scratch as contiguous pack buffer with zero cudaMalloc.
         __half* d_pk_k = reinterpret_cast<__half*>(h->d_df2_taps);
         __half* d_pk_v = d_pk_k + (df2_one / sizeof(__half));
         dim3 g_pk(static_cast<unsigned>((df2_toks + 3) / 4), static_cast<unsigned>(df2_slices));
@@ -424,35 +530,7 @@ GLIMMER_API int32_t glimmer_host_prefix_save(
     }
     if (cmode != neutr_kv_codec::CodecMode::OFF) {
       neutr_kv_codec::NeutrSpanDesc descs[8]{};
-      uint32_t ndescs = 0u;
-      uint64_t cursor = 0u;
-      auto push_span = [&](uint64_t len, neutr_kv_codec::SpanKind kind,
-                           uint16_t block_bytes = 0u, uint16_t cols = 0u,
-                           uint16_t stride = 0u, uint8_t scale_w = 0u) {
-        if (len == 0u) return;
-        neutr_kv_codec::NeutrSpanDesc& d = descs[ndescs++];
-        d.byte_offset = cursor;
-        d.byte_len    = len;
-        d.kind        = static_cast<uint8_t>(kind);
-        d.scale_w     = scale_w;
-        d.cols        = cols;
-        d.stride      = stride;
-        d.block_bytes = block_bytes;
-        cursor += len;
-      };
-      push_span(static_cast<uint64_t>(sizeof(HostPrefixV3Header)), neutr_kv_codec::SpanKind::Bytes);
-      push_span(static_cast<uint64_t>(swa_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
-      if (glob_bytes > 0ull) {
-        if (eff_gmode == glimmer_attn::GlobalKVMode::NVFP4_UNIT && (glob_bytes % 2304ull) == 0ull) {
-          push_span(static_cast<uint64_t>(glob_bytes), neutr_kv_codec::SpanKind::PageSplit,
-                    /*block_bytes=*/2304u, /*cols=*/2048u, /*stride=*/2304u, /*scale_w=*/1u);
-        } else {
-          push_span(static_cast<uint64_t>(glob_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
-        }
-      }
-      push_span(static_cast<uint64_t>(2ull * df2_one), neutr_kv_codec::SpanKind::ByteShuffle2);
-      push_span(static_cast<uint64_t>(last_hid_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
-
+      const uint32_t ndescs = build_glimmer_descs(descs);
       size_t written = 0u;
       const int32_t erc = h->kv_codec.encode_bytes(
           raw_vec.data(), raw_vec.size(), descs, ndescs,
@@ -615,24 +693,29 @@ GLIMMER_API int32_t glimmer_host_prefix_load(
       return GLIMMER_ERR_BAD_FORMAT;
     }
 
-    glimmer_attn::GlimmerKVPrefixSnapshot snap;
-    snap.seq_len           = hdr.seq_len;
-    snap.num_swa_layers    = kNumSwaLayers;
-    snap.num_global_layers = kNumGlobLayers;
-    snap.global_mode       = static_cast<glimmer_attn::GlobalKVMode>(hdr.global_mode);
-
-    const uint8_t* src = static_cast<const uint8_t*>(eff_buf) + hdr_size;
-    snap.swa_host.assign(src, src + hdr.swa_bytes);
-    src += hdr.swa_bytes;
-    snap.global_host.assign(src, src + hdr.global_bytes);
-    src += hdr.global_bytes;
-    const uint8_t* df2_src      = src;
+    const uint8_t* swa_src      = static_cast<const uint8_t*>(eff_buf) + hdr_size;
+    const uint8_t* glob_src     = swa_src + hdr.swa_bytes;
+    const uint8_t* df2_src      = glob_src + hdr.global_bytes;
     const uint8_t* last_hid_src = df2_src + hdr.df2_k_bytes + hdr.df2_v_bytes;
 
     if (h->is_tp()) {
+      glimmer_attn::GlimmerKVPrefixSnapshot snap;
+      snap.seq_len           = hdr.seq_len;
+      snap.num_swa_layers    = kNumSwaLayers;
+      snap.num_global_layers = kNumGlobLayers;
+      snap.global_mode       = static_cast<glimmer_attn::GlobalKVMode>(hdr.global_mode);
+      snap.swa_host.assign(swa_src, swa_src + hdr.swa_bytes);
+      snap.global_host.assign(glob_src, glob_src + hdr.global_bytes);
       if (!h->tp->host_prefix_load_kv(slot_id, snap)) return GLIMMER_ERR_CUDA;
     } else {
-      if (!h->kv.restore_slot_from_host(slot_id, snap, h->stream)) return GLIMMER_ERR_CUDA;
+      if (!h->kv.restore_slot_from_host_ptrs(
+              slot_id, hdr.seq_len, kNumSwaLayers, kNumGlobLayers,
+              static_cast<glimmer_attn::GlobalKVMode>(hdr.global_mode),
+              swa_src, static_cast<size_t>(hdr.swa_bytes),
+              glob_src, static_cast<size_t>(hdr.global_bytes),
+              h->stream)) {
+        return GLIMMER_ERR_CUDA;
+      }
     }
 
     if (h->has_dflash && h->dflash.d_kc_pool != nullptr && h->dflash.d_vc_pool != nullptr &&
@@ -2094,9 +2177,6 @@ GLIMMER_API int32_t glimmer_wave8_set_slot_async_grammar(
         return GLIMMER_W8_ERR_CUDA;
       }
     }
-    if (slot_id == 0 && prev_active) {
-      h->invalidate_graphs(/*keep_warppda_graph=*/true);
-    }
     return GLIMMER_W8_OK;
   }
 
@@ -2111,9 +2191,6 @@ GLIMMER_API int32_t glimmer_wave8_set_slot_async_grammar(
   }
   h->slot_async_gram_gen[slot_id]    = generation;
   h->slot_async_gram_active[slot_id] = true;
-  if (slot_id == 0 && !prev_active) {
-    h->invalidate_graphs(/*keep_warppda_graph=*/true);
-  }
   return GLIMMER_W8_OK;
 }
 
@@ -2126,7 +2203,6 @@ GLIMMER_API int32_t glimmer_wave8_move_slot_async_grammar(
   if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
   if (dst_slot == src_slot) return GLIMMER_W8_OK;
 
-  const bool dst_prev = h->slot_async_gram_active[dst_slot];
   const bool src_prev = h->slot_async_gram_active[src_slot];
   if (!src_prev) {
     h->slot_async_gram_active[dst_slot] = false;
@@ -2136,9 +2212,6 @@ GLIMMER_API int32_t glimmer_wave8_move_slot_async_grammar(
           !h->gm_rt.clear_slot_carryover(dst_slot, h->stream)) {
         return GLIMMER_W8_ERR_CUDA;
       }
-    }
-    if (dst_slot == 0 && dst_prev) {
-      h->invalidate_graphs(/*keep_warppda_graph=*/true);
     }
     return GLIMMER_W8_OK;
   }
@@ -2151,9 +2224,6 @@ GLIMMER_API int32_t glimmer_wave8_move_slot_async_grammar(
   h->slot_async_gram_gen[dst_slot]    = h->slot_async_gram_gen[src_slot];
   h->slot_async_gram_active[src_slot] = false;
   h->slot_async_gram_gen[src_slot]    = 0ULL;
-  if ((dst_slot == 0 && !dst_prev) || src_slot == 0) {
-    h->invalidate_graphs(/*keep_warppda_graph=*/true);
-  }
   return GLIMMER_W8_OK;
 }
 

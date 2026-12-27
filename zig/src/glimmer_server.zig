@@ -2132,10 +2132,12 @@ pub const PrefixCache = struct {
 
     pub const Entry = struct {
         tokens: []i32,
+        last_tok: i32 = 0,
+        mid_tok: i32 = 0,
         is_sys_boundary: bool = false,
         gpu_slot: ?i32 = null,
         gpu_bytes: usize = 0,
-        host_snapshot: ?[]u8 = null,
+        host_snapshot: ?[]align(nvme_cache_mod.PAGE_ALIGN) u8 = null,
         last_used: u64 = 0,
         hit_count: u64 = 0,
         has_last_hidden: bool = false,
@@ -2252,31 +2254,35 @@ pub const PrefixCache = struct {
         var best_idx: ?usize = null;
         var best_len: usize = 0;
         for (self.entries.items, 0..) |e, idx| {
-            const is_exact = (e.tokens.len == prompt.len);
+            const klen = e.tokens.len;
+            const is_exact = (klen == prompt.len);
             if (is_exact) {
                 if (!allow_exact) continue;
                 if (!prefill_only and !e.has_last_hidden) continue;
             } else {
-                if (e.tokens.len < PREFIX_CACHE_MIN_HIT_TOKENS) continue;
+                if (klen < PREFIX_CACHE_MIN_HIT_TOKENS) continue;
             }
-            if (e.tokens.len > max_match_len) continue;
-            if (e.tokens.len < best_len) continue;
-            if (mediaBoundaryLen(e.tokens) < e.tokens.len) continue;
-            if (e.tokens.len == best_len and best_idx != null) {
+            if (klen == 0 or klen > max_match_len) continue;
+            if (klen < best_len) continue;
+            if (klen == best_len and best_idx != null) {
                 // Prefer GPU-resident entry over host RAM on ties
                 if (self.entries.items[best_idx.?].gpu_slot != null or e.gpu_slot == null) continue;
             }
-            if (std.mem.eql(i32, prompt[0..e.tokens.len], e.tokens)) {
+            if (prompt[klen - 1] != e.last_tok or prompt[klen >> 1] != e.mid_tok) continue;
+            if (std.mem.eql(i32, prompt[0..klen], e.tokens)) {
                 best_idx = idx;
-                best_len = e.tokens.len;
+                best_len = klen;
             }
         }
         return best_idx;
     }
 
     pub fn findExact(self: *const PrefixCache, tokens: []const i32) ?usize {
+        if (tokens.len == 0) return null;
+        const last_tok = tokens[tokens.len - 1];
+        const mid_tok = tokens[tokens.len >> 1];
         for (self.entries.items, 0..) |e, idx| {
-            if (e.tokens.len == tokens.len and std.mem.eql(i32, e.tokens, tokens)) return idx;
+            if (e.tokens.len == tokens.len and e.last_tok == last_tok and e.mid_tok == mid_tok and std.mem.eql(i32, e.tokens, tokens)) return idx;
         }
         return null;
     }
@@ -2307,36 +2313,19 @@ pub const PrefixCache = struct {
         for (self.entries.items, 0..) |e, idx| {
             if (e.tag_hash != tag_hash) continue;
             if (e.gpu_slot == null and e.host_snapshot == null) continue;
-            if (e.tokens.len == 0 or e.tokens.len > prompt.len or e.tokens.len > media_lim) continue;
-            if (mediaBoundaryLen(e.tokens) < e.tokens.len) continue;
-            if (e.tokens.len < best_len) continue;
-            if (e.tokens.len == best_len and best_idx != null) {
+            const klen = e.tokens.len;
+            if (klen == 0 or klen > prompt.len or klen > media_lim) continue;
+            if (klen < best_len) continue;
+            if (klen == best_len and best_idx != null) {
                 if (self.entries.items[best_idx.?].gpu_slot != null or e.gpu_slot == null) continue;
             }
-            if (std.mem.eql(i32, prompt[0..e.tokens.len], e.tokens)) {
+            if (prompt[klen - 1] != e.last_tok or prompt[klen >> 1] != e.mid_tok) continue;
+            if (std.mem.eql(i32, prompt[0..klen], e.tokens)) {
                 best_idx = idx;
-                best_len = e.tokens.len;
+                best_len = klen;
             }
         }
         return best_idx;
-    }
-
-    fn shrinkHostSnapshotBuf(allocator: std.mem.Allocator, buf: []u8, written: usize) ?[]u8 {
-        if (written == 0 or written > buf.len) {
-            allocator.free(buf);
-            return null;
-        }
-        if (written == buf.len) return buf;
-        if (allocator.realloc(buf, written)) |shrunk| {
-            return shrunk;
-        } else |_| {
-            const copy = allocator.dupe(u8, buf[0..written]) catch {
-                allocator.free(buf);
-                return null;
-            };
-            allocator.free(buf);
-            return copy;
-        }
     }
 
     fn shrinkAlignedSnapshotBuf(
@@ -2536,13 +2525,13 @@ pub const PrefixCache = struct {
         if (self.used_host_bytes + req_bytes > self.max_host_bytes or self.hostEntryCount() >= self.max_host_entries) {
             return;
         }
-        const buf = self.allocator.alloc(u8, req_bytes) catch return;
+        const buf = self.allocator.alignedAlloc(u8, nvme_cache_mod.PAGE_ALIGN, req_bytes) catch return;
         var written: usize = 0;
         if (hsave_fn(eng, sc_slot, buf.ptr, buf.len, &written) != cabi.GLIMMER_OK or written == 0 or written > buf.len) {
             self.allocator.free(buf);
             return;
         }
-        const final_buf = shrinkHostSnapshotBuf(self.allocator, buf, written) orelse return;
+        const final_buf = shrinkAlignedSnapshotBuf(self.allocator, buf, written) orelse return;
         self.entries.items[idx_now].host_snapshot = final_buf;
         self.used_host_bytes += final_buf.len;
         self.demotions_to_host += 1;
@@ -2887,24 +2876,25 @@ pub const PrefixCache = struct {
                                     self.clock +%= 1;
                                     self.evictHostIfNeeded(hit.payload.len, false);
                                     if (self.used_host_bytes + hit.payload.len <= self.max_host_bytes and self.hostEntryCount() < self.max_host_entries) {
-                                        if (self.allocator.dupe(u8, hit.payload)) |hcopy| {
-                                            if (self.allocator.dupe(i32, prompt[0..hit.n_tokens])) |tcopy| {
-                                                self.entries.append(.{
-                                                    .tokens = tcopy,
-                                                    .is_sys_boundary = false,
-                                                    .gpu_slot = null,
-                                                    .gpu_bytes = 0,
-                                                    .host_snapshot = hcopy,
-                                                    .last_used = self.clock,
-                                                }) catch {
-                                                    self.allocator.free(tcopy);
-                                                    self.allocator.free(hcopy);
-                                                };
-                                                if (self.entries.items.len > 0 and self.entries.items[self.entries.items.len - 1].host_snapshot != null and self.entries.items[self.entries.items.len - 1].host_snapshot.?.ptr == hcopy.ptr) {
-                                                    self.used_host_bytes += hcopy.len;
-                                                }
+                                        if (self.allocator.dupe(i32, prompt[0..hit.n_tokens])) |tcopy| {
+                                            const payload_len = hit.payload.len;
+                                            const entry_last: i32 = if (tcopy.len > 0) tcopy[tcopy.len - 1] else 0;
+                                            const entry_mid: i32 = if (tcopy.len > 0) tcopy[tcopy.len >> 1] else 0;
+                                            if (self.entries.append(.{
+                                                .tokens = tcopy,
+                                                .last_tok = entry_last,
+                                                .mid_tok = entry_mid,
+                                                .is_sys_boundary = false,
+                                                .gpu_slot = null,
+                                                .gpu_bytes = 0,
+                                                .host_snapshot = hit.payload,
+                                                .last_used = self.clock,
+                                            })) |_| {
+                                                // Transfer page-aligned payload ownership directly to host tier (zero copy).
+                                                hit.payload = &.{};
+                                                self.used_host_bytes += payload_len;
                                             } else |_| {
-                                                self.allocator.free(hcopy);
+                                                self.allocator.free(tcopy);
                                             }
                                         } else |_| {}
                                     }
@@ -3025,19 +3015,23 @@ pub const PrefixCache = struct {
         if (self.used_host_bytes + req_bytes > self.max_host_bytes or self.hostEntryCount() >= self.max_host_entries) {
             return false;
         }
-        const buf = self.allocator.alloc(u8, req_bytes) catch return false;
+        const buf = self.allocator.alignedAlloc(u8, nvme_cache_mod.PAGE_ALIGN, req_bytes) catch return false;
         var written: usize = 0;
         if (hsave_fn(eng, slot_id, buf.ptr, buf.len, &written) != cabi.GLIMMER_OK or written == 0 or written > buf.len) {
             self.allocator.free(buf);
             return false;
         }
-        const final_buf = shrinkHostSnapshotBuf(self.allocator, buf, written) orelse return false;
+        const final_buf = shrinkAlignedSnapshotBuf(self.allocator, buf, written) orelse return false;
         const tok_copy = self.allocator.dupe(i32, tokens) catch {
             self.allocator.free(final_buf);
             return false;
         };
+        const last_tok: i32 = if (tok_copy.len > 0) tok_copy[tok_copy.len - 1] else 0;
+        const mid_tok: i32 = if (tok_copy.len > 0) tok_copy[tok_copy.len >> 1] else 0;
         self.entries.append(.{
             .tokens = tok_copy,
+            .last_tok = last_tok,
+            .mid_tok = mid_tok,
             .is_sys_boundary = is_sys_boundary,
             .gpu_slot = null,
             .gpu_bytes = 0,
@@ -3151,8 +3145,12 @@ pub const PrefixCache = struct {
                         self.gpu_slot_used[@intCast(gs)] = false;
                         return false;
                     };
+                    const last_tok: i32 = if (tok_copy.len > 0) tok_copy[tok_copy.len - 1] else 0;
+                    const mid_tok: i32 = if (tok_copy.len > 0) tok_copy[tok_copy.len >> 1] else 0;
                     self.entries.append(.{
                         .tokens = tok_copy,
+                        .last_tok = last_tok,
+                        .mid_tok = mid_tok,
                         .is_sys_boundary = opts.is_sys_boundary,
                         .gpu_slot = gs,
                         .gpu_bytes = nbytes,
@@ -5851,6 +5849,7 @@ const ServerState = struct {
     async_grammar_mu: std.Thread.Mutex = .{},
     async_grammar_vocab: ?grammar_regex.TokenVocabView = null,
     async_grammar_worker: ?*grammar_worker.AsyncGrammarWorker = null,
+    grammar_cache: ?grammar_worker.CompiledGrammarCache = null,
     async_grammar_gen_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     gpu_tier: chunked_sched.GpuTier = .gb10_spark,
     sm_count: u32 = 0,
@@ -6354,11 +6353,40 @@ const ServerState = struct {
         self.async_grammar_mu.lock();
         var vocab_opt = self.async_grammar_vocab;
         self.async_grammar_vocab = null;
+        var gcache_opt = self.grammar_cache;
+        self.grammar_cache = null;
         self.async_grammar_mu.unlock();
 
+        if (gcache_opt) |*gc| {
+            gc.deinit();
+        }
         if (vocab_opt) |*v| {
             v.deinit(self.allocator);
         }
+    }
+
+    fn ensureGrammarCache(self: *ServerState) *grammar_worker.CompiledGrammarCache {
+        self.async_grammar_mu.lock();
+        defer self.async_grammar_mu.unlock();
+        if (self.grammar_cache == null) {
+            self.grammar_cache = grammar_worker.CompiledGrammarCache.init(self.allocator, 64);
+        }
+        return &self.grammar_cache.?;
+    }
+
+    fn grammarVocabFingerprint(self: *const ServerState) u64 {
+        var h = std.hash.Wyhash.init(0x9E37_79B9_7F4A_7C15);
+        const vs: u64 = @intCast(self.vocab_size);
+        const np: u64 = @intCast(self.tokenizer.id_to_piece.len);
+        h.update(std.mem.asBytes(&vs));
+        h.update(std.mem.asBytes(&np));
+        h.update(std.mem.sliceAsBytes(self.tokenizer.eos_token_ids.items));
+        if (self.tokenizer.id_to_piece.len > 0) {
+            h.update(self.tokenizer.id_to_piece[0]);
+            h.update(self.tokenizer.id_to_piece[self.tokenizer.id_to_piece.len >> 1]);
+            h.update(self.tokenizer.id_to_piece[self.tokenizer.id_to_piece.len - 1]);
+        }
+        return h.final();
     }
 
     fn canUseAsyncGrammar(self: *const ServerState) bool {
@@ -6504,10 +6532,12 @@ const ServerState = struct {
                 // Re-compile from retained spec after exact-hit resume fallback or Tier-2 OOM
                 // requeue; fail closed if spec is absent or recompilation fails.
                 if (job.async_grammar_spec.isConstrained()) {
-                    want_async_eval = (grammar_worker.AnyGrammarEvaluator.fromParsedSpec(
+                    want_async_eval = self.ensureGrammarCache().createEvaluator(
                         self.allocator,
                         job.async_grammar_spec,
-                    ) catch null) orelse return false;
+                        self.grammarVocabFingerprint(),
+                    ) catch null;
+                    if (want_async_eval == null) return false;
                 } else {
                     if (!builtin.is_test) {
                         std.log.err("[glimmer] async grammar required on slot {d} but evaluator missing; failing closed", .{job.slot_id});
@@ -6520,7 +6550,7 @@ const ServerState = struct {
                 self.canUseAsyncGrammar() and
                 (job.slot_id > 0 or has_pen_or_lp))
             {
-                want_async_eval = wave8.createWarpPdaCpuEvaluator(self.allocator, job.wave8_warp_pda.?) catch null;
+                want_async_eval = wave8.createWarpPdaCpuEvaluatorCached(self.wave8_rt, self.allocator, job.wave8_warp_pda.?) catch null;
             }
 
             if (want_async_eval) |ev_val| {
@@ -7545,22 +7575,164 @@ noinline fn finalizePrefilledSlot(
         job.release(st.allocator);
         return;
     }
+    var async_gram_finished_t0 = false;
+    var async_gram_masked_t0 = false;
+    if (job.async_grammar_bound) {
+        const agw = st.async_grammar_worker orelse {
+            job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+            if (st.grace_worker) |gw| {
+                if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+            }
+            if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+            if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+            st.unbindWave8Slot(job.slot_id, job);
+            _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+            slot_dirty_mask.* &= ~s_bit;
+            st.refreshTelemetryOnGpuThread();
+            step2_tel_dirty.* = false;
+            job.events.pushAndCloseBounded(.{ .err = "Async grammar worker unavailable for first token" }, &st.stop_flag, 5000);
+            job.release(st.allocator);
+            return;
+        };
+        if (!want_logits or logits_buf.len < st.vocab_size or job.slot_id < 0) {
+            job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+            if (st.grace_worker) |gw| {
+                if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+            }
+            if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+            if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+            st.unbindWave8Slot(job.slot_id, job);
+            _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+            slot_dirty_mask.* &= ~s_bit;
+            st.refreshTelemetryOnGpuThread();
+            step2_tel_dirty.* = false;
+            job.events.pushAndCloseBounded(.{ .err = "Async grammar first-token logits unavailable" }, &st.stop_flag, 5000);
+            job.release(st.allocator);
+            return;
+        }
+        const allowed_t0 = agw.maskLogitsSync(@intCast(job.slot_id), job.async_grammar_gen, logits_buf) catch 0;
+        if (allowed_t0 == 0) {
+            job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+            if (st.grace_worker) |gw| {
+                if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+            }
+            if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+            if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+            st.unbindWave8Slot(job.slot_id, job);
+            _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+            slot_dirty_mask.* &= ~s_bit;
+            st.refreshTelemetryOnGpuThread();
+            step2_tel_dirty.* = false;
+            job.events.pushAndCloseBounded(.{ .err = "Async grammar constraint failed closed on first token" }, &st.stop_flag, 5000);
+            job.release(st.allocator);
+            return;
+        }
+        async_gram_masked_t0 = true;
+    }
     if (want_logits) {
-        // Wave 7 P0-4: Use unified Stateless Gumbel-Max `(req_seed, abs_pos)` WITHOUT
-        // mutating `job.rng_state`, keeping `seed` 100% batch-invariant between B=1 and B>1!
-        const abs_pos0: i32 = @intCast(job.prompt_tokens.len -| 1);
-        first_tok = sampleLogitsStatelessGumbelF32(
-            st.allocator,
-            logits_buf,
-            prefill_temp,
-            job.sampling.top_p,
-            job.sampling.top_k,
-            job.sampling.min_p,
-            job.sampling.repeat_penalty,
-            job.prompt_tokens,
-            job.rng_state,
-            abs_pos0,
-        ) catch first_tok;
+        if (async_gram_masked_t0 and prefill_temp <= st.cfg.spec_greedy_max_temp) {
+            var best_id: i32 = -1;
+            var best_val: f32 = -std.math.inf(f32);
+            for (logits_buf, 0..) |lv, vi| {
+                if (!std.math.isNan(lv) and lv > best_val) {
+                    best_val = lv;
+                    best_id = @intCast(vi);
+                }
+            }
+            if (best_id < 0 or !std.math.isFinite(best_val)) {
+                job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                if (st.grace_worker) |gw| {
+                    if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                }
+                if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                st.unbindWave8Slot(job.slot_id, job);
+                _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                slot_dirty_mask.* &= ~s_bit;
+                st.refreshTelemetryOnGpuThread();
+                step2_tel_dirty.* = false;
+                job.events.pushAndCloseBounded(.{ .err = "Async grammar greedy first-token selection failed closed" }, &st.stop_flag, 5000);
+                job.release(st.allocator);
+                return;
+            }
+            first_tok = best_id;
+        } else {
+            // Wave 7 P0-4: Use unified Stateless Gumbel-Max `(req_seed, abs_pos)` WITHOUT
+            // mutating `job.rng_state`, keeping `seed` 100% batch-invariant between B=1 and B>1!
+            const abs_pos0: i32 = @intCast(job.prompt_tokens.len -| 1);
+            const sampled = sampleLogitsStatelessGumbelF32(
+                st.allocator,
+                logits_buf,
+                prefill_temp,
+                job.sampling.top_p,
+                job.sampling.top_k,
+                job.sampling.min_p,
+                job.sampling.repeat_penalty,
+                job.prompt_tokens,
+                job.rng_state,
+                abs_pos0,
+            );
+            if (sampled) |tok_s| {
+                if (async_gram_masked_t0 and (tok_s < 0 or @as(usize, @intCast(tok_s)) >= logits_buf.len or !std.math.isFinite(logits_buf[@intCast(tok_s)]))) {
+                    job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                    if (st.grace_worker) |gw| {
+                        if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                    }
+                    if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                    if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                    st.unbindWave8Slot(job.slot_id, job);
+                    _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                    slot_dirty_mask.* &= ~s_bit;
+                    st.refreshTelemetryOnGpuThread();
+                    step2_tel_dirty.* = false;
+                    job.events.pushAndCloseBounded(.{ .err = "Async grammar sampled first-token failed closed" }, &st.stop_flag, 5000);
+                    job.release(st.allocator);
+                    return;
+                }
+                first_tok = tok_s;
+            } else |_| {
+                if (async_gram_masked_t0) {
+                    job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                    if (st.grace_worker) |gw| {
+                        if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                    }
+                    if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                    if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                    st.unbindWave8Slot(job.slot_id, job);
+                    _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                    slot_dirty_mask.* &= ~s_bit;
+                    st.refreshTelemetryOnGpuThread();
+                    step2_tel_dirty.* = false;
+                    job.events.pushAndCloseBounded(.{ .err = "Async grammar sampled first-token failed closed" }, &st.stop_flag, 5000);
+                    job.release(st.allocator);
+                    return;
+                }
+            }
+        }
+    }
+    if (async_gram_masked_t0 and !glimmer_tok.isStopTokenId(first_tok)) {
+        const agw = st.async_grammar_worker.?;
+        const adv = agw.advanceDirectSync(@intCast(job.slot_id), job.async_grammar_gen, first_tok) catch .invalid;
+        switch (adv) {
+            .advanced => {},
+            .finished => async_gram_finished_t0 = true,
+            .invalid => {
+                job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
+                if (st.grace_worker) |gw| {
+                    if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
+                }
+                if (st.grace_cancel) |gc| gc.clearSlotCancel(s_idx);
+                if (st.wave5_ctrl) |w5| w5.resetSlot(s_idx);
+                st.unbindWave8Slot(job.slot_id, job);
+                _ = st.lib.glimmer_slot_reset(st.eng, job.slot_id);
+                slot_dirty_mask.* &= ~s_bit;
+                st.refreshTelemetryOnGpuThread();
+                step2_tel_dirty.* = false;
+                job.events.pushAndCloseBounded(.{ .err = "Async grammar rejected first token" }, &st.stop_flag, 5000);
+                job.release(st.allocator);
+                return;
+            },
+        }
     }
     if (refresh_now) {
         st.maybeRefreshTelemetryOnGpuThread(active_count.* == 0 and prefilling_count == 0);
@@ -7603,7 +7775,9 @@ noinline fn finalizePrefilledSlot(
     }
     job.trackGeneratedToken(st.tokenizer, first_tok);
     recordEmittedTokenEx(st, job, first_tok, keep_hist);
-    st.confirmAsyncGrammarSingleEpoch(job, &[_]i32{first_tok});
+    if (!async_gram_masked_t0) {
+        st.confirmAsyncGrammarSingleEpoch(job, &[_]i32{first_tok});
+    }
     _ = st.total_gen_tokens.fetchAdd(1, .monotonic);
     st.drainWave8SlotLogprobs(job);
     const pushed_pd_t0 = job.events.pushPrefillDoneAndTokenBounded(
@@ -7615,7 +7789,7 @@ noinline fn finalizePrefilledSlot(
         5000,
     );
 
-    if (!pushed_pd_t0 or job.wave8_pda_accepted or job.gen_tokens >= job.max_tokens) {
+    if (!pushed_pd_t0 or job.wave8_pda_accepted or async_gram_finished_t0 or job.gen_tokens >= job.max_tokens) {
         job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
         if (st.grace_worker) |gw| {
             if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
@@ -7629,7 +7803,7 @@ noinline fn finalizePrefilledSlot(
         step2_tel_dirty.* = false;
         job.events.pushAndCloseBounded(.{
             .done = .{
-                .finish_reason = if (!pushed_pd_t0 or job.wave8_pda_accepted) "stop" else "length",
+                .finish_reason = if (!pushed_pd_t0 or job.wave8_pda_accepted or async_gram_finished_t0) "stop" else "length",
                 .gen_tokens = job.gen_tokens,
                 .reasoning_tokens = job.thinking_tokens_used,
             },
@@ -8709,8 +8883,8 @@ fn schedulerLoop(st: *ServerState) void {
                 }
 
                 const prefill_temp = job.effectiveTemperature();
-                const want_logits = prefill_temp > st.cfg.spec_greedy_max_temp and logits_buf.len == st.vocab_size;
-                const out_logits_ptr: ?[*]f32 = if (want_logits) logits_buf.ptr else null;
+                var want_logits = prefill_temp > st.cfg.spec_greedy_max_temp and logits_buf.len == st.vocab_size;
+                var out_logits_ptr: ?[*]f32 = if (want_logits) logits_buf.ptr else null;
                 const is_vlm_job = job.hasSplicedMedia();
 
                 var prefill_done = false;
@@ -8740,6 +8914,10 @@ fn schedulerLoop(st: *ServerState) void {
                             slot_dirty_mask &= ~s_bit;
                             prefilling_count -= 1;
                             break :prefill_step;
+                        }
+                        if (job.async_grammar_bound and logits_buf.len == st.vocab_size) {
+                            want_logits = true;
+                            out_logits_ptr = logits_buf.ptr;
                         }
                         if (st.lib.glimmer_wave12_prefill_orb2_bf16) |orb2_fn| {
                             slot_dirty_mask |= s_bit;
@@ -8801,6 +8979,10 @@ fn schedulerLoop(st: *ServerState) void {
                             slot_dirty_mask &= ~s_bit;
                             prefilling_count -= 1;
                             break :prefill_step;
+                        }
+                        if (job.async_grammar_bound and logits_buf.len == st.vocab_size) {
+                            want_logits = true;
+                            out_logits_ptr = logits_buf.ptr;
                         }
                         if (st.lib.glimmer_prefill_vlm) |vlm_fn| {
                             slot_dirty_mask |= s_bit;
@@ -9052,6 +9234,10 @@ fn schedulerLoop(st: *ServerState) void {
                                             break :prefill_step;
                                         }
                                     }
+                                    if (job.async_grammar_bound and logits_buf.len == st.vocab_size) {
+                                        want_logits = true;
+                                        out_logits_ptr = logits_buf.ptr;
+                                    }
                                     if (shouldPrepareOrbitalBeforeChunk(
                                         st.wave5OrbitalActive(),
                                         st.wave12_photon.loaded,
@@ -9229,6 +9415,10 @@ fn schedulerLoop(st: *ServerState) void {
                                 prefilling_count -= 1;
                                 break :prefill_step;
                             }
+                        }
+                        if (is_final_chunk and !job.prefill_only and job.async_grammar_bound and logits_buf.len == st.vocab_size) {
+                            want_logits = true;
+                            out_logits_ptr = logits_buf.ptr;
                         }
                         if (!job.prefill_only and shouldPrepareOrbitalBeforeChunk(
                             st.wave5OrbitalActive(),
@@ -11655,14 +11845,17 @@ fn isWarpPdaFallbackError(err: anyerror) bool {
 }
 
 fn compileAsyncEvaluatorAlloc(
-    allocator: std.mem.Allocator,
+    st: *ServerState,
     spec: grammar_req.ParsedGrammarSpec,
 ) !*grammar_worker.AnyGrammarEvaluator {
-    const ev_opt = try grammar_worker.AnyGrammarEvaluator.fromParsedSpec(allocator, spec);
-    const ev = ev_opt orelse return error.InvalidResponseFormat;
-    var owned = ev;
-    errdefer owned.deinit(allocator);
-    const ptr = try allocator.create(grammar_worker.AnyGrammarEvaluator);
+    if (!spec.isConstrained()) return error.InvalidResponseFormat;
+    var owned = try st.ensureGrammarCache().createEvaluator(
+        st.allocator,
+        spec,
+        st.grammarVocabFingerprint(),
+    );
+    errdefer owned.deinit(st.allocator);
+    const ptr = try st.allocator.create(grammar_worker.AnyGrammarEvaluator);
     ptr.* = owned;
     return ptr;
 }
@@ -11715,12 +11908,12 @@ fn compileGlimmerGrammarConstraint(
                         return .{ .warp_pda = h };
                     } else |err| {
                         if (!isWarpPdaFallbackError(err) or !st.canUseAsyncGrammar()) return err;
-                        return .{ .async_eval = try compileAsyncEvaluatorAlloc(st.allocator, spec) };
+                        return .{ .async_eval = try compileAsyncEvaluatorAlloc(st, spec) };
                     }
                 }
             }
             if (st.canUseAsyncGrammar()) {
-                return .{ .async_eval = try compileAsyncEvaluatorAlloc(st.allocator, spec) };
+                return .{ .async_eval = try compileAsyncEvaluatorAlloc(st, spec) };
             }
             return .{};
         },
@@ -11731,18 +11924,18 @@ fn compileGlimmerGrammarConstraint(
                         return .{ .warp_pda = h };
                     } else |err| {
                         if (!isWarpPdaFallbackError(err) or !st.canUseAsyncGrammar()) return err;
-                        return .{ .async_eval = try compileAsyncEvaluatorAlloc(st.allocator, spec) };
+                        return .{ .async_eval = try compileAsyncEvaluatorAlloc(st, spec) };
                     }
                 }
             }
             if (st.canUseAsyncGrammar()) {
-                return .{ .async_eval = try compileAsyncEvaluatorAlloc(st.allocator, spec) };
+                return .{ .async_eval = try compileAsyncEvaluatorAlloc(st, spec) };
             }
             return .{};
         },
         .regex, .cfg_lark, .cfg_gbnf => {
             if (!st.canUseAsyncGrammar()) return error.AsyncGrammarUnavailable;
-            return .{ .async_eval = try compileAsyncEvaluatorAlloc(st.allocator, spec) };
+            return .{ .async_eval = try compileAsyncEvaluatorAlloc(st, spec) };
         },
     }
 }
@@ -16378,6 +16571,29 @@ fn graceDecodeTokens(ctx_raw: ?*anyopaque, allocator: std.mem.Allocator, ids: []
     return glimmer_tok.decode(tok, allocator, ids, false);
 }
 
+fn graceDecodeTokensInto(ctx_raw: ?*anyopaque, ids: []const i32, out_buf: []u8) usize {
+    const tok: *const tok_mod.Tokenizer = @ptrCast(@alignCast(ctx_raw orelse return 0));
+    if (ids.len == 0 or out_buf.len == 0) return 0;
+    var total: usize = 0;
+    var start: usize = ids.len;
+    while (start > 0) {
+        const piece = tok.tokenRawBytesSlice(ids[start - 1], false) orelse break;
+        if (total + piece.len > out_buf.len) break;
+        total += piece.len;
+        start -= 1;
+    }
+    var pos: usize = 0;
+    for (ids[start..]) |tid| {
+        const piece = tok.tokenRawBytesSlice(tid, false) orelse continue;
+        const take = @min(piece.len, out_buf.len - pos);
+        if (take > 0) {
+            @memcpy(out_buf[pos .. pos + take], piece[0..take]);
+            pos += take;
+        }
+    }
+    return pos;
+}
+
 fn graceEncodeText(ctx_raw: ?*anyopaque, allocator: std.mem.Allocator, utf8: []const u8) anyerror![]i32 {
     const tok: *const tok_mod.Tokenizer = @ptrCast(@alignCast(ctx_raw orelse return error.MissingTokenizer));
     return glimmer_tok.encodeNoBos(tok, allocator, utf8);
@@ -17527,6 +17743,7 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
                     .enable_corpus = (grace_corpus != null and grace_corpus.?.isReady()),
                     .digit0_tok = digit0_tok,
                     .decode_fn = graceDecodeTokens,
+                    .decode_into_fn = graceDecodeTokensInto,
                     .encode_fn = graceEncodeText,
                     .codec_ctx = @ptrCast(&tokenizer),
                 };
@@ -17677,6 +17894,7 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
         .orbital_session_mgr = orb_mgr_opt,
         .wave8_rt = w8_rt,
         .async_grammar_mode = eff_async_grammar,
+        .grammar_cache = grammar_worker.CompiledGrammarCache.init(allocator, 64),
         .wave11_state = w11_state,
         .wave12_photon = w12_photon,
         .selective_kv_state = selective_kv_state,
@@ -29952,13 +30170,16 @@ test "glimmer_server: complex JSON schema falls back from WarpPDA to async mailb
         try std.testing.expect(!job.async_grammar_bound);
     }
 
-    // 6. deinitAsyncGrammar stops worker cleanly before clearing async_grammar_vocab
+    // 6. Cross-request CompiledGrammarCache hits on repeated regex compilation and deinitAsyncGrammar cleans up
     {
         try std.testing.expect(state.async_grammar_worker != null);
         try std.testing.expect(state.async_grammar_vocab != null);
+        try std.testing.expect(state.grammar_cache != null);
+        try std.testing.expect(state.grammar_cache.?.stats().hits >= 2);
         state.deinitAsyncGrammar();
         try std.testing.expect(state.async_grammar_worker == null);
         try std.testing.expect(state.async_grammar_vocab == null);
+        try std.testing.expect(state.grammar_cache == null);
     }
 
     // 7. Conflicting response_format + required/subset tool_choice returns HTTP 400 across chat, responses, and messages
@@ -29996,4 +30217,94 @@ test "glimmer_server: complex JSON schema falls back from WarpPDA to async mailb
         _ = try handleResponsesOpts(&state, bad_meta_resp, null, resp_buf.writer(), .{});
         try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 400 "));
     }
+}
+
+test "glimmer_server: PrefixCache fast-reject, zero-copy NVMe warm promotion, and graceDecodeTokensInto" {
+    const alloc = std.testing.allocator;
+
+    const MockHostEng = struct {
+        last_load_len: usize = 0,
+        last_load_byte0: u8 = 0,
+        load_calls: usize = 0,
+
+        fn hostLoad(raw: *anyopaque, _: i32, data: *const anyopaque, len: usize) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const bytes: [*]const u8 = @ptrCast(data);
+            self.load_calls += 1;
+            self.last_load_len = len;
+            self.last_load_byte0 = if (len > 0) bytes[0] else 0;
+            return cabi.GLIMMER_OK;
+        }
+    };
+    var mock_eng = MockHostEng{};
+    var lib: cabi.GlimmerCabi = undefined;
+    @memset(std.mem.asBytes(&lib), 0);
+    lib.glimmer_host_prefix_load = &MockHostEng.hostLoad;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_dir = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(tmp_dir);
+
+    const nvme_id = buildGlimmerNvmeIdentity(.{}, 0, false, "test_commit");
+    const nvme = try nvme_cache_mod.NvmePrefixCache.init(alloc, .{
+        .dir_path = tmp_dir,
+        .max_disk_gb = 1.0,
+        .min_tokens = 32,
+        .spawn_writer_thread = false,
+    }, nvme_id);
+    defer nvme.deinit();
+
+    var pfx: [48]i32 = undefined;
+    for (&pfx, 0..) |*t, i| t.* = @intCast(1000 + i);
+    var payload: [8192]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate((i *% 31) ^ 0xA5);
+    payload[0] = 0x7B;
+
+    var pc = PrefixCache.initWithBudgets(alloc, 4, 16, 0, 0, nvme);
+    defer pc.deinit(&lib, @ptrCast(&mock_eng));
+
+    try std.testing.expect(try nvme.saveSync(&pfx, &payload, 0, pc.nvme_tier_passes, pc.nvme_tier_cd_key));
+
+    // 1. Query extending pfx hits NVMe and zero-copy promotes page-aligned payload into Host RAM tier
+    var query: [64]i32 = undefined;
+    @memcpy(query[0..48], &pfx);
+    for (48..64) |i| query[i] = @intCast(5000 + i);
+
+    const r1 = pc.tryRestoreWithOpts(&lib, @ptrCast(&mock_eng), 0, &query, false, false);
+    try std.testing.expectEqual(PrefixCache.RestoreTier.nvme, r1.tier);
+    try std.testing.expectEqual(@as(usize, 48), r1.tokens);
+    try std.testing.expectEqual(@as(usize, 1), pc.entries.items.len);
+    try std.testing.expectEqual(@as(usize, payload.len), pc.used_host_bytes);
+    const promoted = pc.entries.items[0].host_snapshot.?;
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(promoted.ptr) % nvme_cache_mod.PAGE_ALIGN);
+    try std.testing.expectEqualSlices(u8, &payload, promoted);
+
+    // 2. Subsequent query hits Host RAM tier directly; mismatches at last_tok or mid_tok reject in O(1)
+    const r2 = pc.tryRestoreWithOpts(&lib, @ptrCast(&mock_eng), 0, &query, false, false);
+    try std.testing.expectEqual(PrefixCache.RestoreTier.host, r2.tier);
+    try std.testing.expectEqual(@as(usize, 48), r2.tokens);
+
+    var bad_last = query;
+    bad_last[47] += 1;
+    try std.testing.expect(pc.findLongestPrefixEx(&bad_last, false, false) == null);
+    try std.testing.expect(pc.findExact(bad_last[0..48]) == null);
+
+    var bad_mid = query;
+    bad_mid[24] += 1;
+    try std.testing.expect(pc.findLongestPrefixEx(&bad_mid, false, false) == null);
+    try std.testing.expect(pc.findExact(bad_mid[0..48]) == null);
+
+    try std.testing.expectEqual(@as(?usize, 0), pc.findExact(&pfx));
+
+    // 3. graceDecodeTokensInto fills stack buffer with newest suffix bytes and zero heap allocations
+    const tok_json =
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"def":3},"merges":[]},"added_tokens":[]}
+    ;
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tok_json);
+    defer tok.deinit();
+    var small_buf: [4]u8 = undefined;
+    const ids = [_]i32{ 0, 1, 2, 3 }; // "abcdef" -> trailing suffix fitting in 4 bytes is "cdef"
+    const written = graceDecodeTokensInto(@ptrCast(&tok), &ids, &small_buf);
+    try std.testing.expectEqualStrings("cdef", small_buf[0..written]);
 }

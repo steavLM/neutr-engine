@@ -323,6 +323,7 @@ pub const CustomVTable = struct {
     fill_mask_fn: *const fn (ctx: *anyopaque, vocab: *const TokenVocabView, out_words: []u32) anyerror!usize,
     is_all_ones_fn: *const fn (ctx: *const anyopaque, vocab: *const TokenVocabView) bool,
     deinit_fn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) void,
+    state_key_fn: ?*const fn (ctx: *const anyopaque) u64 = null,
 };
 
 pub const CustomEvaluator = struct {
@@ -413,6 +414,317 @@ const SpecSnapshot = union(enum) {
     regex: rx_mod.RegexCursor,
     cfg: cfg_mod.EarleyCursor,
     custom: *anyopaque,
+};
+
+const RowStateKey = struct {
+    lo: u64,
+    hi: u64,
+
+    inline fn eql(a: RowStateKey, b: RowStateKey) bool {
+        return a.lo == b.lo and a.hi == b.hi;
+    }
+};
+
+fn snapshotStateKey(eval: *const AnyGrammarEvaluator, snap: SpecSnapshot) ?RowStateKey {
+    switch (eval.*) {
+        .regex => {
+            if (snap.regex.finished) return null;
+            return .{ .lo = @as(u64, snap.regex.state), .hi = 0 };
+        },
+        .cfg => |*c| {
+            if (snap.cfg.finished) return null;
+            const h = c.frameSummaryHash(snap.cfg.state) orelse return null;
+            return .{
+                .lo = std.mem.readInt(u64, h[0..8], .little),
+                .hi = std.mem.readInt(u64, h[8..16], .little),
+            };
+        },
+        .custom => |cu| {
+            if (cu.vtable.state_key_fn) |key_fn| {
+                return .{ .lo = key_fn(snap.custom), .hi = 0 };
+            }
+            return null;
+        },
+    }
+}
+
+// =============================================================================
+// 2b. Cross-Request Thread-Safe LRU CompiledGrammarCache
+// =============================================================================
+
+pub const CompiledGrammarCache = struct {
+    allocator: std.mem.Allocator,
+    max_entries: usize,
+    mu: std.Thread.Mutex = .{},
+    map: std.AutoHashMapUnmanaged([32]u8, *CacheNode) = .{},
+    lru_head: ?*CacheNode = null,
+    lru_tail: ?*CacheNode = null,
+    entry_count: usize = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+
+    pub const CacheStats = struct {
+        entries: usize,
+        hits: u64,
+        misses: u64,
+        evictions: u64,
+    };
+
+    const CachedPayload = union(enum) {
+        regex: *rx_mod.SharedCompiledRegex,
+        cfg: *cfg_mod.SharedCompiledGrammar,
+
+        fn acquire(self: CachedPayload) void {
+            switch (self) {
+                .regex => |r| r.acquire(),
+                .cfg => |c| c.acquire(),
+            }
+        }
+
+        fn release(self: CachedPayload) void {
+            switch (self) {
+                .regex => |r| r.release(),
+                .cfg => |c| c.release(),
+            }
+        }
+
+        fn instantiateEvaluator(self: CachedPayload, allocator: std.mem.Allocator) !AnyGrammarEvaluator {
+            switch (self) {
+                .regex => |r| return .{ .regex = rx_mod.RegexEvaluator.initShared(allocator, r) },
+                .cfg => |c| return .{ .cfg = try cfg_mod.EarleyEvaluator.initShared(allocator, c) },
+            }
+        }
+    };
+
+    const CacheNode = struct {
+        key: [32]u8,
+        payload: CachedPayload,
+        prev: ?*CacheNode = null,
+        next: ?*CacheNode = null,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, max_entries: usize) CompiledGrammarCache {
+        return .{
+            .allocator = allocator,
+            .max_entries = max_entries,
+        };
+    }
+
+    pub fn deinit(self: *CompiledGrammarCache) void {
+        self.mu.lock();
+        var cur = self.lru_head;
+        self.lru_head = null;
+        self.lru_tail = null;
+        self.entry_count = 0;
+        self.map.deinit(self.allocator);
+        self.mu.unlock();
+
+        while (cur) |node| {
+            const nxt = node.next;
+            node.payload.release();
+            self.allocator.destroy(node);
+            cur = nxt;
+        }
+    }
+
+    pub fn stats(self: *CompiledGrammarCache) CacheStats {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return .{
+            .entries = self.entry_count,
+            .hits = self.hits,
+            .misses = self.misses,
+            .evictions = self.evictions,
+        };
+    }
+
+    fn computeSpecKey(spec: req_mod.ParsedGrammarSpec, vocab_fingerprint: u64) [32]u8 {
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        const tag_byte = [_]u8{@intFromEnum(spec)};
+        hasher.update(&tag_byte);
+        var vfp_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &vfp_buf, vocab_fingerprint, .little);
+        hasher.update(&vfp_buf);
+        const raw: []const u8 = switch (spec) {
+            .none, .json_object => &.{},
+            .json_schema => |js| js.schema_json,
+            .regex => |pat| pat,
+            .cfg_lark => |src| src,
+            .cfg_gbnf => |src| src,
+        };
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, @intCast(raw.len), .little);
+        hasher.update(&len_buf);
+        hasher.update(raw);
+        var out: [32]u8 = undefined;
+        hasher.final(&out);
+        return out;
+    }
+
+    fn unlinkNodeLocked(self: *CompiledGrammarCache, node: *CacheNode) void {
+        if (node.prev) |p| {
+            p.next = node.next;
+        } else {
+            self.lru_head = node.next;
+        }
+        if (node.next) |n| {
+            n.prev = node.prev;
+        } else {
+            self.lru_tail = node.prev;
+        }
+        node.prev = null;
+        node.next = null;
+    }
+
+    fn pushFrontLocked(self: *CompiledGrammarCache, node: *CacheNode) void {
+        node.prev = null;
+        node.next = self.lru_head;
+        if (self.lru_head) |h| {
+            h.prev = node;
+        } else {
+            self.lru_tail = node;
+        }
+        self.lru_head = node;
+    }
+
+    fn touchLocked(self: *CompiledGrammarCache, node: *CacheNode) void {
+        if (self.lru_head == node) return;
+        self.unlinkNodeLocked(node);
+        self.pushFrontLocked(node);
+    }
+
+    fn compilePayload(self: *CompiledGrammarCache, spec: req_mod.ParsedGrammarSpec) !CachedPayload {
+        switch (spec) {
+            .none => return error.NoGrammarSpec,
+            .regex => |pat| {
+                var compiled = try rx_mod.CompiledRegex.compile(self.allocator, pat);
+                errdefer compiled.deinit();
+                const shared = try rx_mod.SharedCompiledRegex.create(self.allocator, compiled);
+                return .{ .regex = shared };
+            },
+            .json_object => {
+                var g = try schema_mod.compileJsonObject(self.allocator);
+                errdefer g.deinit();
+                const shared = try cfg_mod.SharedCompiledGrammar.create(self.allocator, g);
+                return .{ .cfg = shared };
+            },
+            .json_schema => |js| {
+                var g = try schema_mod.compileJsonSchema(self.allocator, js.schema_json);
+                errdefer g.deinit();
+                const shared = try cfg_mod.SharedCompiledGrammar.create(self.allocator, g);
+                return .{ .cfg = shared };
+            },
+            .cfg_lark => |src| {
+                var g = try cfg_mod.compileLark(self.allocator, src);
+                errdefer g.deinit();
+                const shared = try cfg_mod.SharedCompiledGrammar.create(self.allocator, g);
+                return .{ .cfg = shared };
+            },
+            .cfg_gbnf => |src| {
+                var g = try cfg_mod.compileGbnf(self.allocator, src);
+                errdefer g.deinit();
+                const shared = try cfg_mod.SharedCompiledGrammar.create(self.allocator, g);
+                return .{ .cfg = shared };
+            },
+        }
+    }
+
+    /// Returns a ready-to-register `AnyGrammarEvaluator` backed by a cached,
+    /// reference-counted compiled regex or CFG plus its warmed shared mask cache.
+    pub fn createEvaluator(
+        self: *CompiledGrammarCache,
+        allocator: std.mem.Allocator,
+        spec: req_mod.ParsedGrammarSpec,
+        vocab_fingerprint: u64,
+    ) !AnyGrammarEvaluator {
+        if (spec == .none) return error.NoGrammarSpec;
+        const key = computeSpecKey(spec, vocab_fingerprint);
+
+        if (self.max_entries > 0) {
+            var hit_payload: ?CachedPayload = null;
+            {
+                self.mu.lock();
+                defer self.mu.unlock();
+                if (self.map.get(key)) |node| {
+                    self.touchLocked(node);
+                    self.hits += 1;
+                    node.payload.acquire();
+                    hit_payload = node.payload;
+                }
+            }
+            if (hit_payload) |payload| {
+                defer payload.release();
+                return try payload.instantiateEvaluator(allocator);
+            }
+        }
+
+        // Compile outside cache mutex so concurrent misses never block each other.
+        const compiled = try self.compilePayload(spec);
+        defer compiled.release();
+
+        if (self.max_entries == 0) {
+            {
+                self.mu.lock();
+                self.misses += 1;
+                self.mu.unlock();
+            }
+            return try compiled.instantiateEvaluator(allocator);
+        }
+
+        const new_node = try self.allocator.create(CacheNode);
+        var owns_node = true;
+        errdefer if (owns_node) self.allocator.destroy(new_node);
+
+        var evicted_node: ?*CacheNode = null;
+        var raced_payload: ?CachedPayload = null;
+
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.map.get(key)) |existing| {
+                self.touchLocked(existing);
+                self.hits += 1;
+                existing.payload.acquire();
+                raced_payload = existing.payload;
+            } else {
+                try self.map.ensureUnusedCapacity(self.allocator, 1);
+                if (self.entry_count >= self.max_entries) {
+                    if (self.lru_tail) |victim| {
+                        self.unlinkNodeLocked(victim);
+                        _ = self.map.remove(victim.key);
+                        self.entry_count -= 1;
+                        self.evictions += 1;
+                        evicted_node = victim;
+                    }
+                }
+                compiled.acquire();
+                new_node.* = .{
+                    .key = key,
+                    .payload = compiled,
+                };
+                self.map.putAssumeCapacity(key, new_node);
+                self.pushFrontLocked(new_node);
+                self.entry_count += 1;
+                self.misses += 1;
+                owns_node = false;
+            }
+        }
+
+        if (evicted_node) |victim| {
+            victim.payload.release();
+            self.allocator.destroy(victim);
+        }
+
+        if (raced_payload) |winner| {
+            self.allocator.destroy(new_node);
+            owns_node = false;
+            defer winner.release();
+            return try winner.instantiateEvaluator(allocator);
+        }
+
+        return try compiled.instantiateEvaluator(allocator);
+    }
 };
 
 // =============================================================================
@@ -533,6 +845,24 @@ const SlotEntry = struct {
     eval: AnyGrammarEvaluator,
 };
 
+const SyncMaskReq = struct {
+    slot_id: u32,
+    generation: u64,
+    logits: []f32,
+    allowed_count: u32 = 0,
+    ok: bool = false,
+    done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+const SyncAdvanceReq = struct {
+    slot_id: u32,
+    generation: u64,
+    token_id: i32,
+    outcome: StepOutcome = .invalid,
+    ok: bool = false,
+    done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
 const ControlCmd = union(enum) {
     register: struct {
         slot_id: u32,
@@ -555,6 +885,8 @@ const ControlCmd = union(enum) {
         tokens: [NEUTR_GM_MAX_COMMIT_TOKS]i32,
         count: u32,
     },
+    mask_logits_sync: *SyncMaskReq,
+    advance_direct_sync: *SyncAdvanceReq,
 };
 
 pub const AsyncGrammarWorker = struct {
@@ -566,12 +898,15 @@ pub const AsyncGrammarWorker = struct {
     // Thread-safe control queue (producer: host scheduler / HTTP workers; consumer: worker thread)
     cmd_mu: std.Thread.Mutex = .{},
     cmd_queue: std.ArrayListUnmanaged(ControlCmd) = .{},
+    pending_cmds: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     // Worker-owned state (touched exclusively by worker thread once started, or during deinit after join)
     slots: std.AutoHashMapUnmanaged(u32, SlotEntry) = .{},
-    active_slot_count: i32 = 0,
+    active_slot_count: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
     scratch_mask: []u32 = &.{},
+    shadow_masks: []u32 = &.{},
     dedup: MaskDedupTable,
+    state_key_dedup_hits: u64 = 0,
 
     // Thread lifecycle atomics
     stop_requested: bool = false,
@@ -596,12 +931,28 @@ pub const AsyncGrammarWorker = struct {
         const scratch_mask = try allocator.alloc(u32, @max(vocab.bitmap_words, 1));
         errdefer allocator.free(scratch_mask);
 
+        var shadow_masks: []u32 = &.{};
+        const hdr: *const NeutrGmHeader = @ptrCast(@alignCast(arena_ptr));
+        if (hdr.magic == NEUTR_GM_MAGIC and hdr.version == NEUTR_GM_VERSION and
+            hdr.max_compact_rows > 0 and hdr.mask_words > 0)
+        {
+            const mc: usize = @intCast(hdr.max_compact_rows);
+            const mw: usize = @intCast(hdr.mask_words);
+            if (std.math.mul(usize, mc, mw)) |need_words| {
+                if (need_words <= arena_len / @sizeOf(u32)) {
+                    shadow_masks = try allocator.alloc(u32, need_words);
+                }
+            } else |_| {}
+        }
+        errdefer if (shadow_masks.len > 0) allocator.free(shadow_masks);
+
         return .{
             .allocator = allocator,
             .arena_ptr = arena_ptr,
             .arena_len = arena_len,
             .vocab = vocab,
             .scratch_mask = scratch_mask,
+            .shadow_masks = shadow_masks,
             .dedup = .{ .allocator = allocator },
         };
     }
@@ -613,10 +964,19 @@ pub const AsyncGrammarWorker = struct {
         for (self.cmd_queue.items) |*cmd| {
             switch (cmd.*) {
                 .register => |*r| r.eval.deinit(self.allocator),
+                .mask_logits_sync => |req| {
+                    req.ok = false;
+                    req.done.store(1, .release);
+                },
+                .advance_direct_sync => |req| {
+                    req.ok = false;
+                    req.done.store(1, .release);
+                },
                 else => {},
             }
         }
         self.cmd_queue.deinit(self.allocator);
+        self.pending_cmds.store(0, .release);
         self.cmd_mu.unlock();
 
         var it = self.slots.valueIterator();
@@ -624,8 +984,10 @@ pub const AsyncGrammarWorker = struct {
             entry.eval.deinit(self.allocator);
         }
         self.slots.deinit(self.allocator);
+        self.active_slot_count.store(0, .release);
 
         if (self.scratch_mask.len > 0) self.allocator.free(self.scratch_mask);
+        if (self.shadow_masks.len > 0) self.allocator.free(self.shadow_masks);
         self.dedup.deinit();
     }
 
@@ -650,6 +1012,7 @@ pub const AsyncGrammarWorker = struct {
             .generation = generation,
             .eval = eval,
         } });
+        _ = self.pending_cmds.fetchAdd(1, .release);
     }
 
     pub fn unregisterSlot(self: *AsyncGrammarWorker, slot_id: u32, generation: u64) !void {
@@ -659,6 +1022,7 @@ pub const AsyncGrammarWorker = struct {
             .slot_id = slot_id,
             .generation = generation,
         } });
+        _ = self.pending_cmds.fetchAdd(1, .release);
     }
 
     pub fn moveSlot(self: *AsyncGrammarWorker, dst_slot: u32, src_slot: u32, generation: u64) !void {
@@ -669,6 +1033,7 @@ pub const AsyncGrammarWorker = struct {
             .src_slot = src_slot,
             .generation = generation,
         } });
+        _ = self.pending_cmds.fetchAdd(1, .release);
     }
 
     pub fn confirmCommitted(
@@ -691,6 +1056,97 @@ pub const AsyncGrammarWorker = struct {
             .tokens = buf,
             .count = @intCast(n),
         } });
+        _ = self.pending_cmds.fetchAdd(1, .release);
+    }
+
+    fn waitSyncReq(self: *const AsyncGrammarWorker, done_flag: *std.atomic.Value(u32)) bool {
+        const hdr = self.header();
+        const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, 10 * std.time.ns_per_s);
+        var spin: u32 = 0;
+        while (done_flag.load(.acquire) == 0) {
+            if (@atomicLoad(bool, &self.stop_requested, .acquire) or loadAcquireU32(&hdr.host_abort) != 0) {
+                return false;
+            }
+            if (spin < 4096) {
+                std.atomic.spinLoopHint();
+                spin += 1;
+            } else if (spin < 8192) {
+                std.Thread.yield() catch {};
+                spin += 1;
+            } else {
+                if (std.time.nanoTimestamp() >= deadline_ns) return false;
+                std.time.sleep(20 * std.time.ns_per_us);
+            }
+        }
+        return true;
+    }
+
+    /// Synchronously masks `logits` in-place using the current committed grammar state of
+    /// `(slot_id, generation)` on the owning worker thread (used for token-0 prefill masking
+    /// on paths that do not publish a mailbox frame during prefill). Returns the number of
+    /// allowed tokens (> 0) or fails closed with an error.
+    pub fn maskLogitsSync(
+        self: *AsyncGrammarWorker,
+        slot_id: u32,
+        generation: u64,
+        logits: []f32,
+    ) !u32 {
+        if (logits.len == 0) return error.InvalidLogits;
+        const hdr = self.header();
+        if (@atomicLoad(bool, &self.stop_requested, .acquire) or loadAcquireU32(&hdr.host_abort) != 0) {
+            return error.WorkerStopped;
+        }
+        var req = SyncMaskReq{
+            .slot_id = slot_id,
+            .generation = generation,
+            .logits = logits,
+        };
+        {
+            self.cmd_mu.lock();
+            defer self.cmd_mu.unlock();
+            try self.cmd_queue.append(self.allocator, .{ .mask_logits_sync = &req });
+            _ = self.pending_cmds.fetchAdd(1, .release);
+        }
+        if (self.thread == null) {
+            _ = self.drainControlQueue();
+        } else if (!self.waitSyncReq(&req.done)) {
+            return error.WorkerTimeout;
+        }
+        if (!req.ok or req.allowed_count == 0) return error.GrammarDeadlocked;
+        return req.allowed_count;
+    }
+
+    /// Synchronously advances the committed evaluator state of `(slot_id, generation)` by a
+    /// single token emitted before decode starts (token 0), without bumping `applied_commit_seq`
+    /// so the GPU's first decode round (`commit_seq >= 1`) still applies its carryover cleanly.
+    pub fn advanceDirectSync(
+        self: *AsyncGrammarWorker,
+        slot_id: u32,
+        generation: u64,
+        token_id: i32,
+    ) !StepOutcome {
+        const hdr = self.header();
+        if (@atomicLoad(bool, &self.stop_requested, .acquire) or loadAcquireU32(&hdr.host_abort) != 0) {
+            return error.WorkerStopped;
+        }
+        var req = SyncAdvanceReq{
+            .slot_id = slot_id,
+            .generation = generation,
+            .token_id = token_id,
+        };
+        {
+            self.cmd_mu.lock();
+            defer self.cmd_mu.unlock();
+            try self.cmd_queue.append(self.allocator, .{ .advance_direct_sync = &req });
+            _ = self.pending_cmds.fetchAdd(1, .release);
+        }
+        if (self.thread == null) {
+            _ = self.drainControlQueue();
+        } else if (!self.waitSyncReq(&req.done)) {
+            return error.WorkerTimeout;
+        }
+        if (!req.ok) return error.SlotNotFound;
+        return req.outcome;
     }
 
     pub fn shutdown(self: *AsyncGrammarWorker) void {
@@ -706,7 +1162,7 @@ pub const AsyncGrammarWorker = struct {
         c2cAcquireFence();
         return .{
             .initialized = 1,
-            .active_slots = @atomicLoad(i32, &self.active_slot_count, .acquire),
+            .active_slots = self.active_slot_count.load(.acquire),
             .last_fail_closed = @intCast(@atomicLoad(u32, &hdr.gpu_last_fail_closed, .monotonic)),
             .max_compact_rows = hdr.max_compact_rows,
             .req_epoch = loadAcquireU64(&hdr.req_epoch),
@@ -752,29 +1208,61 @@ pub const AsyncGrammarWorker = struct {
     }
 
     // -------------------------------------------------------------------------
-    // Worker Main Loop (Adaptive Spin: 1024 hint -> 4096 yield -> 10 us sleep)
+    // Worker Main Loop (Active 25 ms Hot Spin -> Adaptive Yield -> 10 us Sleep)
     // -------------------------------------------------------------------------
 
+    const ACTIVE_HOT_SPIN_NS: i128 = 25 * std.time.ns_per_ms;
+
     fn workerMain(self: *AsyncGrammarWorker) void {
+        if (comptime builtin.os.tag == .linux) {
+            const PR_SET_TIMERSLACK: i32 = 29;
+            _ = std.os.linux.prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+        }
+
         const hdr = self.header();
         storeReleaseU32(&hdr.host_worker_alive, 1);
         self.worker_started.store(true, .release);
 
+        var last_work_ns: i128 = std.time.nanoTimestamp();
+        var in_hot_window: bool = false;
+        var hot_spin_iters: u32 = 0;
         var spin_count: u32 = 0;
+
         while (!@atomicLoad(bool, &self.stop_requested, .acquire) and
             loadAcquireU32(&hdr.host_abort) == 0)
         {
-            self.drainControlQueue();
+            if (self.drainControlQueue() and self.active_slot_count.load(.monotonic) > 0) {
+                last_work_ns = std.time.nanoTimestamp();
+                in_hot_window = true;
+                hot_spin_iters = 0;
+                spin_count = 0;
+            }
 
             const req_ep = loadAcquireU64(&hdr.req_epoch);
             if (req_ep > self.last_epoch) {
                 // Drain again after acquire barrier so commands posted right before publish are visible
-                self.drainControlQueue();
+                _ = self.drainControlQueue();
                 self.evaluateFrame(req_ep);
                 self.last_epoch = req_ep;
+                last_work_ns = std.time.nanoTimestamp();
+                in_hot_window = (self.active_slot_count.load(.monotonic) > 0);
+                hot_spin_iters = 0;
                 spin_count = 0;
                 continue;
             }
+
+            if (in_hot_window and self.active_slot_count.load(.monotonic) > 0) {
+                std.atomic.spinLoopHint();
+                hot_spin_iters +%= 1;
+                if ((hot_spin_iters & 255) == 0 and
+                    (std.time.nanoTimestamp() - last_work_ns) >= ACTIVE_HOT_SPIN_NS)
+                {
+                    in_hot_window = false;
+                    spin_count = 1024;
+                }
+                continue;
+            }
+            in_hot_window = false;
 
             if (spin_count < 1024) {
                 std.atomic.spinLoopHint();
@@ -788,7 +1276,7 @@ pub const AsyncGrammarWorker = struct {
         }
 
         // Clean abort publish so any GPU waiter exits immediately fail-closed
-        self.drainControlQueue();
+        _ = self.drainControlQueue();
         storeReleaseU32(&hdr.host_abort, 1);
         storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_ABORT);
         const cur_resp = loadAcquireU64(&hdr.resp_epoch);
@@ -797,7 +1285,8 @@ pub const AsyncGrammarWorker = struct {
         storeReleaseU32(&hdr.host_worker_alive, 0);
     }
 
-    fn drainControlQueue(self: *AsyncGrammarWorker) void {
+    fn drainControlQueue(self: *AsyncGrammarWorker) bool {
+        if (self.pending_cmds.load(.acquire) == 0) return false;
         var local_cmds = std.ArrayListUnmanaged(ControlCmd){};
         {
             self.cmd_mu.lock();
@@ -805,9 +1294,10 @@ pub const AsyncGrammarWorker = struct {
                 local_cmds = self.cmd_queue;
                 self.cmd_queue = .{};
             }
+            self.pending_cmds.store(0, .release);
             self.cmd_mu.unlock();
         }
-        if (local_cmds.items.len == 0) return;
+        if (local_cmds.items.len == 0) return false;
         defer local_cmds.deinit(self.allocator);
 
         for (local_cmds.items) |*cmd| {
@@ -861,9 +1351,81 @@ pub const AsyncGrammarWorker = struct {
                         }
                     }
                 },
+                .mask_logits_sync => |req| {
+                    var allowed: u32 = 0;
+                    var ok = false;
+                    if (self.slots.getPtr(req.slot_id)) |entry| {
+                        if (entry.generation == req.generation and !entry.deadlocked and !entry.finished) {
+                            const bw = self.vocab.bitmap_words;
+                            if (self.scratch_mask.len >= bw) {
+                                const mask_slice = self.scratch_mask[0..bw];
+                                const filled_ok = blk_fill: {
+                                    switch (entry.eval) {
+                                        .regex => |*r| {
+                                            const cur = r.cloneCursor();
+                                            const res = r.fillMaskForCursorHashed(cur, self.vocab, mask_slice) catch break :blk_fill false;
+                                            if (res.allowed_count == 0) break :blk_fill false;
+                                            break :blk_fill true;
+                                        },
+                                        .cfg => |*c| {
+                                            const cur = c.cloneCursor();
+                                            const res = c.fillMaskForCursorHashed(cur, self.vocab, mask_slice) catch break :blk_fill false;
+                                            if (res.allowed_count == 0) break :blk_fill false;
+                                            break :blk_fill true;
+                                        },
+                                        .custom => |cu| {
+                                            const cnt = cu.vtable.fill_mask_fn(cu.ctx, self.vocab, mask_slice) catch break :blk_fill false;
+                                            if (cnt == 0) break :blk_fill false;
+                                            break :blk_fill true;
+                                        },
+                                    }
+                                };
+                                if (filled_ok) {
+                                    const n_vocab = @min(req.logits.len, self.vocab.vocab_size);
+                                    for (0..n_vocab) |v| {
+                                        const word = mask_slice[v >> 5];
+                                        const bit: u5 = @intCast(v & 31);
+                                        if (((word >> bit) & 1) == 0) {
+                                            req.logits[v] = -std.math.inf(f32);
+                                        } else {
+                                            allowed += 1;
+                                        }
+                                    }
+                                    for (n_vocab..req.logits.len) |v| {
+                                        req.logits[v] = -std.math.inf(f32);
+                                    }
+                                    ok = (allowed > 0);
+                                }
+                            }
+                        }
+                    }
+                    req.allowed_count = allowed;
+                    req.ok = ok;
+                    req.done.store(1, .release);
+                },
+                .advance_direct_sync => |req| {
+                    var ok = false;
+                    var out_outcome: StepOutcome = .invalid;
+                    if (self.slots.getPtr(req.slot_id)) |entry| {
+                        if (entry.generation == req.generation and !entry.deadlocked and !entry.finished) {
+                            const outcome = entry.eval.advanceCommitted(self.vocab, req.token_id) catch .invalid;
+                            out_outcome = outcome;
+                            switch (outcome) {
+                                .advanced => {},
+                                .finished => entry.finished = true,
+                                .invalid => entry.deadlocked = true,
+                            }
+                            ok = true;
+                        }
+                    }
+                    req.outcome = out_outcome;
+                    req.ok = ok;
+                    req.done.store(1, .release);
+                },
             }
         }
-        @atomicStore(i32, &self.active_slot_count, @intCast(self.slots.count()), .release);
+        self.active_slot_count.store(@intCast(self.slots.count()), .release);
+        return true;
     }
 
     fn applyCommittedCarryover(self: *AsyncGrammarWorker, entry: *SlotEntry, tokens: []const i32) void {
@@ -958,6 +1520,22 @@ pub const AsyncGrammarWorker = struct {
             };
             self.allocator.free(self.scratch_mask);
             self.scratch_mask = new_buf;
+        }
+        const need_shadow_words = std.math.mul(usize, max_compact_rows, mask_words) catch {
+            storeReleaseU32(&hdr.resp_used_compact_rows, 0);
+            storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_MALFORM);
+            storeReleaseU64(&hdr.resp_epoch, epoch);
+            return;
+        };
+        if (self.shadow_masks.len < need_shadow_words) {
+            const new_shadow = self.allocator.alloc(u32, need_shadow_words) catch {
+                storeReleaseU32(&hdr.resp_used_compact_rows, 0);
+                storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_MALFORM);
+                storeReleaseU64(&hdr.resp_epoch, epoch);
+                return;
+            };
+            if (self.shadow_masks.len > 0) self.allocator.free(self.shadow_masks);
+            self.shadow_masks = new_shadow;
         }
         self.dedup.ensureCapacity(max_compact_rows) catch {
             storeReleaseU32(&hdr.resp_used_compact_rows, 0);
@@ -1093,6 +1671,12 @@ pub const AsyncGrammarWorker = struct {
         var row_reachable: [NEUTR_GM_MAX_PROPOSED_TOKS]bool = [_]bool{false} ** NEUTR_GM_MAX_PROPOSED_TOKS;
         var row_compact: [NEUTR_GM_MAX_PROPOSED_TOKS]i32 = [_]i32{NEUTR_GM_MASK_FAIL_CLOSED} ** NEUTR_GM_MAX_PROPOSED_TOKS;
 
+        // Per-lane state-key dedup table (stack-allocated, max 64 entries) to bypass
+        // mask materialization, hashing, and DMA writes on repeated states within a lane.
+        const SeenState = struct { key: RowStateKey, compact_idx: i32 };
+        var seen_states: [NEUTR_GM_MAX_PROPOSED_TOKS]SeenState = undefined;
+        var seen_count: usize = 0;
+
         defer {
             for (0..row_cnt) |r| {
                 if (row_snaps[r]) |snap| {
@@ -1133,6 +1717,10 @@ pub const AsyncGrammarWorker = struct {
             .index => |idx| {
                 row_compact[0] = idx;
                 row_reachable[0] = true;
+                if (snapshotStateKey(&entry.eval, row_snaps[0].?)) |k0| {
+                    seen_states[0] = .{ .key = k0, .compact_idx = idx };
+                    seen_count = 1;
+                }
             },
             .empty_mask, .err => {
                 self.dedup.rollback(lane_start_compact, used_compact_rows.*);
@@ -1207,6 +1795,26 @@ pub const AsyncGrammarWorker = struct {
             };
 
             row_snaps[r] = next_snap;
+
+            // Fast-path: reuse already-materialized compact index when an earlier
+            // reachable row in this lane reached the exact same grammar state.
+            const opt_key = snapshotStateKey(&entry.eval, next_snap);
+            if (opt_key) |k| {
+                var matched_idx: ?i32 = null;
+                for (seen_states[0..seen_count]) |ss| {
+                    if (ss.key.eql(k)) {
+                        matched_idx = ss.compact_idx;
+                        break;
+                    }
+                }
+                if (matched_idx) |reuse_idx| {
+                    row_compact[r] = reuse_idx;
+                    row_reachable[r] = true;
+                    self.state_key_dedup_hits += 1;
+                    continue;
+                }
+            }
+
             if (std.time.nanoTimestamp() >= lane_deadline_ns) {
                 self.dedup.rollback(lane_start_compact, used_compact_rows.*);
                 used_compact_rows.* = lane_start_compact;
@@ -1226,6 +1834,12 @@ pub const AsyncGrammarWorker = struct {
                 .index => |idx| {
                     row_compact[r] = idx;
                     row_reachable[r] = true;
+                    if (opt_key) |k| {
+                        if (seen_count < seen_states.len) {
+                            seen_states[seen_count] = .{ .key = k, .compact_idx = idx };
+                            seen_count += 1;
+                        }
+                    }
                 },
                 .empty_mask, .err => {
                     // Reachable child row failed mask materialization: must fail closed (-2),
@@ -1313,22 +1927,44 @@ pub const AsyncGrammarWorker = struct {
         if (fast_all_ones) return .{ .index = NEUTR_GM_MASK_UNCONSTRAINED };
 
         const words_slice = self.scratch_mask[0..mask_words];
-        @memset(words_slice, 0);
+        const bw = self.vocab.bitmap_words;
+        var allowed: usize = 0;
+        var precomputed_hash: ?u64 = null;
+        var is_all_ones_res: bool = false;
 
-        const allowed = switch (eval.*) {
-            .regex => |*r| r.fillMaskForCursor(snap.regex, self.vocab, words_slice) catch return .err,
-            .cfg => |*c| c.fillMaskForCursor(snap.cfg, self.vocab, words_slice) catch return .err,
-            .custom => |cu| cu.vtable.fill_mask_fn(snap.custom, self.vocab, words_slice) catch return .err,
-        };
+        switch (eval.*) {
+            .regex => |*r| {
+                const res = r.fillMaskForCursorHashed(snap.regex, self.vocab, words_slice[0..bw]) catch return .err;
+                if (mask_words > bw) @memset(words_slice[bw..mask_words], 0);
+                allowed = res.allowed_count;
+                is_all_ones_res = res.all_ones;
+                if (mask_words == bw) precomputed_hash = res.mask_wyhash;
+            },
+            .cfg => |*c| {
+                const res = c.fillMaskForCursorHashed(snap.cfg, self.vocab, words_slice[0..bw]) catch return .err;
+                if (mask_words > bw) @memset(words_slice[bw..mask_words], 0);
+                allowed = res.allowed_count;
+                is_all_ones_res = res.all_ones;
+                if (mask_words == bw) precomputed_hash = res.mask_wyhash;
+            },
+            .custom => |cu| {
+                @memset(words_slice, 0);
+                allowed = cu.vtable.fill_mask_fn(snap.custom, self.vocab, words_slice) catch return .err;
+                rx_mod.clearPaddingBits(self.vocab.vocab_size, words_slice);
+                is_all_ones_res = rx_mod.isAllOnesMask(self.vocab.vocab_size, words_slice);
+            },
+        }
 
-        rx_mod.clearPaddingBits(self.vocab.vocab_size, words_slice);
         if (allowed == 0) return .empty_mask;
-        if (rx_mod.isAllOnesMask(self.vocab.vocab_size, words_slice)) {
+        if (is_all_ones_res) {
             return .{ .index = NEUTR_GM_MASK_UNCONSTRAINED };
         }
 
-        const h = std.hash.Wyhash.hash(0x517C_C1B7_2722_0A95, std.mem.sliceAsBytes(words_slice));
-        if (self.dedup.findDuplicate(h, words_slice, masks_ptr, mask_words)) |dup_idx| {
+        const h = precomputed_hash orelse
+            std.hash.Wyhash.hash(rx_mod.MASK_WYHASH_SEED, std.mem.sliceAsBytes(words_slice));
+        // Compare against L2/L3-cached host-RAM shadow buffer rather than reading
+        // back uncached MappedHost DMA memory.
+        if (self.dedup.findDuplicate(h, words_slice, self.shadow_masks.ptr, mask_words)) |dup_idx| {
             return .{ .index = @intCast(dup_idx) };
         }
 
@@ -1338,7 +1974,9 @@ pub const AsyncGrammarWorker = struct {
 
         const new_idx = used_compact_rows.*;
         used_compact_rows.* = new_idx + 1;
-        const dst = masks_ptr + @as(usize, new_idx) * mask_words;
+        const row_off = @as(usize, new_idx) * mask_words;
+        @memcpy(self.shadow_masks[row_off .. row_off + mask_words], words_slice);
+        const dst = masks_ptr + row_off;
         @memcpy(dst[0..mask_words], words_slice);
         self.dedup.insert(new_idx, h);
         return .{ .index = @intCast(new_idx) };
@@ -1912,4 +2550,443 @@ test "grammar_mailbox_worker: per-lane deadline isolates slow lane and MaskDedup
             try tbl.ensureCapacity(64);
         }
     }.run, .{});
+}
+
+const KeyedCustomCtx = struct {
+    state_id: u64 = 1,
+    fill_calls: *std.atomic.Value(u32),
+
+    fn cloneFn(raw: *anyopaque, alloc: std.mem.Allocator) anyerror!*anyopaque {
+        const src: *KeyedCustomCtx = @ptrCast(@alignCast(raw));
+        const copy = try alloc.create(KeyedCustomCtx);
+        copy.* = src.*;
+        return copy;
+    }
+
+    fn advanceFn(raw: *anyopaque, _: *const TokenVocabView, tok_id: i32) anyerror!StepOutcome {
+        const self: *KeyedCustomCtx = @ptrCast(@alignCast(raw));
+        // Token 1 self-loops on state_id; token 2 transitions to state 2.
+        if (tok_id == 1) return .advanced;
+        if (tok_id == 2) {
+            self.state_id = 2;
+            return .advanced;
+        }
+        return .invalid;
+    }
+
+    fn fillMaskFn(raw: *anyopaque, vocab: *const TokenVocabView, out_words: []u32) anyerror!usize {
+        const self: *KeyedCustomCtx = @ptrCast(@alignCast(raw));
+        _ = self.fill_calls.fetchAdd(1, .monotonic);
+        @memset(out_words[0..vocab.bitmap_words], 0);
+        if (self.state_id == 1) {
+            rx_mod.setMaskBit(out_words, 1);
+            rx_mod.setMaskBit(out_words, 2);
+            return 2;
+        }
+        rx_mod.setMaskBit(out_words, 2);
+        return 1;
+    }
+
+    fn isAllOnesFn(_: *const anyopaque, _: *const TokenVocabView) bool {
+        return false;
+    }
+
+    fn stateKeyFn(raw: *const anyopaque) u64 {
+        const self: *const KeyedCustomCtx = @ptrCast(@alignCast(raw));
+        return self.state_id;
+    }
+
+    fn deinitFn(raw: *anyopaque, alloc: std.mem.Allocator) void {
+        const self: *KeyedCustomCtx = @ptrCast(@alignCast(raw));
+        alloc.destroy(self);
+    }
+
+    const VTABLE = CustomVTable{
+        .clone_fn = cloneFn,
+        .advance_token_fn = advanceFn,
+        .fill_mask_fn = fillMaskFn,
+        .is_all_ones_fn = isAllOnesFn,
+        .deinit_fn = deinitFn,
+        .state_key_fn = stateKeyFn,
+    };
+};
+
+test "grammar_mailbox_worker: per-lane state-key dedup bypasses materializeRowMask for regex, CFG, and custom evaluators" {
+    const alloc = std.testing.allocator;
+
+    const slices = [_][]const u8{
+        "<eos>", // 0
+        "a", // 1
+        "\"", // 2
+        "hello", // 3
+        " world", // 4
+        "{", // 5
+        "\"msg\"", // 6
+        ":", // 7
+        "}", // 8
+    };
+    const specials = [_]bool{ true, false, false, false, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 64, 16).?;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    initMailboxArena(arena, layout, 200 * std.time.ns_per_ms);
+
+    const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+    const lanes: [*]NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + layout.lanes_offset));
+
+    var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+    defer worker.deinit();
+    try worker.start();
+
+    // Slot 0: Custom evaluator with state_key_fn counting fillMaskFn invocations
+    var fill_calls = std.atomic.Value(u32).init(0);
+    const custom_ctx = try alloc.create(KeyedCustomCtx);
+    custom_ctx.* = .{ .state_id = 1, .fill_calls = &fill_calls };
+    try worker.registerSlot(0, 1, .{ .custom = .{ .ctx = custom_ctx, .vtable = &KeyedCustomCtx.VTABLE } });
+
+    // Slot 1: Self-looping regex `^[a ]+$`
+    try worker.registerSlot(1, 2, .{ .regex = try rx_mod.RegexEvaluator.init(alloc, "^[a-z ]+$") });
+
+    // Slot 2: JSON Schema with string field (multiple draft tokens inside string body)
+    const js = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"],\"additionalProperties\":false}";
+    var spec = req_mod.ParsedGrammarSpec{ .json_schema = .{ .schema_json = try alloc.dupe(u8, js) } };
+    defer spec.deinit(alloc);
+    try worker.registerSlot(2, 3, (try AnyGrammarEvaluator.fromParsedSpec(alloc, spec)).?);
+
+    hdr.lane_count = 3;
+    hdr.packed_rows = 20;
+
+    // Lane 0: 6 rows: r0(st1), r1(tok1->st1), r2(tok1->st1), r3(tok2->st2), r4(tok1->st2), r5(tok2->st2)
+    // Only 2 distinct states -> fillMaskFn must be called exactly 2 times!
+    lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[0].slot_id = 0;
+    lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[0].generation = 1;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 6;
+    lanes[0].verify_toks[1] = 1;
+    lanes[0].verify_toks[2] = 1;
+    lanes[0].verify_toks[3] = 2;
+    lanes[0].verify_toks[4] = 1;
+    lanes[0].verify_toks[5] = 2;
+
+    // Lane 1: 7 rows on regex `^[a-z ]+$`: row 0 at start, rows 1..6 all in self-looping accepting state
+    lanes[1] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[1].slot_id = 1;
+    lanes[1].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[1].generation = 2;
+    lanes[1].row_offset = 6;
+    lanes[1].row_count = 7;
+    lanes[1].verify_toks[1] = 1;
+    lanes[1].verify_toks[2] = 3;
+    lanes[1].verify_toks[3] = 4;
+    lanes[1].verify_toks[4] = 3;
+    lanes[1].verify_toks[5] = 4;
+    lanes[1].verify_toks[6] = 1;
+
+    // Lane 2: 7 rows on JSON Schema after carryover `{"msg":"` -> rows 0..5 inside string, row 6 closes `"`
+    lanes[2] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[2].slot_id = 2;
+    lanes[2].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[2].generation = 3;
+    lanes[2].row_offset = 13;
+    lanes[2].row_count = 7;
+    lanes[2].commit_seq = 1;
+    lanes[2].emitted_count = 4;
+    lanes[2].emitted[0] = 5; // "{"
+    lanes[2].emitted[1] = 6; // "\"msg\""
+    lanes[2].emitted[2] = 7; // ":"
+    lanes[2].emitted[3] = 2; // "\""
+    lanes[2].verify_toks[1] = 3; // "hello"
+    lanes[2].verify_toks[2] = 4; // " world"
+    lanes[2].verify_toks[3] = 3; // "hello"
+    lanes[2].verify_toks[4] = 4; // " world"
+    lanes[2].verify_toks[5] = 1; // "a"
+    lanes[2].verify_toks[6] = 2; // "\"" (closes string -> new state expecting "}")
+
+    storeReleaseU64(&hdr.req_epoch, 1);
+    try std.testing.expect(waitForEpoch(hdr, 1, 2000));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+
+    const ri = arenaRowIndex(arena.ptr, hdr, 1);
+
+    // Lane 0: 4 state-key dedup hits -> fillMaskFn called exactly twice
+    try std.testing.expectEqual(@as(u32, 2), fill_calls.load(.monotonic));
+    try std.testing.expectEqual(ri[0], ri[1]);
+    try std.testing.expectEqual(ri[0], ri[2]);
+    try std.testing.expect(ri[3] != ri[0]);
+    try std.testing.expectEqual(ri[3], ri[4]);
+    try std.testing.expectEqual(ri[3], ri[5]);
+
+    // Lane 1: rows 1..6 share the exact same compact index
+    try std.testing.expect(ri[6] >= 0 and ri[7] >= 0);
+    for (8..13) |r| try std.testing.expectEqual(ri[7], ri[r]);
+
+    // Lane 2: rows 13..18 (inside string) share the exact same compact index, row 19 differs
+    try std.testing.expect(ri[13] >= 0);
+    for (14..19) |r| try std.testing.expectEqual(ri[13], ri[r]);
+    try std.testing.expect(ri[19] >= 0 and ri[19] != ri[13]);
+
+    worker.stop();
+    // 4 (custom) + 5 (regex) + 5 (CFG) = 14 state-key dedup hits
+    try std.testing.expectEqual(@as(u64, 14), worker.state_key_dedup_hits);
+}
+
+test "grammar_mailbox_worker: CompiledGrammarCache LRU, warm mask sharing, eviction refcount safety, concurrency, and OOM" {
+    const alloc = std.testing.allocator;
+
+    const slices = [_][]const u8{
+        "<eos>", "{", "\"k\"", ":", "1", "2", "}", "ok", "no",
+    };
+    const specials = [_]bool{ true, false, false, false, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    // 1. Basic caching across all spec kinds, vocab_fingerprint isolation, warm mask hits,
+    //    and live evaluators outliving LRU eviction and cache deinit without UAF or leaks.
+    {
+        var cache = CompiledGrammarCache.init(alloc, 2);
+
+        // .none rejected cleanly
+        try std.testing.expectError(error.NoGrammarSpec, cache.createEvaluator(alloc, .none, 42));
+
+        var s_rx = req_mod.ParsedGrammarSpec{ .regex = try alloc.dupe(u8, "^(ok|no)$") };
+        defer s_rx.deinit(alloc);
+        var s_schema = req_mod.ParsedGrammarSpec{ .json_schema = .{
+            .schema_json = try alloc.dupe(u8, "{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"integer\"}},\"required\":[\"k\"],\"additionalProperties\":false}"),
+        } };
+        defer s_schema.deinit(alloc);
+        var s_lark = req_mod.ParsedGrammarSpec{ .cfg_lark = try alloc.dupe(u8, "start: \"ok\"") };
+        defer s_lark.deinit(alloc);
+        var s_gbnf = req_mod.ParsedGrammarSpec{ .cfg_gbnf = try alloc.dupe(u8, "root ::= \"ok\"") };
+        defer s_gbnf.deinit(alloc);
+
+        // Miss -> insert regex; warm its shared mask cache
+        var ev_rx1 = try cache.createEvaluator(alloc, s_rx, 1001);
+        defer ev_rx1.deinit(alloc);
+        var m_rx1 = [_]u32{0} ** 2;
+        const r_rx1 = try ev_rx1.regex.fillMaskForCursorHashed(ev_rx1.regex.cloneCursor(), &vocab, &m_rx1);
+        try std.testing.expectEqual(@as(usize, 2), r_rx1.allowed_count);
+
+        // Hit -> same spec + same vocab_fingerprint reuses compiled regex + warmed mask cache
+        var ev_rx2 = try cache.createEvaluator(alloc, s_rx, 1001);
+        defer ev_rx2.deinit(alloc);
+        try std.testing.expectEqual(ev_rx1.regex.shared.?, ev_rx2.regex.shared.?);
+        var m_rx2 = [_]u32{0} ** 2;
+        const r_rx2 = try ev_rx2.regex.fillMaskForCursorHashed(ev_rx2.regex.cloneCursor(), &vocab, &m_rx2);
+        try std.testing.expectEqual(r_rx1.mask_wyhash, r_rx2.mask_wyhash);
+        try std.testing.expectEqualSlices(u32, &m_rx1, &m_rx2);
+
+        // Miss -> JSON schema (entry 2 of 2)
+        var ev_js1 = try cache.createEvaluator(alloc, s_schema, 1001);
+        defer ev_js1.deinit(alloc);
+        var m_js1 = [_]u32{0} ** 2;
+        const r_js1 = try ev_js1.cfg.fillMaskForCursorHashed(ev_js1.cfg.cloneCursor(), &vocab, &m_js1);
+        try std.testing.expectEqual(@as(usize, 1), r_js1.allowed_count);
+
+        // Hit -> JSON schema shares compiled grammar + warmed SharedCfgMaskCache
+        var ev_js2 = try cache.createEvaluator(alloc, s_schema, 1001);
+        defer ev_js2.deinit(alloc);
+        try std.testing.expectEqual(ev_js1.cfg.shared_grammar.?, ev_js2.cfg.shared_grammar.?);
+        var m_js2 = [_]u32{0} ** 2;
+        const r_js2 = try ev_js2.cfg.fillMaskForCursorHashed(ev_js2.cfg.cloneCursor(), &vocab, &m_js2);
+        try std.testing.expectEqual(r_js1.mask_wyhash, r_js2.mask_wyhash);
+        try std.testing.expectEqualSlices(u32, &m_js1, &m_js2);
+
+        // Different vocab_fingerprint misses even for identical spec
+        var ev_js_other_fp = try cache.createEvaluator(alloc, s_schema, 2002);
+        defer ev_js_other_fp.deinit(alloc);
+        try std.testing.expect(ev_js_other_fp.cfg.shared_grammar.? != ev_js1.cfg.shared_grammar.?);
+
+        // Evicts regex (LRU), then insert Lark and GBNF and json_object
+        var ev_lark = try cache.createEvaluator(alloc, s_lark, 1001);
+        defer ev_lark.deinit(alloc);
+        var ev_gbnf = try cache.createEvaluator(alloc, s_gbnf, 1001);
+        defer ev_gbnf.deinit(alloc);
+        var ev_obj = try cache.createEvaluator(alloc, .json_object, 1001);
+        defer ev_obj.deinit(alloc);
+
+        const st = cache.stats();
+        try std.testing.expectEqual(@as(usize, 2), st.entries);
+        try std.testing.expectEqual(@as(u64, 2), st.hits);
+        try std.testing.expectEqual(@as(u64, 6), st.misses);
+        try std.testing.expectEqual(@as(u64, 4), st.evictions);
+
+        // Destroy the cache BEFORE any of the evaluators are deinited or evaluated!
+        cache.deinit();
+
+        // All evicted/post-deinit evaluators must remain 100% live and functional
+        try std.testing.expectEqual(StepOutcome.advanced, try ev_rx1.advanceCommitted(&vocab, 7));
+        try std.testing.expectEqual(StepOutcome.finished, try ev_rx1.advanceCommitted(&vocab, 0));
+        try std.testing.expectEqual(StepOutcome.advanced, try ev_js1.advanceCommitted(&vocab, 1));
+        try std.testing.expectEqual(StepOutcome.advanced, try ev_lark.advanceCommitted(&vocab, 7));
+        try std.testing.expectEqual(StepOutcome.advanced, try ev_gbnf.advanceCommitted(&vocab, 7));
+        try std.testing.expectEqual(StepOutcome.advanced, try ev_obj.advanceCommitted(&vocab, 1));
+    }
+
+    // 2. Concurrent multi-threaded createEvaluator + eviction + evaluation stress
+    {
+        var cache = CompiledGrammarCache.init(alloc, 2);
+        defer cache.deinit();
+
+        const pat_a = "^(ok|no)$";
+        const pat_b = "^ok$";
+        const lark_c = "start: \"ok\"";
+        const specs = [_]req_mod.ParsedGrammarSpec{
+            .{ .regex = @constCast(pat_a) },
+            .{ .regex = @constCast(pat_b) },
+            .{ .cfg_lark = @constCast(lark_c) },
+            .json_object,
+        };
+
+        const Ctx = struct {
+            cache: *CompiledGrammarCache,
+            vocab: *const TokenVocabView,
+            specs: []const req_mod.ParsedGrammarSpec,
+            alloc: std.mem.Allocator,
+            ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+
+            fn run(ctx: *@This(), tid: usize) void {
+                var mask = [_]u32{0} ** 2;
+                for (0..32) |i| {
+                    const spec = ctx.specs[(i + tid) % ctx.specs.len];
+                    var ev = ctx.cache.createEvaluator(ctx.alloc, spec, 99) catch {
+                        ctx.ok.store(false, .release);
+                        return;
+                    };
+                    defer ev.deinit(ctx.alloc);
+                    switch (ev) {
+                        .regex => |*r| {
+                            _ = r.fillMaskForCursorHashed(r.cloneCursor(), ctx.vocab, &mask) catch {
+                                ctx.ok.store(false, .release);
+                                return;
+                            };
+                        },
+                        .cfg => |*c| {
+                            _ = c.fillMaskForCursorHashed(c.cloneCursor(), ctx.vocab, &mask) catch {
+                                ctx.ok.store(false, .release);
+                                return;
+                            };
+                        },
+                        .custom => {},
+                    }
+                }
+            }
+        };
+
+        var ctx = Ctx{ .cache = &cache, .vocab = &vocab, .specs = &specs, .alloc = alloc };
+        var threads: [4]std.Thread = undefined;
+        for (&threads, 0..) |*th, ti| th.* = try std.Thread.spawn(.{}, Ctx.run, .{ &ctx, ti });
+        for (&threads) |*th| th.join();
+        try std.testing.expect(ctx.ok.load(.acquire));
+    }
+
+    // 3. OOM safety across CompiledGrammarCache miss, hit, and LRU eviction (zero leaks/double-frees)
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var cache = CompiledGrammarCache.init(a, 1);
+            defer cache.deinit();
+
+            const p1 = "^ok$";
+            const p2 = "start: \"ok\"";
+            var e1 = try cache.createEvaluator(a, .{ .regex = @constCast(p1) }, 1);
+            defer e1.deinit(a);
+            var e1_hit = try cache.createEvaluator(a, .{ .regex = @constCast(p1) }, 1);
+            defer e1_hit.deinit(a);
+            var e2_evict = try cache.createEvaluator(a, .{ .cfg_lark = @constCast(p2) }, 1);
+            defer e2_evict.deinit(a);
+        }
+    }.run, .{});
+}
+
+test "AsyncGrammarWorker: maskLogitsSync + advanceDirectSync masks token 0 and preserves GPU epoch 1 carryover" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "<eos>", // 0
+        "{", // 1
+        "\"", // 2
+        "a", // 3
+        ":", // 4
+        "1", // 5
+        "}", // 6
+        "```", // 7 (must be masked out at token 0!)
+    };
+    const specials = [_]bool{ true, false, false, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, pieces.len, &pieces, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 16, 8).?;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    initMailboxArena(arena, layout, 50 * std.time.ns_per_ms);
+
+    const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+    const lanes: [*]NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + layout.lanes_offset));
+    const row_idx_base: [*]const i32 = @ptrCast(@alignCast(arena.ptr + layout.row_index_offset));
+    const masks_base: [*]const u32 = @ptrCast(@alignCast(arena.ptr + layout.masks_offset));
+    const mp: usize = @intCast(layout.max_packed_rows);
+    const mc: usize = @intCast(layout.max_compact_rows);
+    const mw: usize = @intCast(layout.mask_words);
+
+    var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+    defer worker.deinit();
+    try worker.start();
+
+    var g = try schema_mod.compileJsonObject(alloc);
+    errdefer g.deinit();
+    const ev = AnyGrammarEvaluator{ .cfg = try cfg_mod.EarleyEvaluator.initOwned(alloc, g) };
+    try worker.registerSlot(0, 42, ev);
+
+    // Token 0 prefill logits prefer forbidden token 7 ("```") over valid token 1 ("{")
+    var logits = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 99.0 };
+    const allowed = try worker.maskLogitsSync(0, 42, &logits);
+    try std.testing.expectEqual(@as(u32, 1), allowed);
+    try std.testing.expect(std.math.isFinite(logits[1]));
+    try std.testing.expect(!std.math.isFinite(logits[7]));
+    try std.testing.expect(!std.math.isFinite(logits[0]));
+
+    // Advance token 0 ("{") directly without bumping applied_commit_seq
+    const adv0 = try worker.advanceDirectSync(0, 42, 1);
+    try std.testing.expectEqual(StepOutcome.advanced, adv0);
+
+    // Simulate GPU decode Round 1 (commit_seq=0, emitted_count=0): row 0 must be post-"{"!
+    var lane = std.mem.zeroes(NeutrGmLaneReq);
+    lane.slot_id = 0;
+    lane.generation = 42;
+    lane.lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lane.row_offset = 0;
+    lane.row_count = 1;
+    lane.commit_seq = 0;
+    lane.emitted_count = 0;
+    lane.verify_toks[0] = 1;
+    lanes[0] = lane;
+    hdr.lane_count = 1;
+    hdr.packed_rows = 1;
+    storeReleaseU64(&hdr.req_epoch, 1);
+    while (loadAcquireU64(&hdr.resp_epoch) < 1) std.Thread.yield() catch {};
+
+    const ridx = row_idx_base[1 * mp + 0];
+    try std.testing.expect(ridx >= 0);
+    const mask_words = masks_base + (1 * mc + @as(usize, @intCast(ridx))) * mw;
+    try std.testing.expect((mask_words[0] & (@as(u32, 1) << 2)) != 0);
+    try std.testing.expect((mask_words[0] & (@as(u32, 1) << 6)) != 0);
+    try std.testing.expect((mask_words[0] & (@as(u32, 1) << 1)) == 0);
+    try std.testing.expect((mask_words[0] & (@as(u32, 1) << 7)) == 0);
+
+    // Round 2 with commit_seq=1, emitted=[6 ("}")] must still apply carryover (applied_commit_seq stayed 0!)
+    lane.commit_seq = 1;
+    lane.emitted_count = 1;
+    lane.emitted[0] = 6;
+    lanes[0] = lane;
+    storeReleaseU64(&hdr.req_epoch, 2);
+    while (loadAcquireU64(&hdr.resp_epoch) < 2) std.Thread.yield() catch {};
+
+    const ridx2 = row_idx_base[0 * mp + 0];
+    try std.testing.expect(ridx2 >= 0);
+    const mask_words2 = masks_base + (0 * mc + @as(usize, @intCast(ridx2))) * mw;
+    try std.testing.expect((mask_words2[0] & (@as(u32, 1) << 0)) != 0);
+    try std.testing.expect((mask_words2[0] & (@as(u32, 1) << 2)) == 0);
 }

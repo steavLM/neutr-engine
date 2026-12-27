@@ -129,23 +129,12 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
   if (any_async_gram) {
     cudaMemcpyAsync(h->d_tok_ids, in_tokens, static_cast<size_t>(n_active) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, h->stream);
-    int32_t h_gm_offs[neutr_grammar::NEUTR_GM_MAX_LANES];
-    int32_t h_gm_cnts[neutr_grammar::NEUTR_GM_MAX_LANES];
-    for (int32_t i = 0; i < gm_lane0_cnt; ++i) {
-      h_gm_offs[i] = i;
-      h_gm_cnts[i] = 1;
-    }
-    cudaMemcpyAsync(h->d_gm_row_offsets, h_gm_offs,
-                    static_cast<size_t>(gm_lane0_cnt) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, h->stream);
-    cudaMemcpyAsync(h->d_gm_row_counts, h_gm_cnts,
-                    static_cast<size_t>(gm_lane0_cnt) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, h->stream);
+    // Unit-stride publish (`d_row_offsets == nullptr`, `d_row_counts == nullptr` -> offset = b, count = 1).
     neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(gm_lane0_cnt), 64u, 0, h->stream>>>(
         h->gm_rt.d_base, gm_lane0_cnt,
         h->d_slot_ids_batch,
         h->gm_rt.d_slot_active, h->gm_rt.d_slot_gen,
-        h->d_gm_row_offsets, h->d_gm_row_counts,
+        nullptr, nullptr,
         h->d_tok_ids,
         nullptr, nullptr,
         h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks);
@@ -253,7 +242,9 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
       }
     }
     if (any_async_gram) {
-      uint32_t h_gm_fc0 = 0u;
+      uint32_t h_gm_fc0_fallback = 0u;
+      uint32_t* h_gm_fc0_ptr = (h->h_gm_fc_pinned != nullptr) ? h->h_gm_fc_pinned : &h_gm_fc0_fallback;
+      *h_gm_fc0_ptr = 0u;
       neutr_grammar::k_neutr_grammar_wait_ready<<<1u, 32u, 0, h->stream>>>(
           h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, nullptr,
           h->gm_rt.wall_clock_khz);
@@ -265,7 +256,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
             h->d_logits, h->cfg.vocab_size, h->cfg.vocab_size, /*row_base=*/0,
             h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, -INFINITY, nullptr);
       }
-      cudaMemcpyAsync(&h_gm_fc0, h->gm_rt.d_fail_closed, sizeof(uint32_t),
+      cudaMemcpyAsync(h_gm_fc0_ptr, h->gm_rt.d_fail_closed, sizeof(uint32_t),
                       cudaMemcpyDeviceToHost, h->stream);
       {
         const cudaError_t ce_gm0 = cudaStreamSynchronize(h->stream);
@@ -274,17 +265,19 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
           return GLIMMER_ERR_CUDA;
         }
       }
-      if (h_gm_fc0 != 0u) {
+      if (*h_gm_fc0_ptr != 0u) {
         return GLIMMER_ERR_STATE;
       }
       if (n_active > neutr_grammar::NEUTR_GM_MAX_LANES) {
-        uint32_t h_gm_fc1 = 0u;
+        uint32_t h_gm_fc1_fallback = 0u;
+        uint32_t* h_gm_fc1_ptr = (h->h_gm_fc_pinned != nullptr) ? h->h_gm_fc_pinned : &h_gm_fc1_fallback;
+        *h_gm_fc1_ptr = 0u;
         const int32_t gm_lane1_cnt = n_active - neutr_grammar::NEUTR_GM_MAX_LANES;
         neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(gm_lane1_cnt), 64u, 0, h->stream>>>(
             h->gm_rt.d_base, gm_lane1_cnt,
             h->d_slot_ids_batch + neutr_grammar::NEUTR_GM_MAX_LANES,
             h->gm_rt.d_slot_active, h->gm_rt.d_slot_gen,
-            h->d_gm_row_offsets, h->d_gm_row_counts,
+            nullptr, nullptr,
             h->d_tok_ids + neutr_grammar::NEUTR_GM_MAX_LANES,
             nullptr, nullptr,
             h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks);
@@ -302,7 +295,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
               h->cfg.vocab_size, h->cfg.vocab_size, /*row_base=*/0,
               h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, -INFINITY, nullptr);
         }
-        cudaMemcpyAsync(&h_gm_fc1, h->gm_rt.d_fail_closed, sizeof(uint32_t),
+        cudaMemcpyAsync(h_gm_fc1_ptr, h->gm_rt.d_fail_closed, sizeof(uint32_t),
                         cudaMemcpyDeviceToHost, h->stream);
         {
           const cudaError_t ce_gm1 = cudaStreamSynchronize(h->stream);
@@ -311,7 +304,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
             return GLIMMER_ERR_CUDA;
           }
         }
-        if (h_gm_fc1 != 0u) {
+        if (*h_gm_fc1_ptr != 0u) {
           return GLIMMER_ERR_STATE;
         }
       }
@@ -889,15 +882,17 @@ static int32_t run_spec_devloop_slot0(
     return GLIMMER_ERR_CUDA;
   }
   if (need_async_gram) {
-    uint32_t h_gm_fc = 0u;
-    cudaError_t ce_gm = cudaMemcpyAsync(&h_gm_fc, h->gm_rt.d_fail_closed,
+    uint32_t h_gm_fc_fallback = 0u;
+    uint32_t* h_gm_fc_ptr = (h->h_gm_fc_pinned != nullptr) ? h->h_gm_fc_pinned : &h_gm_fc_fallback;
+    *h_gm_fc_ptr = 0u;
+    cudaError_t ce_gm = cudaMemcpyAsync(h_gm_fc_ptr, h->gm_rt.d_fail_closed,
                                         sizeof(uint32_t), cudaMemcpyDeviceToHost, h->stream);
     if (ce_gm == cudaSuccess) ce_gm = cudaStreamSynchronize(h->stream);
     if (ce_gm != cudaSuccess) {
       std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_gm));
       return GLIMMER_ERR_CUDA;
     }
-    if (h_gm_fc != 0u) {
+    if (*h_gm_fc_ptr != 0u) {
       if (out_n_tokens) *out_n_tokens = 0;
       if (out_accepted) *out_accepted = 0;
       return GLIMMER_ERR_STATE;
@@ -1217,15 +1212,10 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
       h->d_tok_ids, h->d_df2_anchor_dev, h->d_df2_draft_out, K);
 
   if (any_async_gram) {
-    int32_t h_gm_offs[neutr_grammar::NEUTR_GM_MAX_LANES];
     int32_t h_gm_cnts[neutr_grammar::NEUTR_GM_MAX_LANES];
     for (int32_t b = 0; b < n_active; ++b) {
-      h_gm_offs[b] = b * B_stride;
       h_gm_cnts[b] = B_stride;
     }
-    cudaMemcpyAsync(h->d_gm_row_offsets, h_gm_offs,
-                    static_cast<size_t>(n_active) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, h->stream);
     cudaMemcpyAsync(h->d_gm_row_counts, h_gm_cnts,
                     static_cast<size_t>(n_active) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, h->stream);
@@ -1233,7 +1223,7 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
         h->gm_rt.d_base, n_active,
         h->d_slot_ids_batch,
         h->gm_rt.d_slot_active, h->gm_rt.d_slot_gen,
-        h->d_gm_row_offsets, h->d_gm_row_counts,
+        nullptr, h->d_gm_row_counts,
         h->d_tok_ids,
         nullptr, nullptr,
         h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks);
@@ -1402,15 +1392,17 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
   }
 
   if (any_async_gram) {
-    uint32_t h_gm_fc = 0u;
-    cudaMemcpyAsync(&h_gm_fc, h->gm_rt.d_fail_closed, sizeof(uint32_t),
+    uint32_t h_gm_fc_fallback = 0u;
+    uint32_t* h_gm_fc_ptr = (h->h_gm_fc_pinned != nullptr) ? h->h_gm_fc_pinned : &h_gm_fc_fallback;
+    *h_gm_fc_ptr = 0u;
+    cudaMemcpyAsync(h_gm_fc_ptr, h->gm_rt.d_fail_closed, sizeof(uint32_t),
                     cudaMemcpyDeviceToHost, h->stream);
     const cudaError_t ce_gm = cudaStreamSynchronize(h->stream);
     if (ce_gm != cudaSuccess) {
       std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_gm));
       return GLIMMER_ERR_CUDA;
     }
-    if (h_gm_fc != 0u) {
+    if (*h_gm_fc_ptr != 0u) {
       return GLIMMER_ERR_STATE;
     }
   }

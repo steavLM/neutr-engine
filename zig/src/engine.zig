@@ -137,6 +137,43 @@ pub const ToolGrammarAsyncAdapter = struct {
         return tool_gram.fillStateBitmask(&self.shared.spec, self.vocab_idx, self.fsm, out_words);
     }
 
+    fn stateKeyFn(raw: *const anyopaque) u64 {
+        const self: *const ToolGrammarAsyncAdapter = @ptrCast(@alignCast(raw));
+        var h = std.hash.Wyhash.init(0x517C_C1B7_2722_0A95);
+        const schema_ptr: usize = @intFromPtr(self.shared);
+        h.update(std.mem.asBytes(&schema_ptr));
+        const flags: u8 = (@as(u8, @intFromBool(self.finished)) << 1) | @as(u8, @intFromBool(self.deadlocked));
+        h.update(&.{flags});
+        const f = &self.fsm;
+        const scalar_bytes = [_]u8{
+            @intFromEnum(f.kind),
+            f.leading_nl_rem,
+            f.lit_pos,
+            f.val_sub,
+            f.str_close_match,
+            f.forbid_param,
+            f.forbid_func,
+            f.forbid_tc,
+            f.forbid_tco,
+            f.json.depth,
+            @intFromEnum(f.json.expect),
+            @intFromBool(f.json.str_is_key),
+            f.json.str_forbid_param,
+            f.json.str_forbid_func,
+            f.json.str_forbid_tc,
+            f.json.str_forbid_tco,
+        };
+        h.update(&scalar_bytes);
+        const idxs = [_]u16{ f.cur_tool_idx, f.cur_param_idx, f.match_len };
+        h.update(std.mem.sliceAsBytes(&idxs));
+        h.update(std.mem.sliceAsBytes(&f.cand_mask.words));
+        h.update(std.mem.sliceAsBytes(&f.emitted_params.words));
+        const d: usize = @min(@as(usize, f.json.depth), f.json.stack.len);
+        if (d > 0) h.update(f.json.stack[0..d]);
+        const k = h.final();
+        return if (k == 0) 1 else k;
+    }
+
     fn isAllOnesFn(_: *const anyopaque, _: *const grammar_rx.TokenVocabView) bool {
         return false;
     }
@@ -153,6 +190,7 @@ pub const ToolGrammarAsyncAdapter = struct {
         .fill_mask_fn = fillMaskFn,
         .is_all_ones_fn = isAllOnesFn,
         .deinit_fn = deinitFn,
+        .state_key_fn = stateKeyFn,
     };
 };
 
@@ -1255,6 +1293,8 @@ pub fn quantizeLoopCdKey(loop_passes: u8, omega: f32) u16 {
 
 const PrefixEntry = struct {
     tokens: []i32,
+    last_tok: i32 = 0,
+    mid_tok: i32 = 0,
     snap_id: i32,
     est_bytes: usize = 0,
     is_sys_boundary: bool = false,
@@ -1470,7 +1510,7 @@ pub const PrefixCache = struct {
         for (self.entries.items, 0..) |e, idx| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
             const klen = e.tokens.len;
-            if (klen > tokens.len or klen <= best_len) continue;
+            if (klen == 0 or klen > tokens.len or klen <= best_len) continue;
             if (klen == tokens.len) {
                 if (!allow_exact) continue;
                 if (!for_prefill_only) {
@@ -1478,6 +1518,7 @@ pub const PrefixCache = struct {
                     if (!ok_exact) continue;
                 }
             }
+            if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
             const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
             if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
@@ -1522,7 +1563,7 @@ pub const PrefixCache = struct {
         for (self.entries.items) |e| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
             const klen = e.tokens.len;
-            if (klen > tokens.len or klen <= best_len) continue;
+            if (klen == 0 or klen > tokens.len or klen <= best_len) continue;
             if (klen == tokens.len) {
                 if (!allow_exact) continue;
                 if (!for_prefill_only) {
@@ -1530,6 +1571,7 @@ pub const PrefixCache = struct {
                     if (!ok_exact) continue;
                 }
             }
+            if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
             const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
             if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
@@ -1561,10 +1603,12 @@ pub const PrefixCache = struct {
     ) bool {
         if (self.max_entries == 0 or tokens.len == 0 or self.entries.items.len == 0) return false;
         const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        const last_tok = tokens[tokens.len - 1];
+        const mid_tok = tokens[tokens.len >> 1];
         var saw_exact = false;
         for (self.entries.items) |e| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
-            if (e.tokens.len != tokens.len) continue;
+            if (e.tokens.len != tokens.len or e.last_tok != last_tok or e.mid_tok != mid_tok) continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
             if (!std.mem.eql(i32, tokens, e.tokens)) continue;
             saw_exact = true;
@@ -1586,9 +1630,11 @@ pub const PrefixCache = struct {
     ) bool {
         if (self.max_entries == 0 or tokens.len == 0 or self.entries.items.len == 0) return false;
         const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        const last_tok = tokens[tokens.len - 1];
+        const mid_tok = tokens[tokens.len >> 1];
         for (self.entries.items) |e| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
-            if (e.tokens.len != tokens.len) continue;
+            if (e.tokens.len != tokens.len or e.last_tok != last_tok or e.mid_tok != mid_tok) continue;
             if (!e.has_last_hidden) continue;
             if (!can_resume_hidden and !(can_tier_a and e.cached_argmax_tok >= 0)) continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
@@ -1606,7 +1652,8 @@ pub const PrefixCache = struct {
         for (self.entries.items) |e| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
             const klen = e.tokens.len;
-            if (klen >= tokens.len) continue;
+            if (klen == 0 or klen >= tokens.len) continue;
+            if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
             const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
             if (std.mem.eql(i32, tokens[0..klen], e.tokens)) return true;
@@ -1619,10 +1666,15 @@ pub const PrefixCache = struct {
     }
 
     fn hasKeyVis(self: *const PrefixCache, tokens: []const i32, yarn_tier: u16, loop_passes: u8, loop_cd_key: u16, vis_spans: []const vision.ImageSpanHash) bool {
+        if (tokens.len == 0) return false;
         const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        const last_tok = tokens[tokens.len - 1];
+        const mid_tok = tokens[tokens.len >> 1];
         for (self.entries.items) |e| {
             if (e.yarn_tier == yarn_tier and e.loop_passes == loop_passes and
                 e.loop_cd_key == loop_cd_key and
+                e.tokens.len == tokens.len and
+                e.last_tok == last_tok and e.mid_tok == mid_tok and
                 std.mem.eql(u8, &e.vision_hash, &vh) and
                 std.mem.eql(i32, e.tokens, tokens)) return true;
         }
@@ -1787,8 +1839,12 @@ pub const PrefixCache = struct {
             self.lib.strata_prefix_free(self.eng_handle, snap_id);
             return false;
         };
+        const last_tok: i32 = if (duped.len > 0) duped[duped.len - 1] else 0;
+        const mid_tok: i32 = if (duped.len > 0) duped[duped.len >> 1] else 0;
         self.entries.append(.{
             .tokens = duped,
+            .last_tok = last_tok,
+            .mid_tok = mid_tok,
             .snap_id = snap_id,
             .est_bytes = est_b,
             .is_sys_boundary = keep_sys,
@@ -2024,6 +2080,7 @@ pub const GenRequest = struct {
     shadow_diff_built: bool = false,
     shadow_strip_toks: ?[]i32 = null,
     shadow_strip_built: bool = false,
+    shadow_line_strip_checked: bool = false,
     shadow_cues: u32 = shadow_mod.ShadowCueFlags.NONE,
     shadow_cursor_end: usize = 0,
     shadow_cursor_gen_len: usize = 0,
@@ -2655,6 +2712,7 @@ pub const NeuTRServingEngine = struct {
     token_vocab_view: ?grammar_rx.TokenVocabView = null,
     async_grammar_mu: std.Thread.Mutex = .{},
     async_grammar_worker: ?*grammar_worker.AsyncGrammarWorker = null,
+    grammar_cache: ?grammar_worker.CompiledGrammarCache = null,
     async_grammar_next_gen: u64 = 1,
     cached_kv_codec_stats: cabi.StrataKvCodecStats = .{},
     kv_codec_stats_valid: bool = false,
@@ -3312,6 +3370,7 @@ pub const NeuTRServingEngine = struct {
             .async_grammar_stats_poll_enabled = async_gram_poll_ok,
             .async_grammar_eos_ids = init_eos_ids,
             .async_grammar_eos_len = init_eos_len,
+            .grammar_cache = grammar_worker.CompiledGrammarCache.init(allocator, 64),
             .cached_kv_codec_stats = init_kv_codec_stats,
             .kv_codec_stats_valid = init_kv_codec_valid,
             .cached_async_grammar_stats = init_async_gram_stats,
@@ -3339,6 +3398,15 @@ pub const NeuTRServingEngine = struct {
             }
         };
         self.token_vocab_view = self.buildBorrowedTokenVocabView();
+        try self.token_vocab_view.?.initPrecomputedMasks(allocator);
+        errdefer if (self.token_vocab_view) |*tv| {
+            tv.deinit(allocator);
+            self.token_vocab_view = null;
+        };
+        errdefer if (self.grammar_cache) |*gc| {
+            gc.deinit();
+            self.grammar_cache = null;
+        };
         self.prefix_cache.attachGcpuCoordinators(&self.park_registry, &self.branch_mgr);
 
         self.preseedSharedSam();
@@ -3490,6 +3558,14 @@ pub const NeuTRServingEngine = struct {
         }
         for (self.waiting.items) |req| req.release();
         self.waiting.deinit();
+        if (self.grammar_cache) |*gc| {
+            gc.deinit();
+            self.grammar_cache = null;
+        }
+        if (self.token_vocab_view) |*tv| {
+            tv.deinit(self.allocator);
+            self.token_vocab_view = null;
+        }
         if (self.devloop) |dl| {
             if (self.lib.strata_devloop_destroy) |dl_destroy| dl_destroy(dl);
             self.devloop = null;
@@ -3759,8 +3835,32 @@ pub const NeuTRServingEngine = struct {
                 }
             }
             self.token_vocab_view = self.buildBorrowedTokenVocabView();
+            self.token_vocab_view.?.initPrecomputedMasks(self.allocator) catch {};
         }
         return &self.token_vocab_view.?;
+    }
+
+    fn ensureGrammarCache(self: *NeuTRServingEngine) *grammar_worker.CompiledGrammarCache {
+        self.async_grammar_mu.lock();
+        defer self.async_grammar_mu.unlock();
+        if (self.grammar_cache == null) {
+            self.grammar_cache = grammar_worker.CompiledGrammarCache.init(self.allocator, 64);
+        }
+        return &self.grammar_cache.?;
+    }
+
+    fn grammarVocabFingerprint(self: *const NeuTRServingEngine) u64 {
+        var h = std.hash.Wyhash.init(0x9E37_79B9_7F4A_7C15);
+        const vs: u64 = @intCast(self.vocab_grammar_idx.vocab_size);
+        const ba: u64 = @intCast(self.vocab_grammar_idx.bytes_arena.len);
+        const to: u64 = @intCast(self.vocab_grammar_idx.tok_off.len);
+        h.update(std.mem.asBytes(&vs));
+        h.update(std.mem.asBytes(&ba));
+        h.update(std.mem.asBytes(&to));
+        h.update(std.mem.sliceAsBytes(self.tokenizer.eos_token_ids.items));
+        const sample_len = @min(self.vocab_grammar_idx.bytes_arena.len, 256);
+        if (sample_len > 0) h.update(self.vocab_grammar_idx.bytes_arena[0..sample_len]);
+        return h.final();
     }
 
     fn ensureAsyncGrammarWorker(self: *NeuTRServingEngine) ?*grammar_worker.AsyncGrammarWorker {
@@ -4708,7 +4808,11 @@ pub const NeuTRServingEngine = struct {
             if (self.cfg.async_grammar == .off) {
                 return error.AsyncGrammarDisabled;
             }
-            opt_async_eval = try grammar_worker.AnyGrammarEvaluator.fromParsedSpec(self.allocator, params.grammar_spec);
+            opt_async_eval = try self.ensureGrammarCache().createEvaluator(
+                self.allocator,
+                params.grammar_spec,
+                self.grammarVocabFingerprint(),
+            );
         } else if (want_tool_grammar) {
             const schema_set = try tool_gram.ToolSchemaSet.fromJsonTools(
                 self.allocator,
@@ -5433,6 +5537,133 @@ pub const NeuTRServingEngine = struct {
         };
     }
 
+    /// Zero-allocation streaming detector for numbered-line tool outputs in prompts
+    /// (5+ consecutive monotonic lines with matching delimiter ':', '|', '\t', or "->"
+    /// and a non-numeric line body, mirroring `shadow_suffix.shadowStripLineNumbers`).
+    const NumberedLineCueScanner = struct {
+        const Phase = enum(u8) { lead_ws, digits, after_dash, after_delim_sp, body, reject_line };
+        phase: Phase = .lead_ws,
+        cur_num: i64 = 0,
+        digit_cnt: u8 = 0,
+        cur_delim: u8 = 0,
+        body_non_num: bool = false,
+        run_len: u32 = 0,
+        prev_num: i64 = 0,
+        prev_delim: u8 = 0,
+
+        fn finishLine(self: *NumberedLineCueScanner) bool {
+            const valid_line = (self.phase == .after_delim_sp or self.phase == .body) and
+                self.cur_delim != 0 and self.body_non_num;
+            if (valid_line) {
+                if (self.run_len > 0 and self.cur_delim == self.prev_delim and self.cur_num == self.prev_num + 1) {
+                    self.run_len += 1;
+                } else {
+                    self.run_len = 1;
+                }
+                self.prev_num = self.cur_num;
+                self.prev_delim = self.cur_delim;
+                if (self.run_len >= 5) return true;
+            } else {
+                self.run_len = 0;
+                self.prev_delim = 0;
+            }
+            self.phase = .lead_ws;
+            self.cur_num = 0;
+            self.digit_cnt = 0;
+            self.cur_delim = 0;
+            self.body_non_num = false;
+            return false;
+        }
+
+        fn feed(self: *NumberedLineCueScanner, bytes: []const u8) bool {
+            for (bytes) |ch| {
+                if (ch == '\n') {
+                    if (self.finishLine()) return true;
+                    continue;
+                }
+                switch (self.phase) {
+                    .lead_ws => {
+                        if (ch == ' ' or ch == '\t') continue;
+                        if (ch >= '0' and ch <= '9') {
+                            self.cur_num = @as(i64, ch - '0');
+                            self.digit_cnt = 1;
+                            self.phase = .digits;
+                        } else {
+                            self.phase = .reject_line;
+                        }
+                    },
+                    .digits => {
+                        if (ch >= '0' and ch <= '9') {
+                            if (self.digit_cnt >= 9) {
+                                self.phase = .reject_line;
+                            } else {
+                                self.cur_num = self.cur_num * 10 + @as(i64, ch - '0');
+                                self.digit_cnt += 1;
+                            }
+                        } else if (ch == ':') {
+                            self.cur_delim = 1;
+                            self.phase = .after_delim_sp;
+                        } else if (ch == '|') {
+                            self.cur_delim = 2;
+                            self.phase = .after_delim_sp;
+                        } else if (ch == '\t') {
+                            self.cur_delim = 3;
+                            self.phase = .after_delim_sp;
+                        } else if (ch == '-') {
+                            self.phase = .after_dash;
+                        } else {
+                            self.phase = .reject_line;
+                        }
+                    },
+                    .after_dash => {
+                        if (ch == '>') {
+                            self.cur_delim = 4;
+                            self.phase = .after_delim_sp;
+                        } else {
+                            self.phase = .reject_line;
+                        }
+                    },
+                    .after_delim_sp => {
+                        self.phase = .body;
+                        if (ch != ' ' and ch != '\r') {
+                            if (!((ch >= '0' and ch <= '9') or ch == ':' or ch == '.')) {
+                                self.body_non_num = true;
+                            }
+                        }
+                    },
+                    .body => {
+                        if (!self.body_non_num and ch != '\r' and ch != ' ') {
+                            if (!((ch >= '0' and ch <= '9') or ch == ':' or ch == '.')) {
+                                self.body_non_num = true;
+                            }
+                        }
+                    },
+                    .reject_line => {},
+                }
+            }
+            return false;
+        }
+    };
+
+    pub fn promptHasNumberedLineCue(tokenizer: *const tok_mod.Tokenizer, prompt_tokens: []const i32) bool {
+        if (prompt_tokens.len < 5) return false;
+        const n_scan = @min(prompt_tokens.len, @as(usize, 32768));
+        const slice = prompt_tokens[prompt_tokens.len - n_scan ..];
+        var scanner = NumberedLineCueScanner{};
+        for (slice) |tok| {
+            if (tokenizer.tokenRawBytesSlice(tok, true)) |piece| {
+                if (piece.len > 0 and scanner.feed(piece)) return true;
+            } else if (tok >= 0 and @as(usize, @intCast(tok)) < tokenizer.id_to_piece.len) {
+                const uid: usize = @intCast(tok);
+                if (!tokenizer.id_is_special[uid]) {
+                    const piece = tokenizer.id_to_piece[uid];
+                    if (piece.len > 0 and scanner.feed(piece)) return true;
+                }
+            }
+        }
+        return scanner.finishLine();
+    }
+
     fn ensureShadowPromptUtf8(self: *NeuTRServingEngine, req: *GenRequest) ?[]const u8 {
         if (req.shadow_prompt_decoded) return req.shadow_prompt_utf8;
         req.shadow_prompt_decoded = true;
@@ -5596,10 +5827,16 @@ pub const NeuTRServingEngine = struct {
                 }
             }
 
-            // 2. Lazy Shadow Suffix Views — 100% dormant on plain prose (only built if detectShadowCues fires!)
+            // 2. Lazy Shadow Suffix Views — 100% dormant on plain prose (only built if cues fire)
             const dt = req.decoded_text.items;
             const reply_tail = if (dt.len > 256) dt[dt.len - 256 ..] else dt;
             req.shadow_cues |= shadow_mod.detectShadowCues(reply_tail);
+            if (!req.shadow_line_strip_checked) {
+                req.shadow_line_strip_checked = true;
+                if (promptHasNumberedLineCue(self.tokenizer, req.prompt_tokens)) {
+                    req.shadow_cues |= shadow_mod.ShadowCueFlags.LINE_STRIP;
+                }
+            }
             if (req.shadow_cues != shadow_mod.ShadowCueFlags.NONE and best_len < WIDE_SUFFIX_MAX_HINTS) {
                 if (self.ensureShadowPromptUtf8(req)) |prompt_utf8| {
                     var sh_hints: [WIDE_SUFFIX_MAX_HINTS]i32 = undefined;
@@ -14597,6 +14834,14 @@ test "async grammar routing, MASK_BIT_ASYNC_GRAMMAR flags, W>1 DevLoop eligibili
             eng.async_grammar_worker = null;
         }
         for (eng.waiting.items) |wr| wr.release();
+        if (eng.grammar_cache) |*gc| {
+            gc.deinit();
+            eng.grammar_cache = null;
+        }
+        if (eng.token_vocab_view) |*tv| {
+            tv.deinit(alloc);
+            eng.token_vocab_view = null;
+        }
         eng.session_last_snap.deinit();
         eng.prefix_cache.deinit();
         eng.park_registry.deinit();
@@ -14691,6 +14936,21 @@ test "async grammar routing, MASK_BIT_ASYNC_GRAMMAR flags, W>1 DevLoop eligibili
     try std.testing.expect(req_tool.async_grammar_is_tool);
     try std.testing.expect(req_tool.pending_async_eval != null);
     try std.testing.expect(req_tool.tool_grammar == null);
+    try std.testing.expect(ToolGrammarAsyncAdapter.VTABLE.state_key_fn != null);
+    const tool_ev = &req_tool.pending_async_eval.?;
+    const tk1 = tool_ev.custom.vtable.state_key_fn.?(tool_ev.custom.ctx);
+    try std.testing.expect(tk1 != 0);
+    const cloned_tool = try tool_ev.custom.vtable.clone_fn(tool_ev.custom.ctx, alloc);
+    defer tool_ev.custom.vtable.deinit_fn(cloned_tool, alloc);
+    try std.testing.expectEqual(tk1, tool_ev.custom.vtable.state_key_fn.?(cloned_tool));
+
+    // Repeated grammar_spec request hits CompiledGrammarCache on NeuTRServingEngine
+    const req_json2 = try eng.submitTokens(&.{ 0, 1 }, .{
+        .grammar_spec = .json_object,
+    });
+    defer req_json2.release();
+    try std.testing.expect(eng.grammar_cache != null);
+    try std.testing.expect(eng.grammar_cache.?.stats().hits >= 1);
 
     // 5. Conflicting response_format + required tool_choice rejected cleanly
     try std.testing.expectError(error.ConflictingGrammarConstraints, eng.submitTokens(&.{ 0, 1 }, .{
@@ -14882,6 +15142,14 @@ test "applyAnyEvalHostLogitsMask fails closed on evaluator error and zero-allowe
     };
     defer {
         for (eng.waiting.items) |wr| wr.release();
+        if (eng.grammar_cache) |*gc| {
+            gc.deinit();
+            eng.grammar_cache = null;
+        }
+        if (eng.token_vocab_view) |*tv| {
+            tv.deinit(alloc);
+            eng.token_vocab_view = null;
+        }
         eng.session_last_snap.deinit();
         eng.prefix_cache.deinit();
         eng.park_registry.deinit();
@@ -14909,4 +15177,108 @@ test "applyAnyEvalHostLogitsMask fails closed on evaluator error and zero-allowe
     try std.testing.expectEqual(grammar_worker.StepOutcome.finished, try req.async_grammar_host_eval.?.advanceCommitted(v_view, 2));
     var l_fin = [_]f32{ 5.0, 4.0, -2.0 };
     try std.testing.expectEqual(@as(i32, 2), try eng.selectTokenFromLogits(req, &l_fin));
+}
+
+test "Qwen4 LINE_STRIP prompt cue detection and PrefixCache O(1) fast-reject" {
+    const alloc = std.testing.allocator;
+
+    // Build byte-level single-char ASCII tokenizer for promptHasNumberedLineCue tests
+    var tj = std.ArrayList(u8).init(alloc);
+    defer tj.deinit();
+    const tw = tj.writer();
+    try tw.writeAll("{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    var first = true;
+    for (0..128) |ch| {
+        const b: u8 = @intCast(ch);
+        if (!first) try tw.writeByte(',');
+        first = false;
+        if (b == ' ') {
+            try tw.print("\"\xC4\xA0\":{d}", .{ch});
+        } else if (b == '\n') {
+            try tw.print("\"\xC4\x8A\":{d}", .{ch});
+        } else if (b == '\t') {
+            try tw.print("\"\xC4\x89\":{d}", .{ch});
+        } else if (b == '\r') {
+            try tw.print("\"\xC4\x8D\":{d}", .{ch});
+        } else if (b >= 0x21 and b <= 0x7E) {
+            try std.json.stringify(&[_]u8{b}, .{}, tw);
+            try tw.print(":{d}", .{ch});
+        } else {
+            try tw.print("\"__c{d}__\":{d}", .{ ch, ch });
+        }
+    }
+    try tw.writeAll("},\"merges\":[]},\"added_tokens\":[]}");
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tj.items);
+    defer tok.deinit();
+
+    const encodeAscii = struct {
+        fn run(a: std.mem.Allocator, s: []const u8) ![]i32 {
+            const out = try a.alloc(i32, s.len);
+            for (s, 0..) |b, i| out[i] = @intCast(b);
+            return out;
+        }
+    }.run;
+
+    // 1. Colon-delimited Read tool output triggers LINE_STRIP
+    const colon_src =
+        "101: fn alpha() {\n" ++
+        "102:     return 1;\n" ++
+        "103: }\n" ++
+        "104: fn beta() {\n" ++
+        "105:     return 2;\n";
+    const colon_ids = try encodeAscii(alloc, colon_src);
+    defer alloc.free(colon_ids);
+    try std.testing.expect(NeuTRServingEngine.promptHasNumberedLineCue(&tok, colon_ids));
+
+    // 2. Tab-delimited cat -n / Read tool output triggers LINE_STRIP
+    const tab_src =
+        "  1\tconst a = 1;\n" ++
+        "  2\tconst b = 2;\n" ++
+        "  3\tconst c = 3;\n" ++
+        "  4\tconst d = 4;\n" ++
+        "  5\tconst e = 5;\n";
+    const tab_ids = try encodeAscii(alloc, tab_src);
+    defer alloc.free(tab_ids);
+    try std.testing.expect(NeuTRServingEngine.promptHasNumberedLineCue(&tok, tab_ids));
+
+    // 3. Plain prose and numeric port mappings do NOT trigger LINE_STRIP
+    const prose_ids = try encodeAscii(alloc, "Plain prose paragraph without numbered lines.\nSecond line of prose.\n");
+    defer alloc.free(prose_ids);
+    try std.testing.expect(!NeuTRServingEngine.promptHasNumberedLineCue(&tok, prose_ids));
+
+    const ports_ids = try encodeAscii(alloc, "1: 8080\n2: 8081\n3: 8082\n4: 8083\n5: 8084\n");
+    defer alloc.free(ports_ids);
+    try std.testing.expect(!NeuTRServingEngine.promptHasNumberedLineCue(&tok, ports_ids));
+
+    // 4. PrefixCache fast-reject (last_tok / mid_tok) preserves exact hit/miss semantics
+    const MockFree = struct {
+        fn freeSnap(_: *anyopaque, _: i32) callconv(.c) void {}
+    };
+    var mock_lib: cabi.StrataLib = undefined;
+    mock_lib.strata_prefix_free = MockFree.freeSnap;
+    var dummy_h: u8 = 0;
+    var pc = PrefixCache.init(alloc, &mock_lib, @ptrCast(&dummy_h), 8, 2, 0, 16, 16);
+    defer pc.deinit();
+
+    const pfx = [_]i32{ 10, 20, 30, 40, 50, 60 };
+    try std.testing.expect(pc.putVisEx(&pfx, 1, false, 1, 1, 0, &.{}, .{ .has_last_hidden = true }));
+
+    // Extended query hits
+    const q_hit = [_]i32{ 10, 20, 30, 40, 50, 60, 70 };
+    const h1 = pc.peekLongestPrefixVis(&q_hit, 1, 1, 0, &.{}, false, false, false, false);
+    try std.testing.expect(h1 != null);
+    try std.testing.expectEqual(@as(usize, 6), h1.?.prefix_len);
+
+    // Mismatch at last_tok of prefix (index 5) misses
+    const q_bad_last = [_]i32{ 10, 20, 30, 40, 50, 99, 70 };
+    try std.testing.expect(pc.peekLongestPrefixVis(&q_bad_last, 1, 1, 0, &.{}, false, false, false, false) == null);
+
+    // Mismatch at mid_tok of prefix (index 3) misses
+    const q_bad_mid = [_]i32{ 10, 20, 30, 99, 50, 60, 70 };
+    try std.testing.expect(pc.peekLongestPrefixVis(&q_bad_mid, 1, 1, 0, &.{}, false, false, false, false) == null);
+
+    // Full lookup mutates LRU and hits on valid query
+    const h2 = pc.findLongestPrefixVis(&q_hit, 1, 1, 0, &.{}, false, false, false, false);
+    try std.testing.expect(h2 != null);
+    try std.testing.expectEqual(@as(i32, 1), h2.?.snap_id);
 }

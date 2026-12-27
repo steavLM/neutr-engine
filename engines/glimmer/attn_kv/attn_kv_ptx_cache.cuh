@@ -758,32 +758,46 @@ struct GlimmerHybridKVCache {
     return cudaStreamSynchronize(stream) == cudaSuccess;
   }
 
-  // Restore Host-RAM prefix snapshot into `slot` (auto-maps VMM pages).
-  bool restore_slot_from_host(
-      int32_t slot, const GlimmerKVPrefixSnapshot& snap, cudaStream_t stream = nullptr) {
+  // Restore Host-RAM prefix snapshot directly from caller-owned host buffers
+  // (auto-maps VMM pages without allocating intermediate std::vector copies).
+  bool restore_slot_from_host_ptrs(
+      int32_t slot,
+      int32_t seq_len,
+      int32_t num_swa_layers,
+      int32_t num_global_layers,
+      GlobalKVMode global_mode,
+      const uint8_t* swa_host,
+      size_t swa_host_bytes,
+      const uint8_t* global_host,
+      size_t global_host_bytes,
+      cudaStream_t stream = nullptr) {
     if (!ready || slot < 0 || slot >= cfg.max_slots) return false;
-    if (snap.seq_len < 0 || snap.seq_len > cfg.max_global_ctx) return false;
-    if (snap.num_swa_layers != cfg.num_swa_layers ||
-        snap.num_global_layers != cfg.num_global_layers ||
-        snap.global_mode != cfg.global_mode) {
+    if (seq_len < 0 || seq_len > cfg.max_global_ctx) return false;
+    if (num_swa_layers != cfg.num_swa_layers ||
+        num_global_layers != cfg.num_global_layers ||
+        global_mode != cfg.global_mode) {
       return false;
     }
 
-    const int32_t swa_toks = std::min<int32_t>(snap.seq_len, kSwaWindow);
+    const int32_t swa_toks = std::min<int32_t>(seq_len, kSwaWindow);
     const size_t swa_copy_bytes = tokens_to_blk16_bytes(swa_toks, sizeof(BF16Block16KV));
     const size_t swa_need_bytes = static_cast<size_t>(cfg.num_swa_layers) * swa_copy_bytes;
-    const size_t glob_copy_bytes = tokens_to_blk16_bytes(snap.seq_len, global_blk16_bytes);
+    const size_t glob_copy_bytes = tokens_to_blk16_bytes(seq_len, global_blk16_bytes);
     const size_t glob_need_bytes = static_cast<size_t>(cfg.num_global_layers) * glob_copy_bytes;
-    if (snap.swa_host.size() < swa_need_bytes || snap.global_host.size() < glob_need_bytes) {
+    if (swa_host_bytes < swa_need_bytes || global_host_bytes < glob_need_bytes) {
       return false;
     }
-    if (!ensure_slot_capacity(slot, snap.seq_len, stream)) return false;
+    if ((swa_need_bytes > 0 && swa_host == nullptr) ||
+        (glob_need_bytes > 0 && global_host == nullptr)) {
+      return false;
+    }
+    if (!ensure_slot_capacity(slot, seq_len, stream)) return false;
 
     for (int32_t s = 0; s < cfg.num_swa_layers && swa_copy_bytes > 0; ++s) {
       const size_t dev_off =
           (static_cast<size_t>(slot) * cfg.num_swa_layers + s) * swa_layer_bytes;
       uint8_t* dst = reinterpret_cast<uint8_t*>(swa_base_ptr()) + dev_off;
-      const uint8_t* src = snap.swa_host.data() + static_cast<size_t>(s) * swa_copy_bytes;
+      const uint8_t* src = swa_host + static_cast<size_t>(s) * swa_copy_bytes;
       if (cudaMemcpyAsync(dst, src, swa_copy_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return false;
       }
@@ -793,12 +807,28 @@ struct GlimmerHybridKVCache {
       const size_t dev_off =
           (static_cast<size_t>(slot) * cfg.num_global_layers + g) * global_layer_bytes;
       uint8_t* dst = global_base_bytes() + dev_off;
-      const uint8_t* src = snap.global_host.data() + static_cast<size_t>(g) * glob_copy_bytes;
+      const uint8_t* src = global_host + static_cast<size_t>(g) * glob_copy_bytes;
       if (cudaMemcpyAsync(dst, src, glob_copy_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return false;
       }
     }
     return cudaStreamSynchronize(stream) == cudaSuccess;
+  }
+
+  // Restore Host-RAM prefix snapshot into `slot` (auto-maps VMM pages).
+  bool restore_slot_from_host(
+      int32_t slot, const GlimmerKVPrefixSnapshot& snap, cudaStream_t stream = nullptr) {
+    return restore_slot_from_host_ptrs(
+        slot,
+        snap.seq_len,
+        snap.num_swa_layers,
+        snap.num_global_layers,
+        snap.global_mode,
+        snap.swa_host.data(),
+        snap.swa_host.size(),
+        snap.global_host.data(),
+        snap.global_host.size(),
+        stream);
   }
 
   // Fast GPU-to-GPU slot prefix fork for continuous batching / tree search (P0-4 hardened).

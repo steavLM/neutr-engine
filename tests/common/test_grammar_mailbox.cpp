@@ -906,6 +906,170 @@ static void test_concurrent_stress_1000_frames() {
   TEST_CHECK(host_load_acquire_u64(&hdr->resp_epoch) == total_steps);
 }
 
+// =============================================================================
+// 8. Device-Slot Override, Unit-Stride Batch Publish & Shared-CTA Tile Parity
+// =============================================================================
+
+static void test_slot_override_unit_stride_and_shared_cta_tile() {
+  // 8a. Optional device slot_id override (`d_slot_id_opt`) resolution.
+  TEST_CHECK(resolve_effective_slot(7, nullptr) == 7);
+  TEST_CHECK(resolve_effective_slot(0, nullptr) == 0);
+  TEST_CHECK(resolve_effective_slot(-1, nullptr) == -1);
+  for (int32_t dyn_slot = 0; dyn_slot < 64; ++dyn_slot) {
+    TEST_CHECK(resolve_effective_slot(0, &dyn_slot) == dyn_slot);
+    TEST_CHECK(resolve_effective_slot(19, &dyn_slot) == dyn_slot);
+  }
+  const int32_t neg_slot = -1;
+  TEST_CHECK(resolve_effective_slot(5, &neg_slot) == -1);
+
+  // 8b. Unit-stride and mixed batch publish row resolution.
+  for (int32_t b = 0; b < NEUTR_GM_MAX_LANES; ++b) {
+    int32_t roff = -99, rc = -99;
+    resolve_batch_lane_rows(b, nullptr, nullptr, roff, rc);
+    TEST_CHECK(roff == b);
+    TEST_CHECK(rc == 1);
+  }
+
+  const int32_t uniform_counts[4] = {16, 16, 16, 16};
+  for (int32_t b = 0; b < 4; ++b) {
+    int32_t roff = -99, rc = -99;
+    resolve_batch_lane_rows(b, nullptr, uniform_counts, roff, rc);
+    TEST_CHECK(roff == b * 16);
+    TEST_CHECK(rc == 16);
+  }
+
+  const int32_t custom_offsets[4] = {0, 3, 19, 42};
+  const int32_t custom_counts[4]  = {-5, 1, NEUTR_GM_MAX_PROPOSED_TOKS + 17, 12};
+  for (int32_t b = 0; b < 4; ++b) {
+    int32_t roff = -99, rc = -99;
+    resolve_batch_lane_rows(b, custom_offsets, nullptr, roff, rc);
+    TEST_CHECK(roff == custom_offsets[b]);
+    TEST_CHECK(rc == 1);
+
+    resolve_batch_lane_rows(b, custom_offsets, custom_counts, roff, rc);
+    TEST_CHECK(roff == custom_offsets[b]);
+    const int32_t exp_rc =
+        (custom_counts[b] < 0)
+            ? 0
+            : ((custom_counts[b] > NEUTR_GM_MAX_PROPOSED_TOKS)
+                   ? NEUTR_GM_MAX_PROPOSED_TOKS
+                   : custom_counts[b]);
+    TEST_CHECK(rc == exp_rc);
+  }
+
+  // 8c. Shared-CTA 256-vocab tile masking model vs host_apply_compact_masks_f32
+  // across exact and partial tail CTAs (256, 257, 511, 512, 777) and padded stride.
+  const int32_t vocabs[] = {256, 257, 511, 512, 777};
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const float pad_val = 42.25f;
+
+  for (int32_t V : vocabs) {
+    const int32_t stride   = ((V + 31) & ~31) + 16;
+    const int32_t max_rows = 12;
+    const int32_t max_cmp  = 4;
+    const NeutrGmLayout lay = compute_layout(V, max_rows, max_cmp);
+    AlignedArena arena(lay.total_bytes);
+    TEST_CHECK(init_header(arena.ptr, V, max_rows, max_cmp, 50000000ULL));
+
+    NeutrGmHeader* hdr   = arena_header(arena.ptr);
+    const uint64_t epoch = 9ULL;
+    const uint32_t frame = static_cast<uint32_t>(epoch & 1ULL);
+    int32_t*       ri    = arena_row_index(arena.ptr, *hdr, frame);
+    uint32_t*      masks = arena_masks(arena.ptr, *hdr, frame);
+
+    for (int32_t m = 0; m < max_cmp; ++m) {
+      uint32_t* rm = masks + static_cast<size_t>(m) * static_cast<size_t>(hdr->mask_words);
+      for (int32_t v = 0; v < V; ++v) {
+        if (((v * 3 + m) % 11) == 0 || v == 0 || v == 255 || v == V - 1) {
+          set_mask_bit(rm, v);
+        }
+      }
+    }
+
+    ri[0] = NEUTR_GM_MASK_UNCONSTRAINED;
+    ri[1] = 0;
+    ri[2] = 1;
+    ri[3] = NEUTR_GM_MASK_FAIL_CLOSED;
+    ri[4] = 2;
+    ri[5] = max_cmp;  // out-of-range -> fail-closed
+    ri[6] = 3;
+    ri[7] = NEUTR_GM_MASK_UNCONSTRAINED;
+
+    const int32_t sub_m = 8;
+    std::vector<float> ref_logits(static_cast<size_t>(sub_m * stride), pad_val);
+    std::vector<float> cta_logits(static_cast<size_t>(sub_m * stride), pad_val);
+    for (int32_t r = 0; r < sub_m; ++r) {
+      for (int32_t v = 0; v < V; ++v) {
+        const float val = static_cast<float>((r + 1) * 1000 + v) * 0.0625f;
+        ref_logits[static_cast<size_t>(r * stride + v)] = val;
+        cta_logits[static_cast<size_t>(r * stride + v)] = val;
+      }
+    }
+
+    uint32_t ref_fc = 0u;
+    (void)host_apply_compact_masks_f32(
+        ref_logits.data(), V, stride, sub_m, /*row_base=*/0, arena.ptr, epoch, 0u, neg_inf, &ref_fc);
+
+    // Exact simulation of the 256-thread shared-CTA kernel path.
+    uint32_t cta_fc_latch = 0u;
+    const int32_t grid_x = (V + 255) / 256;
+    for (int32_t by = 0; by < sub_m; ++by) {
+      for (int32_t bx = 0; bx < grid_x; ++bx) {
+        const int32_t cta_v0 = bx * 256;
+        if (cta_v0 >= V) continue;
+
+        // Thread 0 header & row_index read into CTA shared scalars.
+        const uint32_t s_frame    = static_cast<uint32_t>(epoch & 1ULL);
+        const uint32_t s_fc       = 0u;
+        const int32_t  global_row = by;
+        int32_t s_mask_idx = NEUTR_GM_MASK_FAIL_CLOSED;
+        if (global_row >= 0 && global_row < hdr->max_packed_rows) {
+          const int32_t* rib = arena_row_index(arena.ptr, *hdr, s_frame);
+          s_mask_idx = rib[global_row];
+        }
+        if (s_fc == 0u && s_mask_idx == NEUTR_GM_MASK_UNCONSTRAINED) continue;
+
+        const int32_t s_max_cmp    = hdr->max_compact_rows;
+        const int32_t s_mask_words = hdr->mask_words;
+        if (s_fc != 0u || s_mask_idx < -1 || s_mask_idx >= s_max_cmp) {
+          if (bx == 0) cta_fc_latch |= 1u;
+          for (int32_t tid = 0; tid < 256; ++tid) {
+            const int32_t v = cta_v0 + tid;
+            if (v < V) cta_logits[static_cast<size_t>(by * stride + v)] = neg_inf;
+          }
+          continue;
+        }
+
+        // Lanes 0..7 load the 8 uint32_t mask words for this 256-vocab tile.
+        uint32_t s_mask_tile[8]{};
+        const uint32_t* mb = arena_masks(arena.ptr, *hdr, s_frame);
+        for (int32_t t = 0; t < 8; ++t) {
+          const int32_t word_idx = (cta_v0 >> 5) + t;
+          s_mask_tile[t] = (word_idx < s_mask_words)
+                               ? mb[static_cast<size_t>(s_mask_idx) * static_cast<size_t>(s_mask_words) +
+                                    static_cast<size_t>(word_idx)]
+                               : 0u;
+        }
+        for (int32_t tid = 0; tid < 256; ++tid) {
+          const int32_t v = cta_v0 + tid;
+          if (v < V) {
+            const uint32_t w    = s_mask_tile[tid >> 5];
+            const uint32_t lane = static_cast<uint32_t>(tid) & 31u;
+            if (((w >> lane) & 1u) == 0u) {
+              cta_logits[static_cast<size_t>(by * stride + v)] = neg_inf;
+            }
+          }
+        }
+      }
+    }
+
+    TEST_CHECK(cta_fc_latch == ref_fc);
+    for (size_t i = 0; i < ref_logits.size(); ++i) {
+      TEST_CHECK(float_bits(cta_logits[i]) == float_bits(ref_logits[i]));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -915,6 +1079,7 @@ int main() {
   test_unconstrained_and_fail_closed();
   test_commit_carryover_idempotency_and_tree();
   test_concurrent_stress_1000_frames();
+  test_slot_override_unit_stride_and_shared_cta_tile();
   std::printf("test_grammar_mailbox: PASS (all checks + 1000-frame concurrent stress)\n");
   return 0;
 }
