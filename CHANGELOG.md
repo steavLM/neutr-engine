@@ -3,6 +3,42 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-27
+
+### Added
+
+- **Bit-Exact Lossless GPU KV & Recurrent-State Compression (`NTLK`, `:8085` Lossless & `:8086`, `0.000000 KL`):**
+  - Added GPU/host lossless KV and GDN recurrent-state codec (`engines/common/neutr_lossless_kv_codec_gpu.cu`, `neutr_lossless_kv_codec.cuh`, `neutr_lossless_kv_codec_host.hpp`, `neutr_green_ctx.cuh`) using 64-pivot low-rank FP32 matrix prediction, zigzag bit-packing, 2-warp interleaved 12-bit rANS32 coding, XOR shared-memory swizzle, coalesced `uint4` transfers, wave-streamed scratch (`<= 32 MiB`) for large prefix payloads, GPU-side IEEE CRC32 verification, and optional CUDA 13 Green Context SM partitioning (`--lossless-kv-compression auto|gpu|cpu|off`).
+  - Wired into Qwen4 (`strata_kv_checkpoint.cuh`) and Muse Glimmer 1.5 (`glimmer_flash_cabi_ops.cuh`) Tier-3 NVMe prefix checkpoints (`GLMRPFX4` / `QWN4PFX5`) with zero-bounce `encode_gpu_gathered` and `/health` + `/metrics` codec telemetry (`0` CRC errors verified across `sm_120a`, `sm_89`, and `sm_86`, achieving `1.30x-1.44x` exact compression and `4.9x-5.4x` faster 136 MiB Glimmer export on RTX 5090).
+- **Async Mid-Graph Arbitrary Grammar Delivery (`MappedHost` Mailbox) at Full `W > 1` (`:8085` Lossless & `:8086`):**
+  - Added pure-Zig arbitrary grammar engines (`zig/src/grammar_cfg.zig`, `grammar_regex.zig`, `grammar_json_schema.zig`, `grammar_request.zig`, `grammar_mailbox_worker.zig`) and shared GPU/host lock-free mailbox (`engines/common/neutr_grammar_mailbox.cuh`) supporting JSON Schema, regular expressions, and Lark context-free grammars across speculative verify windows up to `W=64` (`--async-grammar auto|on|off`).
+  - Added literal-to-regex boundary first-byte & expected-terminal DFA fast-paths, compile-time `allowed_bytes` fast-reject, zero-alloc Earley summary hashing, per-lane state-key and host-RAM shadow mask dedup, 25 ms hot-spin with `PR_SET_TIMERSLACK`, 150 ms per-lane budget cap, fail-closed timeout enforcement, and a 64-entry LRU `CompiledGrammarCache`.
+- **Fail-Closed `require_exact_prefix=true` Request Guard (`POST /v1/chat/completions`, `POST /v1/messages`):**
+  - Returns HTTP `409 Conflict` instead of silently recomputing when a client mutates a prompt prefix or passes a mismatched `parent_prefix_id` with `require_exact_prefix: true`, across both OpenAI and Anthropic endpoints on Qwen4 and Muse Glimmer 1.5.
+- **Calibrated ModelOpt MoE `input_scale` Auto-Loading on Blackwell NVFP4 Prefill:**
+  - *Thanks to **Yueyang (Landy) Zhong** (University of Washington) for raising the fused vs. unfused shared-expert parity question in `qwen_moe.cu` that prompted this investigation.*
+  - `tools/pack_qwen38_nvfp4.py` now persists per-expert ModelOpt `input_scale` (`s2 = amax / 2688.0`) in `<cache_dir>/moe_input_scales.bin` (~41 KiB), and `engines/qwen/qwen_runtime_impl.cuh` auto-loads it on startup (with zero-repack `pread` auto-discovery from parent Hugging Face safetensors shards for existing caches, opt-out via `STRATA_NO_MOE_INPUT_SCALE=1`).
+  - Eliminates Layer 0-12 17x scale underflow (`0.00744` vs `0.125`) and Layer 39 9.5x clipping (`1.1905` vs `0.125`) with zero spill regressions across `sm_86`, `sm_89`, `sm_120a`, and `sm_121a`, delivering `1.20x` faster cold `M=2048` prefill TTFT on RTX 5090 (`172.1 ms` vs `206.3 ms` W4A16).
+
+### Fixed
+
+- **Qwen4 `v1.5.0` RTX 5090 startup `unsafe_excess=inf` crash on partial mixed-P6 layers (`qwen_moe.cu`):** Guarded mixed-P6 `M=1` entry on `has_mixed_p6_gu_l && has_mixed_p6_dn_l` and `use_moe_bf16` on `!has_mixed_p6_dn_l` so `120/120` Planar-P6 MoE slabs boot cleanly on RTX 5090 with zero environment workarounds.
+- **Qwen4 `M >= 12` shared-expert `skip_sh` stale `d_fp16_x` bug (`qwen_dense_hc.cu`):** Removed the unsafe `M >= 12` clause from `skip_sh` so BF16 shared experts no longer read unpopulated `d_fp16_x` buffers during `M = 12..16` speculative verification when Planar-P5 routers read FP32 `d_mixed` directly.
+- **Qwen4 24 GiB tiered-cache (`exec_mode != 0`) and `--no-graphs` conditional devloop capture crash (`strata_spec_devloop.cuh`):** Guarded `StrataSpecDevLoop::init` and `SparseSelfSpecState::ensure_init` on `use_cuda_graph`, `exec_mode == 0`, and `ep_graph_safe()`, fixing the `operation not permitted on an event last recorded in a capturing stream` crash on RTX 4090 and RTX 3090 running Qwen4 + DFlash-2 in `strata_tiered_cache` mode.
+- **Qwen4 `M >= 160` mixed-P6 MoE activation parity & determinism (`qwen_moe.cu`):** Capped mixed-P6 routed MoE slabs to `moe_prefill_mode <= 1` (`act_f32` entry-indexed end-to-end) across all dispatch sites.
+- **Qwen4 `--no-suffix-lookup --dflash2-dir` rollback guard (`qwen_devloop.cu`):** Guarded `cuda_spec_decode_stream` on non-null GDN backup buffers.
+- **Fail-closed Qwen `sleep(level=2)` (`qwen_runtime_impl.cuh`):** `POST /v1/sleep` with `level=2` on Qwen4 now fails closed with HTTP `500` until disk-reload wake is implemented so `/v1/wake_up` cannot remap uninitialized VRAM.
+- **Muse Glimmer Token-0 async grammar masking & prefix-save sync (`glimmer_server.zig`, `glimmer_flash_cabi_ops.cuh`):** Fixed Token-0 masking across all 4 prefill paths (`maskLogitsSync` + `advanceDirectSync`) and async tail sync ordering before NTLK codec export.
+- **Opt-in `STRATA_FAST_ROUTER=1` guard (`qwen_moe.cu`):** Added missing `L.ffn_gate_inp.p5_bf16_active == 0u` check.
+
+### Changed
+
+- **Runtime & Graph Cache Optimizations:** Added CUDA graph LRU caps on Glimmer and Qwen, `WarpPdaMaskCache`, Qwen4 `LINE_STRIP` shadow suffix cue, `O(1)` `PrefixCache` fast-reject, and zero-copy `PAGE_ALIGN` NVMe promotion.
+- **Multi-Architecture Live Verification (`unsafe_excess = 0.0`, `needle = True` everywhere):**
+  - `benchmarks/run_suite.sh` on RTX 4090 (`sm_89`): Qwen4-35B-A3B M=1 AR **154.2 tok/s** / DFlash-2 **228.0 tok/s** (`--max-context 8192 --max-slots 1`, tiered cache); Muse Glimmer 1.5 30B M=1 AR **59.3 tok/s** / DFlash-2 **141.8 tok/s**.
+  - `benchmarks/run_suite.sh` on RTX 3090 (`sm_86`): Qwen4-35B-A3B M=1 AR **44.3 tok/s** / DFlash-2 **58.5 tok/s** (`--max-context 8192 --max-slots 1`, tiered cache); Muse Glimmer 1.5 30B M=1 AR **49.8 tok/s** / DFlash-2 **116.1 tok/s**.
+  - Full v1.5.1 feature suite (`5/5` valid async grammars, `0` timeouts, `0` NTLK CRC errors, `409` exact-prefix guards, VMM sleep/wake) verified live on RTX 5090 (`sm_120a`), RTX 4090 (`sm_89`), and RTX 3090 (`sm_86`), with strict `0 B` spills across 1,276 Glimmer kernels and `0` spill regressions (`5`/`16`/`12` kernels improved) on Qwen4.
+
 ## [1.5.0] - 2026-12-26
 
 ### Added
