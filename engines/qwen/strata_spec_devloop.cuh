@@ -5091,7 +5091,10 @@ struct StrataSpecDevLoop {
 
   bool init(Qwen38Engine* e) {
     eng = e;
-    if (!eng || !eng->cfg.use_cuda || !eng->df2.loaded) return false;
+    if (!eng || !eng->cfg.use_cuda || !eng->cfg.use_cuda_graph ||
+        eng->cfg.exec_mode != 0 || !eng->ep_graph_safe() || !eng->df2.loaded) {
+      return false;
+    }
     if (eng->dist_device_id >= 0) CUDA_CHECK(cudaSetDevice(eng->dist_device_id));
     const size_t b_gen_sz = static_cast<size_t>(BatchSpecDevLoopCtl::kMaxB) * BatchSpecDevLoopCtl::kMaxToksPerSlot * sizeof(int32_t);
     const size_t hint_sz  = static_cast<size_t>(kSdlMaxHintSlots) * sizeof(SdlCpuSuffixHint);
@@ -8584,7 +8587,10 @@ struct SparseSelfSpecState {
   ~SparseSelfSpecState() { cleanup(); }
 
   bool ensure_init(Qwen38Engine* e) {
-    if (!e || !e->cfg.use_cuda) return false;
+    if (!e || !e->cfg.use_cuda || !e->cfg.use_cuda_graph ||
+        e->cfg.exec_mode != 0 || !e->ep_graph_safe()) {
+      return false;
+    }
     if (eng != nullptr && eng != e) cleanup();
     eng = e;
     if (stash_ready) return true;
