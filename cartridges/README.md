@@ -81,6 +81,35 @@ biology, chemistry, medicine, linguistics, law, and startup operations.
 ./cartridges/build/neutr-cartridge inspect /tmp/neutr-packed/agi-math-formal-proof.ncrt --kv-block
 ```
 
+### Run the Drop-In Smart Router Proxy (`neutr-cartridge serve`)
+
+Run `neutr-cartridge serve` in front of `strata-openai-server` (`:8085` Lossless
+or `:8086` Superluminal + `ORB1`) so any OpenAI client gets automatic
+multi-source routing (`.ncrt` cartridges + CODATA 2022 science oracle + optional
+local docs BM25 + opt-in Wikipedia/arXiv), `RadixCoW`-safe system prefix
+injection, transparent `ORB1` field pass-through, and live SSE streaming:
+
+```bash
+# Dry-run multi-source routing decision from CLI
+./cartridges/build/neutr-cartridge resolve /tmp/neutr-packed \
+  "Using the Planck constant, explain Cheeger bounds on graph expansion." --no-embed
+
+# Start drop-in OpenAI smart router on :8094 fronting strata-openai-server on :8085 (or :8086)
+./cartridges/build/neutr-cartridge serve /tmp/neutr-packed \
+  --host 127.0.0.1 --port 8094 \
+  --upstream-url http://127.0.0.1:8085/v1 \
+  --local-doc-dir ./docs
+```
+
+Exposed endpoints:
+- `GET /health` and `GET /v1/cartridges`
+- `GET /v1/models` (proxied to upstream)
+- `POST /v1/knowledge/route` (dry-run multi-source routing decision)
+- `POST /v1/cartridges/reload` (fail-closed; enabled only when `--admin-key` is configured)
+- `POST /v1/chat/completions` (injects `[NEUTR_KV_CARTRIDGE ...]` into `system`,
+  per-turn oracle/doc/web snippets onto the last `user` turn, relays JSON or SSE,
+  and emits `X-Neutr-Knowledge-Route` and `X-Neutr-Cartridge-Ids` headers)
+
 ### Pre-Warm NeuTR Engine's KV Prefix Cache
 
 ```bash

@@ -14,10 +14,11 @@ and zero-prefill KV prefix-caching integration with NeuTR Engine
 cartridges/
   include/
     neutr_cartridge_json.hpp   # Depth-capped RFC 8259 JSON parser/serializer
-    neutr_cartridge_http.hpp   # POSIX HTTP/1.1 client + advisory flock guard
+    neutr_cartridge_http.hpp   # POSIX HTTP/1.1 client, SSE relay, bounded server, flock
     neutr_cartridge.hpp        # NCRT0002 codec, CRC32, Zone-A/B & CartridgeLibrary
+    neutr_knowledge_router.hpp # Parallel multi-source KnowledgeRouter & OpenAI proxy handler
   src/
-    neutr_cartridge_cli.cpp    # Standalone CLI binary (neutr-cartridge)
+    neutr_cartridge_cli.cpp    # Standalone CLI + drop-in router server (neutr-cartridge)
   packs/                       # 25 curated Zone-A starter JSON cartridges
   Makefile                     # Standalone build & self-test
   README.md                    # Quick start
@@ -186,13 +187,27 @@ neutr-cartridge prewarm-kv /var/lib/neutr/packed --all \
   --server-url http://127.0.0.1:8086/v1
 ```
 
-2. **Route** the incoming query with `CartridgeLibrary::route()` (or
-   `neutr-cartridge route ... --show-kv-block`) to obtain the deterministic
-   `canonical_kv_prefix`.
-3. **Send** `/v1/chat/completions` to `:8086` with `canonical_kv_prefix` in the
-   `system` message and the tenant's `ORB1` session fields enabled
-   (`orbital_session_id`, `orbital_delta_recall`, and optional
-   `orbital_auto_ingest`):
+2. **Start `neutr-cartridge serve`** in front of `:8086` (or call
+   `KnowledgeRouter::resolve()` directly in C++20):
+
+```bash
+neutr-cartridge serve /var/lib/neutr/packed \
+  --host 127.0.0.1 --port 8094 \
+  --upstream-url http://127.0.0.1:8086/v1 \
+  --embed-url http://127.0.0.1:8082/v1/embeddings
+```
+
+3. **Send** `/v1/chat/completions` to `http://127.0.0.1:8094/v1/chat/completions`
+   with the tenant's `ORB1` session fields (`orbital_session_id`,
+   `orbital_delta_recall`, and optional `orbital_auto_ingest`):
+   - `neutr-cartridge serve` runs the parallel multi-source `KnowledgeRouter`
+     (`.ncrt` cartridges + CODATA 2022 science oracle + optional `--local-doc-dir`
+     BM25 + opt-in `--enable-web-lookup`), injects only the deterministic
+     `[NEUTR_KV_CARTRIDGE ...]` block into the `system` message (Layer 2) while
+     placing per-turn oracle/doc/web hits on the final `user` turn, strips
+     router-only keys (`neutr_cartridge`, `neutr_knowledge_mode`,
+     `include_knowledge_telemetry`), and forwards all OpenAI and `ORB1` fields
+     straight to `:8086` (both non-streaming JSON and live SSE `"stream": true`).
    - `strata-openai-server` matches Layers 1–2 in the `RadixCoW` prefix cache,
      appends the tenant's `ORB1` pinned and delta-recalled facts under untrusted
      recalled provenance, and (when `live_auto_ingest` is enabled) enqueues the

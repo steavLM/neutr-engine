@@ -348,9 +348,13 @@ deterministically by `card_id`, the shared domain KV prefix stays resident in
 `RadixCoW` across every turn and tenant while `ORB1` dynamically injects only
 per-session episodic deltas underneath — and active `:8086` `d_kv_prov`
 provenance bias keeps untrusted recalled chat history separated from curated
-cartridge canon. Both subsystems also share the `BAAI/bge-small-en-v1.5` 384-d
-embedding space (`neutr-cartridge --embed-url` and `ORB1`'s pure-Zig in-process
-embedder). See [cartridges/README.md](cartridges/README.md),
+cartridge canon. Run `neutr-cartridge serve` in front of `strata-openai-server`
+(`:8085` or `:8086`) for automatic multi-source routing (`.ncrt` cartridges +
+built-in CODATA 2022 science oracle + local docs BM25 + optional web lookup)
+with live SSE streaming and transparent `ORB1` field pass-through. Both
+subsystems also share the `BAAI/bge-small-en-v1.5` 384-d embedding space
+(`neutr-cartridge --embed-url` and `ORB1`'s pure-Zig in-process embedder). See
+[cartridges/README.md](cartridges/README.md),
 [docs/CARTRIDGES.md](docs/CARTRIDGES.md), and
 [docs/THREE_TIER_ORBITAL.md](docs/THREE_TIER_ORBITAL.md).
 

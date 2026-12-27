@@ -15,9 +15,19 @@
 //   neutr-cartridge prewarm-kv <cartridge_dir> [--ids a,b | --all] [--server-url http://127.0.0.1:8085/v1]
 //                              [--model <model>] [--api-key <k>] [--system-preamble <text>] [--no-verify]
 //   neutr-cartridge kv-status [--server-url http://127.0.0.1:8085] [--api-key <k>]
+//   neutr-cartridge resolve <cartridge_dir> "<query>" [--mode auto|none|cartridge_only|full]
+//                           [--cartridge auto|<id>|none] [--threshold 0.30] [--max-cartridges 2]
+//                           [--local-doc-dir <dir>] [--enable-web-lookup] [--embed-url <url> | --no-embed]
+//                           [--show-context]
+//   neutr-cartridge serve <cartridge_dir> [--host 127.0.0.1] [--port 8094]
+//                         [--upstream-url http://127.0.0.1:8085/v1] [--upstream-api-key <k>]
+//                         [--embed-url <url> | --no-embed] [--embed-model <m>] [--local-doc-dir <dir>]
+//                         [--threshold 0.30] [--max-cartridges 2] [--enable-web-lookup]
+//                         [--api-key <k>] [--admin-key <k>] [--workers 16]
 //   neutr-cartridge self-test
 
 #include "neutr_cartridge.hpp"
+#include "neutr_knowledge_router.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -846,6 +856,68 @@ int cmd_selftest() {
   return 0;
 }
 
+int cmd_resolve(
+    const std::string& dir,
+    const std::string& query,
+    const std::string& knowledge_mode,
+    const std::string& requested_cartridge,
+    double threshold,
+    int top_k,
+    int max_cartridges,
+    const std::vector<std::string>& local_doc_dirs,
+    bool enable_web_lookup,
+    const std::string& embed_url,
+    const std::string& embed_model,
+    const std::string& api_key,
+    bool show_context) {
+  knowledge::RouterConfig cfg;
+  cfg.cartridge_dir = dir;
+  cfg.embed_url = embed_url;
+  cfg.embed_model = embed_model;
+  cfg.embed_api_key = api_key;
+  cfg.local_doc_dirs = local_doc_dirs;
+  cfg.enable_web_lookup = enable_web_lookup;
+  cfg.cartridge_threshold = threshold;
+  cfg.top_k_cards = top_k;
+  cfg.max_cartridges = max_cartridges;
+
+  knowledge::KnowledgeRouter router(std::move(cfg));
+  auto dec = router.resolve(query, knowledge_mode, requested_cartridge);
+  json::Value out = dec.to_telemetry_json();
+  if (show_context) {
+    out["system_kv_cartridge"] = dec.system_kv_cartridge;
+    out["verified_context"] = dec.verified_context;
+    out["external_context"] = dec.external_context;
+  }
+  std::cout << json::dump(out) << "\n";
+  return 0;
+}
+
+int cmd_serve(
+    const std::string& host,
+    int port,
+    size_t workers,
+    knowledge::RouterConfig rcfg,
+    knowledge::ServeConfig scfg) {
+  knowledge::KnowledgeRouter router(std::move(rcfg));
+  auto handler = knowledge::make_router_proxy_handler(router, scfg);
+  http::Server srv(host, port, std::move(handler), workers, std::max<size_t>(64, workers * 4));
+  if (!srv.bind_and_listen()) {
+    std::cerr << "[serve] Failed to bind " << host << ":" << port << "\n";
+    return 1;
+  }
+  std::cout << "[neutr-cartridge serve] Listening on http://" << host << ":" << srv.bound_port()
+            << " -> upstream=" << scfg.upstream_url
+            << " cartridges=" << router.library().count()
+            << " local_doc_dirs=" << router.config().local_doc_dirs.size()
+            << " web_lookup=" << (router.config().enable_web_lookup ? "on" : "off")
+            << " client_auth=" << (scfg.client_api_key.empty() ? "off" : "bearer")
+            << " admin_reload=" << (scfg.admin_api_key.empty() ? "disabled" : "bearer")
+            << "\n" << std::flush;
+  srv.serve_loop();
+  return 0;
+}
+
 void print_usage() {
   std::cerr
       << "Usage: neutr-cartridge <command> [args]\n"
@@ -855,6 +927,13 @@ void print_usage() {
       << "  inspect <file.ncrt> [--kv-block]\n"
       << "  route <cartridge_dir> \"<query>\" [--id auto|<id>] [--top-k 3] [--min-threshold 0.24]\n"
       << "        [--max-cartridges 2] [--embed-url <url> | --no-embed] [--show-context] [--show-kv-block]\n"
+      << "  resolve <cartridge_dir> \"<query>\" [--mode auto|none|cartridge_only|full] [--cartridge auto|<id>|none]\n"
+      << "          [--threshold 0.30] [--top-k 3] [--max-cartridges 2] [--local-doc-dir <dir>]\n"
+      << "          [--enable-web-lookup] [--embed-url <url> | --no-embed] [--show-context]\n"
+      << "  serve <cartridge_dir> [--host 127.0.0.1] [--port 8094] [--upstream-url http://127.0.0.1:8085/v1]\n"
+      << "        [--upstream-api-key <k>] [--embed-url <url> | --no-embed] [--embed-model <m>]\n"
+      << "        [--local-doc-dir <dir>] [--threshold 0.30] [--max-cartridges 2] [--enable-web-lookup]\n"
+      << "        [--api-key <k>] [--admin-key <k>] [--workers 16]\n"
       << "  upsert <src_dir> <out_dir> --card-json <file> [--merge-threshold 0.58]\n"
       << "         [--new-id <id>] [--new-title <title>] [--embed-url <url> | --no-embed]\n"
       << "  audit-ttl <cartridge_dir>\n"
@@ -915,6 +994,59 @@ int main(int argc, char** argv) {
       }
       return cmd_route(argv[2], argv[3], req_id, top_k, min_threshold, max_cartridges,
                        embed_url, embed_model, resolve_api_key(api_key), show_context, show_kv_block);
+    }
+    if (cmd == "resolve" && argc >= 4) {
+      std::string kmode = "auto", req_cart = "auto", embed_url, embed_model = "bge-small-en-v1.5", api_key;
+      std::vector<std::string> local_doc_dirs;
+      int top_k = 3, max_cartridges = 2;
+      double threshold = 0.30;
+      bool enable_web = false, show_context = false;
+      for (int i = 4; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--mode" && i + 1 < argc) kmode = argv[++i];
+        else if (a == "--cartridge" && i + 1 < argc) req_cart = argv[++i];
+        else if (a == "--threshold" && i + 1 < argc) threshold = std::atof(argv[++i]);
+        else if (a == "--top-k" && i + 1 < argc) top_k = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--max-cartridges" && i + 1 < argc) max_cartridges = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--local-doc-dir" && i + 1 < argc) local_doc_dirs.push_back(argv[++i]);
+        else if (a == "--enable-web-lookup") enable_web = true;
+        else if (a == "--embed-url" && i + 1 < argc) embed_url = argv[++i];
+        else if (a == "--embed-model" && i + 1 < argc) embed_model = argv[++i];
+        else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
+        else if (a == "--no-embed") embed_url.clear();
+        else if (a == "--show-context") show_context = true;
+      }
+      return cmd_resolve(argv[2], argv[3], kmode, req_cart, threshold, top_k, max_cartridges,
+                         local_doc_dirs, enable_web, embed_url, embed_model, resolve_api_key(api_key), show_context);
+    }
+    if (cmd == "serve" && argc >= 3) {
+      std::string host = "127.0.0.1";
+      int port = 8094;
+      size_t workers = 16;
+      knowledge::RouterConfig rcfg;
+      rcfg.cartridge_dir = argv[2];
+      knowledge::ServeConfig scfg;
+      for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--host" && i + 1 < argc) host = argv[++i];
+        else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (a == "--workers" && i + 1 < argc) workers = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
+        else if (a == "--upstream-url" && i + 1 < argc) scfg.upstream_url = argv[++i];
+        else if (a == "--upstream-api-key" && i + 1 < argc) scfg.upstream_api_key = argv[++i];
+        else if (a == "--api-key" && i + 1 < argc) scfg.client_api_key = argv[++i];
+        else if (a == "--admin-key" && i + 1 < argc) scfg.admin_api_key = argv[++i];
+        else if (a == "--embed-url" && i + 1 < argc) rcfg.embed_url = argv[++i];
+        else if (a == "--embed-model" && i + 1 < argc) rcfg.embed_model = argv[++i];
+        else if (a == "--local-doc-dir" && i + 1 < argc) rcfg.local_doc_dirs.push_back(argv[++i]);
+        else if (a == "--threshold" && i + 1 < argc) rcfg.cartridge_threshold = std::atof(argv[++i]);
+        else if (a == "--top-k" && i + 1 < argc) rcfg.top_k_cards = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--max-cartridges" && i + 1 < argc) rcfg.max_cartridges = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--enable-web-lookup") rcfg.enable_web_lookup = true;
+        else if (a == "--no-embed") rcfg.embed_url.clear();
+      }
+      if (scfg.upstream_api_key.empty()) scfg.upstream_api_key = resolve_api_key("");
+      rcfg.embed_api_key = scfg.upstream_api_key;
+      return cmd_serve(host, port, workers, std::move(rcfg), std::move(scfg));
     }
     if (cmd == "upsert" && argc >= 4) {
       std::string card_json, new_id, new_title, embed_url, embed_model = "bge-small-en-v1.5", api_key;
