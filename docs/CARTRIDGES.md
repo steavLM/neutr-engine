@@ -132,7 +132,89 @@ for every query that mounts the same cartridge set:
 
 ---
 
-## 5. Starter Pack Catalog (`cartridges/packs/`)
+## 5. Combining Cartridges with `ORB1` Three-Tier Orbital Memory
+
+NeuTR's **`ORB1` Three-Tier Orbital Memory** ([THREE_TIER_ORBITAL.md](THREE_TIER_ORBITAL.md))
+and **Knowledge Cartridges (`NCRT0002`)** are designed to compose cleanly without
+duplicating responsibilities:
+
+- **Cartridges (`.ncrt`)** hold **cross-session, curated domain canon** (static
+  or slow-changing specs, playbooks, and scientific reference packs) shared
+  across users and protected by Zone-A immutability + IEEE CRC32.
+- **`ORB1` (`records.orb1`)** holds **per-tenant (`owner_hash`), high-churn
+  episodic session memory** (`10M–100M+` tokens on NVMe with circular
+  `ring/seg_*.orb1` windows, `mmap` `dense.f16`, background `live_auto_ingest`,
+  `/pin`, GDPR `/forget`, `/supersede`, `/branch`, and `as_of` point-in-time
+  travel).
+
+### 5.1 Prefix-Cache-Safe Composition Order
+
+To preserve `RadixCoW` GPU/RAM/NVMe prefix-cache hits when both subsystems are
+active on `:8086` Superluminal, keep the prompt prefix strictly ordered from
+most static/shared to most dynamic/per-turn:
+
+```text
+Layer 1  System Preamble                           (shared, static)          -> RadixCoW GPU KV Hit
+Layer 2  [NEUTR_KV_CARTRIDGE ...]                  (shared, deterministic)   -> RadixCoW GPU KV Hit (PROV=1)
+Layer 3  ORB1 Pinned Session Facts (/pin)          (per-tenant, stable)      -> RadixCoW Hit (exempt from roll-off)
+Layer 4  ORB1 Delta Recall (orbital_delta_recall)  (per-tenant, per-turn)    -> Dynamic tail recall (PROV=2/5)
+Layer 5  Active User Turn                          (per-turn query)
+```
+
+Because Layer 2 (`canonical_kv_prefix` from `CartridgeLibrary::route()`) omits
+per-query scores and sorts mounted cartridges and cards deterministically, every
+turn in an `ORB1` session — and every concurrent tenant mounting the same
+cartridge — reuses the identical cached prefix tokens for Layers 1–2 instead of
+re-prefilling domain reference text on every turn.
+
+### 5.2 Provenance & Dual-Port Firewall Guarantees
+
+| Property | `:8085` Lossless | `:8086` Superluminal (`Cartridges + ORB1`) |
+| --- | --- | --- |
+| **Knowledge Cartridges** | Supported (`POST /v1/prefill`, `RadixCoW`, `require_exact_prefix`, `0.000000 KL`) | Supported (shared system prefix above `ORB1` recall) |
+| **`ORB1` Routes & Persistence** | Hard-rejected (HTTP `403` / CLI exit `2`) | Enabled (`--orbital-persist-dir`, `records.orb1`, `orbital_delta_recall`) |
+| **GPU `d_kv_prov` Bias (`NEUTRPRV` v2)** | Hard-rejected (`-8085`) | Active (`STRATA_PROV_BIAS_PATH`): Cartridges default to `PROV_VERIFIED_TOOL` (`1`), while `ORB1` recalled spans carry `PROV_UNTRUSTED_EXTERNAL` (`2`) or `PROV_RECALLED_STALE_KV` (`5`) |
+
+### 5.3 Example Integration Flow (`:8086` Superluminal)
+
+1. **Pack & pre-warm** shared cartridges once at startup:
+
+```bash
+neutr-cartridge pack cartridges/packs /var/lib/neutr/packed \
+  --embed-url http://127.0.0.1:8082/v1/embeddings
+neutr-cartridge prewarm-kv /var/lib/neutr/packed --all \
+  --server-url http://127.0.0.1:8086/v1
+```
+
+2. **Route** the incoming query with `CartridgeLibrary::route()` (or
+   `neutr-cartridge route ... --show-kv-block`) to obtain the deterministic
+   `canonical_kv_prefix`.
+3. **Send** `/v1/chat/completions` to `:8086` with `canonical_kv_prefix` in the
+   `system` message and the tenant's `ORB1` session fields enabled
+   (`orbital_session_id`, `orbital_delta_recall`, and optional
+   `orbital_auto_ingest`):
+   - `strata-openai-server` matches Layers 1–2 in the `RadixCoW` prefix cache,
+     appends the tenant's `ORB1` pinned and delta-recalled facts under untrusted
+     recalled provenance, and (when `live_auto_ingest` is enabled) enqueues the
+     completed turn back into `records.orb1` on a background CPU worker with
+     `0 ms` GPU decode stall.
+
+### 5.4 Decision Guide: Cartridge vs. `ORB1`
+
+- **Store in a Cartridge (`.ncrt`)** when knowledge is cross-user/cross-session,
+  curated, versioned, and needs Zone-A write protection or `:8085` lossless
+  prefix caching.
+- **Store in `ORB1` (`records.orb1`)** when knowledge is user- or session-scoped,
+  evolves across turns, requires GDPR `/forget`, `/supersede`, `/branch`, or
+  `as_of` point-in-time queries, or spans multi-million-token episodic logs.
+- **Promote explicitly when appropriate:** Teams can audit stable session
+  knowledge via `GET /v1/orbital/sessions/{id}/records` and promote verified
+  reference cards into a shared cartridge with `neutr-cartridge upsert` (staging
+  a `.proposal.json` sidecar if updating a Zone-A card).
+
+---
+
+## 6. Starter Pack Catalog (`cartridges/packs/`)
 
 25 curated Zone-A starter packs are included under [cartridges/packs/](../cartridges/packs/):
 

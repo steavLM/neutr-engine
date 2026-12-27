@@ -321,6 +321,41 @@ Run `make help` for all targets. Compiled binaries in `zig/zig-out/bin/`:
 
 ---
 
+## Knowledge Cartridges (`NCRT0002`) & `ORB1` Memory
+
+NeuTR separates **shared curated domain knowledge** from **per-tenant episodic
+session memory** so both can be mounted together without thrashing GPU KV
+prefix caches or mixing trust levels:
+
+| Layer | Format & Scope | Governance & Lifecycle | Prefix Cache & Provenance | Port Support |
+| --- | --- | --- | --- | --- |
+| **Knowledge Cartridges** (`cartridges/`) | Shared, CRC32-verified `.ncrt` binary packs (`NCRT0002`) across all users and sessions | Two-zone: **Zone A** immutable canon (`.proposal.json` on automated edits) + **Zone B** TTL & lift-prunable operational cards | Rendered as a deterministic, score-free `[NEUTR_KV_CARTRIDGE ...]` system block for GPU/RAM/NVMe `RadixCoW` reuse; `PROV_VERIFIED_TOOL` (`1`) | **`:8085` Lossless** (`POST /v1/prefill`, `require_exact_prefix`) **and `:8086` Superluminal** |
+| **`ORB1` Orbital Memory** (`docs/THREE_TIER_ORBITAL.md`) | Per-tenant (`owner_hash`), restart-safe NVMe episodic log (`records.orb1` + circular `ring/seg_*.orb1` + `mmap` `dense.f16`, `10M–100M+` tok) | Intrinsic band-pass write gate, live background auto-ingest, `/pin`, GDPR `/forget`, `/supersede`, `/branch`, `as_of` time travel | Prefix-cache-safe pinned block + per-turn `orbital_delta_recall`; untrusted/recalled provenance (`2` or `5`) enforced on GPU via `d_kv_prov` | **`:8086` Superluminal only** (rejected on `:8085` lossless) |
+
+When used together on `:8086`, place the cartridge's canonical block above
+`ORB1`'s per-session pinned and delta recall blocks:
+
+```text
+1. System Preamble                          (static; RadixCoW GPU KV hit)
+2. [NEUTR_KV_CARTRIDGE ...]                 (shared domain canon, PROV=1; RadixCoW GPU KV hit across turns & tenants)
+3. ORB1 Pinned Session Facts (/pin)         (per-tenant stable invariants, exempt from circular roll-off; RadixCoW hit)
+4. ORB1 Delta Recall (orbital_delta_recall) (per-turn episodic facts from records.orb1; PROV=2/5 via d_kv_prov)
+5. Active User Turn
+```
+
+Because `[NEUTR_KV_CARTRIDGE ...]` omits query-dependent scores and sorts cards
+deterministically by `card_id`, the shared domain KV prefix stays resident in
+`RadixCoW` across every turn and tenant while `ORB1` dynamically injects only
+per-session episodic deltas underneath — and active `:8086` `d_kv_prov`
+provenance bias keeps untrusted recalled chat history separated from curated
+cartridge canon. Both subsystems also share the `BAAI/bge-small-en-v1.5` 384-d
+embedding space (`neutr-cartridge --embed-url` and `ORB1`'s pure-Zig in-process
+embedder). See [cartridges/README.md](cartridges/README.md),
+[docs/CARTRIDGES.md](docs/CARTRIDGES.md), and
+[docs/THREE_TIER_ORBITAL.md](docs/THREE_TIER_ORBITAL.md).
+
+---
+
 ## Milestone Timeline
 
 | Stage | Milestone | Highlights |

@@ -96,6 +96,58 @@ biology, chemistry, medicine, linguistics, law, and startup operations.
 
 ---
 
+## How Cartridges Work with `ORB1` (Three-Tier Orbital Memory)
+
+NeuTR Knowledge Cartridges (`NCRT0002`) and NeuTR's **`ORB1` Three-Tier Orbital
+Memory** ([docs/THREE_TIER_ORBITAL.md](../docs/THREE_TIER_ORBITAL.md)) solve
+complementary layers of long-horizon memory:
+
+| Dimension | Knowledge Cartridges (`.ncrt`) | `ORB1` Orbital Memory (`records.orb1`) |
+| --- | --- | --- |
+| **Role** | Shared, curated domain reference knowledge (specs, manuals, PhD/engineering playbooks) | Per-tenant (`owner_hash`), high-churn episodic session memory (`10M–100M+` tokens) |
+| **Storage & Integrity** | Compact `NCRT0002` binary packs with IEEE CRC32 fail-closed verification and hot-sync | Per-tenant NVMe `meta.bin`, append-only `records.orb1`, circular `ring/seg_*.orb1`, and zero-copy `mmap` `dense.f16` |
+| **Governance & Ops** | Zone-A immutable canon (`.proposal.json` guard) + Zone-B TTL expiry and lift pruning | Intrinsic band-pass write gate, background `live_auto_ingest`, `/pin`, GDPR `/forget`, `/supersede`, `/branch`, `as_of` time travel |
+| **KV Prefix Cache** | Deterministic, score-free `[NEUTR_KV_CARTRIDGE ...]` block locked at the system boundary (`RadixCoW` hit across turns and tenants) | Prefix-cache-safe `/pin` block + per-turn `orbital_delta_recall` appended below the shared system prefix |
+| **`NEUTRPRV` v2 Provenance** | `PROV_VERIFIED_TOOL` (`1`) — curated reference authority | `PROV_UNTRUSTED_EXTERNAL` (`2`) / `PROV_RECALLED_STALE_KV` (`5`) — enforced on GPU via `:8086` `d_kv_prov` |
+| **Port Compatibility** | **`:8085` Lossless** (`POST /v1/prefill`, `require_exact_prefix`) and **`:8086` Superluminal** | **`:8086` Superluminal only** (`:8085` fails closed with HTTP `403`) |
+
+### Prefix-Cache-Safe Prompt Stacking (`Cartridges + ORB1`)
+
+Mount the deterministic cartridge block in the `system` message so it sits
+strictly above `ORB1`'s per-session pinned and delta recall blocks:
+
+```text
+[System Preamble]                           -> Static RadixCoW GPU KV hit
+[NEUTR_KV_CARTRIDGE ...]                    -> Shared Zone-A/B domain canon (PROV=1), RadixCoW hit across turns & users
+[ORB1 Pinned Session Facts (/pin)]          -> Per-tenant stable facts exempt from circular roll-off, RadixCoW hit
+[ORB1 Delta Recall (orbital_delta_recall)]  -> Per-turn episodic hits from records.orb1 / ring/seg_*.orb1 (PROV=2/5)
+[Active User Turn]                          -> Current request
+```
+
+Key properties of combining both layers:
+
+1. **Zero Prefix Thrash:** Because `render_canonical_kv_block` is byte-identical
+   across distinct user queries (sorted by `card_id`, zero similarity scores),
+   re-querying `ORB1` on every turn never invalidates the shared cartridge KV
+   prefix cached in GPU VRAM / Host RAM `RadixCoW`.
+2. **Provenance Isolation on `:8086`:** With `STRATA_PROV_BIAS_PATH` enabled,
+   `d_kv_prov` keeps recalled `ORB1` episodic history (`PROV=2` or `5`)
+   strictly separated from curated cartridge canon (`PROV=1`), preventing stale
+   conversation turns or injected external text in `records.orb1` from
+   overriding Zone-A specifications.
+3. **Aligned `bge-small-en-v1.5` Embeddings:** Both `neutr-cartridge`
+   (`--embed-model bge-small-en-v1.5`, 384-d L2-normalized) and `ORB1`'s
+   in-process pure-Zig auto-embedder (`glimmer_orbital_embedder.zig`) operate in
+   the same 384-d semantic space.
+4. **Clean Separation of Ownership (and Manual Promotion):** Keep tenant-private,
+   evolving, or GDPR-deletable facts inside `ORB1` (`DELETE /v1/orbital/sessions/{id}`,
+   `/forget`, `/supersede`). When an audited fact becomes reusable cross-tenant
+   reference knowledge, inspect it via `GET /v1/orbital/sessions/{id}/records`
+   and promote it explicitly into a cartridge with `neutr-cartridge upsert`
+   (which stages a `.proposal.json` sidecar if touching Zone-A canon).
+
+---
+
 ## C++20 Header-Only Embedding
 
 Include `cartridges/include/neutr_cartridge.hpp` directly in any C++20 host
