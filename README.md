@@ -292,15 +292,15 @@ below.
 
 ```bash
 # Detects OS, arch, and GPU; checks CUDA 13 runtime; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.5.1
+sh install.sh --version v1.6.0
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.5.1 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.6.0 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.5.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.6.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -317,7 +317,7 @@ make zig-build && make zig-test
 # Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
 #   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
 #   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
-#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.5.1 .
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.6.0 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
@@ -462,8 +462,9 @@ specific components:
   investigations.
 - **[Henry Zhu (`maknee`)](https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/)**
   — reverse-engineering NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling
-  heuristic, which led directly to our A/B-verified bit-exact Blackwell NVFP4
-  prefill GEMM speedups (`nvfp4_tc_kernels.cuh`, `streamk_gemm_kernels.cuh`).
+  heuristic, which led directly to our A/B-verified bit-exact NVFP4 prefill and
+  `sm_8x` MMA GEMM speedups across `sm_86`, `sm_89`, `sm_120a`, and `sm_121a`
+  (`nvfp4_tc_kernels.cuh`, `streamk_gemm_kernels.cuh`).
 - **`shardiolabs/recipes`** (`muse-glimmer-1.5-30b-tool-calling-rtx5090`) —
   surfacing Muse Glimmer tool-calling and tokenizer sanitizer edge cases.
 - **Yueyang (Landy) Zhong** (University of Washington) — raising the fused vs.

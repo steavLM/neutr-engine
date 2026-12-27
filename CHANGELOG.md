@@ -3,6 +3,29 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-27
+
+### Added
+
+- **Standalone C++20 Knowledge Cartridge Engine (`NCRT0002`), Multi-Source Smart Router Proxy (`neutr-cartridge serve`), & 25 Starter Packs (`:8085` Lossless & `:8086` Superluminal):**
+  - Added zero-dependency C++20 Knowledge Cartridge runtime and CLI (`cartridges/include/neutr_cartridge.hpp`, `neutr_knowledge_router.hpp`, `neutr_cartridge_json.hpp`, `neutr_cartridge_http.hpp`, `cartridges/src/neutr_cartridge_cli.cpp`) with CRC32-verified binary `.ncrt` packs (`NCRT0002`), two-zone governance (**Zone A** immutable canon staging `.proposal.json` on automated edits unless `--allow-zone-a-write` is explicitly passed; **Zone B** TTL & lift-prunable operational cards), hybrid lexical + dense (`BAAI/bge-small-en-v1.5` 384-d) recall, and deterministic score-free `[NEUTR_KV_CARTRIDGE ...]` system-block rendering for cross-turn and cross-tenant GPU/RAM/NVMe `RadixCoW` prefix reuse (`prewarm-kv` via `POST /v1/prefill` + `require_exact_prefix`).
+  - Added multi-source `KnowledgeRouter` and drop-in OpenAI-compatible proxy (`neutr-cartridge serve`) fusing `.ncrt` cartridges, a built-in CODATA 2022 science oracle, local docs BM25, and optional web lookup with live SSE streaming and transparent `ORB1` session-field pass-through.
+  - Shipped 25 curated starter packs (`cartridges/packs/*.json`) spanning STEM, systems, math, and founder operations, plus comprehensive composition docs showing how shared Knowledge Cartridges (`PROV_VERIFIED_TOOL`) layer above per-tenant `:8086` `ORB1` Orbital Memory (`cartridges/README.md`, `docs/CARTRIDGES.md`, `README.md`).
+  - Hardened parser, locking, and safety boundaries: dense embedding preservation on `--no-embed` repacks, exact `prewarm-kv`/`serve` `RadixCoW` prefix match, path traversal guards, POSIX `flock` (`ScopedDirLocks`) concurrency protection, UTF-8/closing-tag-safe truncation, strict RFC 8259 JSON & IPv6 URL parsing, `238` host C++20 unit checks (`tests/common/test_neutr_cartridge.cpp`), and end-to-end `make -C cartridges test` CI verification.
+- **Cross-Arch `ptxas` `"cutlass"` Prefill & `sm_8x` MMA Scheduling (`sm_86`, `sm_89`, `sm_120a`, `sm_121a`, `0 B` Spills, Bit-Exact):**
+  - *Thanks to **Henry Zhu (`maknee`)** for reverse-engineering NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling heuristic.*
+  - Ran interleaved baseline vs. `_cutlass` A/B benchmarks across all four supported NVIDIA desktop GPUs (`RTX 5090 sm_120a`, `DGX Spark GB10 sm_121a`, `RTX 4090 sm_89`, `RTX 3090 sm_86`, CUDA 13.0) with strict `0 B` register-spill verification and enabled `_cutlass` strictly on verified net winners (`engines/glimmer/nvfp4_tc/`, `engines/glimmer/streamk_gemm/`, `engines/glimmer/tp/`):
+    - `k_nvfp4_w4a16_prefill_128x128_cutlass`: **`+0.7%..+1.5%`** (RTX 5090), **`+3.5%..+4.8%`** (GB10), **`+0.9%..+6.5%`** (RTX 4090), **`+6.1%..+16.9%`** (RTX 3090).
+    - `k_nvfp4_w4a4_prefill_128x128_cutlass`: **`+1.1%..+2.7%`** (`+24 TF`, RTX 5090), **`+1.6%..+4.0%`** (GB10).
+    - `k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass`: **`+1.3%..+2.5%`** (`+23 TF`, RTX 5090), **`+0.9%..+3.5%`** (GB10).
+    - `k_nvfp4_w4a16_bf16_mma_mb_cutlass` (`M=5..16`, runtime-dispatched to `sm_8x` only): **`+4.0%..+5.6%`** (RTX 4090), **`+5.5%..+6.2%`** (RTX 3090); Blackwell (`sm_12x`) remains on the plain kernel to avoid a `-1.4%..-2.0%` GB10 regression.
+    - Roofline probes: `k_probe_fp4_mma_tflops_cutlass` (**`+7.9%`**, `+137 TF` on RTX 5090) and `k_probe_bf16_mma_tflops_cutlass` (**`+5.1%`** RTX 4090, **`+4.8%`** RTX 3090).
+  - Bandwidth-bound decode and 128-register-capped kernels remain untouched where A/B measurements were flat or negative.
+
+### Documentation
+
+- Added **[chenglou/handwired](https://github.com/chenglou/handwired)** (Cheng Lou — affine and ReGLU neural arithmetic circuit foundations) and **Henry Zhu (`maknee`)** to `README.md` Acknowledgments, along with the 4-GPU `ptxas` A/B benchmark table and Knowledge Cartridges + `ORB1` integration guide.
+
 ## [1.5.1] - 2026-12-27
 
 ### Added

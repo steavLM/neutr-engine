@@ -138,6 +138,12 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread -DNDEBUG -Iengines/common \
             tests/common/test_grammar_mailbox.cpp -o "$RUNNER_TEMP/test_grammar_mailbox"
           "$RUNNER_TEMP/test_grammar_mailbox"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include \
+            tests/common/test_neutr_cartridge.cpp -o "$RUNNER_TEMP/test_neutr_cartridge"
+          "$RUNNER_TEMP/test_neutr_cartridge"
+
+      - name: Knowledge Cartridge CLI build and self-test
+        run: make -C cartridges test
 
   zig-server-and-tests:
     name: Zig 0.14.1 Server Build, Cross-Compile & Unit Tests

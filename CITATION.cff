@@ -20,7 +20,7 @@ keywords:
   - zig
   - lean4
 license: "PolyForm-Noncommercial-1.0.0"
-version: "1.5.1"
+version: "1.6.0"
 date-released: 2026-12-27
 preferred-citation:
   type: report
