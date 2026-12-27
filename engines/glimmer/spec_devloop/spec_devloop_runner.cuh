@@ -22,6 +22,8 @@ struct GlimmerSpecDevLoopRunner {
 
   // Optional additive GPU penalty/bias & exact top_logprobs hooks for B=1 spec_devloop (default off!)
   GlimmerSpecPenLogprobHooks                   pen_lp_hooks{};
+  // Optional async MappedHost grammar mailbox hooks for B=1 spec_devloop (default off)
+  GlimmerSpecAsyncGrammarHooks                 async_gram_hooks{};
 
   struct GraphKey {
     GlimmerSpecMode mode                = SPEC_GREEDY_CHAIN;
@@ -76,6 +78,10 @@ struct GlimmerSpecDevLoopRunner {
     int32_t         lp_top_k            = 0;
     const void*     lp_out_ptr          = nullptr;
     const void*     lp_cnt_ptr          = nullptr;
+    bool            async_gram_active   = false;
+    int32_t         async_gram_slot_id  = 0;
+    const void*     async_gram_rt_ptr   = nullptr;
+    const void*     async_gram_tp_i8    = nullptr;
     int32_t         tree64_m_budget     = kSpecTree64Nodes;
     int32_t         tree64_topology     = 0;
     float           tree64_calib_temp   = 1.50f;
@@ -175,6 +181,10 @@ struct GlimmerSpecDevLoopRunner {
              lp_top_k             == o.lp_top_k &&
              lp_out_ptr           == o.lp_out_ptr &&
              lp_cnt_ptr           == o.lp_cnt_ptr &&
+             async_gram_active    == o.async_gram_active &&
+             async_gram_slot_id   == o.async_gram_slot_id &&
+             async_gram_rt_ptr    == o.async_gram_rt_ptr &&
+             async_gram_tp_i8     == o.async_gram_tp_i8 &&
              tree64_m_budget      == o.tree64_m_budget &&
              tree64_topology      == o.tree64_topology &&
              tree64_calib_temp    == o.tree64_calib_temp &&
@@ -301,6 +311,111 @@ struct GlimmerSpecDevLoopRunner {
 
   void clear_penalty_logprob_hooks() noexcept {
     set_penalty_logprob_hooks(GlimmerSpecPenLogprobHooks{});
+  }
+
+  void set_async_grammar_hooks(const GlimmerSpecAsyncGrammarHooks& hooks) noexcept {
+    const bool changed =
+        async_gram_hooks.gm_rt            != hooks.gm_rt ||
+        async_gram_hooks.slot_id          != hooks.slot_id ||
+        async_gram_hooks.d_tree_parent_i8 != hooks.d_tree_parent_i8;
+    async_gram_hooks = hooks;
+    if (changed) {
+      invalidate_graph();
+    }
+  }
+
+  void clear_async_grammar_hooks() noexcept {
+    set_async_grammar_hooks(GlimmerSpecAsyncGrammarHooks{});
+  }
+
+  void enqueue_async_grammar_publish(
+      const int32_t* d_verify_tokens,
+      const int32_t* d_tree_parent_i32,
+      int32_t        n_verify,
+      bool           is_tree,
+      cudaStream_t   s) const {
+#if defined(NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS)
+    if (!async_gram_hooks.enabled() || n_verify <= 0) return;
+    neutr_grammar::MailboxRuntime* rt = async_gram_hooks.gm_rt;
+    const int8_t* d_tp_i8 = nullptr;
+    if (is_tree && d_tree_parent_i32 != nullptr && async_gram_hooks.d_tree_parent_i8 != nullptr) {
+      const int32_t n_pack = (n_verify > neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS)
+                                 ? neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS
+                                 : n_verify;
+      k_glimmer_pack_tree_parent_i8<<<1u, 64u, 0, s>>>(
+          d_tree_parent_i32, async_gram_hooks.d_tree_parent_i8, n_pack);
+      d_tp_i8 = async_gram_hooks.d_tree_parent_i8;
+    }
+    const uint64_t eff_gen = (rt->d_slot_gen != nullptr) ? 0ULL : async_gram_hooks.generation;
+    neutr_grammar::k_neutr_grammar_publish_single<<<1u, 64u, 0, s>>>(
+        rt->d_base,
+        rt->d_cur_epoch,
+        rt->d_slot_commit_seq,
+        rt->d_slot_emitted_count,
+        rt->d_slot_emitted_toks,
+        rt->d_slot_active,
+        rt->d_slot_gen,
+        async_gram_hooks.slot_id,
+        eff_gen,
+        d_verify_tokens,
+        n_verify,
+        nullptr,
+        d_tp_i8,
+        (is_tree && d_tp_i8 != nullptr) ? 1 : 0);
+#else
+    (void)d_verify_tokens; (void)d_tree_parent_i32; (void)n_verify; (void)is_tree; (void)s;
+#endif
+  }
+
+  void enqueue_async_grammar_wait_and_mask(
+      float*       logits_ptr,
+      int32_t      n_verify,
+      int32_t      vocab_size,
+      cudaStream_t s) const {
+#if defined(NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS)
+    if (!async_gram_hooks.enabled() || logits_ptr == nullptr || n_verify <= 0 || vocab_size <= 0) return;
+    neutr_grammar::MailboxRuntime* rt = async_gram_hooks.gm_rt;
+    neutr_grammar::k_neutr_grammar_wait_ready<<<1u, 32u, 0, s>>>(
+        rt->d_base,
+        rt->d_cur_epoch,
+        rt->d_fail_closed,
+        state->d_stop_flag,
+        rt->wall_clock_khz);
+    const dim3 grid_mask(
+        static_cast<unsigned>((vocab_size + 255) / 256),
+        static_cast<unsigned>(n_verify));
+    neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<grid_mask, 256u, 0, s>>>(
+        logits_ptr,
+        vocab_size,
+        vocab_size,
+        /*row_base=*/0,
+        rt->d_base,
+        rt->d_cur_epoch,
+        rt->d_fail_closed,
+        -INFINITY,
+        state->d_stop_flag);
+#else
+    (void)logits_ptr; (void)n_verify; (void)vocab_size; (void)s;
+#endif
+  }
+
+  void enqueue_async_grammar_record_commit(cudaStream_t s) const {
+#if defined(NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS)
+    if (!async_gram_hooks.enabled()) return;
+    neutr_grammar::MailboxRuntime* rt = async_gram_hooks.gm_rt;
+    neutr_grammar::k_neutr_grammar_record_commit_single<<<1u, 64u, 0, s>>>(
+        rt->d_cur_epoch,
+        async_gram_hooks.slot_id,
+        state->d_round_n_emitted,
+        state->d_round_emitted,
+        rt->d_slot_commit_seq,
+        rt->d_slot_emitted_count,
+        rt->d_slot_emitted_toks,
+        0,
+        rt->d_fail_closed);
+#else
+    (void)s;
+#endif
   }
 
   void enqueue_post_commit_pen_logprobs(
@@ -593,17 +708,21 @@ struct GlimmerSpecDevLoopRunner {
       cudaStream_t                  s,
       bool                          count_m16_step = true) {
     constexpr bool kIsDefaultDFlash = std::is_same<DraftFn, GlimmerDefaultDFlashDraftFn>::value;
-    const bool    is_tree     = is_spec_tree_mode(cfg.mode);
-    const bool    is_tree64   = is_spec_tree64_mode(cfg.mode);
-    const bool    need_pen    = pen_lp_hooks.pen_enabled();
-    const bool    need_lp     = pen_lp_hooks.logprobs_enabled();
-    const bool    need_logits = is_spec_sampled_mode(cfg.mode) || !cfg.target_writes_argmax || need_pen || need_lp;
-    const int32_t n_verify    = is_tree64 ? cfg.tree64_m_budget : (is_tree ? kSpecTreeNodes : (cfg.draft_k + 1));
-    float*        logits_ptr  = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
+    const bool    is_tree         = is_spec_tree_mode(cfg.mode);
+    const bool    is_tree64       = is_spec_tree64_mode(cfg.mode);
+    const bool    need_pen        = pen_lp_hooks.pen_enabled();
+    const bool    need_lp         = pen_lp_hooks.logprobs_enabled();
+    const bool    need_async_gram = async_gram_hooks.enabled();
+    const bool    need_logits     = is_spec_sampled_mode(cfg.mode) || !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
+    const int32_t n_verify        = is_tree64 ? cfg.tree64_m_budget : (is_tree ? kSpecTreeNodes : (cfg.draft_k + 1));
+    float*        logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
 
     if (is_tree64) {
       // If SAM or Grace bypassed DFlash-2, pack linear draft (up to n_verify - 1 <= 63!) into OmniTrie-64 in 2 warps!
-      const int32_t tree64_max_k = std::max<int32_t>(1, std::min<int32_t>(n_verify - 1, kSpecMaxVerifyNodes - 1));
+      int32_t tree64_max_k = std::max<int32_t>(1, std::min<int32_t>(n_verify - 1, kSpecMaxVerifyNodes - 1));
+      if (need_async_gram && tree64_max_k > neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS - 1) {
+        tree64_max_k = neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS - 1;
+      }
       glimmer_tree64::k_glimmer_chain_to_tree64<<<1u, 64u, 0, s>>>(
           1, tree64_max_k, kSpecMaxVerifyNodes, cfg.vocab_size,
           state->d_anchor_tok, state->d_draft_toks, state->d_draft_len,
@@ -652,6 +771,10 @@ struct GlimmerSpecDevLoopRunner {
     vreq.d_verify_logits = logits_ptr;
     vreq.d_verify_argmax = state->d_verify_argmax;
 
+    if (need_async_gram) {
+      enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, n_verify, is_tree, s);
+    }
+
     target_verify_fn(vreq, s);
 
     if (need_pen && logits_ptr != nullptr) {
@@ -671,7 +794,11 @@ struct GlimmerSpecDevLoopRunner {
           pen_lp_hooks.include_root_in_prefix ? 1 : 0);
     }
 
-    if (!is_spec_sampled_mode(cfg.mode) && (need_pen || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
+    if (need_async_gram && logits_ptr != nullptr) {
+      enqueue_async_grammar_wait_and_mask(logits_ptr, n_verify, cfg.vocab_size, s);
+    }
+
+    if (!is_spec_sampled_mode(cfg.mode) && (need_pen || need_async_gram || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
       k_glimmer_argmax_logits<<<static_cast<uint32_t>(n_verify), 256u, 0, s>>>(
           logits_ptr, n_verify, cfg.vocab_size, state->d_verify_argmax);
     }
@@ -917,6 +1044,10 @@ struct GlimmerSpecDevLoopRunner {
           state->d_stop_flag,
           d_while_ctrl,
           state->d_stats);
+    }
+
+    if (need_async_gram) {
+      enqueue_async_grammar_record_commit(s);
     }
 
     // Exact speculative emitted-token logprobs & GPU penalty history update (zero host sync!)
@@ -1206,11 +1337,12 @@ struct GlimmerSpecDevLoopRunner {
       float*                        ext_verify_logits,
       GlimmerCondWhileCtrlBlock*    d_while_ctrl,
       cudaStream_t                  s) {
-    const bool  is_ze       = (cfg.mode == SPEC_SAMPLED_ZE);
-    const bool  need_pen    = pen_lp_hooks.pen_enabled();
-    const bool  need_lp     = pen_lp_hooks.logprobs_enabled();
-    const bool  need_logits = is_ze || !cfg.target_writes_argmax || need_pen || need_lp;
-    float*      logits_ptr  = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
+    const bool  is_ze           = (cfg.mode == SPEC_SAMPLED_ZE);
+    const bool  need_pen        = pen_lp_hooks.pen_enabled();
+    const bool  need_lp         = pen_lp_hooks.logprobs_enabled();
+    const bool  need_async_gram = async_gram_hooks.enabled();
+    const bool  need_logits     = is_ze || !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
+    float*      logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
 
     GlimmerVerifyRequest vreq{};
     vreq.batch_size      = 1;
@@ -1233,6 +1365,10 @@ struct GlimmerSpecDevLoopRunner {
     vreq.d_verify_logits = logits_ptr;
     vreq.d_verify_argmax = state->d_verify_argmax;
 
+    if (need_async_gram) {
+      enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, M_verify, true, s);
+    }
+
     target_verify_fn(vreq, s);
 
     if (need_pen && logits_ptr != nullptr) {
@@ -1252,8 +1388,12 @@ struct GlimmerSpecDevLoopRunner {
           pen_lp_hooks.include_root_in_prefix ? 1 : 0);
     }
 
+    if (need_async_gram && logits_ptr != nullptr) {
+      enqueue_async_grammar_wait_and_mask(logits_ptr, M_verify, cfg.vocab_size, s);
+    }
+
     if (!is_ze) {
-      if ((need_pen || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
+      if ((need_pen || need_async_gram || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
         k_glimmer_argmax_logits<<<static_cast<uint32_t>(M_verify), 256u, 0, s>>>(
             logits_ptr, M_verify, cfg.vocab_size, state->d_verify_argmax);
       }
@@ -1302,6 +1442,10 @@ struct GlimmerSpecDevLoopRunner {
         state->d_stats,
         kSpecCascadeNodes);
 
+    if (need_async_gram) {
+      enqueue_async_grammar_record_commit(s);
+    }
+
     enqueue_post_commit_pen_logprobs(
         cfg,
         M_verify,
@@ -1342,12 +1486,13 @@ struct GlimmerSpecDevLoopRunner {
       float*                        ext_verify_logits,
       GlimmerCondWhileCtrlBlock*    d_while_ctrl,
       cudaStream_t                  s) {
-    const int32_t M_verify    = kSpecTree64Nodes;
-    const bool    is_ze       = (cfg.mode == SPEC_SAMPLED_ZE);
-    const bool    need_pen    = pen_lp_hooks.pen_enabled();
-    const bool    need_lp     = pen_lp_hooks.logprobs_enabled();
-    const bool    need_logits = is_ze || !cfg.target_writes_argmax || need_pen || need_lp;
-    float*        logits_ptr  = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
+    const int32_t M_verify        = kSpecTree64Nodes;
+    const bool    is_ze           = (cfg.mode == SPEC_SAMPLED_ZE);
+    const bool    need_pen        = pen_lp_hooks.pen_enabled();
+    const bool    need_lp         = pen_lp_hooks.logprobs_enabled();
+    const bool    need_async_gram = async_gram_hooks.enabled();
+    const bool    need_logits     = is_ze || !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
+    float*        logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
 
     GlimmerVerifyRequest vreq{};
     vreq.batch_size      = 1;
@@ -1370,6 +1515,10 @@ struct GlimmerSpecDevLoopRunner {
     vreq.d_verify_logits = logits_ptr;
     vreq.d_verify_argmax = state->d_verify_argmax;
 
+    if (need_async_gram) {
+      enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, M_verify, true, s);
+    }
+
     target_verify_fn(vreq, s);
 
     if (need_pen && logits_ptr != nullptr) {
@@ -1389,8 +1538,12 @@ struct GlimmerSpecDevLoopRunner {
           pen_lp_hooks.include_root_in_prefix ? 1 : 0);
     }
 
+    if (need_async_gram && logits_ptr != nullptr) {
+      enqueue_async_grammar_wait_and_mask(logits_ptr, M_verify, cfg.vocab_size, s);
+    }
+
     if (!is_ze) {
-      if ((need_pen || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
+      if ((need_pen || need_async_gram || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
         k_glimmer_argmax_logits<<<static_cast<uint32_t>(M_verify), 256u, 0, s>>>(
             logits_ptr, M_verify, cfg.vocab_size, state->d_verify_argmax);
       }
@@ -1439,6 +1592,10 @@ struct GlimmerSpecDevLoopRunner {
         d_while_ctrl,
         state->d_stats,
         kSpecTree64Nodes);
+
+    if (need_async_gram) {
+      enqueue_async_grammar_record_commit(s);
+    }
 
     enqueue_post_commit_pen_logprobs(
         cfg,
@@ -1546,6 +1703,10 @@ struct GlimmerSpecDevLoopRunner {
     key.lp_top_k             = pen_lp_hooks.logprobs_top_k;
     key.lp_out_ptr           = pen_lp_hooks.d_logprobs_out;
     key.lp_cnt_ptr           = pen_lp_hooks.d_logprobs_count;
+    key.async_gram_active    = async_gram_hooks.enabled();
+    key.async_gram_slot_id   = async_gram_hooks.slot_id;
+    key.async_gram_rt_ptr    = async_gram_hooks.gm_rt;
+    key.async_gram_tp_i8     = async_gram_hooks.d_tree_parent_i8;
     key.tree64_m_budget      = cfg.tree64_m_budget;
     key.tree64_topology      = cfg.tree64_topology;
     key.tree64_calib_temp    = cfg.tree64_calib_temp;
@@ -1625,7 +1786,7 @@ struct GlimmerSpecDevLoopRunner {
       ce = cudaGraphCreate(&while_loop.root_g, 0);
       if (ce != cudaSuccess) { has_cached_graph = false; return ce; }
 
-      const bool has_w64 = (d_grace_mailbox != nullptr);
+      const bool has_w64 = (d_grace_mailbox != nullptr) && !async_gram_hooks.enabled();
       GlimmerCondHandle_t h_hop2 = 0, h_build_t32 = 0, h_ver16 = 0, h_ver32 = 0, h_ver64 = 0;
       if ((ce = cudaGraphConditionalHandleCreate(&while_loop.h_while,  while_loop.root_g, 0u, 0u)) != cudaSuccess ||
           (ce = cudaGraphConditionalHandleCreate(&while_loop.h_dflash, while_loop.root_g, 1u, 0u)) != cudaSuccess ||
@@ -2957,7 +3118,7 @@ struct GlimmerSpecDevLoopRunner {
     if (!sam_hit) {
       enqueue_cascade_hop1_dflash(slot_id, cfg, s);
     }
-    const bool has_w64 = (d_grace_mailbox != nullptr);
+    const bool has_w64 = (d_grace_mailbox != nullptr) && !async_gram_hooks.enabled();
     const bool has_sam = (sam_pool != nullptr && cfg.enable_sam_bypass &&
                           slot_id >= 0 && slot_id < sam_pool->num_slots);
     k_glimmer_cascade_dispatch_and_bypass<<<1u, 32u, 0, s>>>(

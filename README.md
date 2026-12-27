@@ -112,6 +112,9 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `continue_final_message` (JSON) | `false` | `/v1/chat/completions` flag: continues the final `assistant` message prefix without closing the turn. |
 | `GET /metrics` | enabled | Prometheus-style telemetry (plus `?format=json`), including `unsafe_excess_total` zero-leak assertions. |
 | `--vision-cache-mb <0..16384>` / `NEUTR_VISION_CACHE_MB` | `0` (off) | Opt-in host-RAM SHA-256 VisionCache (`0 B` persistent GPU VRAM); skips dynamic ViT staging and 50L ViT-G/14 encode on repeat media with bit-exact `0.000000 KL` BF16 output. |
+| `--lossless-kv-compression off\|cpu\|gpu` / `NEUTR_KV_CODEC` | `off` | Bit-exact `0.000000 KL` `NTLK` lossless KV and GDN recurrent-state prefix codec (permitted on `:8085` and `:8086`); pair GPU mode with `--kv-codec-green-ctx` (`NEUTR_KV_CODEC_GREEN_CTX`) and `--kv-codec-sms <1..256>` (`NEUTR_KV_CODEC_SMS`, default `8`) for disjoint CUDA 13 Green Context SM partitioning. |
+| `--async-grammar off\|auto\|on` / `NEUTR_ASYNC_GRAMMAR` | `auto` | Async mid-graph `MappedHost` grammar delivery at full `W > 1` speculative width for arbitrary regex, Lark/GBNF CFG, and JSON Schema constraints with zero prompt mutation (`on` also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through the mailbox; fail-closed watchdog via `NEUTR_GRAMMAR_TIMEOUT_MS`). |
+| `require_exact_prefix` / `parent_prefix_id` / `require_exact_prefix_tokens` (JSON) | `false` / unset | Fail-closed KV prefix reuse contract across OpenAI and Anthropic routes: guarantees cached prefix reuse or returns HTTP `409 Conflict` without burning redundant prefill compute. |
 
 ### `:8086` Superluminal (`--hyperdrive superluminal`, rejected on `:8085`)
 
@@ -298,7 +301,7 @@ make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal header
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 17 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 21 host C++20 tests, Zig, Lean 4)
 make preflight
 ```
 

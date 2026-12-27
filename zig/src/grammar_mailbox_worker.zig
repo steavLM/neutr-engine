@@ -1,0 +1,1915 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// =============================================================================
+// grammar_mailbox_worker.zig — Dedicated Async MappedHost Grammar Worker
+//                              & Speculative Branch/Tree Evaluator
+// =============================================================================
+// Implements the host side of the MappedHost GPU<->CPU grammar mailbox contract
+// (`engines/common/neutr_grammar_mailbox.cuh`):
+//   - Byte-exact `extern struct` mirrors (`NeutrGmHeader` 192 B align 64,
+//     `NeutrGmLaneReq` 640 B align 64, `NeutrGmStatsPod` 64 B) with comptime
+//     size, alignment, and field-offset assertions.
+//   - Double-buffered staging (`frame = epoch & 1`) with ARM64 C2C outer-shareable
+//     memory barriers (`dmb oshst` / `dmb oshld`).
+//   - Unified `AnyGrammarEvaluator` tagged union (`.regex`, `.cfg`, `.custom`
+//     vtable for Qwen `ToolGrammarState` and Glimmer `WarpPdaCpu`).
+//   - Dedicated background worker thread polling `req_epoch` with adaptive spin,
+//     idempotent carryover commit, linear chain + speculative tree evaluation,
+//     unreachable-row aliasing, all-ones `-1` skip, frame-wide identical-row
+//     bitmask deduplication, per-lane overflow isolation (`-2`), and clean abort.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const rx_mod = @import("grammar_regex.zig");
+const cfg_mod = @import("grammar_cfg.zig");
+const schema_mod = @import("grammar_json_schema.zig");
+const req_mod = @import("grammar_request.zig");
+
+pub const TokenVocabView = rx_mod.TokenVocabView;
+
+// =============================================================================
+// 1. Mailbox C-ABI Constants & Byte-Exact Extern Struct Mirrors
+// =============================================================================
+
+pub const NEUTR_GM_MAGIC: u32 = 0x4E47_4D31; // "NGM1"
+pub const NEUTR_GM_VERSION: u32 = 1;
+pub const NEUTR_GM_MAX_LANES: usize = 32;
+pub const NEUTR_GM_MAX_COMMIT_TOKS: usize = 64;
+pub const NEUTR_GM_MAX_PROPOSED_TOKS: usize = 64;
+pub const NEUTR_GM_STAGING_FRAMES: usize = 2;
+pub const NEUTR_GM_DEFAULT_MAX_PACKED_ROWS: i32 = 512;
+pub const NEUTR_GM_DEFAULT_MAX_COMPACT_ROWS: i32 = 128;
+
+pub const NEUTR_GM_DEFAULT_TIMEOUT_MS: u64 = 500;
+pub const NEUTR_GM_FALLBACK_TIMEOUT_NS: u64 = 500_000_000;
+
+// Lane flags
+pub const NEUTR_GM_LANE_CONSTRAINED: u32 = 1 << 0;
+pub const NEUTR_GM_LANE_ACTIVE: u32 = NEUTR_GM_LANE_CONSTRAINED;
+pub const NEUTR_GM_LANE_IS_TREE: u32 = 1 << 1;
+
+// Row mask index sentinels
+pub const NEUTR_GM_MASK_UNCONSTRAINED: i32 = -1;
+pub const NEUTR_GM_MASK_FAIL_CLOSED: i32 = -2;
+
+// Response status codes (exact match to `NeutrGmRespStatus` in neutr_grammar_mailbox.cuh)
+pub const NEUTR_GM_STATUS_OK: u32 = 0;
+pub const NEUTR_GM_STATUS_ERR_MALFORM: u32 = 1;
+pub const NEUTR_GM_STATUS_ERR_ABORT: u32 = 2;
+
+/// Exact C-ABI mirror of `NeutrGmHeader` (192 bytes, align 64, 3 isolated cache lines).
+pub const NeutrGmHeader = extern struct {
+    // Cache line 0 [0..63]: GPU -> CPU request & immutable arena geometry
+    magic: u32 align(64),
+    version: u32,
+    vocab_size: i32,
+    mask_words: i32,
+    max_packed_rows: i32,
+    max_compact_rows: i32,
+    lane_count: i32,
+    packed_rows: i32,
+    req_epoch: u64,
+    timeout_ns: u64,
+    lanes_offset: u32,
+    row_index_offset: u32,
+    masks_offset: u32,
+    total_bytes: u32,
+
+    // Cache line 1 [64..127]: CPU -> GPU response & worker lifecycle
+    resp_epoch: u64,
+    resp_status: u32,
+    resp_used_compact_rows: u32,
+    host_abort: u32,
+    host_worker_alive: u32,
+    host_eval_ns_last: u64,
+    host_frames_total: u64,
+    pad_cl1: [3]u64,
+
+    // Cache line 2 [128..191]: GPU telemetry
+    gpu_wait_ns_total: u64,
+    gpu_wait_hits: u64,
+    gpu_wait_stalls: u64,
+    gpu_timeouts: u64,
+    gpu_last_fail_closed: u32,
+    pad_cl2: [7]u32,
+};
+
+/// Exact C-ABI mirror of `NeutrGmLaneReq` (640 bytes, align 64, 10 cache lines).
+pub const NeutrGmLaneReq = extern struct {
+    slot_id: i32 align(64),
+    lane_flags: u32,
+    generation: u64,
+    row_offset: i32,
+    row_count: i32,
+    commit_seq: u64,
+    emitted_count: i32,
+    pad0: i32,
+    tree_parent: [NEUTR_GM_MAX_PROPOSED_TOKS]i8,
+    pad1: [6]u32,
+    emitted: [NEUTR_GM_MAX_COMMIT_TOKS]i32,
+    verify_toks: [NEUTR_GM_MAX_PROPOSED_TOKS]i32,
+};
+
+/// Exact C-ABI mirror of `NeutrGmStatsPod` (64 bytes, binary-identical to engine stats POD).
+pub const NeutrGmStatsPod = extern struct {
+    initialized: i32 = 0,
+    active_slots: i32 = 0,
+    last_fail_closed: i32 = 0,
+    max_compact_rows: i32 = 0,
+    req_epoch: u64 = 0,
+    resp_epoch: u64 = 0,
+    gpu_wait_hits: u64 = 0,
+    gpu_wait_stalls: u64 = 0,
+    gpu_timeouts: u64 = 0,
+    gpu_wait_ns_total: u64 = 0,
+};
+
+comptime {
+    // NeutrGmHeader (192 B, align 64) exact offset assertions
+    if (@sizeOf(NeutrGmHeader) != 192) @compileError("NeutrGmHeader size must be 192");
+    if (@alignOf(NeutrGmHeader) != 64) @compileError("NeutrGmHeader align must be 64");
+    if (@offsetOf(NeutrGmHeader, "magic") != 0) @compileError("NeutrGmHeader.magic offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "version") != 4) @compileError("NeutrGmHeader.version offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "vocab_size") != 8) @compileError("NeutrGmHeader.vocab_size offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "mask_words") != 12) @compileError("NeutrGmHeader.mask_words offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "max_packed_rows") != 16) @compileError("NeutrGmHeader.max_packed_rows offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "max_compact_rows") != 20) @compileError("NeutrGmHeader.max_compact_rows offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "lane_count") != 24) @compileError("NeutrGmHeader.lane_count offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "packed_rows") != 28) @compileError("NeutrGmHeader.packed_rows offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "req_epoch") != 32) @compileError("NeutrGmHeader.req_epoch offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "timeout_ns") != 40) @compileError("NeutrGmHeader.timeout_ns offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "lanes_offset") != 48) @compileError("NeutrGmHeader.lanes_offset offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "row_index_offset") != 52) @compileError("NeutrGmHeader.row_index_offset offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "masks_offset") != 56) @compileError("NeutrGmHeader.masks_offset offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "total_bytes") != 60) @compileError("NeutrGmHeader.total_bytes offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "resp_epoch") != 64) @compileError("NeutrGmHeader.resp_epoch offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "resp_status") != 72) @compileError("NeutrGmHeader.resp_status offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "resp_used_compact_rows") != 76) @compileError("NeutrGmHeader.resp_used_compact_rows offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "host_abort") != 80) @compileError("NeutrGmHeader.host_abort offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "host_worker_alive") != 84) @compileError("NeutrGmHeader.host_worker_alive offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "host_eval_ns_last") != 88) @compileError("NeutrGmHeader.host_eval_ns_last offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "host_frames_total") != 96) @compileError("NeutrGmHeader.host_frames_total offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "pad_cl1") != 104) @compileError("NeutrGmHeader.pad_cl1 offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "gpu_wait_ns_total") != 128) @compileError("NeutrGmHeader.gpu_wait_ns_total offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "gpu_wait_hits") != 136) @compileError("NeutrGmHeader.gpu_wait_hits offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "gpu_wait_stalls") != 144) @compileError("NeutrGmHeader.gpu_wait_stalls offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "gpu_timeouts") != 152) @compileError("NeutrGmHeader.gpu_timeouts offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "gpu_last_fail_closed") != 160) @compileError("NeutrGmHeader.gpu_last_fail_closed offset mismatch");
+    if (@offsetOf(NeutrGmHeader, "pad_cl2") != 164) @compileError("NeutrGmHeader.pad_cl2 offset mismatch");
+
+    // NeutrGmLaneReq (640 B, align 64) exact offset assertions
+    if (@sizeOf(NeutrGmLaneReq) != 640) @compileError("NeutrGmLaneReq size must be 640");
+    if (@alignOf(NeutrGmLaneReq) != 64) @compileError("NeutrGmLaneReq align must be 64");
+    if (@offsetOf(NeutrGmLaneReq, "slot_id") != 0) @compileError("NeutrGmLaneReq.slot_id offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "lane_flags") != 4) @compileError("NeutrGmLaneReq.lane_flags offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "generation") != 8) @compileError("NeutrGmLaneReq.generation offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "row_offset") != 16) @compileError("NeutrGmLaneReq.row_offset offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "row_count") != 20) @compileError("NeutrGmLaneReq.row_count offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "commit_seq") != 24) @compileError("NeutrGmLaneReq.commit_seq offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "emitted_count") != 32) @compileError("NeutrGmLaneReq.emitted_count offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "pad0") != 36) @compileError("NeutrGmLaneReq.pad0 offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "tree_parent") != 40) @compileError("NeutrGmLaneReq.tree_parent offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "pad1") != 104) @compileError("NeutrGmLaneReq.pad1 offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "emitted") != 128) @compileError("NeutrGmLaneReq.emitted offset mismatch");
+    if (@offsetOf(NeutrGmLaneReq, "verify_toks") != 384) @compileError("NeutrGmLaneReq.verify_toks offset mismatch");
+
+    // NeutrGmStatsPod (64 B) exact offset assertions
+    if (@sizeOf(NeutrGmStatsPod) != 64) @compileError("NeutrGmStatsPod size must be 64");
+    if (@offsetOf(NeutrGmStatsPod, "initialized") != 0) @compileError("NeutrGmStatsPod.initialized offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "active_slots") != 4) @compileError("NeutrGmStatsPod.active_slots offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "last_fail_closed") != 8) @compileError("NeutrGmStatsPod.last_fail_closed offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "max_compact_rows") != 12) @compileError("NeutrGmStatsPod.max_compact_rows offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "req_epoch") != 16) @compileError("NeutrGmStatsPod.req_epoch offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "resp_epoch") != 24) @compileError("NeutrGmStatsPod.resp_epoch offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "gpu_wait_hits") != 32) @compileError("NeutrGmStatsPod.gpu_wait_hits offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "gpu_wait_stalls") != 40) @compileError("NeutrGmStatsPod.gpu_wait_stalls offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "gpu_timeouts") != 48) @compileError("NeutrGmStatsPod.gpu_timeouts offset mismatch");
+    if (@offsetOf(NeutrGmStatsPod, "gpu_wait_ns_total") != 56) @compileError("NeutrGmStatsPod.gpu_wait_ns_total offset mismatch");
+}
+
+// ARM64 C2C outer-shareable memory barriers matching `neutr_grammar_mailbox.cuh`
+inline fn c2cReleaseFence() void {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        asm volatile ("dmb oshst" ::: "memory");
+    }
+}
+
+inline fn c2cAcquireFence() void {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        asm volatile ("dmb oshld" ::: "memory");
+    }
+}
+
+inline fn loadAcquireU64(ptr: *const u64) u64 {
+    const v = @atomicLoad(u64, ptr, .acquire);
+    c2cAcquireFence();
+    return v;
+}
+
+inline fn storeReleaseU64(ptr: *u64, val: u64) void {
+    c2cReleaseFence();
+    @atomicStore(u64, ptr, val, .release);
+}
+
+inline fn loadAcquireU32(ptr: *const u32) u32 {
+    const v = @atomicLoad(u32, ptr, .acquire);
+    c2cAcquireFence();
+    return v;
+}
+
+inline fn storeReleaseU32(ptr: *u32, val: u32) void {
+    c2cReleaseFence();
+    @atomicStore(u32, ptr, val, .release);
+}
+
+pub const MailboxLayout = struct {
+    vocab_size: i32,
+    mask_words: i32,
+    max_packed_rows: i32,
+    max_compact_rows: i32,
+    lanes_offset: u32,
+    row_index_offset: u32,
+    masks_offset: u32,
+    total_bytes: u32,
+};
+
+inline fn align64U64(n: u64) u64 {
+    return (n + 63) & ~@as(u64, 63);
+}
+
+/// Exact mirror of `neutr_grammar::compute_layout` (double-buffered staging frames).
+pub fn computeMailboxLayout(
+    vocab_size: i32,
+    max_packed_rows: i32,
+    max_compact_rows: i32,
+) ?MailboxLayout {
+    if (vocab_size <= 0 or max_packed_rows <= 0 or max_compact_rows <= 0) return null;
+    const mask_words_u64: u64 = (@as(u64, @intCast(vocab_size)) + 31) >> 5;
+    const lanes_off: u64 = @sizeOf(NeutrGmHeader); // 192
+    const lanes_bytes: u64 = @as(u64, NEUTR_GM_MAX_LANES) * @sizeOf(NeutrGmLaneReq); // 20480
+    const row_idx_off: u64 = align64U64(lanes_off + lanes_bytes); // 20672
+    const row_idx_bytes: u64 = @as(u64, NEUTR_GM_STAGING_FRAMES) *
+        @as(u64, @intCast(max_packed_rows)) * @sizeOf(i32);
+    const masks_off: u64 = align64U64(row_idx_off + row_idx_bytes);
+    const masks_bytes: u64 = @as(u64, NEUTR_GM_STAGING_FRAMES) *
+        @as(u64, @intCast(max_compact_rows)) * mask_words_u64 * @sizeOf(u32);
+    const total_raw = std.math.add(u64, masks_off, masks_bytes) catch return null;
+    if (total_raw > 0xFFFF_FFFF - 63) return null;
+    const total = align64U64(total_raw);
+    if (total > 0xFFFF_FFFF) return null;
+    return .{
+        .vocab_size = vocab_size,
+        .mask_words = @intCast(mask_words_u64),
+        .max_packed_rows = max_packed_rows,
+        .max_compact_rows = max_compact_rows,
+        .lanes_offset = @intCast(lanes_off),
+        .row_index_offset = @intCast(row_idx_off),
+        .masks_offset = @intCast(masks_off),
+        .total_bytes = @intCast(total),
+    };
+}
+
+/// Initializes a 64B-aligned mailbox arena matching `neutr_grammar::init_header` byte-for-byte.
+pub fn initMailboxArena(arena: []align(64) u8, layout: MailboxLayout, timeout_ns: u64) void {
+    std.debug.assert(arena.len >= layout.total_bytes);
+    @memset(arena[0..layout.total_bytes], 0);
+    const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+    hdr.* = std.mem.zeroes(NeutrGmHeader);
+    hdr.magic = NEUTR_GM_MAGIC;
+    hdr.version = NEUTR_GM_VERSION;
+    hdr.vocab_size = layout.vocab_size;
+    hdr.mask_words = layout.mask_words;
+    hdr.max_packed_rows = layout.max_packed_rows;
+    hdr.max_compact_rows = layout.max_compact_rows;
+    hdr.timeout_ns = if (timeout_ns > 0) timeout_ns else NEUTR_GM_FALLBACK_TIMEOUT_NS;
+    hdr.lanes_offset = layout.lanes_offset;
+    hdr.row_index_offset = layout.row_index_offset;
+    hdr.masks_offset = layout.masks_offset;
+    hdr.total_bytes = layout.total_bytes;
+
+    // Pre-populate both staging frames with explicit fail-closed sentinel (-2)
+    const row_idx_base: [*]i32 = @ptrCast(@alignCast(arena.ptr + layout.row_index_offset));
+    const total_entries: usize = NEUTR_GM_STAGING_FRAMES * @as(usize, @intCast(layout.max_packed_rows));
+    for (0..total_entries) |i| {
+        row_idx_base[i] = NEUTR_GM_MASK_FAIL_CLOSED;
+    }
+    c2cReleaseFence();
+}
+
+pub inline fn arenaRowIndex(arena: [*]u8, hdr: *const NeutrGmHeader, epoch: u64) [*]i32 {
+    const base: [*]i32 = @ptrCast(@alignCast(arena + hdr.row_index_offset));
+    const frame: usize = @intCast(epoch & 1);
+    return base + frame * @as(usize, @intCast(hdr.max_packed_rows));
+}
+
+pub inline fn arenaMasks(arena: [*]u8, hdr: *const NeutrGmHeader, epoch: u64) [*]u32 {
+    const base: [*]u32 = @ptrCast(@alignCast(arena + hdr.masks_offset));
+    const frame: usize = @intCast(epoch & 1);
+    return base + frame * @as(usize, @intCast(hdr.max_compact_rows)) * @as(usize, @intCast(hdr.mask_words));
+}
+
+// =============================================================================
+// 2. Unified AnyGrammarEvaluator Tagged Union + Custom VTable
+// =============================================================================
+
+pub const StepOutcome = enum(u8) {
+    advanced,
+    finished,
+    invalid,
+};
+
+pub const CustomVTable = struct {
+    clone_fn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!*anyopaque,
+    advance_token_fn: *const fn (ctx: *anyopaque, vocab: *const TokenVocabView, tok_id: i32) anyerror!StepOutcome,
+    fill_mask_fn: *const fn (ctx: *anyopaque, vocab: *const TokenVocabView, out_words: []u32) anyerror!usize,
+    is_all_ones_fn: *const fn (ctx: *const anyopaque, vocab: *const TokenVocabView) bool,
+    deinit_fn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) void,
+};
+
+pub const CustomEvaluator = struct {
+    ctx: *anyopaque,
+    vtable: *const CustomVTable,
+};
+
+pub const AnyGrammarEvaluator = union(enum) {
+    regex: rx_mod.RegexEvaluator,
+    cfg: cfg_mod.EarleyEvaluator,
+    custom: CustomEvaluator,
+
+    /// Compiles a `ParsedGrammarSpec` into a ready-to-register `AnyGrammarEvaluator`.
+    /// Returns `null` when `spec == .none`.
+    pub fn fromParsedSpec(
+        allocator: std.mem.Allocator,
+        spec: req_mod.ParsedGrammarSpec,
+    ) !?AnyGrammarEvaluator {
+        switch (spec) {
+            .none => return null,
+            .json_object => {
+                var g = try schema_mod.compileJsonObject(allocator);
+                errdefer g.deinit();
+                const ev = try cfg_mod.EarleyEvaluator.initOwned(allocator, g);
+                return .{ .cfg = ev };
+            },
+            .json_schema => |js| {
+                var g = try schema_mod.compileJsonSchema(allocator, js.schema_json);
+                errdefer g.deinit();
+                const ev = try cfg_mod.EarleyEvaluator.initOwned(allocator, g);
+                return .{ .cfg = ev };
+            },
+            .regex => |pat| {
+                const ev = try rx_mod.RegexEvaluator.init(allocator, pat);
+                return .{ .regex = ev };
+            },
+            .cfg_lark => |src| {
+                var g = try cfg_mod.compileLark(allocator, src);
+                errdefer g.deinit();
+                const ev = try cfg_mod.EarleyEvaluator.initOwned(allocator, g);
+                return .{ .cfg = ev };
+            },
+            .cfg_gbnf => |src| {
+                var g = try cfg_mod.compileGbnf(allocator, src);
+                errdefer g.deinit();
+                const ev = try cfg_mod.EarleyEvaluator.initOwned(allocator, g);
+                return .{ .cfg = ev };
+            },
+        }
+    }
+
+    pub fn deinit(self: *AnyGrammarEvaluator, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .regex => |*r| r.deinit(),
+            .cfg => |*c| c.deinit(),
+            .custom => |cu| cu.vtable.deinit_fn(cu.ctx, allocator),
+        }
+    }
+
+    pub fn advanceCommitted(
+        self: *AnyGrammarEvaluator,
+        vocab: *const TokenVocabView,
+        tok_id: i32,
+    ) !StepOutcome {
+        switch (self.*) {
+            .regex => |*r| {
+                const res = try r.advanceToken(vocab, tok_id);
+                return switch (res) {
+                    .advanced => .advanced,
+                    .finished => .finished,
+                    .invalid => .invalid,
+                };
+            },
+            .cfg => |*c| {
+                const res = try c.advanceToken(vocab, tok_id);
+                return switch (res) {
+                    .advanced => .advanced,
+                    .finished => .finished,
+                    .invalid => .invalid,
+                };
+            },
+            .custom => |cu| return cu.vtable.advance_token_fn(cu.ctx, vocab, tok_id),
+        }
+    }
+};
+
+const SpecSnapshot = union(enum) {
+    regex: rx_mod.RegexCursor,
+    cfg: cfg_mod.EarleyCursor,
+    custom: *anyopaque,
+};
+
+// =============================================================================
+// 3. Frame-Local Bitmask Deduplication Table (O(1) Reset & O(1) Lane Rollback)
+// =============================================================================
+
+const MaskDedupTable = struct {
+    allocator: std.mem.Allocator,
+    bucket_head: []i32 = &.{},
+    bucket_gen: []u32 = &.{},
+    entry_hash: []u64 = &.{},
+    entry_next: []i32 = &.{},
+    entry_bucket: []u32 = &.{},
+    bucket_mask: usize = 0,
+    gen: u32 = 0,
+
+    fn deinit(self: *MaskDedupTable) void {
+        if (self.bucket_head.len > 0) self.allocator.free(self.bucket_head);
+        if (self.bucket_gen.len > 0) self.allocator.free(self.bucket_gen);
+        if (self.entry_hash.len > 0) self.allocator.free(self.entry_hash);
+        if (self.entry_next.len > 0) self.allocator.free(self.entry_next);
+        if (self.entry_bucket.len > 0) self.allocator.free(self.entry_bucket);
+        self.* = .{ .allocator = self.allocator };
+    }
+
+    fn ensureCapacity(self: *MaskDedupTable, max_compact_rows: usize) !void {
+        if (max_compact_rows <= self.entry_hash.len and self.bucket_head.len > 0) return;
+        const cap = @max(max_compact_rows, 16);
+        const nb = std.math.ceilPowerOfTwo(usize, cap * 2) catch cap * 2;
+
+        const new_head = try self.allocator.alloc(i32, nb);
+        errdefer self.allocator.free(new_head);
+        const new_gen = try self.allocator.alloc(u32, nb);
+        errdefer self.allocator.free(new_gen);
+        @memset(new_gen, 0);
+
+        const new_hash = try self.allocator.alloc(u64, cap);
+        errdefer self.allocator.free(new_hash);
+        const new_next = try self.allocator.alloc(i32, cap);
+        errdefer self.allocator.free(new_next);
+        const new_bucket = try self.allocator.alloc(u32, cap);
+        errdefer self.allocator.free(new_bucket);
+
+        self.deinit();
+        self.bucket_head = new_head;
+        self.bucket_gen = new_gen;
+        self.entry_hash = new_hash;
+        self.entry_next = new_next;
+        self.entry_bucket = new_bucket;
+        self.bucket_mask = nb - 1;
+        self.gen = 0;
+    }
+
+    fn resetFrame(self: *MaskDedupTable) void {
+        self.gen +%= 1;
+        if (self.gen == 0) {
+            @memset(self.bucket_gen, 0);
+            self.gen = 1;
+        }
+    }
+
+    fn findDuplicate(
+        self: *const MaskDedupTable,
+        hash: u64,
+        candidate: []const u32,
+        masks_base: [*]const u32,
+        mask_words: usize,
+    ) ?u32 {
+        if (self.bucket_head.len == 0) return null;
+        const b = @as(usize, @truncate(hash)) & self.bucket_mask;
+        if (self.bucket_gen[b] != self.gen) return null;
+        var cur = self.bucket_head[b];
+        while (cur >= 0) {
+            const idx: usize = @intCast(cur);
+            if (self.entry_hash[idx] == hash) {
+                const row_ptr = masks_base + idx * mask_words;
+                if (std.mem.eql(u32, row_ptr[0..mask_words], candidate[0..mask_words])) {
+                    return @intCast(idx);
+                }
+            }
+            cur = self.entry_next[idx];
+        }
+        return null;
+    }
+
+    fn insert(self: *MaskDedupTable, compact_idx: u32, hash: u64) void {
+        const b = @as(usize, @truncate(hash)) & self.bucket_mask;
+        const prev: i32 = if (self.bucket_gen[b] == self.gen) self.bucket_head[b] else -1;
+        self.bucket_gen[b] = self.gen;
+        self.bucket_head[b] = @intCast(compact_idx);
+        self.entry_hash[compact_idx] = hash;
+        self.entry_next[compact_idx] = prev;
+        self.entry_bucket[compact_idx] = @intCast(b);
+    }
+
+    /// Reverts entries `[rollback_to .. cur_used)` in strict LIFO order.
+    fn rollback(self: *MaskDedupTable, rollback_to: u32, cur_used: u32) void {
+        var i = cur_used;
+        while (i > rollback_to) {
+            i -= 1;
+            const b = self.entry_bucket[i];
+            if (self.bucket_gen[b] == self.gen and self.bucket_head[b] == @as(i32, @intCast(i))) {
+                self.bucket_head[b] = self.entry_next[i];
+            }
+        }
+    }
+};
+
+// =============================================================================
+// 4. AsyncGrammarWorker — Dedicated MappedHost Background Thread
+// =============================================================================
+
+const SlotEntry = struct {
+    generation: u64,
+    applied_commit_seq: u64 = 0,
+    finished: bool = false,
+    deadlocked: bool = false,
+    eval: AnyGrammarEvaluator,
+};
+
+const ControlCmd = union(enum) {
+    register: struct {
+        slot_id: u32,
+        generation: u64,
+        eval: AnyGrammarEvaluator,
+    },
+    unregister: struct {
+        slot_id: u32,
+        generation: u64,
+    },
+    move: struct {
+        dst_slot: u32,
+        src_slot: u32,
+        generation: u64,
+    },
+    confirm_committed: struct {
+        slot_id: u32,
+        generation: u64,
+        commit_seq: u64,
+        tokens: [NEUTR_GM_MAX_COMMIT_TOKS]i32,
+        count: u32,
+    },
+};
+
+pub const AsyncGrammarWorker = struct {
+    allocator: std.mem.Allocator,
+    arena_ptr: [*]u8,
+    arena_len: usize,
+    vocab: *const TokenVocabView,
+
+    // Thread-safe control queue (producer: host scheduler / HTTP workers; consumer: worker thread)
+    cmd_mu: std.Thread.Mutex = .{},
+    cmd_queue: std.ArrayListUnmanaged(ControlCmd) = .{},
+
+    // Worker-owned state (touched exclusively by worker thread once started, or during deinit after join)
+    slots: std.AutoHashMapUnmanaged(u32, SlotEntry) = .{},
+    active_slot_count: i32 = 0,
+    scratch_mask: []u32 = &.{},
+    dedup: MaskDedupTable,
+
+    // Thread lifecycle atomics
+    stop_requested: bool = false,
+    worker_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    last_epoch: u64 = 0,
+
+    pub const InitError = error{
+        InvalidMailboxArena,
+        OutOfMemory,
+    };
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        arena_ptr: [*]u8,
+        arena_len: usize,
+        vocab: *const TokenVocabView,
+    ) InitError!AsyncGrammarWorker {
+        if (arena_len < @sizeOf(NeutrGmHeader)) return error.InvalidMailboxArena;
+        if ((@intFromPtr(arena_ptr) % @alignOf(NeutrGmHeader)) != 0) return error.InvalidMailboxArena;
+
+        const scratch_mask = try allocator.alloc(u32, @max(vocab.bitmap_words, 1));
+        errdefer allocator.free(scratch_mask);
+
+        return .{
+            .allocator = allocator,
+            .arena_ptr = arena_ptr,
+            .arena_len = arena_len,
+            .vocab = vocab,
+            .scratch_mask = scratch_mask,
+            .dedup = .{ .allocator = allocator },
+        };
+    }
+
+    pub fn deinit(self: *AsyncGrammarWorker) void {
+        self.stop();
+
+        self.cmd_mu.lock();
+        for (self.cmd_queue.items) |*cmd| {
+            switch (cmd.*) {
+                .register => |*r| r.eval.deinit(self.allocator),
+                else => {},
+            }
+        }
+        self.cmd_queue.deinit(self.allocator);
+        self.cmd_mu.unlock();
+
+        var it = self.slots.valueIterator();
+        while (it.next()) |entry| {
+            entry.eval.deinit(self.allocator);
+        }
+        self.slots.deinit(self.allocator);
+
+        if (self.scratch_mask.len > 0) self.allocator.free(self.scratch_mask);
+        self.dedup.deinit();
+    }
+
+    inline fn header(self: *const AsyncGrammarWorker) *NeutrGmHeader {
+        return @ptrCast(@alignCast(self.arena_ptr));
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Host Control Queue API (Thread-Safe)
+    // -------------------------------------------------------------------------
+
+    pub fn registerSlot(
+        self: *AsyncGrammarWorker,
+        slot_id: u32,
+        generation: u64,
+        eval: AnyGrammarEvaluator,
+    ) !void {
+        self.cmd_mu.lock();
+        defer self.cmd_mu.unlock();
+        try self.cmd_queue.append(self.allocator, .{ .register = .{
+            .slot_id = slot_id,
+            .generation = generation,
+            .eval = eval,
+        } });
+    }
+
+    pub fn unregisterSlot(self: *AsyncGrammarWorker, slot_id: u32, generation: u64) !void {
+        self.cmd_mu.lock();
+        defer self.cmd_mu.unlock();
+        try self.cmd_queue.append(self.allocator, .{ .unregister = .{
+            .slot_id = slot_id,
+            .generation = generation,
+        } });
+    }
+
+    pub fn moveSlot(self: *AsyncGrammarWorker, dst_slot: u32, src_slot: u32, generation: u64) !void {
+        self.cmd_mu.lock();
+        defer self.cmd_mu.unlock();
+        try self.cmd_queue.append(self.allocator, .{ .move = .{
+            .dst_slot = dst_slot,
+            .src_slot = src_slot,
+            .generation = generation,
+        } });
+    }
+
+    pub fn confirmCommitted(
+        self: *AsyncGrammarWorker,
+        slot_id: u32,
+        generation: u64,
+        commit_seq: u64,
+        tokens: []const i32,
+    ) !void {
+        const n = @min(tokens.len, NEUTR_GM_MAX_COMMIT_TOKS);
+        var buf = [_]i32{0} ** NEUTR_GM_MAX_COMMIT_TOKS;
+        if (n > 0) @memcpy(buf[0..n], tokens[0..n]);
+
+        self.cmd_mu.lock();
+        defer self.cmd_mu.unlock();
+        try self.cmd_queue.append(self.allocator, .{ .confirm_committed = .{
+            .slot_id = slot_id,
+            .generation = generation,
+            .commit_seq = commit_seq,
+            .tokens = buf,
+            .count = @intCast(n),
+        } });
+    }
+
+    pub fn shutdown(self: *AsyncGrammarWorker) void {
+        @atomicStore(bool, &self.stop_requested, true, .release);
+    }
+
+    /// Lock-free telemetry snapshot matching `neutr_grammar::host_read_stats` byte-for-byte.
+    pub fn readStatsPod(self: *const AsyncGrammarWorker) NeutrGmStatsPod {
+        const hdr = self.header();
+        if (hdr.magic != NEUTR_GM_MAGIC or hdr.version != NEUTR_GM_VERSION) {
+            return .{};
+        }
+        c2cAcquireFence();
+        return .{
+            .initialized = 1,
+            .active_slots = @atomicLoad(i32, &self.active_slot_count, .acquire),
+            .last_fail_closed = @intCast(@atomicLoad(u32, &hdr.gpu_last_fail_closed, .monotonic)),
+            .max_compact_rows = hdr.max_compact_rows,
+            .req_epoch = loadAcquireU64(&hdr.req_epoch),
+            .resp_epoch = loadAcquireU64(&hdr.resp_epoch),
+            .gpu_wait_hits = @atomicLoad(u64, &hdr.gpu_wait_hits, .monotonic),
+            .gpu_wait_stalls = @atomicLoad(u64, &hdr.gpu_wait_stalls, .monotonic),
+            .gpu_timeouts = @atomicLoad(u64, &hdr.gpu_timeouts, .monotonic),
+            .gpu_wait_ns_total = @atomicLoad(u64, &hdr.gpu_wait_ns_total, .monotonic),
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // Thread Start / Stop
+    // -------------------------------------------------------------------------
+
+    pub fn start(self: *AsyncGrammarWorker) !void {
+        if (self.thread != null) return;
+        const hdr = self.header();
+        self.last_epoch = loadAcquireU64(&hdr.resp_epoch);
+        @atomicStore(bool, &self.stop_requested, false, .release);
+        self.worker_started.store(false, .release);
+        storeReleaseU32(&hdr.host_abort, 0);
+        storeReleaseU32(&hdr.host_worker_alive, 0);
+
+        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+        while (!self.worker_started.load(.acquire) and
+            !@atomicLoad(bool, &self.stop_requested, .acquire) and
+            loadAcquireU32(&hdr.host_abort) == 0)
+        {
+            std.Thread.yield() catch {};
+        }
+    }
+
+    pub fn stop(self: *AsyncGrammarWorker) void {
+        @atomicStore(bool, &self.stop_requested, true, .release);
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        } else {
+            const hdr = self.header();
+            storeReleaseU32(&hdr.host_worker_alive, 0);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Worker Main Loop (Adaptive Spin: 1024 hint -> 4096 yield -> 10 us sleep)
+    // -------------------------------------------------------------------------
+
+    fn workerMain(self: *AsyncGrammarWorker) void {
+        const hdr = self.header();
+        storeReleaseU32(&hdr.host_worker_alive, 1);
+        self.worker_started.store(true, .release);
+
+        var spin_count: u32 = 0;
+        while (!@atomicLoad(bool, &self.stop_requested, .acquire) and
+            loadAcquireU32(&hdr.host_abort) == 0)
+        {
+            self.drainControlQueue();
+
+            const req_ep = loadAcquireU64(&hdr.req_epoch);
+            if (req_ep > self.last_epoch) {
+                // Drain again after acquire barrier so commands posted right before publish are visible
+                self.drainControlQueue();
+                self.evaluateFrame(req_ep);
+                self.last_epoch = req_ep;
+                spin_count = 0;
+                continue;
+            }
+
+            if (spin_count < 1024) {
+                std.atomic.spinLoopHint();
+                spin_count += 1;
+            } else if (spin_count < 1024 + 4096) {
+                std.Thread.yield() catch {};
+                spin_count += 1;
+            } else {
+                std.time.sleep(10 * std.time.ns_per_us);
+            }
+        }
+
+        // Clean abort publish so any GPU waiter exits immediately fail-closed
+        self.drainControlQueue();
+        storeReleaseU32(&hdr.host_abort, 1);
+        storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_ABORT);
+        const cur_resp = loadAcquireU64(&hdr.resp_epoch);
+        const cur_req = loadAcquireU64(&hdr.req_epoch);
+        storeReleaseU64(&hdr.resp_epoch, @max(cur_resp, cur_req));
+        storeReleaseU32(&hdr.host_worker_alive, 0);
+    }
+
+    fn drainControlQueue(self: *AsyncGrammarWorker) void {
+        var local_cmds = std.ArrayListUnmanaged(ControlCmd){};
+        {
+            self.cmd_mu.lock();
+            if (self.cmd_queue.items.len > 0) {
+                local_cmds = self.cmd_queue;
+                self.cmd_queue = .{};
+            }
+            self.cmd_mu.unlock();
+        }
+        if (local_cmds.items.len == 0) return;
+        defer local_cmds.deinit(self.allocator);
+
+        for (local_cmds.items) |*cmd| {
+            switch (cmd.*) {
+                .register => |*r| {
+                    if (self.slots.fetchRemove(r.slot_id)) |old| {
+                        var old_eval = old.value.eval;
+                        old_eval.deinit(self.allocator);
+                    }
+                    self.slots.put(self.allocator, r.slot_id, .{
+                        .generation = r.generation,
+                        .applied_commit_seq = 0,
+                        .finished = false,
+                        .deadlocked = false,
+                        .eval = r.eval,
+                    }) catch {
+                        r.eval.deinit(self.allocator);
+                    };
+                },
+                .unregister => |u| {
+                    if (self.slots.get(u.slot_id)) |existing| {
+                        if (u.generation == 0 or existing.generation == u.generation) {
+                            if (self.slots.fetchRemove(u.slot_id)) |removed| {
+                                var ev = removed.value.eval;
+                                ev.deinit(self.allocator);
+                            }
+                        }
+                    }
+                },
+                .move => |m| {
+                    if (m.dst_slot == m.src_slot) continue;
+                    if (self.slots.get(m.src_slot)) |src_entry| {
+                        if (m.generation == 0 or src_entry.generation == m.generation) {
+                            const moved = self.slots.fetchRemove(m.src_slot).?.value;
+                            if (self.slots.fetchRemove(m.dst_slot)) |old_dst| {
+                                var old_ev = old_dst.value.eval;
+                                old_ev.deinit(self.allocator);
+                            }
+                            self.slots.put(self.allocator, m.dst_slot, moved) catch {
+                                var ev = moved.eval;
+                                ev.deinit(self.allocator);
+                            };
+                        }
+                    }
+                },
+                .confirm_committed => |cc| {
+                    if (self.slots.getPtr(cc.slot_id)) |entry| {
+                        if (entry.generation == cc.generation and cc.commit_seq > entry.applied_commit_seq) {
+                            self.applyCommittedCarryover(entry, cc.tokens[0..cc.count]);
+                            entry.applied_commit_seq = cc.commit_seq;
+                        }
+                    }
+                },
+            }
+        }
+        @atomicStore(i32, &self.active_slot_count, @intCast(self.slots.count()), .release);
+    }
+
+    fn applyCommittedCarryover(self: *AsyncGrammarWorker, entry: *SlotEntry, tokens: []const i32) void {
+        if (entry.deadlocked or entry.finished) return;
+        for (tokens) |tid| {
+            const outcome = entry.eval.advanceCommitted(self.vocab, tid) catch {
+                entry.deadlocked = true;
+                return;
+            };
+            switch (outcome) {
+                .advanced => {},
+                .finished => {
+                    entry.finished = true;
+                    return;
+                },
+                .invalid => {
+                    entry.deadlocked = true;
+                    return;
+                },
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Double-Buffered Frame Evaluation (`frame = epoch & 1`)
+    // -------------------------------------------------------------------------
+
+    fn evaluateFrame(self: *AsyncGrammarWorker, epoch: u64) void {
+        const t0 = std.time.nanoTimestamp();
+        const hdr = self.header();
+
+        const raw_vocab_size = hdr.vocab_size;
+        const raw_mask_words = hdr.mask_words;
+        const raw_max_packed = hdr.max_packed_rows;
+        const raw_max_compact = hdr.max_compact_rows;
+        const raw_lane_count = hdr.lane_count;
+        const raw_packed_rows = hdr.packed_rows;
+        const lanes_off: usize = hdr.lanes_offset;
+        const row_idx_off: usize = hdr.row_index_offset;
+        const masks_off: usize = hdr.masks_offset;
+        const total_bytes: usize = hdr.total_bytes;
+
+        const header_ok = blk: {
+            if (hdr.magic != NEUTR_GM_MAGIC or hdr.version != NEUTR_GM_VERSION) break :blk false;
+            if (total_bytes > self.arena_len or total_bytes < @sizeOf(NeutrGmHeader)) break :blk false;
+            if (raw_vocab_size <= 0 or raw_mask_words <= 0 or raw_max_packed <= 0 or raw_max_compact <= 0) break :blk false;
+            if (raw_lane_count < 0 or raw_lane_count > @as(i32, @intCast(NEUTR_GM_MAX_LANES))) break :blk false;
+            if (raw_packed_rows < 0 or raw_packed_rows > raw_max_packed) break :blk false;
+
+            const vs: usize = @intCast(raw_vocab_size);
+            const mw: usize = @intCast(raw_mask_words);
+            const mp: usize = @intCast(raw_max_packed);
+            const mc: usize = @intCast(raw_max_compact);
+            const lc: usize = @intCast(raw_lane_count);
+            if (mw < self.vocab.bitmap_words or vs > mw * 32) break :blk false;
+
+            if ((lanes_off % @alignOf(NeutrGmLaneReq)) != 0) break :blk false;
+            if ((row_idx_off % @alignOf(i32)) != 0) break :blk false;
+            if ((masks_off % @alignOf(u32)) != 0) break :blk false;
+
+            const lanes_end = std.math.add(usize, lanes_off, lc * @sizeOf(NeutrGmLaneReq)) catch break :blk false;
+            const row_idx_bytes = std.math.mul(usize, NEUTR_GM_STAGING_FRAMES * mp, @sizeOf(i32)) catch break :blk false;
+            const row_idx_end = std.math.add(usize, row_idx_off, row_idx_bytes) catch break :blk false;
+            const masks_per_frame = std.math.mul(usize, mc, mw * @sizeOf(u32)) catch break :blk false;
+            const masks_bytes = std.math.mul(usize, NEUTR_GM_STAGING_FRAMES, masks_per_frame) catch break :blk false;
+            const masks_end = std.math.add(usize, masks_off, masks_bytes) catch break :blk false;
+
+            if (lanes_end > total_bytes or row_idx_end > total_bytes or masks_end > total_bytes) break :blk false;
+            break :blk true;
+        };
+
+        if (!header_ok) {
+            storeReleaseU32(&hdr.resp_used_compact_rows, 0);
+            storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_MALFORM);
+            storeReleaseU64(&hdr.resp_epoch, epoch);
+            return;
+        }
+
+        const mask_words: usize = @intCast(raw_mask_words);
+        const max_packed_rows: usize = @intCast(raw_max_packed);
+        const max_compact_rows: usize = @intCast(raw_max_compact);
+        const lane_count: usize = @intCast(raw_lane_count);
+        const packed_rows: usize = @intCast(raw_packed_rows);
+        const frame: usize = @intCast(epoch & 1);
+
+        if (self.scratch_mask.len < mask_words) {
+            const new_buf = self.allocator.alloc(u32, mask_words) catch {
+                storeReleaseU32(&hdr.resp_used_compact_rows, 0);
+                storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_MALFORM);
+                storeReleaseU64(&hdr.resp_epoch, epoch);
+                return;
+            };
+            self.allocator.free(self.scratch_mask);
+            self.scratch_mask = new_buf;
+        }
+        self.dedup.ensureCapacity(max_compact_rows) catch {
+            storeReleaseU32(&hdr.resp_used_compact_rows, 0);
+            storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_ERR_MALFORM);
+            storeReleaseU64(&hdr.resp_epoch, epoch);
+            return;
+        };
+        self.dedup.resetFrame();
+
+        const lanes_ptr: [*]const NeutrGmLaneReq = @ptrCast(@alignCast(self.arena_ptr + lanes_off));
+        const row_idx_base: [*]i32 = @ptrCast(@alignCast(self.arena_ptr + row_idx_off));
+        const masks_base: [*]u32 = @ptrCast(@alignCast(self.arena_ptr + masks_off));
+
+        // Write exclusively into the double-buffered staging frame `(epoch & 1)`
+        const row_idx_ptr: [*]i32 = row_idx_base + frame * max_packed_rows;
+        const masks_ptr: [*]u32 = masks_base + frame * max_compact_rows * mask_words;
+
+        // Default unwritten rows in this frame to explicit fail-closed (-2)
+        for (0..max_packed_rows) |ri| {
+            row_idx_ptr[ri] = NEUTR_GM_MASK_FAIL_CLOSED;
+        }
+
+        // Per-lane wall-clock deadline isolates slow tenants before the GPU watchdog fires.
+        const effective_timeout_ns: u64 = if (hdr.timeout_ns > 0) hdr.timeout_ns else NEUTR_GM_FALLBACK_TIMEOUT_NS;
+        const per_lane_budget_ns: u64 = @min(
+            @as(u64, 50 * std.time.ns_per_ms),
+            @max(effective_timeout_ns / 2, 1),
+        );
+
+        var used_compact_rows: u32 = 0;
+
+        for (0..lane_count) |li| {
+            const lane = &lanes_ptr[li];
+            if (lane.row_count <= 0) continue;
+            if (lane.row_offset < 0) continue;
+            const row_off: usize = @intCast(lane.row_offset);
+            const row_cnt: usize = @intCast(lane.row_count);
+            if (row_cnt > NEUTR_GM_MAX_PROPOSED_TOKS or row_off + row_cnt > packed_rows) {
+                // Clamp fail-closed within bounds if partially valid
+                if (row_off < max_packed_rows) {
+                    const end = @min(row_off + row_cnt, max_packed_rows);
+                    for (row_off..end) |r| row_idx_ptr[r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                }
+                continue;
+            }
+
+            // Unconstrained lane -> write -1 so GPU skips mask load
+            if ((lane.lane_flags & NEUTR_GM_LANE_CONSTRAINED) == 0) {
+                for (0..row_cnt) |r| row_idx_ptr[row_off + r] = NEUTR_GM_MASK_UNCONSTRAINED;
+                continue;
+            }
+
+            if (lane.slot_id < 0) {
+                for (0..row_cnt) |r| row_idx_ptr[row_off + r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                continue;
+            }
+            const slot_key: u32 = @intCast(lane.slot_id);
+            const entry = self.slots.getPtr(slot_key) orelse {
+                for (0..row_cnt) |r| row_idx_ptr[row_off + r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                continue;
+            };
+            if (entry.generation != lane.generation) {
+                for (0..row_cnt) |r| row_idx_ptr[row_off + r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                continue;
+            }
+
+            const lane_deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, per_lane_budget_ns);
+
+            // 1. Idempotent carryover commit
+            if (lane.commit_seq > entry.applied_commit_seq) {
+                const raw_ec = @max(lane.emitted_count, 0);
+                const ec: usize = @min(@as(usize, @intCast(raw_ec)), NEUTR_GM_MAX_COMMIT_TOKS);
+                self.applyCommittedCarryover(entry, lane.emitted[0..ec]);
+                entry.applied_commit_seq = lane.commit_seq;
+            }
+
+            if (entry.deadlocked or entry.finished) {
+                for (0..row_cnt) |r| row_idx_ptr[row_off + r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                continue;
+            }
+
+            // 2. Evaluate speculative rows [0 .. row_cnt - 1] with per-lane overflow and deadline isolation.
+            //    Per-lane errors, timeouts, or overflows mark only that lane's rows `-2` while keeping
+            //    `resp_status = NEUTR_GM_STATUS_OK` so healthy peer lanes proceed unblocked.
+            _ = self.evaluateLaneSpeculative(
+                entry,
+                lane,
+                row_cnt,
+                row_idx_ptr[row_off .. row_off + row_cnt],
+                masks_ptr,
+                mask_words,
+                max_compact_rows,
+                &used_compact_rows,
+                lane_deadline_ns,
+            );
+        }
+
+        const t1 = std.time.nanoTimestamp();
+        const elapsed_ns: u64 = if (t1 > t0) @intCast(t1 - t0) else 0;
+
+        storeReleaseU32(&hdr.resp_used_compact_rows, used_compact_rows);
+        storeReleaseU32(&hdr.resp_status, NEUTR_GM_STATUS_OK);
+        storeReleaseU64(&hdr.host_eval_ns_last, elapsed_ns);
+        const prev_frames = @atomicLoad(u64, &hdr.host_frames_total, .monotonic);
+        storeReleaseU64(&hdr.host_frames_total, prev_frames + 1);
+        storeReleaseU64(&hdr.resp_epoch, epoch);
+    }
+
+    const LaneOutcome = enum { ok, fail_closed, overflow, timeout };
+
+    const StepSnapResult = union(enum) {
+        advanced: SpecSnapshot,
+        unreachable_tok,
+        err,
+    };
+
+    fn evaluateLaneSpeculative(
+        self: *AsyncGrammarWorker,
+        entry: *SlotEntry,
+        lane: *const NeutrGmLaneReq,
+        row_cnt: usize,
+        out_row_indices: []i32,
+        masks_ptr: [*]u32,
+        mask_words: usize,
+        max_compact_rows: usize,
+        used_compact_rows: *u32,
+        lane_deadline_ns: i128,
+    ) LaneOutcome {
+        const lane_start_compact = used_compact_rows.*;
+        const is_tree = (lane.lane_flags & NEUTR_GM_LANE_IS_TREE) != 0;
+
+        var row_snaps: [NEUTR_GM_MAX_PROPOSED_TOKS]?SpecSnapshot = [_]?SpecSnapshot{null} ** NEUTR_GM_MAX_PROPOSED_TOKS;
+        var row_reachable: [NEUTR_GM_MAX_PROPOSED_TOKS]bool = [_]bool{false} ** NEUTR_GM_MAX_PROPOSED_TOKS;
+        var row_compact: [NEUTR_GM_MAX_PROPOSED_TOKS]i32 = [_]i32{NEUTR_GM_MASK_FAIL_CLOSED} ** NEUTR_GM_MAX_PROPOSED_TOKS;
+
+        defer {
+            for (0..row_cnt) |r| {
+                if (row_snaps[r]) |snap| {
+                    switch (snap) {
+                        .custom => |ptr| {
+                            if (r > 0) entry.eval.custom.vtable.deinit_fn(ptr, self.allocator);
+                        },
+                        else => {},
+                    }
+                }
+            }
+            if (entry.eval == .cfg) {
+                entry.eval.cfg.rewindSpeculative();
+            }
+        }
+
+        if (std.time.nanoTimestamp() >= lane_deadline_ns) {
+            @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+            return .timeout;
+        }
+
+        // Row 0: committed state snapshot
+        row_snaps[0] = switch (entry.eval) {
+            .regex => |*r| .{ .regex = r.cloneCursor() },
+            .cfg => |*c| .{ .cfg = c.cloneCursor() },
+            .custom => |cu| .{ .custom = cu.ctx },
+        };
+
+        const row0_idx = self.materializeRowMask(
+            &entry.eval,
+            row_snaps[0].?,
+            masks_ptr,
+            mask_words,
+            max_compact_rows,
+            used_compact_rows,
+        );
+        switch (row0_idx) {
+            .index => |idx| {
+                row_compact[0] = idx;
+                row_reachable[0] = true;
+            },
+            .empty_mask, .err => {
+                self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+                used_compact_rows.* = lane_start_compact;
+                @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+                return .fail_closed;
+            },
+            .overflow => {
+                self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+                used_compact_rows.* = lane_start_compact;
+                @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+                return .overflow;
+            },
+        }
+
+        if (std.time.nanoTimestamp() >= lane_deadline_ns) {
+            self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+            used_compact_rows.* = lane_start_compact;
+            @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+            return .timeout;
+        }
+
+        // Speculative rows r = 1 .. row_cnt - 1
+        for (1..row_cnt) |r| {
+            if (std.time.nanoTimestamp() >= lane_deadline_ns) {
+                self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+                used_compact_rows.* = lane_start_compact;
+                @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+                return .timeout;
+            }
+
+            const parent: usize = if (is_tree) blk: {
+                const p_raw = lane.tree_parent[r];
+                if (p_raw < 0 or @as(usize, @intCast(p_raw)) >= r) {
+                    row_reachable[r] = false;
+                    row_compact[r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                    continue;
+                }
+                break :blk @intCast(p_raw);
+            } else r - 1;
+
+            // Propagate parent status: if parent was fail-closed (-2), all descendants receive -2;
+            // if parent was genuinely unreachable, aliasing parent's valid mask is safe because
+            // GPU verify rejects the invalid ancestor before reading row r.
+            if (!row_reachable[parent]) {
+                row_reachable[r] = false;
+                row_compact[r] = row_compact[parent];
+                continue;
+            }
+
+            const tok = lane.verify_toks[r];
+            if (tok < 0 or self.vocab.isEosToken(@intCast(tok))) {
+                row_reachable[r] = false;
+                row_compact[r] = row_compact[parent];
+                continue;
+            }
+
+            const next_snap = switch (self.stepSnapshot(&entry.eval, row_snaps[parent].?, tok)) {
+                .advanced => |snap| snap,
+                .unreachable_tok => {
+                    row_reachable[r] = false;
+                    row_compact[r] = row_compact[parent];
+                    continue;
+                },
+                .err => {
+                    // Runtime/OOM/state-limit error on a reachable child must fail closed;
+                    // descendants inherit NEUTR_GM_MASK_FAIL_CLOSED via row_compact[r].
+                    row_reachable[r] = false;
+                    row_compact[r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                    continue;
+                },
+            };
+
+            row_snaps[r] = next_snap;
+            if (std.time.nanoTimestamp() >= lane_deadline_ns) {
+                self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+                used_compact_rows.* = lane_start_compact;
+                @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+                return .timeout;
+            }
+
+            const res = self.materializeRowMask(
+                &entry.eval,
+                next_snap,
+                masks_ptr,
+                mask_words,
+                max_compact_rows,
+                used_compact_rows,
+            );
+            switch (res) {
+                .index => |idx| {
+                    row_compact[r] = idx;
+                    row_reachable[r] = true;
+                },
+                .empty_mask, .err => {
+                    // Reachable child row failed mask materialization: must fail closed (-2),
+                    // never alias parent's mask.
+                    row_reachable[r] = false;
+                    row_compact[r] = NEUTR_GM_MASK_FAIL_CLOSED;
+                },
+                .overflow => {
+                    self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+                    used_compact_rows.* = lane_start_compact;
+                    @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+                    return .overflow;
+                },
+            }
+
+            if (std.time.nanoTimestamp() >= lane_deadline_ns) {
+                self.dedup.rollback(lane_start_compact, used_compact_rows.*);
+                used_compact_rows.* = lane_start_compact;
+                @memset(out_row_indices, NEUTR_GM_MASK_FAIL_CLOSED);
+                return .timeout;
+            }
+        }
+
+        @memcpy(out_row_indices, row_compact[0..row_cnt]);
+        return .ok;
+    }
+
+    fn stepSnapshot(
+        self: *AsyncGrammarWorker,
+        eval: *AnyGrammarEvaluator,
+        parent: SpecSnapshot,
+        tok_id: i32,
+    ) StepSnapResult {
+        switch (eval.*) {
+            .regex => |*r| {
+                const res = r.stepToken(parent.regex, self.vocab, tok_id) catch return .err;
+                return switch (res) {
+                    .advanced => |nc| .{ .advanced = .{ .regex = nc } },
+                    .finished, .invalid => .unreachable_tok,
+                };
+            },
+            .cfg => |*c| {
+                const res = c.stepToken(parent.cfg, self.vocab, tok_id) catch return .err;
+                return switch (res) {
+                    .advanced => |nc| .{ .advanced = .{ .cfg = nc } },
+                    .finished, .invalid => .unreachable_tok,
+                };
+            },
+            .custom => |cu| {
+                const cloned = cu.vtable.clone_fn(parent.custom, self.allocator) catch return .err;
+                const outcome = cu.vtable.advance_token_fn(cloned, self.vocab, tok_id) catch {
+                    cu.vtable.deinit_fn(cloned, self.allocator);
+                    return .err;
+                };
+                if (outcome != .advanced) {
+                    cu.vtable.deinit_fn(cloned, self.allocator);
+                    return .unreachable_tok;
+                }
+                return .{ .advanced = .{ .custom = cloned } };
+            },
+        }
+    }
+
+    const MaterializeResult = union(enum) {
+        index: i32, // >= 0 compact row index, or -1 (all-ones unconstrained)
+        empty_mask,
+        overflow,
+        err,
+    };
+
+    fn materializeRowMask(
+        self: *AsyncGrammarWorker,
+        eval: *AnyGrammarEvaluator,
+        snap: SpecSnapshot,
+        masks_ptr: [*]u32,
+        mask_words: usize,
+        max_compact_rows: usize,
+        used_compact_rows: *u32,
+    ) MaterializeResult {
+        const fast_all_ones = switch (eval.*) {
+            .regex => |*r| r.isAllOnesForCursor(snap.regex, self.vocab),
+            .cfg => |*c| c.isAllOnesForCursor(snap.cfg, self.vocab),
+            .custom => |cu| cu.vtable.is_all_ones_fn(snap.custom, self.vocab),
+        };
+        if (fast_all_ones) return .{ .index = NEUTR_GM_MASK_UNCONSTRAINED };
+
+        const words_slice = self.scratch_mask[0..mask_words];
+        @memset(words_slice, 0);
+
+        const allowed = switch (eval.*) {
+            .regex => |*r| r.fillMaskForCursor(snap.regex, self.vocab, words_slice) catch return .err,
+            .cfg => |*c| c.fillMaskForCursor(snap.cfg, self.vocab, words_slice) catch return .err,
+            .custom => |cu| cu.vtable.fill_mask_fn(snap.custom, self.vocab, words_slice) catch return .err,
+        };
+
+        rx_mod.clearPaddingBits(self.vocab.vocab_size, words_slice);
+        if (allowed == 0) return .empty_mask;
+        if (rx_mod.isAllOnesMask(self.vocab.vocab_size, words_slice)) {
+            return .{ .index = NEUTR_GM_MASK_UNCONSTRAINED };
+        }
+
+        const h = std.hash.Wyhash.hash(0x517C_C1B7_2722_0A95, std.mem.sliceAsBytes(words_slice));
+        if (self.dedup.findDuplicate(h, words_slice, masks_ptr, mask_words)) |dup_idx| {
+            return .{ .index = @intCast(dup_idx) };
+        }
+
+        if (used_compact_rows.* >= max_compact_rows) {
+            return .overflow;
+        }
+
+        const new_idx = used_compact_rows.*;
+        used_compact_rows.* = new_idx + 1;
+        const dst = masks_ptr + @as(usize, new_idx) * mask_words;
+        @memcpy(dst[0..mask_words], words_slice);
+        self.dedup.insert(new_idx, h);
+        return .{ .index = @intCast(new_idx) };
+    }
+};
+
+// =============================================================================
+// 5. Comprehensive Unit Tests (Live Thread + Double-Buffered Frame Parity)
+// =============================================================================
+
+fn waitForEpoch(hdr: *NeutrGmHeader, target_epoch: u64, max_ms: u64) bool {
+    const start = std.time.nanoTimestamp();
+    const limit_ns: i128 = @as(i128, max_ms) * std.time.ns_per_ms;
+    while (std.time.nanoTimestamp() - start < limit_ns) {
+        if (loadAcquireU64(&hdr.resp_epoch) >= target_epoch) return true;
+        std.Thread.yield() catch {};
+    }
+    return false;
+}
+
+const MockAllOnesCtx = struct {
+    all_ones: bool = true,
+    steps: u32 = 0,
+    force_empty: bool = false,
+
+    fn cloneFn(raw: *anyopaque, alloc: std.mem.Allocator) anyerror!*anyopaque {
+        const src: *MockAllOnesCtx = @ptrCast(@alignCast(raw));
+        const copy = try alloc.create(MockAllOnesCtx);
+        copy.* = src.*;
+        return copy;
+    }
+
+    fn advanceFn(raw: *anyopaque, _: *const TokenVocabView, tok_id: i32) anyerror!StepOutcome {
+        const self: *MockAllOnesCtx = @ptrCast(@alignCast(raw));
+        if (tok_id == 99) return .invalid;
+        self.steps += 1;
+        return .advanced;
+    }
+
+    fn fillMaskFn(raw: *anyopaque, vocab: *const TokenVocabView, out_words: []u32) anyerror!usize {
+        const self: *MockAllOnesCtx = @ptrCast(@alignCast(raw));
+        if (self.force_empty) {
+            @memset(out_words[0..vocab.bitmap_words], 0);
+            return 0;
+        }
+        for (0..vocab.vocab_size) |i| rx_mod.setMaskBit(out_words, i);
+        return vocab.vocab_size;
+    }
+
+    fn isAllOnesFn(raw: *const anyopaque, _: *const TokenVocabView) bool {
+        const self: *const MockAllOnesCtx = @ptrCast(@alignCast(raw));
+        return self.all_ones and !self.force_empty;
+    }
+
+    fn deinitFn(raw: *anyopaque, alloc: std.mem.Allocator) void {
+        const self: *MockAllOnesCtx = @ptrCast(@alignCast(raw));
+        alloc.destroy(self);
+    }
+
+    const VTABLE = CustomVTable{
+        .clone_fn = cloneFn,
+        .advance_token_fn = advanceFn,
+        .fill_mask_fn = fillMaskFn,
+        .is_all_ones_fn = isAllOnesFn,
+        .deinit_fn = deinitFn,
+    };
+};
+
+test "grammar_mailbox_worker: layout matches neutr_grammar_mailbox.cuh across edge vocabs" {
+    const vocabs = [_]i32{ 1, 31, 32, 33, 64, 100, 202_048, 248_320 };
+    for (vocabs) |v| {
+        const lay = computeMailboxLayout(v, 512, 128).?;
+        try std.testing.expectEqual(@as(u32, 192), lay.lanes_offset);
+        try std.testing.expectEqual(@as(u32, 20_672), lay.row_index_offset);
+        try std.testing.expectEqual(@as(u32, 0), lay.masks_offset & 63);
+        try std.testing.expectEqual(@as(u32, 0), lay.total_bytes & 63);
+    }
+    try std.testing.expect(computeMailboxLayout(0, 512, 128) == null);
+    try std.testing.expect(computeMailboxLayout(100, 0, 128) == null);
+    try std.testing.expect(computeMailboxLayout(100, 512, 0) == null);
+}
+
+test "grammar_mailbox_worker: live thread double-buffered carryover, chains, trees, aliasing, dedup, all-ones, error & overflow isolation, clean abort" {
+    const alloc = std.testing.allocator;
+
+    const slices = [_][]const u8{
+        "<eos>", // 0 (EOS)
+        "{", // 1
+        "\"a\"", // 2
+        ":", // 3
+        "1", // 4
+        "2", // 5
+        ",", // 6
+        "}", // 7
+        "bad", // 8
+        "[", // 9
+        "]", // 10
+        "\"b\"", // 11
+    };
+    const specials = [_]bool{ true, false, false, false, false, false, false, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 64, 16).?;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    initMailboxArena(arena, layout, 50 * std.time.ns_per_ms);
+
+    const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+    const lanes: [*]NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + layout.lanes_offset));
+    const mw: usize = @intCast(layout.mask_words);
+
+    var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+    defer worker.deinit();
+
+    try worker.start();
+    try std.testing.expectEqual(@as(u32, 1), loadAcquireU32(&hdr.host_worker_alive));
+
+    // Slot 0: JSON Schema `{"a": 1|2}`
+    const s0_json = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2}},\"required\":[\"a\"],\"additionalProperties\":false}";
+    var spec0 = req_mod.ParsedGrammarSpec{ .json_schema = .{ .schema_json = try alloc.dupe(u8, s0_json) } };
+    defer spec0.deinit(alloc);
+    try worker.registerSlot(0, 100, (try AnyGrammarEvaluator.fromParsedSpec(alloc, spec0)).?);
+
+    // Slot 1: Identical JSON Schema -> cross-lane dedup verification
+    try worker.registerSlot(1, 200, (try AnyGrammarEvaluator.fromParsedSpec(alloc, spec0)).?);
+
+    // Slot 2: Custom all-ones evaluator -> `-1` skip verification
+    const mock2 = try alloc.create(MockAllOnesCtx);
+    mock2.* = .{ .all_ones = true };
+    try worker.registerSlot(2, 300, .{ .custom = .{ .ctx = mock2, .vtable = &MockAllOnesCtx.VTABLE } });
+
+    // Slot 3: Custom empty-mask evaluator -> row-0 `-2` fail-closed isolation
+    const mock3 = try alloc.create(MockAllOnesCtx);
+    mock3.* = .{ .all_ones = false, .force_empty = true };
+    try worker.registerSlot(3, 400, .{ .custom = .{ .ctx = mock3, .vtable = &MockAllOnesCtx.VTABLE } });
+
+    // -------------------------------------------------------------------------
+    // Frame 1 (odd epoch -> staging frame 1):
+    //   Lane 0: Slot 0 linear chain with unreachable aliasing
+    //   Lane 1: Slot 1 cross-lane identical-row dedup
+    //   Lane 2: Slot 2 all-ones `-1` skip
+    //   Lane 3: Slot 3 row-0 empty `-2` fail-closed isolation (peer lanes stay OK)
+    // -------------------------------------------------------------------------
+    hdr.lane_count = 4;
+    hdr.packed_rows = 11;
+
+    lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[0].slot_id = 0;
+    lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[0].generation = 100;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 5;
+    lanes[0].verify_toks[1] = 1; // "{"
+    lanes[0].verify_toks[2] = 2; // "\"a\""
+    lanes[0].verify_toks[3] = 8; // "bad" -> invalid, aliases to row 2
+    lanes[0].verify_toks[4] = 3; // ":" -> child of unreachable row 3, aliases to row 2
+
+    lanes[1] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[1].slot_id = 1;
+    lanes[1].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[1].generation = 200;
+    lanes[1].row_offset = 5;
+    lanes[1].row_count = 2;
+    lanes[1].verify_toks[1] = 1; // "{"
+
+    lanes[2] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[2].slot_id = 2;
+    lanes[2].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[2].generation = 300;
+    lanes[2].row_offset = 7;
+    lanes[2].row_count = 2;
+    lanes[2].verify_toks[1] = 1;
+
+    lanes[3] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[3].slot_id = 3;
+    lanes[3].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[3].generation = 400;
+    lanes[3].row_offset = 9;
+    lanes[3].row_count = 2;
+    lanes[3].verify_toks[1] = 1;
+
+    storeReleaseU64(&hdr.req_epoch, 1);
+    try std.testing.expect(waitForEpoch(hdr, 1, 2000));
+
+    // Per-lane failure keeps resp_status == OK so healthy peers proceed while lane 3 gets -2.
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+    try std.testing.expectEqual(@as(u32, 3), loadAcquireU32(&hdr.resp_used_compact_rows));
+
+    const ri_f1 = arenaRowIndex(arena.ptr, hdr, 1);
+    const masks_f1 = arenaMasks(arena.ptr, hdr, 1);
+
+    // Frame 0 (unused on epoch 1) must still remain untouched (-2)
+    const ri_f0_untouched = arenaRowIndex(arena.ptr, hdr, 0);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri_f0_untouched[0]);
+
+    try std.testing.expect(ri_f1[0] >= 0 and ri_f1[1] >= 0 and ri_f1[2] >= 0);
+    try std.testing.expectEqual(ri_f1[2], ri_f1[3]); // unreachable alias
+    try std.testing.expectEqual(ri_f1[2], ri_f1[4]); // descendant alias
+
+    const m0 = masks_f1[@as(usize, @intCast(ri_f1[0])) * mw .. (@as(usize, @intCast(ri_f1[0])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m0, 1)); // "{"
+    try std.testing.expect(!rx_mod.getMaskBit(m0, 2));
+    const m1 = masks_f1[@as(usize, @intCast(ri_f1[1])) * mw .. (@as(usize, @intCast(ri_f1[1])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m1, 2)); // "\"a\""
+    const m2 = masks_f1[@as(usize, @intCast(ri_f1[2])) * mw .. (@as(usize, @intCast(ri_f1[2])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m2, 3)); // ":"
+
+    // Cross-lane dedup
+    try std.testing.expectEqual(ri_f1[0], ri_f1[5]);
+    try std.testing.expectEqual(ri_f1[1], ri_f1[6]);
+    // All-ones `-1`
+    try std.testing.expectEqual(NEUTR_GM_MASK_UNCONSTRAINED, ri_f1[7]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_UNCONSTRAINED, ri_f1[8]);
+    // Row-0 fail-closed `-2`
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri_f1[9]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri_f1[10]);
+
+    // -------------------------------------------------------------------------
+    // Frame 2 (even epoch -> staging frame 0):
+    //   moveSlot(5, 0) + carryover + speculative tree + EOS aliasing
+    // -------------------------------------------------------------------------
+    try worker.moveSlot(5, 0, 100);
+    try worker.unregisterSlot(3, 400);
+
+    hdr.lane_count = 1;
+    hdr.packed_rows = 5;
+    lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[0].slot_id = 5;
+    lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED | NEUTR_GM_LANE_IS_TREE;
+    lanes[0].generation = 100;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 5;
+    lanes[0].commit_seq = 1;
+    lanes[0].emitted_count = 3;
+    lanes[0].emitted[0] = 1; // "{"
+    lanes[0].emitted[1] = 2; // "\"a\""
+    lanes[0].emitted[2] = 3; // ":"
+    lanes[0].tree_parent[0] = -1;
+    lanes[0].tree_parent[1] = 0;
+    lanes[0].tree_parent[2] = 0;
+    lanes[0].tree_parent[3] = 1;
+    lanes[0].tree_parent[4] = 3;
+    lanes[0].verify_toks[1] = 4; // "1"
+    lanes[0].verify_toks[2] = 5; // "2"
+    lanes[0].verify_toks[3] = 7; // "}"
+    lanes[0].verify_toks[4] = 0; // <eos>
+
+    storeReleaseU64(&hdr.req_epoch, 2);
+    try std.testing.expect(waitForEpoch(hdr, 2, 2000));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+    try std.testing.expectEqual(@as(u32, 3), loadAcquireU32(&hdr.resp_used_compact_rows));
+
+    const ri_f2 = arenaRowIndex(arena.ptr, hdr, 2);
+    const masks_f2 = arenaMasks(arena.ptr, hdr, 2);
+    try std.testing.expectEqual(ri_f2[1], ri_f2[2]); // tree siblings deduped
+    try std.testing.expectEqual(ri_f2[3], ri_f2[4]); // EOS row aliased to parent
+
+    const m_r0 = masks_f2[@as(usize, @intCast(ri_f2[0])) * mw .. (@as(usize, @intCast(ri_f2[0])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m_r0, 4));
+    try std.testing.expect(rx_mod.getMaskBit(m_r0, 5));
+    try std.testing.expect(!rx_mod.getMaskBit(m_r0, 7));
+
+    const m_r3 = masks_f2[@as(usize, @intCast(ri_f2[3])) * mw .. (@as(usize, @intCast(ri_f2[3])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m_r3, 0)); // EOS allowed
+
+    // Frame 3: Idempotent carryover (re-sending commit_seq = 1 + host confirmCommitted)
+    try worker.confirmCommitted(5, 100, 1, &[_]i32{ 1, 2, 3 });
+    storeReleaseU64(&hdr.req_epoch, 3);
+    try std.testing.expect(waitForEpoch(hdr, 3, 2000));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+    const ri_f3 = arenaRowIndex(arena.ptr, hdr, 3);
+    try std.testing.expect(ri_f3[0] >= 0);
+
+    // -------------------------------------------------------------------------
+    // Frame 4: Overflow isolation. Shrink max_compact_rows = 2 so:
+    //   - Lane 0 (Slot 5, 1 row) fits in compact row 0
+    //   - Lane 1 (Slot 1, 3 distinct rows) overflows -> rolled back and marked -2
+    //   - Lane 2 (Slot 1, 1 row) still fits in compact row 1
+    // -------------------------------------------------------------------------
+    hdr.max_compact_rows = 2;
+    hdr.lane_count = 3;
+    hdr.packed_rows = 5;
+
+    lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[0].slot_id = 5;
+    lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[0].generation = 100;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 1;
+    lanes[0].commit_seq = 1;
+
+    lanes[1] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[1].slot_id = 1;
+    lanes[1].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[1].generation = 200;
+    lanes[1].row_offset = 1;
+    lanes[1].row_count = 3;
+    lanes[1].verify_toks[1] = 1; // "{"
+    lanes[1].verify_toks[2] = 2; // "\"a\""
+
+    lanes[2] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[2].slot_id = 1;
+    lanes[2].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[2].generation = 200;
+    lanes[2].row_offset = 4;
+    lanes[2].row_count = 1;
+
+    storeReleaseU64(&hdr.req_epoch, 4);
+    try std.testing.expect(waitForEpoch(hdr, 4, 2000));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+
+    const ri_f4 = arenaRowIndex(arena.ptr, hdr, 4);
+    try std.testing.expectEqual(@as(i32, 0), ri_f4[0]); // Lane 0 intact
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri_f4[1]); // Lane 1 isolated -2
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri_f4[2]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri_f4[3]);
+    try std.testing.expectEqual(@as(i32, 1), ri_f4[4]); // Lane 2 still fits
+    try std.testing.expectEqual(@as(u32, 2), loadAcquireU32(&hdr.resp_used_compact_rows));
+
+    const stats = worker.readStatsPod();
+    try std.testing.expectEqual(@as(i32, 1), stats.initialized);
+    try std.testing.expectEqual(@as(i32, 3), stats.active_slots); // slots 1, 2, 5
+    try std.testing.expectEqual(@as(u64, 4), stats.req_epoch);
+    try std.testing.expectEqual(@as(u64, 4), stats.resp_epoch);
+    try std.testing.expectEqual(@as(u64, 4), loadAcquireU64(&hdr.host_frames_total));
+
+    // Clean abort shutdown
+    worker.stop();
+    try std.testing.expectEqual(@as(u32, 1), loadAcquireU32(&hdr.host_abort));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_ERR_ABORT, loadAcquireU32(&hdr.resp_status));
+    try std.testing.expectEqual(@as(u32, 0), loadAcquireU32(&hdr.host_worker_alive));
+    try std.testing.expect(loadAcquireU64(&hdr.resp_epoch) >= loadAcquireU64(&hdr.req_epoch));
+}
+
+const FaultInjectCtx = struct {
+    // Token behaviors on advanceFn:
+    //   tok == 1: normal advance (returns valid mask for token 1 & 2)
+    //   tok == 2: triggers step error (error.InjectedStepFailure)
+    //   tok == 3: advances into a state whose fillMaskFn returns empty mask (0)
+    //   tok == 4: advances into a state whose fillMaskFn returns error.InjectedMaskFailure
+    //   tok == 5: genuinely invalid / unreachable token (.invalid)
+    mode: enum { ok, empty_mask, mask_err } = .ok,
+    sleep_ns_per_mask: u64 = 0,
+
+    fn cloneFn(raw: *anyopaque, alloc: std.mem.Allocator) anyerror!*anyopaque {
+        const src: *FaultInjectCtx = @ptrCast(@alignCast(raw));
+        const copy = try alloc.create(FaultInjectCtx);
+        copy.* = src.*;
+        return copy;
+    }
+
+    fn advanceFn(raw: *anyopaque, _: *const TokenVocabView, tok_id: i32) anyerror!StepOutcome {
+        const self: *FaultInjectCtx = @ptrCast(@alignCast(raw));
+        return switch (tok_id) {
+            1 => .advanced,
+            2 => error.InjectedStepFailure,
+            3 => blk: {
+                self.mode = .empty_mask;
+                break :blk .advanced;
+            },
+            4 => blk: {
+                self.mode = .mask_err;
+                break :blk .advanced;
+            },
+            5 => .invalid,
+            else => .advanced,
+        };
+    }
+
+    fn fillMaskFn(raw: *anyopaque, vocab: *const TokenVocabView, out_words: []u32) anyerror!usize {
+        const self: *FaultInjectCtx = @ptrCast(@alignCast(raw));
+        if (self.sleep_ns_per_mask > 0) {
+            std.time.sleep(self.sleep_ns_per_mask);
+        }
+        switch (self.mode) {
+            .ok => {
+                @memset(out_words[0..vocab.bitmap_words], 0);
+                rx_mod.setMaskBit(out_words, 1);
+                rx_mod.setMaskBit(out_words, 2);
+                rx_mod.setMaskBit(out_words, 3);
+                rx_mod.setMaskBit(out_words, 4);
+                return 4;
+            },
+            .empty_mask => {
+                @memset(out_words[0..vocab.bitmap_words], 0);
+                return 0;
+            },
+            .mask_err => return error.InjectedMaskFailure,
+        }
+    }
+
+    fn isAllOnesFn(_: *const anyopaque, _: *const TokenVocabView) bool {
+        return false;
+    }
+
+    fn deinitFn(raw: *anyopaque, alloc: std.mem.Allocator) void {
+        const self: *FaultInjectCtx = @ptrCast(@alignCast(raw));
+        alloc.destroy(self);
+    }
+
+    const VTABLE = CustomVTable{
+        .clone_fn = cloneFn,
+        .advance_token_fn = advanceFn,
+        .fill_mask_fn = fillMaskFn,
+        .is_all_ones_fn = isAllOnesFn,
+        .deinit_fn = deinitFn,
+    };
+};
+
+test "grammar_mailbox_worker: reachable child errors and empty masks fail closed without aliasing parent" {
+    const alloc = std.testing.allocator;
+    const slices = [_][]const u8{ "<eos>", "ok", "step_err", "empty", "mask_err", "illegal" };
+    const specials = [_]bool{ true, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 32, 16).?;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    initMailboxArena(arena, layout, 200 * std.time.ns_per_ms);
+
+    const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+    const lanes: [*]NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + layout.lanes_offset));
+
+    var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+    defer worker.deinit();
+    try worker.start();
+
+    const ctx = try alloc.create(FaultInjectCtx);
+    ctx.* = .{};
+    try worker.registerSlot(0, 1, .{ .custom = .{ .ctx = ctx, .vtable = &FaultInjectCtx.VTABLE } });
+
+    // Speculative tree rooted at row 0:
+    //   row 0: root (valid)
+    //   row 1 (parent 0, tok 2 = step_err)    -> must be -2 (not parent alias)
+    //   row 2 (parent 1, tok 1 = ok)          -> descendant of row 1, must be -2
+    //   row 3 (parent 0, tok 3 = empty_mask)  -> must be -2 (not parent alias)
+    //   row 4 (parent 3, tok 1 = ok)          -> descendant of row 3, must be -2
+    //   row 5 (parent 0, tok 4 = mask_err)    -> must be -2 (not parent alias)
+    //   row 6 (parent 5, tok 1 = ok)          -> descendant of row 5, must be -2
+    //   row 7 (parent 0, tok 5 = illegal)     -> genuinely unreachable, safely aliases row 0
+    //   row 8 (parent 7, tok 1 = ok)          -> descendant of unreachable row 7, safely aliases row 0
+    //   row 9 (parent 0, tok 1 = ok)          -> healthy sibling branch stays valid
+    hdr.lane_count = 1;
+    hdr.packed_rows = 10;
+    lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[0].slot_id = 0;
+    lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED | NEUTR_GM_LANE_IS_TREE;
+    lanes[0].generation = 1;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 10;
+    lanes[0].tree_parent[0] = -1;
+    lanes[0].tree_parent[1] = 0;
+    lanes[0].tree_parent[2] = 1;
+    lanes[0].tree_parent[3] = 0;
+    lanes[0].tree_parent[4] = 3;
+    lanes[0].tree_parent[5] = 0;
+    lanes[0].tree_parent[6] = 5;
+    lanes[0].tree_parent[7] = 0;
+    lanes[0].tree_parent[8] = 7;
+    lanes[0].tree_parent[9] = 0;
+    lanes[0].verify_toks[1] = 2;
+    lanes[0].verify_toks[2] = 1;
+    lanes[0].verify_toks[3] = 3;
+    lanes[0].verify_toks[4] = 1;
+    lanes[0].verify_toks[5] = 4;
+    lanes[0].verify_toks[6] = 1;
+    lanes[0].verify_toks[7] = 5;
+    lanes[0].verify_toks[8] = 1;
+    lanes[0].verify_toks[9] = 1;
+
+    storeReleaseU64(&hdr.req_epoch, 1);
+    try std.testing.expect(waitForEpoch(hdr, 1, 2000));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+
+    const ri = arenaRowIndex(arena.ptr, hdr, 1);
+    try std.testing.expect(ri[0] >= 0);
+    // Reachable error / empty-mask rows and all descendants must fail closed (-2)
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[1]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[2]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[3]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[4]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[5]);
+    try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[6]);
+    // Genuinely illegal draft and its descendant still alias parent safely
+    try std.testing.expectEqual(ri[0], ri[7]);
+    try std.testing.expectEqual(ri[0], ri[8]);
+    // Healthy sibling branch remains valid
+    try std.testing.expect(ri[9] >= 0);
+
+    worker.stop();
+}
+
+test "grammar_mailbox_worker: per-lane deadline isolates slow lane and MaskDedupTable OOM is safe" {
+    const alloc = std.testing.allocator;
+
+    // 1. Per-lane wall-clock deadline isolates slow Lane 0 while healthy Lane 1 finishes cleanly
+    {
+        const slices = [_][]const u8{ "<eos>", "a", "b" };
+        const specials = [_]bool{ true, false, false };
+        var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+        defer vocab.deinit(alloc);
+
+        const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 16, 8).?;
+        const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+        defer alloc.free(arena);
+        // Set timeout_ns = 20 ms -> per_lane_budget_ns = 10 ms
+        initMailboxArena(arena, layout, 20 * std.time.ns_per_ms);
+
+        const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+        const lanes: [*]NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + layout.lanes_offset));
+
+        var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+        defer worker.deinit();
+        try worker.start();
+
+        // Slot 0 sleeps 7 ms per mask -> 4 rows would take 28 ms (> 10 ms budget)
+        const slow_ctx = try alloc.create(FaultInjectCtx);
+        slow_ctx.* = .{ .sleep_ns_per_mask = 7 * std.time.ns_per_ms };
+        try worker.registerSlot(0, 1, .{ .custom = .{ .ctx = slow_ctx, .vtable = &FaultInjectCtx.VTABLE } });
+
+        // Slot 1 is a fast healthy regex evaluator
+        try worker.registerSlot(1, 2, .{ .regex = try rx_mod.RegexEvaluator.init(alloc, "^ab$") });
+
+        hdr.lane_count = 2;
+        hdr.packed_rows = 6;
+
+        lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+        lanes[0].slot_id = 0;
+        lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+        lanes[0].generation = 1;
+        lanes[0].row_offset = 0;
+        lanes[0].row_count = 4;
+        lanes[0].verify_toks[1] = 1;
+        lanes[0].verify_toks[2] = 1;
+        lanes[0].verify_toks[3] = 1;
+
+        lanes[1] = std.mem.zeroes(NeutrGmLaneReq);
+        lanes[1].slot_id = 1;
+        lanes[1].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+        lanes[1].generation = 2;
+        lanes[1].row_offset = 4;
+        lanes[1].row_count = 2;
+        lanes[1].verify_toks[1] = 1; // "a"
+
+        storeReleaseU64(&hdr.req_epoch, 1);
+        try std.testing.expect(waitForEpoch(hdr, 1, 2000));
+        try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+
+        const ri = arenaRowIndex(arena.ptr, hdr, 1);
+        // Slow Lane 0 timed out and rolled back to -2
+        try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[0]);
+        try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[1]);
+        try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[2]);
+        try std.testing.expectEqual(NEUTR_GM_MASK_FAIL_CLOSED, ri[3]);
+        // Concurrent healthy Lane 1 completed cleanly
+        try std.testing.expect(ri[4] >= 0);
+        try std.testing.expect(ri[5] >= 0);
+        try std.testing.expectEqual(@as(u32, 2), loadAcquireU32(&hdr.resp_used_compact_rows));
+
+        worker.stop();
+    }
+
+    // 2. MaskDedupTable.ensureCapacity OOM safety (zero double-frees or leaks across all alloc sites)
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var tbl = MaskDedupTable{ .allocator = a };
+            defer tbl.deinit();
+            try tbl.ensureCapacity(16);
+            try tbl.ensureCapacity(64);
+        }
+    }.run, .{});
+}

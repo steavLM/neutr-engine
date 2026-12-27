@@ -33,6 +33,14 @@
 #include "neutr_splines.cuh"
 #include "neutr_dist_comm.cuh"
 
+#ifdef STRATA_GPU
+#define NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS
+#endif
+#include "../common/neutr_grammar_mailbox.cuh"
+#ifdef NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS
+#undef NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS
+#endif
+
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
 #if defined(NEUTR_Q38_CPU_MOE) || __has_include("strata_qwen38_cpu_moe.h")
 #define STRATA_HAS_Q38_CPU_MOE 1

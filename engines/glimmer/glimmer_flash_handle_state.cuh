@@ -17,6 +17,7 @@ struct GlimmerHandle {
   using Clock = std::chrono::steady_clock;
 
   GlimmerConfig                  cfg{};
+  GlimmerRuntimeConfig           runtime_cfg = glimmer_runtime_config_default();
   std::string                    model_dir_path;
   uint32_t                       flags              = 0;
   int32_t                        max_ctx            = 8192;
@@ -77,6 +78,17 @@ struct GlimmerHandle {
   // Wave 4-N5 Grace 20-Core NVLink-C2C / PCIe Coherent Mailbox + 0-us Cancel Mask Arena
   glimmer_grace::GlimmerGraceCoherentArena  grace_arena;
   bool                                      grace_mbox_poll_enabled = false;
+
+  // Bit-exact lossless NTLK KV codec workspace (0 B VRAM when mode == OFF)
+  mutable neutr_kv_codec::GpuCodecWorkspace kv_codec;
+
+  // Async MappedHost grammar mailbox runtime & per-slot bindings (0 B idle when unused)
+  neutr_grammar::MailboxRuntime             gm_rt{};
+  uint64_t                                  slot_async_gram_gen[glimmer_engine::kMaxSlots]{};
+  bool                                      slot_async_gram_active[glimmer_engine::kMaxSlots]{};
+  int32_t*                                  d_gm_row_offsets    = nullptr;
+  int32_t*                                  d_gm_row_counts     = nullptr;
+  int8_t*                                   d_gm_tree_parent_i8 = nullptr;
 
   // Wave 4 `:8086` Superluminal-ONLY Accelerators (NEVER allocated or invoked on `:8085`!)
   bool                                      superluminal_init_attempted = false;
@@ -462,6 +474,7 @@ struct GlimmerHandle {
   }
 
   void destroy_all() {
+    gm_rt.abort_for_teardown();
     if (tp) {
       tp->destroy();
       tp.reset();
@@ -472,6 +485,16 @@ struct GlimmerHandle {
     spec_runner.reset();
     spec_state.destroy();
     grace_arena.destroy();
+
+    if (d_gm_row_offsets)    { cudaFree(d_gm_row_offsets);    d_gm_row_offsets    = nullptr; }
+    if (d_gm_row_counts)     { cudaFree(d_gm_row_counts);     d_gm_row_counts     = nullptr; }
+    if (d_gm_tree_parent_i8) { cudaFree(d_gm_tree_parent_i8); d_gm_tree_parent_i8 = nullptr; }
+    gm_rt.destroy();
+    for (int32_t s = 0; s < glimmer_engine::kMaxSlots; ++s) {
+      slot_async_gram_active[s] = false;
+      slot_async_gram_gen[s]    = 0ULL;
+    }
+    kv_codec.destroy();
 
     for (auto& kvp : gpu_prefixes) kvp.second.free_gpu();
     gpu_prefixes.clear();
@@ -1564,6 +1587,16 @@ struct GlimmerHandle {
     wave8_pda[slot_id].active   = false;
     wave8_pda[slot_id].desynced = false;
     wave8_pda[slot_id].h_cursor = glimmer_warp_pda::WarpPdaCursor{};
+    {
+      const bool was_ag = slot_async_gram_active[slot_id];
+      slot_async_gram_active[slot_id] = false;
+      slot_async_gram_gen[slot_id]    = 0ULL;
+      if (gm_rt.initialized) {
+        (void)gm_rt.set_slot_state(slot_id, 0ULL, false, stream);
+        (void)gm_rt.clear_slot_carryover(slot_id, stream);
+      }
+      if (slot_id == 0 && was_ag) invalidate_graphs(/*keep_warppda_graph=*/true);
+    }
     slot_pen_hist_toks[slot_id].clear();
     slot_pen_hist_cnts[slot_id].clear();
     slot_pen_hist_idx[slot_id].clear();
@@ -1648,6 +1681,42 @@ struct GlimmerHandle {
     if ((wave8_flags & GLIMMER_W8_FLAG_WARP_PDA_SPLICE) == 0ULL) return false;
     if (sid < 0 || sid >= max_slots) return false;
     return wave8_pda[sid].active && !wave8_pda[sid].desynced && wave8_pda[sid].gpu_alloc;
+  }
+
+  inline bool slot_needs_async_grammar(int32_t sid) const noexcept {
+    if (!gm_rt.initialized || sid < 0 || sid >= max_slots) return false;
+    return slot_async_gram_active[sid];
+  }
+
+  inline int32_t count_async_grammar_slots() const noexcept {
+    int32_t cnt = 0;
+    for (int32_t s = 0; s < max_slots && s < glimmer_engine::kMaxSlots; ++s) {
+      if (slot_async_gram_active[s]) ++cnt;
+    }
+    return cnt;
+  }
+
+  bool ensure_gm_ready() {
+    if (gm_rt.initialized) return true;
+    const int32_t vocab = (cfg.vocab_size > 0) ? cfg.vocab_size : glimmer_engine::kVocab;
+    const int32_t max_packed = glimmer_engine::kMaxBatchSpecTokens;
+    const int32_t max_compact = runtime_cfg.grammar_max_compact_rows;
+    const int32_t n_slots = std::max<int32_t>(1, std::min<int32_t>(max_slots, glimmer_engine::kMaxSlots));
+    const uint64_t timeout_ms = static_cast<uint64_t>(
+        (runtime_cfg.grammar_timeout_ms > 0) ? runtime_cfg.grammar_timeout_ms : 500);
+    if (!gm_rt.init(vocab, n_slots, max_packed, max_compact, timeout_ms)) {
+      return false;
+    }
+    if (cudaMalloc(&d_gm_row_offsets, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_gm_row_counts, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_gm_tree_parent_i8, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS) * sizeof(int8_t)) != cudaSuccess) {
+      if (d_gm_row_offsets)    { cudaFree(d_gm_row_offsets);    d_gm_row_offsets    = nullptr; }
+      if (d_gm_row_counts)     { cudaFree(d_gm_row_counts);     d_gm_row_counts     = nullptr; }
+      if (d_gm_tree_parent_i8) { cudaFree(d_gm_tree_parent_i8); d_gm_tree_parent_i8 = nullptr; }
+      gm_rt.destroy();
+      return false;
+    }
+    return true;
   }
 
   bool wave8_pda_is_dead_or_desynced(int32_t sid) const noexcept {

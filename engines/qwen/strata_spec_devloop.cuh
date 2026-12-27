@@ -4751,6 +4751,189 @@ static inline cudaError_t sdl_register_ple_host_pinned(
 }
 #endif  // STRATA_SDL_PLE_PIN_HELPER_DEFINED
 
+// Zero-spill device bridge kernels for async MappedHost grammar mailbox inside SpecDevLoop.
+__global__ __launch_bounds__(64, 1)
+void k_sdl_gm_prep_tree_parents(
+    const SpecDevLoopCtl* __restrict__ ctl,
+    int32_t                            s_br,
+    int8_t* __restrict__               d_tree_parent) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid >= neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS) return;
+  const int32_t S  = (s_br > 0) ? s_br : ctl->S;
+  const int32_t nv = ctl->cur_k_eff;
+  int32_t tas0 = 0, tap0 = 0, tas1 = 0, tap1 = 0, tas2 = 0, tap2 = 0;
+  sdl_tree_unpack_tas4(ctl->cur_tree_alt_start, S, &tas0, &tap0, &tas1, &tap1, &tas2, &tap2);
+  int8_t p = static_cast<int8_t>(-1);
+  if (tid == 0) {
+    p = static_cast<int8_t>(-1);
+  } else if (tid <= nv && tid < S) {
+    p = static_cast<int8_t>(tid - 1);
+  } else if (tas0 > 0 && ctl->cur_alt_k > 0 && tid >= tas0 && tid < tas0 + ctl->cur_alt_k && tid < S) {
+    p = (tid == tas0) ? static_cast<int8_t>(tap0) : static_cast<int8_t>(tid - 1);
+  } else if (tas1 > 0 && ctl->cur_alt1_k > 0 && tid >= tas1 && tid < tas1 + ctl->cur_alt1_k && tid < S) {
+    p = (tid == tas1) ? static_cast<int8_t>(tap1) : static_cast<int8_t>(tid - 1);
+  } else if (tas2 > 0 && ctl->cur_alt2_k > 0 && tid >= tas2 && tid < tas2 + ctl->cur_alt2_k && tid < S) {
+    p = (tid == tas2) ? static_cast<int8_t>(tap2) : static_cast<int8_t>(tid - 1);
+  }
+  d_tree_parent[tid] = p;
+}
+
+__global__ __launch_bounds__(64, 1)
+void k_sdl_gm_finalize_round_single(
+    SpecDevLoopCtl* __restrict__  ctl,
+    int32_t* __restrict__         d_b_m_acc,
+    const int32_t* __restrict__   d_gen_ids,
+    const uint32_t* __restrict__  d_fail_closed,
+    int32_t* __restrict__         d_gm_force_stop,
+    SdlCondHandle                 h_loop,
+    int32_t* __restrict__         out_round_n,
+    int32_t* __restrict__         out_round_toks,
+    int32_t* __restrict__         df2_b_pos0,
+    int32_t* __restrict__         df2_b_inj_slot_id,
+    int32_t                       inj_pad,
+    int32_t* __restrict__         d_sdl_hist_len,
+    int32_t                       dyn_slot_cap) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const bool failed =
+      (d_fail_closed != nullptr && d_fail_closed[0] != 0u) ||
+      (d_gm_force_stop != nullptr && d_gm_force_stop[0] != 0);
+  if (failed) {
+    if (tid < inj_pad && df2_b_inj_slot_id != nullptr) {
+      df2_b_inj_slot_id[tid] = -1;
+    }
+    if (tid < neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) {
+      out_round_toks[tid] = 0;
+    }
+    if (tid == 0) {
+      int32_t bad_m = (d_b_m_acc != nullptr) ? d_b_m_acc[0] : 0;
+      if (bad_m < 0) bad_m = 0;
+      if (bad_m > ctl->gen_cnt) bad_m = ctl->gen_cnt;
+      ctl->gen_cnt      -= bad_m;
+      ctl->final_pos     = ctl->cur_pos0;
+      ctl->rb_alt_start  = 0;
+      ctl->rb_alt_cnt    = 0;
+      if (ctl->rounds_done > 0) ctl->rounds_done -= 1;
+      if (d_b_m_acc != nullptr) d_b_m_acc[0] = 0;
+      if (df2_b_pos0 != nullptr) df2_b_pos0[0] = ctl->cur_pos0;
+      const int32_t sid = ctl->slot_id;
+      if (d_sdl_hist_len != nullptr && sid >= 0 && sid < dyn_slot_cap) {
+        const int32_t hl = d_sdl_hist_len[sid] - bad_m;
+        d_sdl_hist_len[sid] = (hl > 0) ? hl : 0;
+      }
+      if (d_gm_force_stop != nullptr) d_gm_force_stop[0] = 1;
+      out_round_n[0] = 0;
+      sdl_set_cond(h_loop, 0u);
+    }
+    return;
+  }
+  int32_t m_acc = (d_b_m_acc != nullptr) ? d_b_m_acc[0] : 0;
+  const int32_t gcnt = ctl->gen_cnt;
+  if (m_acc < 0) m_acc = 0;
+  if (m_acc > gcnt) m_acc = gcnt;
+  if (m_acc > neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) {
+    m_acc = neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS;
+  }
+  const int32_t base = gcnt - m_acc;
+  if (tid < neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) {
+    out_round_toks[tid] = (tid < m_acc) ? d_gen_ids[base + tid] : 0;
+  }
+  if (tid == 0) {
+    out_round_n[0] = m_acc;
+  }
+}
+
+__global__ __launch_bounds__(64, 1)
+void k_bsdl_gm_prep_batch(
+    const BatchSpecDevLoopCtl* __restrict__ ctl,
+    int32_t                                 S,
+    int32_t* __restrict__                   d_row_offsets,
+    int32_t* __restrict__                   d_row_counts,
+    uint32_t* __restrict__                  d_lane_is_tree,
+    int8_t* __restrict__                    d_tree_parent_packed) {
+  const int32_t b   = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (b >= ctl->B || b >= neutr_grammar::NEUTR_GM_MAX_LANES) return;
+  const int32_t roff = b * S;
+  const int32_t nv   = ctl->cur_k_eff[b];
+  if (tid == 0) {
+    d_row_offsets[b]  = roff;
+    d_row_counts[b]   = S;
+    d_lane_is_tree[b] = 1u;
+  }
+  if (tid < S && (roff + tid) < neutr_grammar::NEUTR_GM_DEFAULT_MAX_PACKED_ROWS) {
+    d_tree_parent_packed[roff + tid] =
+        (tid >= 1 && tid <= nv) ? static_cast<int8_t>(tid - 1) : static_cast<int8_t>(-1);
+  }
+}
+
+__global__ __launch_bounds__(64, 1)
+void k_bsdl_gm_finalize_round_batch(
+    BatchSpecDevLoopCtl* __restrict__ ctl,
+    int32_t* __restrict__             d_b_m_acc,
+    const int32_t* __restrict__       d_b_gen_ids,
+    const uint32_t* __restrict__      d_fail_closed,
+    int32_t* __restrict__             d_gm_force_stop,
+    SdlCondHandle                     h_loop,
+    int32_t* __restrict__             out_b_round_n,
+    int32_t* __restrict__             out_b_round_toks,
+    int32_t* __restrict__             df2_b_pos0,
+    int32_t* __restrict__             df2_b_inj_slot_id,
+    int32_t                           S,
+    int32_t* __restrict__             d_sdl_hist_len,
+    int32_t                           dyn_slot_cap) {
+  const int32_t b   = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (b >= ctl->B || b >= neutr_grammar::NEUTR_GM_MAX_LANES) return;
+  const bool failed =
+      (d_fail_closed != nullptr && d_fail_closed[0] != 0u) ||
+      (d_gm_force_stop != nullptr && d_gm_force_stop[0] != 0);
+  int32_t* dst = out_b_round_toks + b * neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS;
+  if (failed) {
+    if (tid < S && df2_b_inj_slot_id != nullptr) {
+      df2_b_inj_slot_id[b * S + tid] = -1;
+    }
+    if (tid < neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) {
+      dst[tid] = 0;
+    }
+    if (tid == 0) {
+      int32_t bad_m = (d_b_m_acc != nullptr) ? d_b_m_acc[b] : 0;
+      if (bad_m < 0) bad_m = 0;
+      if (bad_m > ctl->gen_cnt[b]) bad_m = ctl->gen_cnt[b];
+      ctl->gen_cnt[b]  -= bad_m;
+      ctl->final_pos[b] = ctl->cur_pos0[b];
+      if (d_b_m_acc != nullptr) d_b_m_acc[b] = 0;
+      if (df2_b_pos0 != nullptr) df2_b_pos0[b] = ctl->cur_pos0[b];
+      const int32_t sid = ctl->slot_id[b];
+      if (d_sdl_hist_len != nullptr && sid >= 0 && sid < dyn_slot_cap) {
+        const int32_t hl = d_sdl_hist_len[sid] - bad_m;
+        d_sdl_hist_len[sid] = (hl > 0) ? hl : 0;
+      }
+      out_b_round_n[b] = 0;
+      if (b == 0) {
+        if (ctl->rounds_done > 0) ctl->rounds_done -= 1;
+        if (d_gm_force_stop != nullptr) d_gm_force_stop[0] = 1;
+        sdl_set_cond(h_loop, 0u);
+      }
+    }
+    return;
+  }
+  int32_t m_acc = (d_b_m_acc != nullptr) ? d_b_m_acc[b] : 0;
+  const int32_t gcnt = ctl->gen_cnt[b];
+  if (m_acc < 0) m_acc = 0;
+  if (m_acc > gcnt) m_acc = gcnt;
+  if (m_acc > neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) {
+    m_acc = neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS;
+  }
+  const int32_t base = gcnt - m_acc;
+  const int32_t* gsrc = d_b_gen_ids + b * BatchSpecDevLoopCtl::kMaxToksPerSlot;
+  if (tid < neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) {
+    dst[tid] = (tid < m_acc) ? gsrc[base + tid] : 0;
+  }
+  if (tid == 0) {
+    out_b_round_n[b] = m_acc;
+  }
+}
+
 struct StrataSpecDevLoop {
   static constexpr int32_t kMaxBurstToks = 256;
 
@@ -4777,6 +4960,7 @@ struct StrataSpecDevLoop {
     float hd_lenient_eps = 0.0f;                 // [Wave 13-A] invalidate if runtime HD lenient eps changes
     float hd_trust_burst_p = 0.0f;               // [Wave 13-A] invalidate if runtime HD trust-burst threshold changes
     uint64_t lru_tick = 0;                       // [W15-C] LRU timestamp for conditional-graph cap eviction
+    const void* gm_arena_ptr = nullptr;          // invalidate if async grammar mailbox arena pointer changes
 #ifdef STRATA_HIP_AMD
     SdlAqlLoop* aql_loop = nullptr;              // [W16] AMD gfx1151 persistent HSA-AQL / hipGraph round loop
 #endif
@@ -4822,7 +5006,54 @@ struct StrataSpecDevLoop {
   std::vector<void*> ple_reg_chunks;
   uint32_t* d_ple_prefault_sink = nullptr;
   SlotSpecParams* d_hop2_slot_params = nullptr;  // [v17 A1] disjoint RNG seed for sampled Hop-2 Cascade
+  // Lazily allocated async grammar mailbox devloop staging buffers (0 B when unused)
+  int8_t*   d_gm_tree_parent    = nullptr;
+  int32_t*  d_gm_force_stop     = nullptr;
+  int32_t*  d_gm_round_n        = nullptr;
+  int32_t*  d_gm_round_toks     = nullptr;
+  int32_t*  d_gm_b_row_offsets  = nullptr;
+  int32_t*  d_gm_b_row_counts   = nullptr;
+  uint32_t* d_gm_b_lane_is_tree = nullptr;
+  int8_t*   d_gm_b_tree_parent  = nullptr;
+  int32_t*  d_gm_b_round_n      = nullptr;
+  int32_t*  d_gm_b_round_toks   = nullptr;
   bool ple_enabled = false;
+
+  bool ensure_gm_devloop_bufs() {
+    if (d_gm_tree_parent != nullptr) return true;
+    const size_t lanes_i32 = static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(int32_t);
+    const size_t lanes_u32 = static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(uint32_t);
+    const size_t tok1_b    = static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) * sizeof(int32_t);
+    const size_t tokb_b    = static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * tok1_b;
+    const bool ok =
+        (cudaMalloc(&d_gm_tree_parent, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS)) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_force_stop, sizeof(int32_t)) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_round_n, sizeof(int32_t)) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_round_toks, tok1_b) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_b_row_offsets, lanes_i32) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_b_row_counts, lanes_i32) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_b_lane_is_tree, lanes_u32) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_b_tree_parent, static_cast<size_t>(neutr_grammar::NEUTR_GM_DEFAULT_MAX_PACKED_ROWS)) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_b_round_n, lanes_i32) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_b_round_toks, tokb_b) == cudaSuccess);
+    if (!ok) {
+      (void)cudaGetLastError();
+      auto df = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+      df(d_gm_tree_parent);
+      df(d_gm_force_stop);
+      df(d_gm_round_n);
+      df(d_gm_round_toks);
+      df(d_gm_b_row_offsets);
+      df(d_gm_b_row_counts);
+      df(d_gm_b_lane_is_tree);
+      df(d_gm_b_tree_parent);
+      df(d_gm_b_round_n);
+      df(d_gm_b_round_toks);
+      return false;
+    }
+    (void)cudaMemset(d_gm_force_stop, 0, sizeof(int32_t));
+    return true;
+  }
   std::unordered_map<uint64_t, GraphEntry> graphs;        // 64-bit key incl. v17 bits 31..34 (hop2, selfkv, wide_tree_s16, ovl_map)
   std::unordered_map<uint32_t, GraphEntry> batch_graphs;  // key: (sfx<<18)|(B<<12)|((T-1)<<8)|K
   std::unordered_map<uint64_t, uint8_t> failed_tb_keys;   // memoize burst=1 keys that failed even on empty cache
@@ -5036,6 +5267,16 @@ struct StrataSpecDevLoop {
     auto hf = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
     df(d_ple_prefault_sink);
     df(d_hop2_slot_params);
+    df(d_gm_tree_parent);
+    df(d_gm_force_stop);
+    df(d_gm_round_n);
+    df(d_gm_round_toks);
+    df(d_gm_b_row_offsets);
+    df(d_gm_b_row_counts);
+    df(d_gm_b_lane_is_tree);
+    df(d_gm_b_tree_parent);
+    df(d_gm_b_round_n);
+    df(d_gm_b_round_toks);
     df(d_ctl); hf(h_ctl); df(d_gen_ids); hf(h_gen_ids);
     df(d_b_ctl); hf(h_b_ctl); df(d_b_gen_ids); hf(h_b_gen_ids);
     df(d_cpu_hints); hf(h_cpu_hints);
@@ -5112,22 +5353,28 @@ struct StrataSpecDevLoop {
                            const RawMatrixDesc* rescore_lm,
                            bool allow_short_direct = false,
                            bool force_no_tb = false,
-                           int32_t fused_topk_mode = 0) {
+                           int32_t fused_topk_mode = 0,
+                           bool async_gram_on = false,
+                           int32_t gm_slot_id = 0) {
     Qwen38Engine& E = *eng;
 #if !(defined(CUDART_VERSION) && CUDART_VERSION >= 12080)
     adapt_mode = 0;
 #endif
     if (K < 6) adapt_mode = 0;
+    if (async_gram_on) {
+      if (!E.gm_rt.initialized || !ensure_gm_devloop_bufs()) return nullptr;
+      fused_topk_mode = 0;
+    }
     const bool hd_lenient_on =
-        (!is_sampled && E.hd_spec_rt.cfg.is_lenient_active() &&
+        (!async_gram_on && !is_sampled && E.hd_spec_rt.cfg.is_lenient_active() &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
          E.d_ver_p1_max_l != nullptr && E.d_ver_p1_argmax != nullptr &&
          (kSdlMaxExtK + 1) <= E.hd_spec_rt.max_ver_m);
     // [Wave 13-A] Superluminal-ONLY (:8086) sampled lenient soft boost; strictly FALSE on :8085 Lossless!
     const bool hd_sampled_boost_on =
-        (is_sampled && E.hd_spec_rt.cfg.is_lenient_active() && sampled_hd_soft_boost_enabled());
+        (!async_gram_on && is_sampled && E.hd_spec_rt.cfg.is_lenient_active() && sampled_hd_soft_boost_enabled());
     const bool hd_short_direct =
-        (!is_sampled && allow_short_direct &&
+        (!async_gram_on && !is_sampled && allow_short_direct &&
          E.target_lm_shortlist.active && E.lm_head_target_short.ptr != nullptr &&
          (kSdlMaxExtK + 1) <= E.target_lm_shortlist.max_M &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
@@ -5195,7 +5442,7 @@ struct StrataSpecDevLoop {
     }();
     const bool l12_on =
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        ((!hd_lenient_on || hd_allow_sl12) && df2_sl12_enabled() && !is_sampled && T == 1 &&
+        (!async_gram_on && (!hd_lenient_on || hd_allow_sl12) && df2_sl12_enabled() && !is_sampled && T == 1 &&
          E.df2.l12_split_supported &&
          E.df2.l12_probe.loaded && E.df2.l12_probe.enabled &&
          E.df2.l12_probe.d_wh != nullptr && E.df2.l12_probe.d_p_rej != nullptr &&
@@ -5215,7 +5462,7 @@ struct StrataSpecDevLoop {
         ((E.hd_sparsity.moe_skip_mask & ((1ULL << 20) - 1ULL)) != 0ULL);
     const bool l20_on =
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        ((!hd_lenient_on || (!no_hd_l20 && (!skip_before_l20 || force_hd_l20))) &&
+        (!async_gram_on && (!hd_lenient_on || (!no_hd_l20 && (!skip_before_l20 || force_hd_l20))) &&
          !no_l20_probe && (!is_sampled || sampled_l20_compact) && T == 1 &&
          E.l20_probe.loaded && E.l20_probe.enabled &&
          E.l20_probe.d_wh != nullptr && E.l20_probe.d_p_rej != nullptr &&
@@ -5247,7 +5494,7 @@ struct StrataSpecDevLoop {
                          E.df2.d_b_q_probs != nullptr));
     const bool ovl_draft_on =
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        ((!hd_trust_burst_on || !no_hd_ovl_with_tb) && df2_overlap_draft_enabled() &&
+        (!async_gram_on && (!hd_trust_burst_on || !no_hd_ovl_with_tb) && df2_overlap_draft_enabled() &&
          sampled_ovl_ok && adapt_mode == 2 && T == 1 && K >= 6 &&
          E.df2_proj_stream != nullptr &&
          E.df2.d_b_pre_k != nullptr && E.df2.d_b_pre_v != nullptr &&
@@ -5261,7 +5508,9 @@ struct StrataSpecDevLoop {
     const bool ovl_map_on = (ovl_draft_on && sdl_ovl_map_enabled());
     const int32_t ovl_tree_expl = sdl_ovl_tree_explicit();
     const bool eff_ovl_tree_en = (ovl_tree_expl >= 0) ? (ovl_tree_expl != 0) : ovl_map_on;
-    const uint64_t key = (static_cast<uint64_t>(ovl_map_on ? 1ULL : 0ULL) << 34) |
+    const uint64_t key = (static_cast<uint64_t>(async_gram_on ? static_cast<uint32_t>(gm_slot_id & 0x7F) : 0u) << 36) |
+                         (static_cast<uint64_t>(async_gram_on ? 1ULL : 0ULL) << 35) |
+                         (static_cast<uint64_t>(ovl_map_on ? 1ULL : 0ULL) << 34) |
                          (static_cast<uint64_t>(wide_tree_s16_on ? 1ULL : 0ULL) << 33) |
                          (static_cast<uint64_t>(hop2_selfkv_on ? 1ULL : 0ULL) << 32) |
                          (static_cast<uint64_t>(hop2_cascade_on ? 1ULL : 0ULL) << 31) |
@@ -5306,6 +5555,7 @@ struct StrataSpecDevLoop {
     const float* cur_sampled_alt_q = (is_sampled && eff_max_tree_br >= 3) ? sampled_tree_alt_q_buf.d_alt_draft_q : nullptr;
     const float  cur_hd_eps        = (hd_lenient_on || hd_sampled_boost_on) ? E.hd_spec_rt.cfg.lenient_eps : 0.0f;
     const float  cur_hd_tbp        = hd_trust_burst_on ? E.hd_spec_rt.cfg.trust_burst_p : 0.0f;
+    const void*  cur_gm_arena      = async_gram_on ? E.gm_rt.arena_dev_ptr() : nullptr;
     if (any_burst_on && failed_tb_keys.find(key) != failed_tb_keys.end()) {
       return nullptr;
     }
@@ -5329,7 +5579,8 @@ struct StrataSpecDevLoop {
         it->second.sampled_tb_q_ptr == cur_sampled_tb_q &&
         it->second.sampled_alt_q_ptr == cur_sampled_alt_q &&
         it->second.hd_lenient_eps == cur_hd_eps &&
-        it->second.hd_trust_burst_p == cur_hd_tbp) {
+        it->second.hd_trust_burst_p == cur_hd_tbp &&
+        it->second.gm_arena_ptr == cur_gm_arena) {
       it->second.lru_tick = ++lru_clock;
       return &it->second;
     }
@@ -5395,16 +5646,32 @@ struct StrataSpecDevLoop {
           want_alt2 ? E.df2.d_b_alt2_drafts : nullptr,
           want_alt2 ? E.df2.d_b_alt2_k : nullptr,
           (is_sampled && want_alt1) ? sampled_tree_alt_q_buf : SampledTreeAltQBuf{});
+      if (async_gram_on) {
+        k_sdl_gm_prep_tree_parents<<<1, 64, 0, st>>>(d_ctl, S, d_gm_tree_parent);
+        neutr_grammar::k_neutr_grammar_publish_single<<<1, 64, 0, st>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
+            E.gm_rt.d_slot_active, E.gm_rt.d_slot_gen,
+            gm_slot_id, 0ULL, E.d_step_toks, S, nullptr, d_gm_tree_parent, 1);
+      }
       if (ple_enabled) {
         k_sdl_ple_lookup_batch<<<static_cast<unsigned>(S), 512, 0, st>>>(
             E.d_step_toks, d_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
       }
-      const int32_t ver_lm_mode = is_sampled ? 4 : (hd_lenient_on ? 4 : 5);
+      const int32_t ver_lm_mode = (async_gram_on || is_sampled || hd_lenient_on) ? 4 : 5;
       E.enqueue_cuda_forward_batch(S, ver_lm_mode, true, false, true, S, 0, false, 0,
                                    nullptr, nullptr, -1, nullptr, nullptr, nullptr, T, d_tas);
-      if (is_sampled) {
+      if (async_gram_on) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1, 32, 0, st>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, d_gm_force_stop,
+            E.gm_rt.wall_clock_khz);
+        neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((E.cfg.vocab + 255) / 256), static_cast<unsigned>(S)), 256, 0, st>>>(
+            E.d_logits, E.cfg.vocab, E.cfg.vocab, 0,
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
+      }
+      if (async_gram_on || is_sampled) {
         const bool use_splitv_p1 = (S <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
-        const bool use_splitv_p2 = (use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
+        const bool use_splitv_p2 = (is_sampled && use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
         if (use_splitv_p1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(S)), 256, 0, st>>>(
               E.d_logits, E.cfg.vocab, S, S, nullptr, nullptr,
@@ -5422,12 +5689,14 @@ struct StrataSpecDevLoop {
                 E.d_ver_p2_part_z, E.d_ver_p2_filt_cnt, E.d_ver_p2_filt_l, E.d_ver_p2_filt_i);
           }
         }
-        const bool want_p_export = ((E.block_verify_enabled || !no_w2_zcal_hip) &&
+        const bool want_p_export = (is_sampled && (E.block_verify_enabled || !no_w2_zcal_hip) &&
                                     E.d_ver_p_ids && E.d_ver_p_probs && E.d_ver_p_nkeep);
         k_spec_verify_logits_batch<<<static_cast<unsigned>(S), 256, 0, st>>>(
             E.d_logits, E.cfg.vocab, S, S, nullptr, nullptr,
-            E.d_slot_spec_params, E.d_ver_row_draft_tok, E.d_ver_row_draft_q,
-            E.d_ver_row_q_ids, E.d_ver_row_q_probs,
+            E.d_slot_spec_params, E.d_ver_row_draft_tok,
+            is_sampled ? E.d_ver_row_draft_q : nullptr,
+            is_sampled ? E.d_ver_row_q_ids : nullptr,
+            is_sampled ? E.d_ver_row_q_probs : nullptr,
             E.d_ver_accepted, E.d_ver_corr_tok,
             want_p_export ? E.d_ver_p_ids : nullptr,
             want_p_export ? E.d_ver_p_probs : nullptr,
@@ -5478,6 +5747,17 @@ struct StrataSpecDevLoop {
           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
           is_sampled ? E.df2.d_b_p_min : nullptr,
           hd_sampled_boost_on ? 1 : 0);
+      if (async_gram_on) {
+        k_sdl_gm_finalize_round_single<<<1, 64, 0, st>>>(
+            d_ctl, E.d_b_m_acc, d_gen_ids, E.gm_rt.d_fail_closed, d_gm_force_stop, h_loop,
+            d_gm_round_n, d_gm_round_toks,
+            E.df2.d_b_pos0, E.df2.d_b_inj_slot_id, inj_pad,
+            E.d_sdl_hist_len, kMaxBatchSlots + 1);
+        neutr_grammar::k_neutr_grammar_record_commit_single<<<1, 64, 0, st>>>(
+            E.gm_rt.d_cur_epoch, gm_slot_id, d_gm_round_n, d_gm_round_toks,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
+            0, E.gm_rt.d_fail_closed);
+      }
       if (dyn_on) {
         k_df2_dyn_ctx_append_toks<<<1, 256, 0, st>>>(
             d_gen_ids, kMaxBurstToks, E.d_b_m_acc, 0, &d_ctl->gen_cnt,
@@ -5527,6 +5807,7 @@ struct StrataSpecDevLoop {
     ge_hip.hd_lenient_eps   = cur_hd_eps;
     ge_hip.hd_trust_burst_p = cur_hd_tbp;
     ge_hip.lru_tick         = ++lru_clock;
+    ge_hip.gm_arena_ptr     = cur_gm_arena;
     ge_hip.aql_loop         = loop;
     auto res_hip = graphs.emplace(key, ge_hip);
     fprintf(stderr, "[STRATA-SPEC-DEVLOOP-HIP] Captured persistent %s loop (K=%d, S=%d, T=%d, tree=%d, sampled=%d, hd_len=%d, pkts=%d)\n",
@@ -6242,6 +6523,14 @@ struct StrataSpecDevLoop {
           want_alt2 ? E.df2.d_b_alt2_drafts : nullptr,
           want_alt2 ? E.df2.d_b_alt2_k : nullptr,
           (is_sampled && want_alt1) ? sampled_tree_alt_q_buf : SampledTreeAltQBuf{});
+      if (async_gram_on) {
+        k_sdl_gm_prep_tree_parents<<<1, 64, 0, E.stream>>>(d_ctl, s_br, d_gm_tree_parent);
+        neutr_grammar::k_neutr_grammar_publish_single<<<1, 64, 0, E.stream>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
+            E.gm_rt.d_slot_active, E.gm_rt.d_slot_gen,
+            gm_slot_id, 0ULL, E.d_step_toks, s_br, nullptr, d_gm_tree_parent, 1);
+      }
       if (ple_enabled) {
         if (devloop_tm_on) k_sdl_ts_mark<<<1, 32, 0, E.stream>>>(d_ctl, 0);
         k_sdl_ple_lookup_batch<<<static_cast<unsigned>(s_br), 512, 0, E.stream>>>(
@@ -6253,12 +6542,20 @@ struct StrataSpecDevLoop {
 
       // 2c. Target forward (T=1/2/3; if can_ovl_br, ovl_hook_cb injects speculative next-round draft onto df2_proj_stream!)
       Df2OvlWaitGuard ovl_wait_g(E);
-      const int32_t ver_lm_mode = is_sampled ? sampled_lm_mode : (hd_short_direct ? 7 : (hd_lenient_on ? 4 : 5));
+      const int32_t ver_lm_mode = async_gram_on ? 4 : (is_sampled ? sampled_lm_mode : (hd_short_direct ? 7 : (hd_lenient_on ? 4 : 5)));
       E.enqueue_cuda_forward_batch(s_br, ver_lm_mode, true, false, true, s_br, 0, false, 0,
                                    nullptr, nullptr, -1, nullptr, nullptr, nullptr, T, d_tas);
-      if (is_sampled && !use_fused_topk) {
+      if (async_gram_on) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1, 32, 0, E.stream>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, d_gm_force_stop,
+            E.gm_rt.wall_clock_khz);
+        neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((E.cfg.vocab + 255) / 256), static_cast<unsigned>(s_br)), 256, 0, E.stream>>>(
+            E.d_logits, E.cfg.vocab, E.cfg.vocab, 0,
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
+      }
+      if (async_gram_on || (is_sampled && !use_fused_topk)) {
         const bool use_splitv_p1 = (s_br <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
-        const bool use_splitv_p2 = (use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
+        const bool use_splitv_p2 = (is_sampled && use_splitv_p1 && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
         if (use_splitv_p1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(s_br)), 256, 0, E.stream>>>(
               E.d_logits, E.cfg.vocab, s_br, s_br, nullptr, nullptr,
@@ -6276,12 +6573,14 @@ struct StrataSpecDevLoop {
                 E.d_ver_p2_part_z, E.d_ver_p2_filt_cnt, E.d_ver_p2_filt_l, E.d_ver_p2_filt_i);
           }
         }
-        const bool want_p_export = ((E.block_verify_enabled || !no_w2_zcal_cap) &&
+        const bool want_p_export = (is_sampled && (E.block_verify_enabled || !no_w2_zcal_cap) &&
                                     E.d_ver_p_ids && E.d_ver_p_probs && E.d_ver_p_nkeep);
         k_spec_verify_logits_batch<<<static_cast<unsigned>(s_br), 256, 0, E.stream>>>(
             E.d_logits, E.cfg.vocab, s_br, s_br, nullptr, nullptr,
-            E.d_slot_spec_params, E.d_ver_row_draft_tok, E.d_ver_row_draft_q,
-            E.d_ver_row_q_ids, E.d_ver_row_q_probs,
+            E.d_slot_spec_params, E.d_ver_row_draft_tok,
+            is_sampled ? E.d_ver_row_draft_q : nullptr,
+            is_sampled ? E.d_ver_row_q_ids : nullptr,
+            is_sampled ? E.d_ver_row_q_probs : nullptr,
             E.d_ver_accepted, E.d_ver_corr_tok,
             want_p_export ? E.d_ver_p_ids : nullptr,
             want_p_export ? E.d_ver_p_probs : nullptr,
@@ -6359,6 +6658,17 @@ struct StrataSpecDevLoop {
           (ovl_draft_on && ovl_tree_mode_cap > 0 && is_sampled) ? E.df2.d_b_alt_draft_q : nullptr,
           (ovl_draft_on && ovl_tree_mode_cap > 0 && is_sampled) ? E.df2.d_b_alt_q_ids : nullptr,
           (ovl_draft_on && ovl_tree_mode_cap > 0 && is_sampled) ? E.df2.d_b_alt_q_probs : nullptr);
+      if (async_gram_on) {
+        k_sdl_gm_finalize_round_single<<<1, 64, 0, E.stream>>>(
+            d_ctl, E.d_b_m_acc, d_gen_ids, E.gm_rt.d_fail_closed, d_gm_force_stop, h_loop,
+            d_gm_round_n, d_gm_round_toks,
+            E.df2.d_b_pos0, E.df2.d_b_inj_slot_id, pad_br,
+            E.d_sdl_hist_len, kMaxBatchSlots + 1);
+        neutr_grammar::k_neutr_grammar_record_commit_single<<<1, 64, 0, E.stream>>>(
+            E.gm_rt.d_cur_epoch, gm_slot_id, d_gm_round_n, d_gm_round_toks,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
+            0, E.gm_rt.d_fail_closed);
+      }
       // [Galaxy G2.2] On-device dynamic p_min emit/ms bandit update (0 host sync, opt-in STRATA_DYN_PMIN=1)
       if (dyn_pmin_state.enabled && dyn_pmin_state.d_slots != nullptr) {
         k_galaxy_update_pmin<<<1, 64, 0, E.stream>>>(
@@ -6909,7 +7219,7 @@ struct StrataSpecDevLoop {
     cudaGraphDestroy(g);
     g = nullptr;
 
-    auto res = graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, cur_l20_wh, cur_l12_wh, cur_l0_sig, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, cur_sampled_ovl_q, cur_sampled_tb_q, cur_sampled_alt_q, cur_hd_eps, cur_hd_tbp, ++lru_clock});
+    auto res = graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, cur_l20_wh, cur_l12_wh, cur_l0_sig, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, cur_sampled_ovl_q, cur_sampled_tb_q, cur_sampled_alt_q, cur_hd_eps, cur_hd_tbp, ++lru_clock, cur_gm_arena});
     fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured conditional WHILE graph (K=%d, S=%d, T=%d, tree=%d, max_br=%d, sampled=%d, fused_topk=%d, adapt_k=%d, s12=%d, l12=%d, l20=%d, ovl=%d, ovl_map=%d, hop2=%d, selfkv=%d, wtree=%d, inj_pad=%d, df_v=%d, dyn_ctx=%d, gpu_sfx=%d, cpu_hint=%d, hd_len=%d, hd_sb=%d, hd_short=%d, hd_tb=%d, direct_cap=%d)\n",
             K, S, T, tree_mode, eff_max_tree_br, is_sampled ? 1 : 0, fused_topk_mode, adapt_mode, sdl_s12_enabled() ? 1 : 0, l12_on ? 1 : 0, l20_on ? 1 : 0, ovl_draft_on ? 1 : 0, ovl_map_on ? 1 : 0, hop2_cascade_on ? 1 : 0, hop2_selfkv_on ? 1 : 0, wide_tree_s16_on ? 1 : 0, inj_pad, df_lm.rows, dyn_on ? 1 : 0, gpu_sfx_on ? 1 : 0, cpu_hint_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_sampled_boost_on ? 1 : 0, hd_short_direct ? 1 : 0, hd_trust_burst_on ? 1 : 0, direct_cap ? 1 : 0);
     return &res.first->second;
@@ -6919,19 +7229,28 @@ struct StrataSpecDevLoop {
   GraphEntry* get_or_build_batch(int32_t B, int32_t K, int32_t T,
                                  const RawMatrixDesc& df_lm, const int32_t* df_vmap,
                                  const RawMatrixDesc* rescore_lm,
-                                 bool allow_short_direct = false) {
+                                 bool allow_short_direct = false,
+                                 bool async_gram_on = false) {
     Qwen38Engine& E = *eng;
     const int32_t S = K + 1;
     const int32_t M_tot = B * S;
+    if (async_gram_on) {
+      if (!E.gm_rt.initialized || !ensure_gm_devloop_bufs() ||
+          B > neutr_grammar::NEUTR_GM_MAX_LANES ||
+          M_tot > neutr_grammar::NEUTR_GM_DEFAULT_MAX_PACKED_ROWS ||
+          M_tot > E.gm_rt.layout.max_packed_rows) {
+        return nullptr;
+      }
+    }
     const bool batch_sfx_on = (batch_gpu_suffix_enabled() &&
                                E.d_sdl_hist_toks != nullptr && E.d_sdl_hist_len != nullptr);
     const bool hd_lenient_on =
-        (E.hd_spec_rt.cfg.is_lenient_active() &&
+        (!async_gram_on && E.hd_spec_rt.cfg.is_lenient_active() &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
          E.d_ver_p1_max_l != nullptr && E.d_ver_p1_argmax != nullptr &&
          M_tot <= E.hd_spec_rt.max_ver_m);
     const bool hd_short_direct =
-        (allow_short_direct &&
+        (!async_gram_on && allow_short_direct &&
          E.target_lm_shortlist.active && E.lm_head_target_short.ptr != nullptr &&
          M_tot <= E.target_lm_shortlist.max_M &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
@@ -6948,7 +7267,8 @@ struct StrataSpecDevLoop {
         }
       }
     }
-    const uint32_t key = (static_cast<uint32_t>(slmc_think_ok_b ? 1u : 0u) << 21) |
+    const uint32_t key = (static_cast<uint32_t>(async_gram_on ? 1u : 0u) << 22) |
+                         (static_cast<uint32_t>(slmc_think_ok_b ? 1u : 0u) << 21) |
                          (static_cast<uint32_t>(hd_short_direct ? 1u : 0u) << 20) |
                          (static_cast<uint32_t>(hd_lenient_on ? 1u : 0u) << 19) |
                          (static_cast<uint32_t>(batch_sfx_on ? 1u : 0u) << 18) |
@@ -6972,6 +7292,7 @@ struct StrataSpecDevLoop {
 #else
     const void* cur_mix1_rot = E.mix1_tc_ws.d_rot_buf;
 #endif
+    const void* cur_gm_arena = async_gram_on ? E.gm_rt.arena_dev_ptr() : nullptr;
     auto it = batch_graphs.find(key);
     if (it != batch_graphs.end() && entry_ready(it->second) &&
         it->second.df_lm_ptr == df_lm.ptr &&
@@ -6984,7 +7305,8 @@ struct StrataSpecDevLoop {
         it->second.w2_shortlist_ptr == cur_w2_sl &&
         it->second.sdl_hist_ptr == cur_sdl_hist &&
         it->second.hd_short_lm_ptr == cur_hd_short_lm &&
-        it->second.mix1_rot_ptr == cur_mix1_rot) {
+        it->second.mix1_rot_ptr == cur_mix1_rot &&
+        it->second.gm_arena_ptr == cur_gm_arena) {
       it->second.lru_tick = ++lru_clock;
       return &it->second;
     }
@@ -7025,14 +7347,54 @@ struct StrataSpecDevLoop {
       k_bsdl_prep_verify<<<static_cast<unsigned>(B), 32, 0, st>>>(
           d_b_ctl, E.df2.d_b_anchor_tok, E.df2.d_b_pos0, E.df2.d_b_drafts_out, E.df2.d_b_n_valid,
           E.d_b_pos, E.d_step_toks, E.d_ver_row_draft_tok);
+      if (async_gram_on) {
+        k_bsdl_gm_prep_batch<<<static_cast<unsigned>(B), 64, 0, st>>>(
+            d_b_ctl, S, d_gm_b_row_offsets, d_gm_b_row_counts, d_gm_b_lane_is_tree, d_gm_b_tree_parent);
+        neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(B), 64, 0, st>>>(
+            E.gm_rt.arena_dev_ptr(), B, E.d_b_slot_ids,
+            E.gm_rt.d_slot_active, E.gm_rt.d_slot_gen,
+            d_gm_b_row_offsets, d_gm_b_row_counts,
+            E.d_step_toks, d_gm_b_tree_parent, d_gm_b_lane_is_tree,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks);
+        neutr_grammar::k_neutr_grammar_publish_release<<<1, 32, 0, st>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, B, M_tot, nullptr);
+      }
       if (ple_enabled) {
         k_bsdl_ple_lookup_batch<<<static_cast<unsigned>(M_tot), 512, 0, st>>>(
             E.d_step_toks, d_b_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
       }
-      const int32_t ver_lm_mode_b = hd_lenient_on ? 4 : 5;
+      const int32_t ver_lm_mode_b = (async_gram_on || hd_lenient_on) ? 4 : 5;
       E.enqueue_cuda_forward_batch(M_tot, ver_lm_mode_b, true, false, true, S, 0, false, 0,
                                    nullptr, nullptr, -1, nullptr, nullptr, nullptr, T, nullptr);
-      if (hd_lenient_on) {
+      if (async_gram_on) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1, 32, 0, st>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, d_gm_force_stop,
+            E.gm_rt.wall_clock_khz);
+        neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((E.cfg.vocab + 255) / 256), static_cast<unsigned>(M_tot)), 256, 0, st>>>(
+            E.d_logits, E.cfg.vocab, E.cfg.vocab, 0,
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
+        const bool use_splitv_p1_b = (M_tot <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        if (use_splitv_p1_b) {
+          k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_tot)), 256, 0, st>>>(
+              E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
+              E.d_slot_spec_params, nullptr, 0, 0,
+              E.d_flm_val, E.d_flm_idx, E.d_flm_ne_val, E.d_flm_ne_idx);
+          k_spec_verify_pass1_reduce<<<static_cast<unsigned>(M_tot), 32, 0, st>>>(
+              E.d_flm_val, E.d_flm_idx, E.d_flm_ne_val, E.d_flm_ne_idx, M_tot,
+              E.d_ver_p1_max_l, E.d_ver_p1_argmax, E.d_ver_p1_noeos, nullptr);
+        }
+        k_spec_verify_logits_batch<<<static_cast<unsigned>(M_tot), 256, 0, st>>>(
+            E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
+            E.d_slot_spec_params, E.d_ver_row_draft_tok, nullptr,
+            nullptr, nullptr,
+            E.d_ver_accepted, E.d_ver_corr_tok,
+            nullptr, nullptr, nullptr,
+            E.d_ver_noeos_tok, nullptr, 0, 0,
+            use_splitv_p1_b ? E.d_ver_p1_max_l : nullptr,
+            use_splitv_p1_b ? E.d_ver_p1_argmax : nullptr,
+            use_splitv_p1_b ? E.d_ver_p1_noeos : nullptr,
+            nullptr, nullptr, nullptr, nullptr);
+      } else if (hd_lenient_on) {
         strata::hyperdrive::launch_hd_verify_pass1<SlotSpecParams>(
             E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
             E.d_slot_spec_params, nullptr, 0, 0,
@@ -7054,6 +7416,18 @@ struct StrataSpecDevLoop {
           hd_lenient_on ? E.hd_spec_rt.d_ver_draft_l : nullptr,
           hd_lenient_on ? E.hd_spec_rt.d_streak : nullptr,
           hd_lenient_on ? E.hd_spec_rt.d_tel : nullptr);
+      if (async_gram_on) {
+        k_bsdl_gm_finalize_round_batch<<<static_cast<unsigned>(B), 64, 0, st>>>(
+            d_b_ctl, E.d_b_m_acc, d_b_gen_ids, E.gm_rt.d_fail_closed, d_gm_force_stop, h_loop,
+            d_gm_b_round_n, d_gm_b_round_toks,
+            E.df2.d_b_pos0, E.df2.d_b_inj_slot_id, S,
+            E.d_sdl_hist_len, kMaxBatchSlots + 1);
+        neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(B), 64, 0, st>>>(
+            E.gm_rt.d_cur_epoch, B, E.d_b_slot_ids,
+            d_gm_b_round_n, d_gm_b_round_toks, neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
+            0, E.gm_rt.d_fail_closed);
+      }
       if (dyn_on) {
         k_df2_dyn_ctx_append_toks<<<static_cast<unsigned>(B), 256, 0, st>>>(
             d_b_gen_ids, BatchSpecDevLoopCtl::kMaxToksPerSlot, E.d_b_m_acc, 0, &d_b_ctl->gen_cnt[0],
@@ -7096,6 +7470,7 @@ struct StrataSpecDevLoop {
     ge_bhip.hd_short_lm_ptr  = cur_hd_short_lm;
     ge_bhip.mix1_rot_ptr     = cur_mix1_rot;
     ge_bhip.lru_tick         = ++lru_clock;
+    ge_bhip.gm_arena_ptr     = cur_gm_arena;
     ge_bhip.aql_loop         = loop;
     auto res_bhip = batch_graphs.emplace(key, ge_bhip);
     fprintf(stderr, "[STRATA-SPEC-DEVLOOP-HIP] Captured BATCHED persistent %s loop (B=%d, K=%d, S=%d, M=%d, T=%d, batch_sfx=%d, hd_len=%d, pkts=%d)\n",
@@ -7176,14 +7551,54 @@ struct StrataSpecDevLoop {
       k_bsdl_prep_verify<<<static_cast<unsigned>(B), 32, 0, E.stream>>>(
           d_b_ctl, E.df2.d_b_anchor_tok, E.df2.d_b_pos0, E.df2.d_b_drafts_out, E.df2.d_b_n_valid,
           E.d_b_pos, E.d_step_toks, E.d_ver_row_draft_tok);
+      if (async_gram_on) {
+        k_bsdl_gm_prep_batch<<<static_cast<unsigned>(B), 64, 0, E.stream>>>(
+            d_b_ctl, S, d_gm_b_row_offsets, d_gm_b_row_counts, d_gm_b_lane_is_tree, d_gm_b_tree_parent);
+        neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(B), 64, 0, E.stream>>>(
+            E.gm_rt.arena_dev_ptr(), B, E.d_b_slot_ids,
+            E.gm_rt.d_slot_active, E.gm_rt.d_slot_gen,
+            d_gm_b_row_offsets, d_gm_b_row_counts,
+            E.d_step_toks, d_gm_b_tree_parent, d_gm_b_lane_is_tree,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks);
+        neutr_grammar::k_neutr_grammar_publish_release<<<1, 32, 0, E.stream>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, B, M_tot, nullptr);
+      }
       if (ple_enabled) {
         k_bsdl_ple_lookup_batch<<<static_cast<unsigned>(M_tot), 512, 0, E.stream>>>(
             E.d_step_toks, d_b_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
       }
-      const int32_t ver_lm_mode_b = hd_short_direct ? 7 : (hd_lenient_on ? 4 : 5);
+      const int32_t ver_lm_mode_b = async_gram_on ? 4 : (hd_short_direct ? 7 : (hd_lenient_on ? 4 : 5));
       E.enqueue_cuda_forward_batch(M_tot, ver_lm_mode_b, true, false, true, S, 0, false, 0,
                                    nullptr, nullptr, -1, nullptr, nullptr, nullptr, T, nullptr);
-      if (hd_lenient_on && !hd_short_direct) {
+      if (async_gram_on) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1, 32, 0, E.stream>>>(
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, d_gm_force_stop,
+            E.gm_rt.wall_clock_khz);
+        neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<dim3(static_cast<unsigned>((E.cfg.vocab + 255) / 256), static_cast<unsigned>(M_tot)), 256, 0, E.stream>>>(
+            E.d_logits, E.cfg.vocab, E.cfg.vocab, 0,
+            E.gm_rt.arena_dev_ptr(), E.gm_rt.d_cur_epoch, E.gm_rt.d_fail_closed, -1.0e30f, d_gm_force_stop);
+        const bool use_splitv_p1_b = (M_tot <= 24 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
+        if (use_splitv_p1_b) {
+          k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_tot)), 256, 0, E.stream>>>(
+              E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
+              E.d_slot_spec_params, nullptr, 0, 0,
+              E.d_flm_val, E.d_flm_idx, E.d_flm_ne_val, E.d_flm_ne_idx);
+          k_spec_verify_pass1_reduce<<<static_cast<unsigned>(M_tot), 32, 0, E.stream>>>(
+              E.d_flm_val, E.d_flm_idx, E.d_flm_ne_val, E.d_flm_ne_idx, M_tot,
+              E.d_ver_p1_max_l, E.d_ver_p1_argmax, E.d_ver_p1_noeos, nullptr);
+        }
+        k_spec_verify_logits_batch<<<static_cast<unsigned>(M_tot), 256, 0, E.stream>>>(
+            E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
+            E.d_slot_spec_params, E.d_ver_row_draft_tok, nullptr,
+            nullptr, nullptr,
+            E.d_ver_accepted, E.d_ver_corr_tok,
+            nullptr, nullptr, nullptr,
+            E.d_ver_noeos_tok, nullptr, 0, 0,
+            use_splitv_p1_b ? E.d_ver_p1_max_l : nullptr,
+            use_splitv_p1_b ? E.d_ver_p1_argmax : nullptr,
+            use_splitv_p1_b ? E.d_ver_p1_noeos : nullptr,
+            nullptr, nullptr, nullptr, nullptr);
+      } else if (hd_lenient_on && !hd_short_direct) {
         strata::hyperdrive::launch_hd_verify_pass1<SlotSpecParams>(
             E.d_logits, E.cfg.vocab, M_tot, S, nullptr, nullptr,
             E.d_slot_spec_params, nullptr, 0, 0,
@@ -7205,6 +7620,18 @@ struct StrataSpecDevLoop {
           hd_lenient_on ? E.hd_spec_rt.d_ver_draft_l : nullptr,
           hd_lenient_on ? E.hd_spec_rt.d_streak : nullptr,
           hd_lenient_on ? E.hd_spec_rt.d_tel : nullptr);
+      if (async_gram_on) {
+        k_bsdl_gm_finalize_round_batch<<<static_cast<unsigned>(B), 64, 0, E.stream>>>(
+            d_b_ctl, E.d_b_m_acc, d_b_gen_ids, E.gm_rt.d_fail_closed, d_gm_force_stop, h_loop,
+            d_gm_b_round_n, d_gm_b_round_toks,
+            E.df2.d_b_pos0, E.df2.d_b_inj_slot_id, S,
+            E.d_sdl_hist_len, kMaxBatchSlots + 1);
+        neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(B), 64, 0, E.stream>>>(
+            E.gm_rt.d_cur_epoch, B, E.d_b_slot_ids,
+            d_gm_b_round_n, d_gm_b_round_toks, neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS,
+            E.gm_rt.d_slot_commit_seq, E.gm_rt.d_slot_emitted_count, E.gm_rt.d_slot_emitted_toks,
+            0, E.gm_rt.d_fail_closed);
+      }
       // [Galaxy G2.2] Per-slot on-device dynamic p_min emit/ms bandit update (opt-in STRATA_DYN_PMIN=1)
       if (dyn_pmin_state.enabled && dyn_pmin_state.d_slots != nullptr) {
         k_galaxy_update_pmin<<<1, 64, 0, E.stream>>>(
@@ -7289,7 +7716,7 @@ struct StrataSpecDevLoop {
     // [W12-C] Release cudaGraph_t template immediately after instantiate (-24% host RAM; never updated!)
     cudaGraphDestroy(g);
     g = nullptr;
-    auto res = batch_graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, nullptr, nullptr, nullptr, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, nullptr, nullptr, nullptr, 0.0f, 0.0f, ++lru_clock});
+    auto res = batch_graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, nullptr, nullptr, nullptr, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, nullptr, nullptr, nullptr, 0.0f, 0.0f, ++lru_clock, cur_gm_arena});
     fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured BATCHED conditional WHILE graph (B=%d, K=%d, S=%d, M=%d, T=%d, df_v=%d, dyn_ctx=%d, batch_sfx=%d, hd_len=%d, hd_short=%d)\n",
             B, K, S, M_tot, T, df_lm.rows, dyn_on ? 1 : 0, batch_sfx_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_short_direct ? 1 : 0);
     return &res.first->second;
@@ -7307,6 +7734,9 @@ struct StrataSpecDevLoop {
     if (!eng || slot_id < 0 || slot_id >= E.batch_pool_cap) return -1;
     if (draft_k < 3 || draft_k >= kDf2MaxBlock || max_rounds < 1 || token_budget < 1) return -1;
     if (sp.accept_top_k > 1 || sp.grammar_row_base >= 0 || sp.slot_max_k < 0) return -1;
+    const bool async_gram_req = ((sp.think_mask_flags & kMaskBitAsyncGrammar) != 0);
+    if (async_gram_req && (!E.gm_rt.initialized || !E.d_logits || !ensure_gm_devloop_bufs())) return -1;
+    const bool async_gram_on = (async_gram_req && E.gm_rt.initialized);
     static const bool sampled_devloop_en = []() {
       const char* ev = getenv("STRATA_SAMPLED_DEVLOOP");
       return !(ev && atoi(ev) == 0);
@@ -7316,19 +7746,19 @@ struct StrataSpecDevLoop {
                        !E.d_ver_row_q_ids || !E.d_ver_row_q_probs)) {
       return -1;
     }
-    if (!is_sampled && (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate)) return -1;
+    if (!is_sampled && !async_gram_on && (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate)) return -1;
     const bool hd_lenient_rb =
-        (!is_sampled && E.hd_spec_rt.cfg.is_lenient_active() &&
+        (!async_gram_on && !is_sampled && E.hd_spec_rt.cfg.is_lenient_active() &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
          E.d_ver_p1_max_l != nullptr && E.d_ver_p1_argmax != nullptr &&
          (kSdlMaxExtK + 1) <= E.hd_spec_rt.max_ver_m);
     const bool hd_sampled_boost_rb =
-        (is_sampled && E.hd_spec_rt.cfg.is_lenient_active() && sampled_hd_soft_boost_enabled());
+        (!async_gram_on && is_sampled && E.hd_spec_rt.cfg.is_lenient_active() && sampled_hd_soft_boost_enabled());
     const bool allow_short_direct_rb =
 #ifdef STRATA_HIP_AMD
         false;
 #else
-        (!is_sampled && E.target_lm_shortlist.active && E.lm_head_target_short.ptr != nullptr &&
+        (!async_gram_on && !is_sampled && E.target_lm_shortlist.active && E.lm_head_target_short.ptr != nullptr &&
          (kSdlMaxExtK + 1) <= E.target_lm_shortlist.max_M &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
          E.d_ver_p1_max_l != nullptr && E.d_ver_p1_argmax != nullptr &&
@@ -7336,7 +7766,7 @@ struct StrataSpecDevLoop {
          E.grammar_bitmap_cap == 0);
 #endif
     if (hd_lenient_rb && !allow_short_direct_rb && !E.d_logits) return -1;
-    if (!is_sampled && !hd_lenient_rb && !allow_short_direct_rb && E.target_lm_shortlist.active &&
+    if (!async_gram_on && !is_sampled && !hd_lenient_rb && !allow_short_direct_rb && E.target_lm_shortlist.active &&
         (sp.think_mask_flags != 0 || sp.ban_tok_id >= 0)) return -1;
     if (!E.d_slot_spec_params || !E.df2.loaded || !E.df2.enabled || !E.df2.d_b_kc) return -1;
     if (static_cast<size_t>(slot_id) >= E.df2.slot_kv_len.size() || E.df2.slot_kv_len[slot_id] != pos0) return -1;
@@ -7512,7 +7942,7 @@ struct StrataSpecDevLoop {
     }
 
     const int32_t fused_topk_mode_rb =
-        (is_sampled && !hd_lenient_rb && strata_lm_fused_sampled_topk_enabled() &&
+        (!async_gram_on && is_sampled && !hd_lenient_rb && strata_lm_fused_sampled_topk_enabled() &&
          sp.top_k >= 1 && sp.top_k <= 64 &&
          E.lm_head.qtype == GGML_NVFP4 && (E.lm_head.cols & 63) == 0 &&
          (E.lm_head.p6_dense_active ? ((E.lm_head.cols & 255) == 0) : ((E.lm_head.row_bytes & 15) == 0)) &&
@@ -7527,9 +7957,9 @@ struct StrataSpecDevLoop {
     bool eff_hd_trust_burst_on = hd_trust_burst_on;
     bool eff_hop2_cascade_on = hop2_cascade_on;
     bool eff_hop2_selfkv_on  = hop2_selfkv_on;
-    GraphEntry* ge = get_or_build(K, T, eff_tree_mode, is_sampled, adapt_mode, df_lm, df_vmap, rescore_lm_rb, allow_short_direct_rb, false, fused_topk_mode_rb);
+    GraphEntry* ge = get_or_build(K, T, eff_tree_mode, is_sampled, adapt_mode, df_lm, df_vmap, rescore_lm_rb, allow_short_direct_rb, false, fused_topk_mode_rb, async_gram_on, async_gram_on ? slot_id : 0);
     if ((!ge || !entry_ready(*ge)) && any_burst_on) {
-      ge = get_or_build(K, T, eff_tree_mode, is_sampled, adapt_mode, df_lm, df_vmap, rescore_lm_rb, allow_short_direct_rb, true, fused_topk_mode_rb);
+      ge = get_or_build(K, T, eff_tree_mode, is_sampled, adapt_mode, df_lm, df_vmap, rescore_lm_rb, allow_short_direct_rb, true, fused_topk_mode_rb, async_gram_on, async_gram_on ? slot_id : 0);
       if (ge && entry_ready(*ge)) {
         eff_hd_trust_burst_on = false;
         eff_hop2_cascade_on = false;
@@ -7539,6 +7969,10 @@ struct StrataSpecDevLoop {
     if (!ge || !entry_ready(*ge)) return -1;
 
     CUDA_CHECK(cudaMemcpyAsync(E.d_slot_spec_params, E.h_slot_spec_params, sizeof(SlotSpecParams), cudaMemcpyHostToDevice, E.stream));
+    if (async_gram_on) {
+      CUDA_CHECK(cudaMemsetAsync(d_gm_force_stop, 0, sizeof(int32_t), E.stream));
+      CUDA_CHECK(cudaMemsetAsync(E.gm_rt.d_fail_closed, 0, sizeof(uint32_t), E.stream));
+    }
 
     SpecDevLoopCtl c{};
     c.slot_id = slot_id;
@@ -7632,7 +8066,7 @@ struct StrataSpecDevLoop {
         (!is_sampled || (sampled_ovl_draft_enabled(df2_overlap_draft_enabled()) &&
                          sampled_ovl_buf.is_ready() &&
                          sampled_ovl_buf.d_ovl_slot_params != nullptr));
-    c.ovl_en = ((!eff_hd_trust_burst_on || !no_hd_ovl_with_tb_rb) && df2_overlap_draft_enabled() &&
+    c.ovl_en = (!async_gram_on && (!eff_hd_trust_burst_on || !no_hd_ovl_with_tb_rb) && df2_overlap_draft_enabled() &&
                 sampled_ovl_ok_rb && adapt_mode == 2 && T == 1 && K >= 6) ? 1 : 0;
     static const bool no_w2_zcal = []() {
       const char* ev = getenv("STRATA_NO_W2_ZCAL");
@@ -7695,11 +8129,19 @@ struct StrataSpecDevLoop {
 #else
     CUDA_CHECK(cudaGraphLaunch(ge->exec, E.stream));
 #endif
+    uint32_t h_gm_fc = 0u;
+    if (async_gram_on) {
+      CUDA_CHECK(cudaMemcpyAsync(&h_gm_fc, E.gm_rt.d_fail_closed, sizeof(uint32_t), cudaMemcpyDeviceToHost, E.stream));
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_ctl, d_ctl, sizeof(SpecDevLoopCtl), cudaMemcpyDeviceToHost, E.stream));
     CUDA_CHECK(cudaMemcpyAsync(h_gen_ids, d_gen_ids, static_cast<size_t>(max_new_toks) * sizeof(int32_t), cudaMemcpyDeviceToHost, E.stream));
     CUDA_CHECK(cudaStreamSynchronize(E.stream));
     const auto t1 = std::chrono::steady_clock::now();
     E.batch_async_tail_pending = false;
+    if (async_gram_on && h_gm_fc != 0u) {
+      if (out_eos_guard_saves) *out_eos_guard_saves = 0;
+      return -13;
+    }
 
     const int32_t n_gen = std::max<int32_t>(0, std::min<int32_t>(h_ctl->gen_cnt, eff_budget));
     if (n_gen > 0) {
@@ -7781,7 +8223,7 @@ struct StrataSpecDevLoop {
     Qwen38Engine& E = *eng;
     if (!eng || B < 2 || B > BatchSpecDevLoopCtl::kMaxB) return -1;
     if (draft_k < 2 || draft_k >= kDf2MaxBlock || max_rounds < 1 || out_stride < 4) return -1;
-    if (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate || !E.d_slot_spec_params) return -1;
+    if (!E.d_slot_spec_params) return -1;
     if (!E.df2.loaded || !E.df2.enabled || !E.df2.d_b_kc) return -1;
     const int32_t S = draft_k + 1;
     const int32_t M_tot = B * S;
@@ -7790,6 +8232,7 @@ struct StrataSpecDevLoop {
 
     const int32_t T0 = E.get_slot_loop_passes(slot_ids[0]);
     bool any_mask_b = false;
+    bool any_async_gram_b = false;
     for (int32_t b = 0; b < B; ++b) {
       const int32_t sid = slot_ids[b];
       if (sid < 0 || sid >= E.batch_pool_cap) return -1;
@@ -7797,14 +8240,25 @@ struct StrataSpecDevLoop {
       if (token_budgets[b] < 2) return -1;
       const auto& sp = sp_arr[b];
       if (sp.temp > 0.0f || sp.accept_top_k > 1 || sp.grammar_row_base >= 0 || sp.slot_max_k != 0) return -1;
+      if ((sp.think_mask_flags & kMaskBitAsyncGrammar) != 0) any_async_gram_b = true;
       if (sp.think_mask_flags != 0 || sp.ban_tok_id >= 0) any_mask_b = true;
       if (static_cast<size_t>(sid) >= E.df2.slot_kv_len.size() || E.df2.slot_kv_len[sid] != pos0s[b]) return -1;
       const int32_t eff_bud = std::min<int32_t>(token_budgets[b], std::min<int32_t>(out_stride, BatchSpecDevLoopCtl::kMaxToksPerSlot));
       const int32_t max_new = std::min<int32_t>(eff_bud, max_rounds * S);
       if (!E.ensure_slot_kv_mapped(sid, pos0s[b] + max_new + 64)) return -1;
     }
+    if (any_async_gram_b) {
+      if (!E.gm_rt.initialized || !E.d_logits || !ensure_gm_devloop_bufs() ||
+          B > neutr_grammar::NEUTR_GM_MAX_LANES ||
+          M_tot > neutr_grammar::NEUTR_GM_DEFAULT_MAX_PACKED_ROWS ||
+          M_tot > E.gm_rt.layout.max_packed_rows) {
+        return -1;
+      }
+    } else if (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate) {
+      return -1;
+    }
     const bool hd_lenient_bb =
-        (E.hd_spec_rt.cfg.is_lenient_active() &&
+        (!any_async_gram_b && E.hd_spec_rt.cfg.is_lenient_active() &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
          E.d_ver_p1_max_l != nullptr && E.d_ver_p1_argmax != nullptr &&
          M_tot <= E.hd_spec_rt.max_ver_m);
@@ -7812,7 +8266,7 @@ struct StrataSpecDevLoop {
 #ifdef STRATA_HIP_AMD
         false;
 #else
-        (E.target_lm_shortlist.active &&
+        (!any_async_gram_b && E.target_lm_shortlist.active &&
          E.lm_head_target_short.ptr != nullptr && M_tot <= E.target_lm_shortlist.max_M &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
          E.d_ver_p1_max_l != nullptr && E.d_ver_p1_argmax != nullptr &&
@@ -7820,7 +8274,7 @@ struct StrataSpecDevLoop {
          E.grammar_bitmap_cap == 0);
 #endif
     if (hd_lenient_bb && !allow_short_direct_bb && !E.d_logits) return -1;
-    if (!hd_lenient_bb && !allow_short_direct_bb && E.target_lm_shortlist.active && any_mask_b) return -1;
+    if (!any_async_gram_b && !hd_lenient_bb && !allow_short_direct_bb && E.target_lm_shortlist.active && any_mask_b) return -1;
     if (!E.df2.ensure_feat_cap(M_tot)) return -1;
     if (E.loop_pack.loaded && T0 >= 2 && M_tot > E.loop_pack.scratch_cap_m) {
       bool lp_realloc = false;
@@ -7859,11 +8313,15 @@ struct StrataSpecDevLoop {
     // Populate h_slot_spec_params BEFORE get_or_build_batch so capture-time slmc_think_ok & graph key see live sp_arr!
     memcpy(E.h_slot_spec_params, sp_arr, static_cast<size_t>(B) * sizeof(SlotSpecParams));
     const RawMatrixDesc* rescore_lm_bb = (use_w2 || use_short) ? &full_df_lm : nullptr;
-    GraphEntry* ge = get_or_build_batch(B, draft_k, T0, df_lm, df_vmap, rescore_lm_bb, allow_short_direct_bb);
+    GraphEntry* ge = get_or_build_batch(B, draft_k, T0, df_lm, df_vmap, rescore_lm_bb, allow_short_direct_bb, any_async_gram_b);
     if (!ge || !entry_ready(*ge)) return -1;
 
     CUDA_CHECK(cudaMemcpyAsync(E.d_slot_spec_params, E.h_slot_spec_params,
                                static_cast<size_t>(B) * sizeof(SlotSpecParams), cudaMemcpyHostToDevice, E.stream));
+    if (any_async_gram_b) {
+      CUDA_CHECK(cudaMemsetAsync(d_gm_force_stop, 0, sizeof(int32_t), E.stream));
+      CUDA_CHECK(cudaMemsetAsync(E.gm_rt.d_fail_closed, 0, sizeof(uint32_t), E.stream));
+    }
 
     BatchSpecDevLoopCtl c{};
     c.B = B;
@@ -7930,6 +8388,10 @@ struct StrataSpecDevLoop {
 #else
     CUDA_CHECK(cudaGraphLaunch(ge->exec, E.stream));
 #endif
+    uint32_t h_gm_fc_b = 0u;
+    if (any_async_gram_b) {
+      CUDA_CHECK(cudaMemcpyAsync(&h_gm_fc_b, E.gm_rt.d_fail_closed, sizeof(uint32_t), cudaMemcpyDeviceToHost, E.stream));
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_b_ctl, d_b_ctl, sizeof(BatchSpecDevLoopCtl), cudaMemcpyDeviceToHost, E.stream));
     CUDA_CHECK(cudaMemcpyAsync(h_b_gen_ids, d_b_gen_ids,
                                static_cast<size_t>(B) * BatchSpecDevLoopCtl::kMaxToksPerSlot * sizeof(int32_t),
@@ -7937,6 +8399,13 @@ struct StrataSpecDevLoop {
     CUDA_CHECK(cudaStreamSynchronize(E.stream));
     const auto t1 = std::chrono::steady_clock::now();
     E.batch_async_tail_pending = false;
+    if (any_async_gram_b && h_gm_fc_b != 0u) {
+      for (int32_t b = 0; b < B; ++b) {
+        out_counts[b] = 0;
+        if (out_eos_guard_saves) out_eos_guard_saves[b] = 0;
+      }
+      return -13;
+    }
 
     for (int32_t b = 0; b < B; ++b) {
       const int32_t sid = slot_ids[b];
@@ -8170,7 +8639,8 @@ struct SparseSelfSpecState {
     Qwen38Engine& E = *eng;
     if (slot_id < 0 || slot_id >= E.batch_pool_cap) return -1;
     if (E.get_slot_loop_passes(slot_id) != 1) return -1;  // T=1 standard path
-    if (token_budget < 1 || sp_in.grammar_row_base >= 0) return -1;
+    if (token_budget < 1 || sp_in.grammar_row_base >= 0 ||
+        ((sp_in.think_mask_flags & kMaskBitAsyncGrammar) != 0)) return -1;
     if (E.batch_ver_cap < kMaxVerifyM || !E.d_logits || !E.d_flm_margin ||
         !E.d_ver_accepted || !E.d_ver_corr_tok || !E.d_ver_noeos_tok ||
         !E.d_slot_spec_params || !E.d_b_gdn_S || !E.d_b_gdn_conv) {

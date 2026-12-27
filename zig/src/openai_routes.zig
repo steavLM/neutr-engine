@@ -19,10 +19,28 @@ const agent_feed = @import("agent_feed.zig");
 const tool_shield = @import("tool_id_shield.zig");
 const orbital_routes = @import("orbital_routes.zig");
 const admin_routes = @import("admin_routes.zig");
+const grammar_req = @import("grammar_request.zig");
 
 const ServerCtx = server_ctx.ServerCtx;
 const sendJson = server_ctx.sendJson;
 const sendErrorJson = server_ctx.sendErrorJson;
+
+fn exactPrefixParseErrMsg(err: http_common.ExactPrefixParseError) []const u8 {
+    return switch (err) {
+        error.InvalidRequireExactPrefix => "Invalid require_exact_prefix: expected boolean",
+        error.InvalidParentPrefixId => "Invalid parent_prefix_id: expected non-empty string (<= 256 bytes)",
+        error.InvalidRequireExactPrefixTokens => "Invalid require_exact_prefix_tokens: expected positive integer >= 1",
+    };
+}
+
+fn submitErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ExactPrefixTokensExceedPrompt => "require_exact_prefix_tokens exceeds prompt token count",
+        error.ConflictingGrammarConstraints => "Conflicting response_format and tool grammar constraints",
+        error.AsyncGrammarDisabled => "Structured output grammar is disabled (--async-grammar off)",
+        else => server_ctx.visionErrorMessage(err),
+    };
+}
 
 const StreamEmitter = struct {
     allocator: std.mem.Allocator,
@@ -156,13 +174,26 @@ pub fn handleOpenAiGeneration(
     var req_prefill_only = server_ctx.jsonBool(obj, "prefill_only", false);
     var req_ephemeral_prefix = server_ctx.jsonBool(obj, "ephemeral", false);
     var req_prefix_id: ?[]const u8 = server_ctx.jsonNonEmptyStr(obj, "prefix_id");
-    if (obj.get("extra_body")) |eb| {
-        if (eb == .object) {
-            if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(eb.object, "prefill_only", false);
-            if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(eb.object, "ephemeral", false);
-            if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(eb.object, "prefix_id");
-        }
+    const extra_obj: ?std.json.ObjectMap = if (obj.get("extra_body")) |eb|
+        (if (eb == .object) eb.object else null)
+    else
+        null;
+    if (extra_obj) |ebo| {
+        if (!req_prefill_only) req_prefill_only = server_ctx.jsonBool(ebo, "prefill_only", false);
+        if (!req_ephemeral_prefix) req_ephemeral_prefix = server_ctx.jsonBool(ebo, "ephemeral", false);
+        if (req_prefix_id == null) req_prefix_id = server_ctx.jsonNonEmptyStr(ebo, "prefix_id");
     }
+    const exact_prefix_opts = http_common.parseExactPrefixOpts(obj, extra_obj, null) catch |err| {
+        sendErrorJson(allocator, writer, 400, exactPrefixParseErrMsg(err), "invalid_request_error") catch {};
+        return;
+    };
+    var grammar_spec = grammar_req.parseOpenAiChatRequest(allocator, obj) catch |err| {
+        const st: u16 = if (err == error.OutOfMemory) 500 else 400;
+        const etype = if (st == 500) "server_error" else "invalid_request_error";
+        sendErrorJson(allocator, writer, st, grammar_req.errorMessage(err), etype) catch {};
+        return;
+    };
+    defer grammar_spec.deinit(allocator);
     const prefill_only = req_prefill_only or (max_tokens_i64 == 0);
     const prefix_tag_hash = admin_routes.hashPrefixId(req_prefix_id);
 
@@ -641,6 +672,8 @@ pub fn handleOpenAiGeneration(
         .prefill_only = prefill_only,
         .ephemeral_prefix = req_ephemeral_prefix,
         .prefix_tag_hash = prefix_tag_hash,
+        .exact_prefix_opts = exact_prefix_opts,
+        .grammar_spec = grammar_spec,
         .domain_sig_override = board_cluster_sig,
         .team_hash = agent_meta.team_hash,
         .session_id = req_session_id,
@@ -655,7 +688,7 @@ pub fn handleOpenAiGeneration(
             .mem_prov_spans = orb_spans_owned orelse &.{},
         } else null,
     }) catch |err| {
-        sendErrorJson(allocator, writer, 400, server_ctx.visionErrorMessage(err), "invalid_request_error") catch {};
+        sendErrorJson(allocator, writer, 400, submitErrorMessage(err), "invalid_request_error") catch {};
         return;
     };
     defer {
@@ -716,6 +749,12 @@ fn writeNonStreamingResponse(
         switch (ev) {
             .admitted, .think_open, .think_close, .tool_call_open, .tool_call_close => {},
             .delta => |s| allocator.free(s),
+            .prefix_miss => |miss| {
+                var msg_buf: [256]u8 = undefined;
+                const msg = http_common.formatPrefixMissMessage(&msg_buf, miss);
+                server_ctx.sendErrorJsonWithCode(allocator, writer, 409, msg, "conflict_error", "prefix_cache_miss") catch {};
+                return;
+            },
             .err => |msg| {
                 defer allocator.free(msg);
                 const err_code: u16 = if (std.mem.eql(u8, msg, "HotswapDisabled")) 409 else 500;
@@ -905,6 +944,12 @@ fn writeStreamingResponse(
         }
         if (http_common.isClientDisconnected(conn.stream.handle)) return;
     }
+    if (first_ev == .prefix_miss) {
+        var msg_buf: [256]u8 = undefined;
+        const msg = http_common.formatPrefixMissMessage(&msg_buf, first_ev.prefix_miss);
+        server_ctx.sendErrorJsonWithCode(allocator, writer, 409, msg, "conflict_error", "prefix_cache_miss") catch {};
+        return;
+    }
     if (first_ev == .err) {
         defer allocator.free(first_ev.err);
         const err_code: u16 = if (std.mem.eql(u8, first_ev.err, "HotswapDisabled")) 409 else 500;
@@ -1025,6 +1070,7 @@ fn writeStreamingResponse(
             if (is_chat) stream_parser.onToolCallClose(&emitter) catch return;
         },
         .done => |ds| done_stats = ds,
+        .prefix_miss => unreachable,
         .err => unreachable,
     }
 
@@ -1065,6 +1111,20 @@ fn writeStreamingResponse(
             .done => |ds| {
                 done_stats = ds;
                 break;
+            },
+            .prefix_miss => |miss| {
+                var msg_buf: [256]u8 = undefined;
+                const msg = http_common.formatPrefixMissMessage(&msg_buf, miss);
+                sse_buf.clearRetainingCapacity();
+                const sw = sse_buf.writer();
+                sw.writeAll("{\"error\":{\"message\":") catch return;
+                std.json.stringify(msg, .{}, sw) catch return;
+                sw.writeAll(",\"type\":\"conflict_error\",\"code\":\"prefix_cache_miss\"}}") catch return;
+                sse_frame_buf.clearRetainingCapacity();
+                http_common.appendSseDataFrame(&sse_frame_buf, sse_buf.items) catch {};
+                sse_frame_buf.appendSlice("data: [DONE]\n\n") catch {};
+                writer.writeAll(sse_frame_buf.items) catch {};
+                return;
             },
             .err => |msg| {
                 defer allocator.free(msg);
@@ -1198,5 +1258,194 @@ test "OpenAI usage JSON emits completion_tokens_details.reasoning_tokens" {
         try std.testing.expectEqual(@as(i64, @intCast(tc.cached)), pdet.get("cached_tokens").?.integer);
         const cdet = obj.get("completion_tokens_details").?.object;
         try std.testing.expectEqual(@as(i64, @intCast(tc.reasoning)), cdet.get("reasoning_tokens").?.integer);
+    }
+}
+
+test "openai_routes: prefix_miss emits HTTP 409 conflict_error prefix_cache_miss before SSE 200 headers" {
+    const alloc = std.testing.allocator;
+    const MockFree = struct {
+        fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    var lib: @import("cabi.zig").StrataLib = undefined;
+    lib.strata_prefix_free = &MockFree.freeFn;
+
+    var grace_suf = try @import("grace_soc.zig").GraceSlotSuffixPool.init(alloc, 2, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try @import("grace_soc.zig").GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+
+    var eng = eng_mod.NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&dummy),
+        .model_cfg = .{ .n_layers = 40, .vocab = 16, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 },
+        .tokenizer = undefined,
+        .cfg = .{ .served_models = &.{"qwen4"} },
+        .created_ts = 0,
+        .max_slots = 2,
+        .prefix_cache = eng_mod.PrefixCache.init(alloc, &lib, @ptrCast(&dummy), 4, 2, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = @import("agent_park_branch.zig").AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = @import("agent_park_branch.zig").BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*eng_mod.GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = undefined,
+        .host_grammar_scratch = &.{},
+    };
+    defer {
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    var ctx = ServerCtx{
+        .allocator = alloc,
+        .engine = &eng,
+        .valid_keys = &.{},
+        .req_counter = std.atomic.Value(u64).init(1),
+    };
+
+    const sock = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    defer std.posix.close(sock);
+    const conn = std.net.Server.Connection{
+        .stream = .{ .handle = sock },
+        .address = undefined,
+    };
+
+    // 1. Non-streaming HTTP 409 conflict_error + code: prefix_cache_miss
+    {
+        const req = try alloc.create(eng_mod.GenRequest);
+        req.* = .{
+            .allocator = alloc,
+            .ref_count = std.atomic.Value(u32).init(1),
+            .prompt_tokens = try alloc.dupe(i32, &.{ 1, 2, 3, 4 }),
+            .n_gen = 8,
+            .temperature = 0.0,
+            .top_p = 1.0,
+            .top_k = 0,
+            .min_p = 0.0,
+            .repetition_penalty = 1.0,
+            .stops = try alloc.alloc([]u8, 0),
+            .is_chat = true,
+            .started_in_think = false,
+            .in_thinking = false,
+            .want_spec = false,
+            .needs_sampling = false,
+            .prng = std.Random.DefaultPrng.init(1),
+            .event_q = eng_mod.EventQueue.init(alloc),
+            .cancelled = std.atomic.Value(bool).init(false),
+            .gen_ids = std.ArrayList(i32).init(alloc),
+            .seen_tokens = std.AutoHashMap(i32, void).init(alloc),
+            .pending_raw = std.ArrayList(u8).init(alloc),
+            .decoded_text = std.ArrayList(u8).init(alloc),
+            .emitted_text = std.ArrayList(u8).init(alloc),
+        };
+        defer req.release();
+        req.event_q.push(.{ .prefix_miss = .{
+            .matched_tokens = 2,
+            .required_tokens = 4,
+            .prompt_tokens = 4,
+        } });
+
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        writeNonStreamingResponse(alloc, &ctx, conn, out.writer(), req, true, "chatcmpl-1", 1, "qwen4", "0123456789ab", null, null, false);
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 409 Conflict\r\n"));
+        const sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[sep + 4 ..], .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("conflict_error", err_obj.get("type").?.string);
+        try std.testing.expectEqualStrings("prefix_cache_miss", err_obj.get("code").?.string);
+    }
+
+    // 2. Streaming HTTP 409 conflict_error BEFORE any HTTP/1.1 200 OK SSE headers
+    {
+        const req = try alloc.create(eng_mod.GenRequest);
+        req.* = .{
+            .allocator = alloc,
+            .ref_count = std.atomic.Value(u32).init(1),
+            .prompt_tokens = try alloc.dupe(i32, &.{ 1, 2, 3, 4 }),
+            .n_gen = 8,
+            .temperature = 0.0,
+            .top_p = 1.0,
+            .top_k = 0,
+            .min_p = 0.0,
+            .repetition_penalty = 1.0,
+            .stops = try alloc.alloc([]u8, 0),
+            .is_chat = true,
+            .started_in_think = false,
+            .in_thinking = false,
+            .want_spec = false,
+            .needs_sampling = false,
+            .prng = std.Random.DefaultPrng.init(1),
+            .event_q = eng_mod.EventQueue.init(alloc),
+            .cancelled = std.atomic.Value(bool).init(false),
+            .gen_ids = std.ArrayList(i32).init(alloc),
+            .seen_tokens = std.AutoHashMap(i32, void).init(alloc),
+            .pending_raw = std.ArrayList(u8).init(alloc),
+            .decoded_text = std.ArrayList(u8).init(alloc),
+            .emitted_text = std.ArrayList(u8).init(alloc),
+        };
+        defer req.release();
+        req.event_q.push(.{ .prefix_miss = .{
+            .parent_not_found = true,
+            .prompt_tokens = 4,
+        } });
+
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        writeStreamingResponse(alloc, &ctx, conn, out.writer(), req, true, "chatcmpl-2", 1, "qwen4", "0123456789ab", false, null, null, false);
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 409 Conflict\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "200 OK") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "text/event-stream") == null);
+        const sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[sep + 4 ..], .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("conflict_error", err_obj.get("type").?.string);
+        try std.testing.expectEqualStrings("prefix_cache_miss", err_obj.get("code").?.string);
+    }
+
+    // 3. Invalid require_exact_prefix and malformed response_format return HTTP 400
+    for ([_][]const u8{
+        "{\"model\":\"qwen4\",\"require_exact_prefix\":\"true\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"model\":\"qwen4\",\"response_format\":{\"type\":\"bogus\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+    }) |bad_body| {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, bad_body, .{});
+        defer p.deinit();
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        handleOpenAiGeneration(alloc, &ctx, conn, out.writer(), p.value.object, .{}, null, null, true);
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "\"invalid_request_error\"") != null);
+    }
+}
+
+test "openai_routes: response_format json_object, json_schema, regex, and lark grammar parse cleanly" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        body: []const u8,
+        tag: std.meta.Tag(grammar_req.ParsedGrammarSpec),
+    }{
+        .{ .body = "{\"response_format\":{\"type\":\"json_object\"}}", .tag = .json_object },
+        .{ .body = "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}}}", .tag = .json_schema },
+        .{ .body = "{\"response_format\":{\"type\":\"regex\",\"regex\":\"^[a-z]+$\"}}", .tag = .regex },
+        .{ .body = "{\"response_format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"grammar\":\"start: \\\"ok\\\"\"}}", .tag = .cfg_lark },
+    };
+    for (cases) |c| {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, c.body, .{});
+        defer p.deinit();
+        var spec = try grammar_req.parseOpenAiChatRequest(alloc, p.value.object);
+        defer spec.deinit(alloc);
+        try std.testing.expectEqual(c.tag, std.meta.activeTag(spec));
     }
 }

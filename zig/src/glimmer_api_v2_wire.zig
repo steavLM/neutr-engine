@@ -24,6 +24,7 @@
 const std = @import("std");
 const radix = @import("glimmer_radix_prefix.zig");
 const pda_mod = @import("glimmer_grammar_pda.zig");
+const grammar_req = @import("grammar_request.zig");
 const tok_mod = @import("tokenizer.zig");
 
 // =============================================================================
@@ -787,6 +788,8 @@ pub const TextFormatKind = enum(u8) {
     text = 0,
     json_object = 1,
     json_schema = 2,
+    regex = 3,
+    grammar = 4,
 };
 
 pub const TextFormatSpec = struct {
@@ -1050,6 +1053,7 @@ pub const ResponsesRequest = struct {
     radix_resume: ?RadixResumeInfo = null,
     input_items: []ResponsesInputItem = &.{},
     text_format: TextFormatSpec = .{},
+    parsed_grammar: grammar_req.ParsedGrammarSpec = .none,
     reasoning_effort: ReasoningEffortV2 = .medium,
     reasoning_summary: ?[]u8 = null,
     tools_json: ?[]u8 = null,
@@ -1072,6 +1076,7 @@ pub const ResponsesRequest = struct {
         for (self.input_items) |*item| item.deinit(self.allocator);
         if (self.input_items.len > 0) self.allocator.free(self.input_items);
         self.text_format.deinit(self.allocator);
+        self.parsed_grammar.deinit(self.allocator);
         if (self.reasoning_summary) |rs| self.allocator.free(rs);
         if (self.tools_json) |tj| self.allocator.free(tj);
         self.tool_choice.deinit(self.allocator);
@@ -1303,38 +1308,31 @@ pub fn parseResponsesRequestEx(
     }
     req.input_items = try items.toOwnedSlice(allocator);
 
-    // Parse `text.format` (`text` | `json_object` | `json_schema`)
-    if (obj.get("text")) |tv| {
-        if (tv != .null) {
-            if (tv != .object) return error.InvalidTextFormat;
-            if (tv.object.get("format")) |fv| {
-                if (fv != .null) {
-                    if (fv != .object) return error.InvalidTextFormat;
-                    const type_v = fv.object.get("type") orelse return error.InvalidTextFormat;
-                    if (type_v != .string) return error.InvalidTextFormat;
-                    if (std.mem.eql(u8, type_v.string, "text")) {
-                        req.text_format.kind = .text;
-                    } else if (std.mem.eql(u8, type_v.string, "json_object")) {
-                        req.text_format.kind = .json_object;
-                        req.text_format.schema_json = try allocator.dupe(u8, "{\"type\":\"json_object\"}");
-                    } else if (std.mem.eql(u8, type_v.string, "json_schema")) {
-                        req.text_format.kind = .json_schema;
-                        if (fv.object.get("strict")) |sv| {
-                            if (sv == .bool) req.text_format.strict = sv.bool;
-                        }
-                        const schema_val = fv.object.get("schema") orelse return error.InvalidTextFormat;
-                        if (schema_val != .object) return error.InvalidTextFormat;
-                        var sb = std.ArrayListUnmanaged(u8){};
-                        errdefer sb.deinit(allocator);
-                        // Stringify ONLY `schema_val` so name/description changes never fragment CompiledSchemaCache!
-                        try std.json.stringify(schema_val, .{}, sb.writer(allocator));
-                        req.text_format.schema_json = try sb.toOwnedSlice(allocator);
-                    } else {
-                        return error.InvalidTextFormat;
-                    }
-                }
-            }
-        }
+    // Parse `text.format` (`text` | `json_object` | `json_schema` | `regex` | `grammar`/`lark`/`ebnf`)
+    // and optional `extra_body` / top-level `guided_*` constrained output specs via shared parser.
+    req.parsed_grammar = grammar_req.parseOpenAiResponsesRequest(allocator, obj) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidTextFormat,
+    };
+    switch (req.parsed_grammar) {
+        .none => {
+            req.text_format.kind = .text;
+        },
+        .json_object => {
+            req.text_format.kind = .json_object;
+            req.text_format.schema_json = try allocator.dupe(u8, "{\"type\":\"json_object\"}");
+        },
+        .json_schema => |js| {
+            req.text_format.kind = .json_schema;
+            req.text_format.strict = js.strict;
+            req.text_format.schema_json = try allocator.dupe(u8, js.schema_json);
+        },
+        .regex => {
+            req.text_format.kind = .regex;
+        },
+        .cfg_lark, .cfg_gbnf => {
+            req.text_format.kind = .grammar;
+        },
     }
 
     // Parse `reasoning` (`effort` + optional `summary`)
@@ -1603,6 +1601,8 @@ pub fn writeResponsesJson(writer: anytype, m: ResponsesObjectMeta) !void {
         .text => "text",
         .json_object => "json_object",
         .json_schema => "json_schema",
+        .regex => "regex",
+        .grammar => "grammar",
     };
     try std.json.stringify(fmt_str, .{}, writer);
     try writer.print("}}}},\"top_p\":{d:.4},\"usage\":{{\"input_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}},\"output_tokens\":{d},\"output_tokens_details\":{{\"reasoning_tokens\":{d}}},\"total_tokens\":{d}}}", .{
@@ -2824,4 +2824,73 @@ test "PR14: /v1/responses return_token_ids and token-level logprobs opt-in seria
         try std.testing.expect(lp_arr[1] == .null);
         try std.testing.expect(lp_arr[2] == .null);
     }
+}
+
+test "responses text.format and extra_body parse regex, lark, gbnf, and guided_choice constraints" {
+    const alloc = std.testing.allocator;
+
+    // 1. text.format regex
+    {
+        var req = try parseResponsesRequest(
+            alloc,
+            "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"regex\",\"pattern\":\"^[A-Z]{3}-[0-9]{2}$\"}}}",
+            VOCAB_SIZE,
+            null,
+        );
+        defer req.deinit();
+        try std.testing.expectEqual(TextFormatKind.regex, req.text_format.kind);
+        try std.testing.expect(req.parsed_grammar == .regex);
+        try std.testing.expectEqualStrings("^[A-Z]{3}-[0-9]{2}$", req.parsed_grammar.regex);
+    }
+
+    // 2. text.format lark grammar
+    {
+        var req = try parseResponsesRequest(
+            alloc,
+            "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"grammar\":\"start: \\\"yes\\\" | \\\"no\\\"\"}}}",
+            VOCAB_SIZE,
+            null,
+        );
+        defer req.deinit();
+        try std.testing.expectEqual(TextFormatKind.grammar, req.text_format.kind);
+        try std.testing.expect(req.parsed_grammar == .cfg_lark);
+    }
+
+    // 3. text.format gbnf grammar
+    {
+        var req = try parseResponsesRequest(
+            alloc,
+            "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"ebnf\",\"grammar\":\"root ::= \\\"ok\\\"\"}}}",
+            VOCAB_SIZE,
+            null,
+        );
+        defer req.deinit();
+        try std.testing.expectEqual(TextFormatKind.grammar, req.text_format.kind);
+        try std.testing.expect(req.parsed_grammar == .cfg_gbnf);
+    }
+
+    // 4. extra_body guided_choice -> regex
+    {
+        var req = try parseResponsesRequest(
+            alloc,
+            "{\"input\":\"hi\",\"extra_body\":{\"guided_choice\":[\"alpha\",\"beta\"]}}",
+            VOCAB_SIZE,
+            null,
+        );
+        defer req.deinit();
+        try std.testing.expectEqual(TextFormatKind.regex, req.text_format.kind);
+        try std.testing.expect(req.parsed_grammar == .regex);
+        try std.testing.expectEqualStrings("^(?:alpha|beta)$", req.parsed_grammar.regex);
+    }
+
+    // 5. Conflicting text.format + guided_regex fails closed
+    try std.testing.expectError(
+        error.InvalidTextFormat,
+        parseResponsesRequest(
+            alloc,
+            "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_object\"}},\"extra_body\":{\"guided_regex\":\"[0-9]+\"}}",
+            VOCAB_SIZE,
+            null,
+        ),
+    );
 }

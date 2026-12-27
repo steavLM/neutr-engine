@@ -28,8 +28,13 @@ const std = @import("std");
 const cabi = @import("cabi.zig");
 const hyperdrive = @import("hyperdrive.zig");
 const grammar_pda = @import("glimmer_grammar_pda.zig");
+const grammar_regex = @import("grammar_regex.zig");
+const grammar_worker = @import("grammar_mailbox_worker.zig");
 const api_v2 = @import("glimmer_api_v2_wire.zig");
 const tok_mod = @import("tokenizer.zig");
+
+/// Lossless async mid-graph grammar mailbox flag (bit 8, permitted on lossless :8085).
+pub const GLIMMER_W8_FLAG_ASYNC_GRAMMAR: u64 = cabi.GLIMMER_W8_FLAG_ASYNC_GRAMMAR;
 
 // Compile-time binary ABI parity lock across cabi.zig, glimmer_api_v2_wire.zig, and glimmer_grammar_pda.zig!
 comptime {
@@ -82,6 +87,11 @@ comptime {
     {
         @compileError("WAVE9_DEFAULT_LOSSLESS_FLAGS must remain strictly lossless (0 superluminal bits)");
     }
+    if ((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & cabi.GLIMMER_W8_SUPERLUMINAL_MASK) != 0 or
+        (GLIMMER_W8_FLAG_ASYNC_GRAMMAR & cabi.GLIMMER_W8_LOSSLESS_MASK) == 0)
+    {
+        @compileError("GLIMMER_W8_FLAG_ASYNC_GRAMMAR must remain strictly lossless (0 superluminal bits)");
+    }
     if ((cabi.GLIMMER_W11_ALL_SUPER_FLAGS & cabi.GLIMMER_W8_LOSSLESS_MASK) != 0 or
         (cabi.GLIMMER_W11_ALL_SUPER_FLAGS & ~cabi.GLIMMER_W8_SUPERLUMINAL_MASK) != 0)
     {
@@ -109,6 +119,7 @@ pub const Wave8Config = struct {
     no_tree64: bool = false,
     chunked_b64: bool = false,
     no_chunked_b64: bool = false,
+    async_grammar: bool = false,
     thought_gate: bool = false,
     turboquant: bool = false,
     lexhash: bool = false,
@@ -150,6 +161,7 @@ pub fn resolveWave8Flags(cfg: Wave8Config) Wave8Error!u64 {
     if (cfg.no_tree64) flags &= ~cabi.GLIMMER_W8_FLAG_TREE64_OMNITRIE;
     if (cfg.chunked_b64) flags |= cabi.GLIMMER_W8_FLAG_CHUNKED_BATCH_B64;
     if (cfg.no_chunked_b64) flags &= ~cabi.GLIMMER_W8_FLAG_CHUNKED_BATCH_B64;
+    if (cfg.async_grammar) flags |= GLIMMER_W8_FLAG_ASYNC_GRAMMAR;
     if (cfg.turboquant) flags |= cabi.GLIMMER_W8_FLAG_SUPER_TURBOQUANT_KV;
     if (cfg.lexhash) flags |= cabi.GLIMMER_W8_FLAG_SUPER_LEXHASH_QSA;
     if (cfg.thought_gate) flags |= cabi.GLIMMER_W8_FLAG_SUPER_THOUGHT_GATE;
@@ -165,8 +177,8 @@ pub fn resolveWave8Flags(cfg: Wave8Config) Wave8Error!u64 {
         }
     }
 
-    // Tighten valid_mask to ONLY defined lossless bits (0..7) and defined superluminal bits (Wave 8: 16..18, Wave 11: 19..23).
-    const defined_lossless_mask: u64 = 0x0000_0000_0000_00FF;
+    // Valid defined lossless bits (0..8, including async grammar) and superluminal bits (16..23).
+    const defined_lossless_mask: u64 = 0x0000_0000_0000_01FF;
     const defined_super_mask: u64 = 0x0000_0000_00FF_0000;
     const valid_mask: u64 = defined_lossless_mask | defined_super_mask;
     if ((flags & ~valid_mask) != 0) {
@@ -348,6 +360,7 @@ pub const Wave8Runtime = struct {
     penalties_cabi_available: bool = false,
     logprobs_cabi_available: bool = false,
     adaptive_k_cabi_available: bool = false,
+    async_grammar_cabi_available: bool = false,
     preclassify_ms: f64 = 0.0,
 
     // Zig-side observability counters
@@ -400,6 +413,11 @@ pub const Wave8Runtime = struct {
         return self.cabi_supported and
             self.logprobs_cabi_available and
             (self.active_flags & cabi.GLIMMER_W8_FLAG_GPU_PENALTIES) != 0;
+    }
+
+    pub fn asyncGrammarEnabled(self: *const Wave8Runtime) bool {
+        return self.async_grammar_cabi_available and
+            (self.active_flags & GLIMMER_W8_FLAG_ASYNC_GRAMMAR) != 0;
     }
 
     /// Thread-safe compile + refcounted SHA-256 cache lookup for WarpPDA schemas.
@@ -664,6 +682,7 @@ pub fn initWave8ForEngineWithTokenizer(
     const penalties_avail = (lib.glimmer_wave8_set_slot_penalties != null);
     const logprobs_avail = (lib.glimmer_wave8_set_slot_logprobs != null and lib.glimmer_wave8_get_slot_top_logprobs != null);
     const adaptive_k_avail = (lib.glimmer_wave8_set_slot_draft_k_hint != null);
+    const async_grammar_avail = (lib.glimmer_wave8_get_grammar_mailbox_ptr != null and lib.glimmer_wave8_set_slot_async_grammar != null);
 
     // 3. One-time boot vocab preclassification for sub-millisecond WarpPDA compilation!
     var vocab_pre: ?grammar_pda.VocabPreclassifier = null;
@@ -698,6 +717,7 @@ pub fn initWave8ForEngineWithTokenizer(
         .penalties_cabi_available = penalties_avail,
         .logprobs_cabi_available = logprobs_avail,
         .adaptive_k_cabi_available = adaptive_k_avail,
+        .async_grammar_cabi_available = async_grammar_avail,
         .preclassify_ms = preclassify_ms,
     };
 
@@ -858,6 +878,176 @@ pub fn unbindSlotWarpPda(
     if (lib.glimmer_wave8_set_slot_warp_pda) |set_pda| {
         _ = set_pda(eng, slot_id, null, 0, 0);
     }
+}
+
+// =============================================================================
+// Async Mid-Graph Grammar Mailbox C-ABI Wrappers & CPU WarpPDA Adapter
+// =============================================================================
+
+pub const GrammarMailboxArena = struct {
+    ptr: [*]u8,
+    len: usize,
+};
+
+pub fn getGrammarMailboxPtr(
+    lib: *const cabi.GlimmerCabi,
+    eng: *anyopaque,
+) ?GrammarMailboxArena {
+    const get_fn = lib.glimmer_wave8_get_grammar_mailbox_ptr orelse return null;
+    var byte_len: u64 = 0;
+    const raw = get_fn(eng, &byte_len) orelse return null;
+    if (byte_len == 0) return null;
+    return .{
+        .ptr = @ptrCast(raw),
+        .len = @intCast(byte_len),
+    };
+}
+
+pub fn setSlotAsyncGrammar(
+    lib: *const cabi.GlimmerCabi,
+    eng: *anyopaque,
+    slot_id: i32,
+    generation: u64,
+    enable: bool,
+) i32 {
+    const set_fn = lib.glimmer_wave8_set_slot_async_grammar orelse return cabi.GLIMMER_W8_ERR_UNSUPPORTED;
+    return set_fn(eng, slot_id, generation, if (enable) 1 else 0);
+}
+
+pub fn moveSlotAsyncGrammar(
+    lib: *const cabi.GlimmerCabi,
+    eng: *anyopaque,
+    dst_slot: i32,
+    src_slot: i32,
+) i32 {
+    const move_fn = lib.glimmer_wave8_move_slot_async_grammar orelse return cabi.GLIMMER_W8_ERR_UNSUPPORTED;
+    return move_fn(eng, dst_slot, src_slot);
+}
+
+pub fn getGrammarMailboxStats(
+    lib: *const cabi.GlimmerCabi,
+    eng: *const anyopaque,
+    out: *cabi.GlimmerAsyncGrammarStats,
+) i32 {
+    const stats_fn = lib.glimmer_wave8_get_grammar_mailbox_stats orelse return cabi.GLIMMER_W8_ERR_UNSUPPORTED;
+    return stats_fn(eng, out);
+}
+
+const WarpPdaCpuCtx = struct {
+    handle: grammar_pda.CompiledSchemaHandle,
+    cursor: grammar_pda.WarpPdaCursor,
+    finished: bool = false,
+
+    fn cloneFn(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!*anyopaque {
+        const src: *const WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
+        const copy = try allocator.create(WarpPdaCpuCtx);
+        _ = src.handle.entry.refs.fetchAdd(1, .monotonic);
+        copy.* = .{
+            .handle = src.handle,
+            .cursor = src.cursor,
+            .finished = src.finished,
+        };
+        return copy;
+    }
+
+    fn advanceTokenFn(
+        raw: *anyopaque,
+        vocab: *const grammar_regex.TokenVocabView,
+        tok_id: i32,
+    ) anyerror!grammar_worker.StepOutcome {
+        const self: *WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
+        if (self.finished) return .invalid;
+        const pda = self.handle.ptr();
+        const at_accept = (self.cursor.state == pda.table.accept_state and self.cursor.stack == 0);
+        if (tok_id >= 0 and vocab.isEosToken(@intCast(tok_id))) {
+            if (at_accept) {
+                self.finished = true;
+                return .finished;
+            }
+            return .invalid;
+        }
+        if (!pda.advanceCursor(&self.cursor, tok_id)) {
+            return .invalid;
+        }
+        return .advanced;
+    }
+
+    fn fillMaskFn(
+        raw: *anyopaque,
+        vocab: *const grammar_regex.TokenVocabView,
+        out_words: []u32,
+    ) anyerror!usize {
+        const self: *const WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
+        if (self.finished) return 0;
+        const pda = self.handle.ptr();
+        const ev = grammar_pda.evalStateValidClassesCpu(pda.table, self.cursor.state, self.cursor.stack);
+        const lim = @min(vocab.vocab_size, pda.token_trans_cls.len);
+        var count: usize = 0;
+
+        if (ev.valid_tok_count == 1 and ev.forced_tok_id >= 0) {
+            const ftid: usize = @intCast(ev.forced_tok_id);
+            if (ftid < lim) {
+                grammar_regex.setMaskBit(out_words, ftid);
+                count = 1;
+            }
+        } else if (ev.valid_tok_count > 0) {
+            for (0..lim) |tid| {
+                const cls = pda.token_trans_cls[tid];
+                if (((ev.valid_cls_mask[cls >> 5] >> @as(u5, @intCast(cls & 31))) & 1) != 0) {
+                    grammar_regex.setMaskBit(out_words, tid);
+                    count += 1;
+                }
+            }
+        }
+
+        if (self.cursor.state == pda.table.accept_state and self.cursor.stack == 0) {
+            for (vocab.eos_ids) |eid| {
+                const uid: usize = @intCast(eid);
+                if (uid < vocab.vocab_size and !grammar_regex.getMaskBit(out_words, uid)) {
+                    grammar_regex.setMaskBit(out_words, uid);
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    fn isAllOnesFn(_: *const anyopaque, _: *const grammar_regex.TokenVocabView) bool {
+        return false;
+    }
+
+    fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
+        self.handle.release();
+        allocator.destroy(self);
+    }
+
+    const VTABLE = grammar_worker.CustomVTable{
+        .clone_fn = cloneFn,
+        .advance_token_fn = advanceTokenFn,
+        .fill_mask_fn = fillMaskFn,
+        .is_all_ones_fn = isAllOnesFn,
+        .deinit_fn = deinitFn,
+    };
+};
+
+/// Wraps a compiled `CompiledSchemaHandle` in an `AnyGrammarEvaluator.custom` adapter
+/// for `AsyncGrammarWorker`. Takes a retained reference to `handle` (caller retains its own ref).
+pub fn createWarpPdaCpuEvaluator(
+    allocator: std.mem.Allocator,
+    handle: grammar_pda.CompiledSchemaHandle,
+) !grammar_worker.AnyGrammarEvaluator {
+    const ctx = try allocator.create(WarpPdaCpuCtx);
+    _ = handle.entry.refs.fetchAdd(1, .monotonic);
+    ctx.* = .{
+        .handle = handle,
+        .cursor = handle.ptr().initCursor(),
+        .finished = false,
+    };
+    return .{ .custom = .{
+        .ctx = ctx,
+        .vtable = &WarpPdaCpuCtx.VTABLE,
+    } };
 }
 
 /// RAII guard pinning a compiled `WarpPdaTable` on `slot_id` and releasing both
@@ -1815,10 +2005,24 @@ test "glimmer_wave8_bridge: 2. STRICT LOSSLESS FIREWALL rejects superluminal fla
     });
     try std.testing.expectEqual(cabi.GLIMMER_W11_ALL_SUPER_FLAGS, w11_super & cabi.GLIMMER_W11_ALL_SUPER_FLAGS);
 
-    // Tightened valid_mask rejects undefined lossless bit 8 and undefined bit 24 outside superluminal mask
+    // Bit 8 (GLIMMER_W8_FLAG_ASYNC_GRAMMAR) is strictly lossless (:8085-safe); undefined bit 9 and bit 24 are rejected.
+    const ag_flags = try resolveWave8Flags(.{
+        .hyperdrive_tier = .lossless,
+        .deterministic = true,
+        .async_grammar = true,
+    });
+    try std.testing.expect((ag_flags & GLIMMER_W8_FLAG_ASYNC_GRAMMAR) != 0);
+    try std.testing.expectEqual(@as(u64, 0), ag_flags & cabi.GLIMMER_W8_SUPERLUMINAL_MASK);
+
+    const ag_explicit = try resolveWave8Flags(.{
+        .hyperdrive_tier = .lossless,
+        .explicit_flags = GLIMMER_W8_FLAG_ASYNC_GRAMMAR,
+    });
+    try std.testing.expectEqual(GLIMMER_W8_FLAG_ASYNC_GRAMMAR, ag_explicit);
+
     try std.testing.expectError(error.InvalidWave8Flags, resolveWave8Flags(.{
         .hyperdrive_tier = .lossless,
-        .explicit_flags = 1 << 8,
+        .explicit_flags = 1 << 9,
     }));
     try std.testing.expectError(error.InvalidWave8Flags, resolveWave8Flags(.{
         .hyperdrive_tier = .superluminal,
@@ -2278,4 +2482,128 @@ test "8. Wave8Runtime ATEM allowed_tools required_subset & auto_subset compilati
         defer g3.deinit();
         try std.testing.expectEqual(@as(u64, 2), rt.schemaCacheStats().misses);
     }
+}
+
+test "glimmer_wave8_bridge: 9. GLIMMER_W8_FLAG_ASYNC_GRAMMAR lossless firewall, C-ABI wrappers, and CPU WarpPDA adapter" {
+    const alloc = std.testing.allocator;
+
+    // 1. Flag bit 8 is strictly lossless and allowed across all tiers including deterministic lossless (:8085)
+    try std.testing.expectEqual(@as(u64, 1 << 8), GLIMMER_W8_FLAG_ASYNC_GRAMMAR);
+    try std.testing.expect((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & cabi.GLIMMER_W8_LOSSLESS_MASK) != 0);
+    try std.testing.expectEqual(@as(u64, 0), GLIMMER_W8_FLAG_ASYNC_GRAMMAR & cabi.GLIMMER_W8_SUPERLUMINAL_MASK);
+    for ([_]hyperdrive.Tier{ .lossless, .warp, .singularity, .superluminal }) |tier| {
+        const f = try resolveWave8Flags(.{
+            .hyperdrive_tier = tier,
+            .deterministic = true,
+            .no_graphs = true,
+            .async_grammar = true,
+        });
+        try std.testing.expect((f & GLIMMER_W8_FLAG_ASYNC_GRAMMAR) != 0);
+        try std.testing.expectEqual(@as(u64, 0), f & cabi.GLIMMER_W8_SUPERLUMINAL_MASK);
+    }
+
+    // 2. Null C-ABI symbols degrade cleanly with null / GLIMMER_W8_ERR_UNSUPPORTED
+    var dummy: u8 = 0;
+    const old_lib = MockWave8Engine.makeMockCabi(false);
+    try std.testing.expect(getGrammarMailboxPtr(&old_lib, @ptrCast(&dummy)) == null);
+    try std.testing.expectEqual(cabi.GLIMMER_W8_ERR_UNSUPPORTED, setSlotAsyncGrammar(&old_lib, @ptrCast(&dummy), 0, 1, true));
+    try std.testing.expectEqual(cabi.GLIMMER_W8_ERR_UNSUPPORTED, moveSlotAsyncGrammar(&old_lib, @ptrCast(&dummy), 0, 2));
+    var empty_stats: cabi.GlimmerAsyncGrammarStats = .{};
+    try std.testing.expectEqual(cabi.GLIMMER_W8_ERR_UNSUPPORTED, getGrammarMailboxStats(&old_lib, @ptrCast(&dummy), &empty_stats));
+
+    // 3. Populated C-ABI wrappers round-trip slot bind, move, mailbox ptr, and stats
+    const MockAgEng = struct {
+        arena: [256]u8 align(64) = [_]u8{0} ** 256,
+        bound_slot: i32 = -1,
+        bound_gen: u64 = 0,
+        bound_en: i32 = 0,
+        moved_dst: i32 = -1,
+        moved_src: i32 = -1,
+        stats: cabi.GlimmerAsyncGrammarStats = .{
+            .initialized = 1,
+            .active_slots = 2,
+            .max_compact_rows = 128,
+            .req_epoch = 17,
+            .resp_epoch = 17,
+            .gpu_wait_hits = 15,
+            .gpu_wait_stalls = 2,
+        },
+
+        fn getPtr(raw: ?*anyopaque, out_bytes: *u64) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            out_bytes.* = self.arena.len;
+            return @ptrCast(&self.arena);
+        }
+        fn setSlot(raw: ?*anyopaque, slot_id: i32, gen: u64, en: i32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.bound_slot = slot_id;
+            self.bound_gen = gen;
+            self.bound_en = en;
+            return cabi.GLIMMER_W8_OK;
+        }
+        fn moveSlot(raw: ?*anyopaque, dst_slot: i32, src_slot: i32) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.moved_dst = dst_slot;
+            self.moved_src = src_slot;
+            return cabi.GLIMMER_W8_OK;
+        }
+        fn getStats(raw: ?*const anyopaque, out: *cabi.GlimmerAsyncGrammarStats) callconv(.c) i32 {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            out.* = self.stats;
+            return cabi.GLIMMER_W8_OK;
+        }
+    };
+    var ag_eng = MockAgEng{};
+    var new_lib = MockWave8Engine.makeMockCabi(true);
+    new_lib.glimmer_wave8_get_grammar_mailbox_ptr = MockAgEng.getPtr;
+    new_lib.glimmer_wave8_set_slot_async_grammar = MockAgEng.setSlot;
+    new_lib.glimmer_wave8_move_slot_async_grammar = MockAgEng.moveSlot;
+    new_lib.glimmer_wave8_get_grammar_mailbox_stats = MockAgEng.getStats;
+
+    const arena = getGrammarMailboxPtr(&new_lib, @ptrCast(&ag_eng)).?;
+    try std.testing.expectEqual(@as(usize, 256), arena.len);
+    try std.testing.expectEqual(cabi.GLIMMER_W8_OK, setSlotAsyncGrammar(&new_lib, @ptrCast(&ag_eng), 3, 42, true));
+    try std.testing.expectEqual(@as(i32, 3), ag_eng.bound_slot);
+    try std.testing.expectEqual(@as(u64, 42), ag_eng.bound_gen);
+    try std.testing.expectEqual(@as(i32, 1), ag_eng.bound_en);
+    try std.testing.expectEqual(cabi.GLIMMER_W8_OK, moveSlotAsyncGrammar(&new_lib, @ptrCast(&ag_eng), 0, 3));
+    try std.testing.expectEqual(@as(i32, 0), ag_eng.moved_dst);
+    try std.testing.expectEqual(@as(i32, 3), ag_eng.moved_src);
+    var got_stats: cabi.GlimmerAsyncGrammarStats = .{};
+    try std.testing.expectEqual(cabi.GLIMMER_W8_OK, getGrammarMailboxStats(&new_lib, @ptrCast(&ag_eng), &got_stats));
+    try std.testing.expectEqual(@as(i32, 1), got_stats.initialized);
+    try std.testing.expectEqual(@as(u64, 17), got_stats.req_epoch);
+
+    // 4. CPU WarpPDA custom evaluator adapter produces valid bitmasks and advances cleanly
+    var tok = try buildSyntheticAsciiTokenizer(alloc);
+    defer tok.deinit();
+    var mock_w8 = MockWave8Engine{};
+    const rt = try initWave8ForEngineWithTokenizer(alloc, &new_lib, @ptrCast(&mock_w8), .{ .async_grammar = true }, &tok, null);
+    defer rt.deinit();
+    try std.testing.expect(rt.asyncGrammarEnabled());
+
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}";
+    const handle = try rt.compileWarpPda(.{ .json_schema = schema_json });
+    defer handle.release();
+
+    const pre = &rt.vocab_pre.?;
+    const eos_ids = [_]u32{136};
+    var vocab = try grammar_regex.TokenVocabView.initFromFlatTable(
+        alloc,
+        pre.vocab_size,
+        &eos_ids,
+        pre.decoded_blob,
+        pre.decoded_offsets,
+        pre.decoded_lengths,
+        pre.is_special,
+    );
+    defer vocab.deinit(alloc);
+
+    var ev = try createWarpPdaCpuEvaluator(alloc, handle);
+    defer ev.deinit(alloc);
+    const mask_words = try alloc.alloc(u32, vocab.bitmap_words);
+    defer alloc.free(mask_words);
+    @memset(mask_words, 0);
+    const n_allowed = try ev.custom.vtable.fill_mask_fn(ev.custom.ctx, &vocab, mask_words);
+    try std.testing.expect(n_allowed >= 1);
 }

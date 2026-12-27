@@ -89,10 +89,51 @@ pub fn build(b: *std.Build) void {
     });
     const run_shadow_suffix_tests = b.addRunArtifact(shadow_suffix_tests);
 
+    const grammar_regex_tests = b.addTest(.{
+        .root_source_file = b.path("src/grammar_regex.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_grammar_regex_tests = b.addRunArtifact(grammar_regex_tests);
+
+    const grammar_cfg_tests = b.addTest(.{
+        .root_source_file = b.path("src/grammar_cfg.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_grammar_cfg_tests = b.addRunArtifact(grammar_cfg_tests);
+
+    const grammar_json_schema_tests = b.addTest(.{
+        .root_source_file = b.path("src/grammar_json_schema.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_grammar_json_schema_tests = b.addRunArtifact(grammar_json_schema_tests);
+
+    const grammar_request_tests = b.addTest(.{
+        .root_source_file = b.path("src/grammar_request.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_grammar_request_tests = b.addRunArtifact(grammar_request_tests);
+
+    const grammar_mailbox_worker_tests = b.addTest(.{
+        .root_source_file = b.path("src/grammar_mailbox_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    grammar_mailbox_worker_tests.linkLibC();
+    const run_grammar_mailbox_worker_tests = b.addRunArtifact(grammar_mailbox_worker_tests);
+
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_http_common_tests.step);
     test_step.dependOn(&run_engine_vtable_tests.step);
     test_step.dependOn(&run_orbital_router_main_tests.step);
     test_step.dependOn(&run_shadow_suffix_tests.step);
+    test_step.dependOn(&run_grammar_regex_tests.step);
+    test_step.dependOn(&run_grammar_cfg_tests.step);
+    test_step.dependOn(&run_grammar_json_schema_tests.step);
+    test_step.dependOn(&run_grammar_request_tests.step);
+    test_step.dependOn(&run_grammar_mailbox_worker_tests.step);
 }

@@ -26,6 +26,7 @@ static constexpr int32_t kMaskBitCloseBias     = 1 << 2;  // add think_close_bia
 static constexpr int32_t kMaskBitControlToks   = 1 << 3;  // mask <|im_start|> (248045) and >= 248077
 static constexpr int32_t kMaskBitBanInThink    = 1 << 4;  // mask `ban_tok_id` (e.g. <tool_call>=248058)
 static constexpr int32_t kMaskBitGrammarBitmap = 1 << 5;  // enforce packed uint32_t vocab bitmask row
+static constexpr int32_t kMaskBitAsyncGrammar  = 1 << 6;  // async MappedHost grammar mailbox (applied in-place)
 
 // Qwen4 / Qwen3.8 special token IDs used by masking fast-paths
 static constexpr int32_t kTokEosEndOfText  = 248044;

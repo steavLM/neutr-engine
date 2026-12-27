@@ -20,6 +20,13 @@ GLIMMER_API int32_t glimmer_decode_step(
     int32_t tok,
     float* out_logits_or_null) {
   if (!h) return GLIMMER_ERR_INVALID_ARG;
+  if (h->slot_needs_async_grammar(0)) {
+    const int32_t sid0 = 0;
+    int32_t out_tok = -1;
+    const int32_t rc = glimmer_slot_decode_batch(
+        h, 1, &sid0, &tok, nullptr, &out_tok, out_logits_or_null);
+    return (rc < 0) ? rc : out_tok;
+  }
   const auto t0 = GlimmerHandle::Clock::now();
   const int32_t next_tok = h->run_decode_m1_slot0(tok, out_logits_or_null);
   if (next_tok < 0) return next_tok;
@@ -42,7 +49,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     return GLIMMER_ERR_INVALID_ARG;
   }
 
-  if (n_active == 1 && slot_ids[0] == 0 &&
+  if (n_active == 1 && slot_ids[0] == 0 && !h->slot_needs_async_grammar(0) &&
       (sampling_or_null == nullptr || sampling_or_null[0].temperature <= 0.0f)) {
     const int32_t nt = glimmer_decode_step(h, in_tokens[0], out_logits_or_null);
     if (nt < 0) return nt;
@@ -51,7 +58,8 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
   }
   if (h->is_kivi2_mode()) {
     if (h->is_tp()) return GLIMMER_ERR_UNSUPPORTED;
-    if (n_active == 1 && slot_ids[0] == 0 && out_logits_or_null == nullptr && sampling_or_null != nullptr) {
+    if (n_active == 1 && slot_ids[0] == 0 && !h->slot_needs_async_grammar(0) &&
+        out_logits_or_null == nullptr && sampling_or_null != nullptr) {
       const auto& sp = sampling_or_null[0];
       const int32_t nt = h->run_decode_m1_slot0_sampled(
           in_tokens[0], sp.temperature, sp.top_p, sp.top_k, sp.min_p, 0x9E3779B97F4A7C15ULL);
@@ -72,6 +80,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
   int32_t h_pos[kMaxSlots];
   int32_t h_req_toks[kMaxSlots];
   bool any_sampled = false, any_mask = false, any_w8_pen = false, any_w8_pda = false, any_w8_lp = false;
+  bool any_async_gram = false;
   for (int32_t b = 0; b < n_active; ++b) {
     const int32_t sid = slot_ids[b];
     if (sid < 0 || sid >= h->max_slots) return GLIMMER_ERR_INVALID_ARG;
@@ -91,12 +100,14 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     }
     if (sampling_or_null != nullptr && sampling_or_null[b].temperature > 0.0f) any_sampled = true;
     if (h->d_logit_mask[sid] != nullptr) any_mask = true;
-    if (h->wave8_pda_is_dead_or_desynced(sid)) return GLIMMER_ERR_STATE;
+    const bool slot_ag = h->slot_needs_async_grammar(sid);
+    if (slot_ag) any_async_gram = true;
+    if (!slot_ag && h->wave8_pda_is_dead_or_desynced(sid)) return GLIMMER_ERR_STATE;
     if (h->slot_needs_wave8_penalties(sid)) {
       h->wave8_update_penalty_history(sid, &in_tokens[b], 1);
       any_w8_pen = true;
     }
-    if (h->slot_needs_wave8_warp_pda(sid)) any_w8_pda = true;
+    if (!slot_ag && h->slot_needs_wave8_warp_pda(sid)) any_w8_pda = true;
     if (h->slot_needs_wave8_logprobs(sid)) any_w8_lp = true;
   }
   if (h->is_tp()) {
@@ -104,15 +115,43 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
   }
 
   const auto t0 = GlimmerHandle::Clock::now();
-  const bool need_logits   = (out_logits_or_null != nullptr) || any_sampled || any_mask || any_w8_pen || any_w8_pda || any_w8_lp;
+  const bool need_logits   = (out_logits_or_null != nullptr) || any_sampled || any_mask || any_w8_pen || any_w8_pda || any_w8_lp || any_async_gram;
   const bool use_neutr_cap = need_logits && h->use_neutr_splines && h->spline_bank.is_initialized();
-  const bool need_post_mod = any_mask || any_w8_pen || any_w8_pda;
+  const bool need_post_mod = any_mask || any_w8_pen || any_w8_pda || any_async_gram;
 
   // Always upload slot_ids/pos_ids to Rank 0 so Wave 7 batched DFlash-2 context KV inject has them in both TP & single-GPU!
   cudaMemcpyAsync(h->d_slot_ids_batch, slot_ids, static_cast<size_t>(n_active) * sizeof(int32_t),
                   cudaMemcpyHostToDevice, h->stream);
   cudaMemcpyAsync(h->d_pos_ids_batch, h_pos, static_cast<size_t>(n_active) * sizeof(int32_t),
                   cudaMemcpyHostToDevice, h->stream);
+
+  const int32_t gm_lane0_cnt = std::min<int32_t>(n_active, neutr_grammar::NEUTR_GM_MAX_LANES);
+  if (any_async_gram) {
+    cudaMemcpyAsync(h->d_tok_ids, in_tokens, static_cast<size_t>(n_active) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, h->stream);
+    int32_t h_gm_offs[neutr_grammar::NEUTR_GM_MAX_LANES];
+    int32_t h_gm_cnts[neutr_grammar::NEUTR_GM_MAX_LANES];
+    for (int32_t i = 0; i < gm_lane0_cnt; ++i) {
+      h_gm_offs[i] = i;
+      h_gm_cnts[i] = 1;
+    }
+    cudaMemcpyAsync(h->d_gm_row_offsets, h_gm_offs,
+                    static_cast<size_t>(gm_lane0_cnt) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, h->stream);
+    cudaMemcpyAsync(h->d_gm_row_counts, h_gm_cnts,
+                    static_cast<size_t>(gm_lane0_cnt) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, h->stream);
+    neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(gm_lane0_cnt), 64u, 0, h->stream>>>(
+        h->gm_rt.d_base, gm_lane0_cnt,
+        h->d_slot_ids_batch,
+        h->gm_rt.d_slot_active, h->gm_rt.d_slot_gen,
+        h->d_gm_row_offsets, h->d_gm_row_counts,
+        h->d_tok_ids,
+        nullptr, nullptr,
+        h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks);
+    neutr_grammar::k_neutr_grammar_publish_release<<<1u, 32u, 0, h->stream>>>(
+        h->gm_rt.d_base, h->gm_rt.d_cur_epoch, gm_lane0_cnt, gm_lane0_cnt, nullptr);
+  }
 
   const int32_t* tok_dev_for_sam = h->d_tok_ids;
   if (h->is_tp()) {
@@ -189,11 +228,11 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
 
     const __half* pre_f16 = (n_active >= 1 && n_active <= 64) ? h->tma_f16_ws.d_x_f16 : nullptr;
     h->enqueue_lm_head(h->d_x_norm, n_active, /*slot_for_mask=*/-1, need_logits,
-                       !any_sampled && !any_mask && !any_w8_pen && !any_w8_pda,
+                       !any_sampled && !need_post_mod,
                        h->stream, nullptr, nullptr, false, pre_f16);
   }
 
-  if (any_mask || any_w8_pen || any_w8_pda) {
+  if (any_mask || any_w8_pen || any_w8_pda || any_async_gram) {
     for (int32_t b = 0; b < n_active; ++b) {
       const int32_t sid = slot_ids[b];
       float* row_l = h->d_logits + static_cast<int64_t>(b) * h->cfg.vocab_size;
@@ -209,8 +248,72 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
             nullptr, nullptr, nullptr, 1, 1, h->cfg.vocab_size, h->stream);
         h->wave8_gpu_penalty_steps += 1;
       }
-      if (h->slot_needs_wave8_warp_pda(sid)) {
+      if (!h->slot_needs_async_grammar(sid) && h->slot_needs_wave8_warp_pda(sid)) {
         h->enqueue_wave8_apply_warp_pda_mask(sid, row_l, h->stream);
+      }
+    }
+    if (any_async_gram) {
+      uint32_t h_gm_fc0 = 0u;
+      neutr_grammar::k_neutr_grammar_wait_ready<<<1u, 32u, 0, h->stream>>>(
+          h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, nullptr,
+          h->gm_rt.wall_clock_khz);
+      {
+        const dim3 g_gm0(
+            static_cast<unsigned>((h->cfg.vocab_size + 255) / 256),
+            static_cast<unsigned>(gm_lane0_cnt));
+        neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<g_gm0, 256u, 0, h->stream>>>(
+            h->d_logits, h->cfg.vocab_size, h->cfg.vocab_size, /*row_base=*/0,
+            h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, -INFINITY, nullptr);
+      }
+      cudaMemcpyAsync(&h_gm_fc0, h->gm_rt.d_fail_closed, sizeof(uint32_t),
+                      cudaMemcpyDeviceToHost, h->stream);
+      {
+        const cudaError_t ce_gm0 = cudaStreamSynchronize(h->stream);
+        if (ce_gm0 != cudaSuccess) {
+          std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_gm0));
+          return GLIMMER_ERR_CUDA;
+        }
+      }
+      if (h_gm_fc0 != 0u) {
+        return GLIMMER_ERR_STATE;
+      }
+      if (n_active > neutr_grammar::NEUTR_GM_MAX_LANES) {
+        uint32_t h_gm_fc1 = 0u;
+        const int32_t gm_lane1_cnt = n_active - neutr_grammar::NEUTR_GM_MAX_LANES;
+        neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(gm_lane1_cnt), 64u, 0, h->stream>>>(
+            h->gm_rt.d_base, gm_lane1_cnt,
+            h->d_slot_ids_batch + neutr_grammar::NEUTR_GM_MAX_LANES,
+            h->gm_rt.d_slot_active, h->gm_rt.d_slot_gen,
+            h->d_gm_row_offsets, h->d_gm_row_counts,
+            h->d_tok_ids + neutr_grammar::NEUTR_GM_MAX_LANES,
+            nullptr, nullptr,
+            h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks);
+        neutr_grammar::k_neutr_grammar_publish_release<<<1u, 32u, 0, h->stream>>>(
+            h->gm_rt.d_base, h->gm_rt.d_cur_epoch, gm_lane1_cnt, gm_lane1_cnt, nullptr);
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1u, 32u, 0, h->stream>>>(
+            h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, nullptr,
+            h->gm_rt.wall_clock_khz);
+        {
+          const dim3 g_gm1(
+              static_cast<unsigned>((h->cfg.vocab_size + 255) / 256),
+              static_cast<unsigned>(gm_lane1_cnt));
+          neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<g_gm1, 256u, 0, h->stream>>>(
+              h->d_logits + static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * static_cast<size_t>(h->cfg.vocab_size),
+              h->cfg.vocab_size, h->cfg.vocab_size, /*row_base=*/0,
+              h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, -INFINITY, nullptr);
+        }
+        cudaMemcpyAsync(&h_gm_fc1, h->gm_rt.d_fail_closed, sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, h->stream);
+        {
+          const cudaError_t ce_gm1 = cudaStreamSynchronize(h->stream);
+          if (ce_gm1 != cudaSuccess) {
+            std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_gm1));
+            return GLIMMER_ERR_CUDA;
+          }
+        }
+        if (h_gm_fc1 != 0u) {
+          return GLIMMER_ERR_STATE;
+        }
       }
     }
     if (!any_sampled) {
@@ -275,6 +378,23 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     k_glimmer_sample_gumbel_rows_f32<<<static_cast<unsigned>(n_active), 256u, 0, h->stream>>>(
         h->d_logits, h->d_batch_sample_descs, h->d_argmax_ids, n_active, h->cfg.vocab_size);
   }
+  if (any_async_gram) {
+    neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(gm_lane0_cnt), 64u, 0, h->stream>>>(
+        h->gm_rt.d_cur_epoch, gm_lane0_cnt,
+        h->d_slot_ids_batch,
+        nullptr, h->d_argmax_ids, /*emitted_stride=*/1,
+        h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks,
+        /*static_n_emitted=*/1, h->gm_rt.d_fail_closed);
+    if (n_active > neutr_grammar::NEUTR_GM_MAX_LANES) {
+      const int32_t gm_lane1_cnt = n_active - neutr_grammar::NEUTR_GM_MAX_LANES;
+      neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(gm_lane1_cnt), 64u, 0, h->stream>>>(
+          h->gm_rt.d_cur_epoch, gm_lane1_cnt,
+          h->d_slot_ids_batch + neutr_grammar::NEUTR_GM_MAX_LANES,
+          nullptr, h->d_argmax_ids + neutr_grammar::NEUTR_GM_MAX_LANES, /*emitted_stride=*/1,
+          h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks,
+          /*static_n_emitted=*/1, h->gm_rt.d_fail_closed);
+    }
+  }
   GlimmerWave8TopLogprobsResult h_batch_lp[kMaxSlots]{};
   if (any_w8_lp) {
     for (int32_t b = 0; b < n_active; ++b) {
@@ -312,7 +432,8 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
       continue;
     }
     if (h->slot_needs_wave8_logprobs(sid)) h->wave8_push_top_logprob_host(sid, h_batch_lp[b]);
-    if (h->slot_needs_wave8_warp_pda(sid) && !h->wave8_advance_pda_after_emit(sid, out_tokens[b])) {
+    if (!h->slot_needs_async_grammar(sid) && h->slot_needs_wave8_warp_pda(sid) &&
+        !h->wave8_advance_pda_after_emit(sid, out_tokens[b])) {
       any_pda_fail = true;
       continue;
     }
@@ -362,6 +483,25 @@ static int32_t run_spec_devloop_slot0(
 
   // Helper: clean M=1 fallback (used when no DFlash-2, grammar mask attached [P0-8], or 1 tok left [P0-5]!)
   auto run_m1_fallback = [&]() -> int32_t {
+    if (h->slot_needs_async_grammar(0)) {
+      const int32_t sid0 = 0;
+      GlimmerSamplingParams sp{};
+      sp.temperature    = temperature;
+      sp.top_p          = top_p;
+      sp.top_k          = top_k;
+      sp.min_p          = min_p;
+      sp.repeat_penalty = 1.0f;
+      sp.seed           = seed_in;
+      int32_t out_tok = -1;
+      const int32_t rc = glimmer_slot_decode_batch(
+          h, 1, &sid0, &anchor_tok,
+          (temperature > 0.0f) ? &sp : nullptr,
+          &out_tok, nullptr);
+      if (rc < 0) return rc;
+      out_tokens[0] = out_tok;
+      if (out_n_tokens) *out_n_tokens = 1;
+      return out_tok;
+    }
     if (temperature > 0.0f) {
       // Wave 7: Run stateless Gumbel-Max directly on GPU (0 D2H logit copy vs 808 KB + 1.5-3 ms CPU loop!)
       const auto t0_fb = GlimmerHandle::Clock::now();
@@ -382,15 +522,15 @@ static int32_t run_spec_devloop_slot0(
     return nt;
   };
 
-  if (h->wave8_pda_is_dead_or_desynced(0)) {
+  const bool need_async_gram = h->slot_needs_async_grammar(0);
+
+  if (!need_async_gram && h->wave8_pda_is_dead_or_desynced(0)) {
     return GLIMMER_ERR_STATE;
   }
 
-  // Wave 9/10 Track 2: CUDA-Graphed WarpPDA + DFlash-2 + SAM Fusion on slot 0 (TP=1 & TP=2/4!)
-  // Supports greedy AND sampled temp>0 with exact GPU masked top_k/min_p/top_p (0.000000 KL!).
-  // External logit mask, penalties/logit_bias, and top_logprobs still require M=1 fallback
-  // until Lane C wires per-row penalty history + committed-only logprob extraction into WarpPDA.
-  if (h->slot_needs_wave8_warp_pda(0)) {
+  // Precedence: (1) WarpPDA when active without async grammar;
+  //             (2) Async grammar executes full W > 1 SpecDevLoop below.
+  if (h->slot_needs_wave8_warp_pda(0) && !need_async_gram) {
     if (h->has_dflash &&
         h->d_logit_mask[0] == nullptr &&
         !h->slot_needs_wave8_penalties(0) && !h->slot_needs_wave8_logprobs(0) &&
@@ -467,7 +607,7 @@ static int32_t run_spec_devloop_slot0(
   // Guard CascadeDF2 against context edge (requires M = 32 headroom across burst,
   // or M = 64 when Grace C2C W=64 wide verification is active on spec_runner!)
   const bool cascade_w64_eligible =
-      rcfg.enable_cascade_df2 &&
+      rcfg.enable_cascade_df2 && !need_async_gram &&
       (h->spec_runner != nullptr && h->spec_runner->d_grace_mailbox != nullptr);
   const int32_t cascade_req_m =
       cascade_w64_eligible ? glimmer_wave9::kTree64Nodes : kMaxCascadeBlock;
@@ -513,7 +653,7 @@ static int32_t run_spec_devloop_slot0(
   }
 
   const bool cascade_w64_active =
-      rcfg.enable_cascade_df2 &&
+      rcfg.enable_cascade_df2 && !need_async_gram &&
       (h->spec_runner != nullptr && h->spec_runner->d_grace_mailbox != nullptr);
   const int32_t active_verify_m =
       (rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? rcfg.tree64_m_budget :
@@ -633,6 +773,18 @@ static int32_t run_spec_devloop_slot0(
     h->spec_runner->clear_penalty_logprob_hooks();
   }
 
+  if (need_async_gram) {
+    glimmer::GlimmerSpecAsyncGrammarHooks ag_hooks{};
+    ag_hooks.gm_rt            = &h->gm_rt;
+    ag_hooks.slot_id          = 0;
+    ag_hooks.generation       = h->slot_async_gram_gen[0];
+    ag_hooks.d_tree_parent_i8 = h->d_gm_tree_parent_i8;
+    h->spec_runner->set_async_grammar_hooks(ag_hooks);
+    (void)cudaMemsetAsync(h->gm_rt.d_fail_closed, 0, sizeof(uint32_t), h->stream);
+  } else {
+    h->spec_runner->clear_async_grammar_hooks();
+  }
+
   std::vector<GlimmerWave8TopLogprobsResult> spec_lp_host;
   auto drain_spec_logprobs_once = [&](int32_t expected_emitted) -> cudaError_t {
     if (!need_spec_lp || expected_emitted <= 0) return cudaSuccess;
@@ -735,6 +887,21 @@ static int32_t run_spec_devloop_slot0(
   if (ce != cudaSuccess) {
     std::fprintf(stderr, "[glimmer] SpecDevLoop CUDA error: %s\n", cudaGetErrorString(ce));
     return GLIMMER_ERR_CUDA;
+  }
+  if (need_async_gram) {
+    uint32_t h_gm_fc = 0u;
+    cudaError_t ce_gm = cudaMemcpyAsync(&h_gm_fc, h->gm_rt.d_fail_closed,
+                                        sizeof(uint32_t), cudaMemcpyDeviceToHost, h->stream);
+    if (ce_gm == cudaSuccess) ce_gm = cudaStreamSynchronize(h->stream);
+    if (ce_gm != cudaSuccess) {
+      std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_gm));
+      return GLIMMER_ERR_CUDA;
+    }
+    if (h_gm_fc != 0u) {
+      if (out_n_tokens) *out_n_tokens = 0;
+      if (out_accepted) *out_accepted = 0;
+      return GLIMMER_ERR_STATE;
+    }
   }
   if (need_spec_lp) {
     for (const auto& rec : spec_lp_host) {
@@ -892,15 +1059,22 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
     return nt;
   }
 
-  // P0-8 + Wave 8: For B > 1 (or non-slot-0), delegate cleanly if any active slot has logit mask,
-  // WarpPDA, GPU penalties, or top_logprobs.
+  // For B > 1 (or non-slot-0), delegate cleanly if any active slot has logit mask,
+  // WarpPDA (without async grammar), GPU penalties, or top_logprobs.
+  // Async grammar slots remain on the W > 1 batched speculative path.
+  bool any_async_gram = false;
   for (int32_t b = 0; b < n_active; ++b) {
     const int32_t sid = slot_ids[b];
     if (sid < 0 || sid >= h->max_slots) return GLIMMER_ERR_INVALID_ARG;
-    if (h->d_logit_mask[sid] != nullptr || h->slot_needs_wave8_warp_pda(sid) ||
+    const bool slot_ag = h->slot_needs_async_grammar(sid);
+    if (slot_ag) any_async_gram = true;
+    if (h->d_logit_mask[sid] != nullptr || (!slot_ag && h->slot_needs_wave8_warp_pda(sid)) ||
         h->slot_needs_wave8_penalties(sid) || h->slot_needs_wave8_logprobs(sid)) {
       return delegate_to_decode_batch();
     }
+  }
+  if (any_async_gram && n_active > neutr_grammar::NEUTR_GM_MAX_LANES) {
+    return delegate_to_decode_batch();
   }
 
   // Compute K clamped to [1..15], Adaptive [F5-3] K*, max_out_per_slot - 1, buffer cap, and rem_ctx - 1
@@ -1042,6 +1216,31 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
   k_glimmer_build_verify_toks_batch<<<static_cast<unsigned>(n_active), 32u, 0, h->stream>>>(
       h->d_tok_ids, h->d_df2_anchor_dev, h->d_df2_draft_out, K);
 
+  if (any_async_gram) {
+    int32_t h_gm_offs[neutr_grammar::NEUTR_GM_MAX_LANES];
+    int32_t h_gm_cnts[neutr_grammar::NEUTR_GM_MAX_LANES];
+    for (int32_t b = 0; b < n_active; ++b) {
+      h_gm_offs[b] = b * B_stride;
+      h_gm_cnts[b] = B_stride;
+    }
+    cudaMemcpyAsync(h->d_gm_row_offsets, h_gm_offs,
+                    static_cast<size_t>(n_active) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, h->stream);
+    cudaMemcpyAsync(h->d_gm_row_counts, h_gm_cnts,
+                    static_cast<size_t>(n_active) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, h->stream);
+    neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(n_active), 64u, 0, h->stream>>>(
+        h->gm_rt.d_base, n_active,
+        h->d_slot_ids_batch,
+        h->gm_rt.d_slot_active, h->gm_rt.d_slot_gen,
+        h->d_gm_row_offsets, h->d_gm_row_counts,
+        h->d_tok_ids,
+        nullptr, nullptr,
+        h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks);
+    neutr_grammar::k_neutr_grammar_publish_release<<<1u, 32u, 0, h->stream>>>(
+        h->gm_rt.d_base, h->gm_rt.d_cur_epoch, n_active, M_tot, nullptr);
+  }
+
   // 3. Build device-side Ragged Batch Attention Plan for all B slots (single trunk pass!)
   glimmer_mixed::GlimmerMixedBatchPlan h_plan_local{};
   {
@@ -1065,13 +1264,19 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
   }
 
   // 4 & 5. ONE Fused 52L Pass + LM-Head across all B slots (Full TP or Single-GPU!)
+  const bool need_chunked_lm = any_sampled || any_async_gram;
   if (h->is_tp()) {
     if (!h->tp->run_mixed_batch_verify(
             M_tot, h_plan_local, h->d_tok_ids, h->d_df2_taps,
-            any_sampled, n_active, B_stride, h->d_argmax_ids)) {
+            need_chunked_lm, n_active, B_stride, h->d_argmax_ids)) {
       return GLIMMER_ERR_CUDA;
     }
-    if (any_sampled) {
+    if (need_chunked_lm) {
+      if (any_async_gram) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1u, 32u, 0, h->stream>>>(
+            h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, nullptr,
+            h->gm_rt.wall_clock_khz);
+      }
       const bool use_neutr_cap = h->use_neutr_splines && h->spline_bank.is_initialized();
       // Keep sub_M <= kTpLogitsChunk (32) to fit strictly inside TP pinned/local logits stage!
       const int32_t slots_per_chunk = std::max<int32_t>(1, std::min<int32_t>(kMaxSlots, glimmer_tp::kTpLogitsChunk) / B_stride);
@@ -1087,28 +1292,41 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
           (void)glimmer_neutr::launch_neutr_logit_softcap_f32(
               h->spline_bank, h->d_logits, h->d_logits, sub_M * h->cfg.vocab_size, h->stream, true);
         }
-
-        BatchRowSampleDesc h_descs[kMaxSlots];
-        int32_t r = 0;
-        for (int32_t b = b0; b < b1; ++b) {
-          const GlimmerSamplingParams sp = sampling_or_null[b];
-          const uint64_t eff_seed = (sp.seed != 0ULL) ? sp.seed : 0x9E3779B97F4A7C15ULL;
-          for (int32_t j = 0; j < B_stride; ++j) {
-            h_descs[r].req_seed    = eff_seed;
-            h_descs[r].temperature = sp.temperature;
-            h_descs[r].top_p       = (sp.top_p > 0.0f && sp.top_p <= 1.0f) ? sp.top_p : 1.0f;
-            h_descs[r].min_p       = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? sp.min_p : 0.0f;
-            h_descs[r].top_k       = (sp.top_k > 0) ? sp.top_k : 0;
-            h_descs[r].abs_pos     = h_pos[b] + j;
-            h_descs[r].pad0        = 0;
-            ++r;
-          }
+        if (any_async_gram) {
+          const dim3 g_gm(
+              static_cast<unsigned>((h->cfg.vocab_size + 255) / 256),
+              static_cast<unsigned>(sub_M));
+          neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<g_gm, 256u, 0, h->stream>>>(
+              h->d_logits, h->cfg.vocab_size, h->cfg.vocab_size, row0,
+              h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, -INFINITY, nullptr);
         }
-        cudaMemcpyAsync(h->d_batch_sample_descs, h_descs,
-                        static_cast<size_t>(sub_M) * sizeof(BatchRowSampleDesc),
-                        cudaMemcpyHostToDevice, h->stream);
-        k_glimmer_sample_gumbel_rows_f32<<<static_cast<unsigned>(sub_M), 256u, 0, h->stream>>>(
-            h->d_logits, h->d_batch_sample_descs, h->d_argmax_ids + row0, sub_M, h->cfg.vocab_size);
+
+        if (any_sampled) {
+          BatchRowSampleDesc h_descs[kMaxSlots];
+          int32_t r = 0;
+          for (int32_t b = b0; b < b1; ++b) {
+            const GlimmerSamplingParams sp = sampling_or_null[b];
+            const uint64_t eff_seed = (sp.seed != 0ULL) ? sp.seed : 0x9E3779B97F4A7C15ULL;
+            for (int32_t j = 0; j < B_stride; ++j) {
+              h_descs[r].req_seed    = eff_seed;
+              h_descs[r].temperature = sp.temperature;
+              h_descs[r].top_p       = (sp.top_p > 0.0f && sp.top_p <= 1.0f) ? sp.top_p : 1.0f;
+              h_descs[r].min_p       = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? sp.min_p : 0.0f;
+              h_descs[r].top_k       = (sp.top_k > 0) ? sp.top_k : 0;
+              h_descs[r].abs_pos     = h_pos[b] + j;
+              h_descs[r].pad0        = 0;
+              ++r;
+            }
+          }
+          cudaMemcpyAsync(h->d_batch_sample_descs, h_descs,
+                          static_cast<size_t>(sub_M) * sizeof(BatchRowSampleDesc),
+                          cudaMemcpyHostToDevice, h->stream);
+          k_glimmer_sample_gumbel_rows_f32<<<static_cast<unsigned>(sub_M), 256u, 0, h->stream>>>(
+              h->d_logits, h->d_batch_sample_descs, h->d_argmax_ids + row0, sub_M, h->cfg.vocab_size);
+        } else {
+          k_glimmer_argmax_f32<<<sub_M, 256, 0, h->stream>>>(
+              h->d_logits, h->d_argmax_ids + row0, h->d_argmax_vals + row0, sub_M, h->cfg.vocab_size);
+        }
         if (!h->tp->comm.p2p_mesh_full && b1 < n_active) {
           (void)cudaStreamSynchronize(h->stream);
         }
@@ -1117,15 +1335,19 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
   } else {
     h->enqueue_base_layers_mixed_batch(M_tot, h->d_tok_ids, h->stream);
 
-    if (!any_sampled) {
+    if (!need_chunked_lm) {
       const __half* pre_f16 = (M_tot >= 2 && M_tot <= 64) ? h->tma_f16_ws.d_x_f16 : nullptr;
       h->enqueue_lm_head(
           h->d_x_norm, M_tot, /*slot_for_mask=*/-1,
           /*materialize_logits=*/false, /*need_argmax=*/true,
           h->stream, nullptr, h->d_argmax_ids, /*allow_hyperdrive_shortlist=*/false, pre_f16);
     } else {
-      // B=32 hardened: Slice lm_head + GPU stateless Gumbel-Max verify over
-      // d_logits[64, 202048] in chunks of <= 64 rows (2x fewer LM-head weight reads, 0 D2H logits, 0.0 KL!)
+      if (any_async_gram) {
+        neutr_grammar::k_neutr_grammar_wait_ready<<<1u, 32u, 0, h->stream>>>(
+            h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, nullptr,
+            h->gm_rt.wall_clock_khz);
+      }
+      // B=32 hardened: Slice lm_head + mask/sample/argmax over d_logits[64, 202048] in chunks <= 64 rows
       const int32_t slots_per_chunk = std::max<int32_t>(1, kBatchLogitsRows / B_stride);
       for (int32_t b0 = 0; b0 < n_active; b0 += slots_per_chunk) {
         const int32_t b1    = std::min<int32_t>(n_active, b0 + slots_per_chunk);
@@ -1140,28 +1362,56 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
             /*materialize_logits=*/true, /*need_argmax=*/false,
             h->stream, h->d_logits, nullptr, /*allow_hyperdrive_shortlist=*/false, sub_pre_f16);
 
-        BatchRowSampleDesc h_descs[kBatchLogitsRows];
-        int32_t r = 0;
-        for (int32_t b = b0; b < b1; ++b) {
-          const GlimmerSamplingParams sp = sampling_or_null[b];
-          const uint64_t eff_seed = (sp.seed != 0ULL) ? sp.seed : 0x9E3779B97F4A7C15ULL;
-          for (int32_t j = 0; j < B_stride; ++j) {
-            h_descs[r].req_seed    = eff_seed;
-            h_descs[r].temperature = sp.temperature;
-            h_descs[r].top_p       = (sp.top_p > 0.0f && sp.top_p <= 1.0f) ? sp.top_p : 1.0f;
-            h_descs[r].min_p       = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? sp.min_p : 0.0f;
-            h_descs[r].top_k       = (sp.top_k > 0) ? sp.top_k : 0;
-            h_descs[r].abs_pos     = h_pos[b] + j;
-            h_descs[r].pad0        = 0;
-            ++r;
-          }
+        if (any_async_gram) {
+          const dim3 g_gm(
+              static_cast<unsigned>((h->cfg.vocab_size + 255) / 256),
+              static_cast<unsigned>(sub_M));
+          neutr_grammar::k_neutr_grammar_apply_compact_masks_f32<<<g_gm, 256u, 0, h->stream>>>(
+              h->d_logits, h->cfg.vocab_size, h->cfg.vocab_size, row0,
+              h->gm_rt.d_base, h->gm_rt.d_cur_epoch, h->gm_rt.d_fail_closed, -INFINITY, nullptr);
         }
-        cudaMemcpyAsync(h->d_batch_sample_descs, h_descs,
-                        static_cast<size_t>(sub_M) * sizeof(BatchRowSampleDesc),
-                        cudaMemcpyHostToDevice, h->stream);
-        k_glimmer_sample_gumbel_rows_f32<<<static_cast<unsigned>(sub_M), 256u, 0, h->stream>>>(
-            h->d_logits, h->d_batch_sample_descs, h->d_argmax_ids + row0, sub_M, h->cfg.vocab_size);
+
+        if (any_sampled) {
+          BatchRowSampleDesc h_descs[kBatchLogitsRows];
+          int32_t r = 0;
+          for (int32_t b = b0; b < b1; ++b) {
+            const GlimmerSamplingParams sp = sampling_or_null[b];
+            const uint64_t eff_seed = (sp.seed != 0ULL) ? sp.seed : 0x9E3779B97F4A7C15ULL;
+            for (int32_t j = 0; j < B_stride; ++j) {
+              h_descs[r].req_seed    = eff_seed;
+              h_descs[r].temperature = sp.temperature;
+              h_descs[r].top_p       = (sp.top_p > 0.0f && sp.top_p <= 1.0f) ? sp.top_p : 1.0f;
+              h_descs[r].min_p       = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? sp.min_p : 0.0f;
+              h_descs[r].top_k       = (sp.top_k > 0) ? sp.top_k : 0;
+              h_descs[r].abs_pos     = h_pos[b] + j;
+              h_descs[r].pad0        = 0;
+              ++r;
+            }
+          }
+          cudaMemcpyAsync(h->d_batch_sample_descs, h_descs,
+                          static_cast<size_t>(sub_M) * sizeof(BatchRowSampleDesc),
+                          cudaMemcpyHostToDevice, h->stream);
+          k_glimmer_sample_gumbel_rows_f32<<<static_cast<unsigned>(sub_M), 256u, 0, h->stream>>>(
+              h->d_logits, h->d_batch_sample_descs, h->d_argmax_ids + row0, sub_M, h->cfg.vocab_size);
+        } else {
+          k_glimmer_argmax_f32<<<sub_M, 256, 0, h->stream>>>(
+              h->d_logits, h->d_argmax_ids + row0, h->d_argmax_vals + row0, sub_M, h->cfg.vocab_size);
+        }
       }
+    }
+  }
+
+  if (any_async_gram) {
+    uint32_t h_gm_fc = 0u;
+    cudaMemcpyAsync(&h_gm_fc, h->gm_rt.d_fail_closed, sizeof(uint32_t),
+                    cudaMemcpyDeviceToHost, h->stream);
+    const cudaError_t ce_gm = cudaStreamSynchronize(h->stream);
+    if (ce_gm != cudaSuccess) {
+      std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_gm));
+      return GLIMMER_ERR_CUDA;
+    }
+    if (h_gm_fc != 0u) {
+      return GLIMMER_ERR_STATE;
     }
   }
 
@@ -1169,6 +1419,16 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
   k_glimmer_verify_greedy_batch_dev<<<static_cast<unsigned>(n_active), 32u, 0, h->stream>>>(
       h->d_df2_draft_out, use_batch_sam ? h->d_df2_draft_len : nullptr, h->d_argmax_ids, K,
       h->d_spec_emitted, h->d_spec_n_accepted, h->d_spec_n_commit, h->d_spec_next_anchor);
+
+  if (any_async_gram) {
+    neutr_grammar::k_neutr_grammar_record_commit_batch<<<static_cast<unsigned>(n_active), 64u, 0, h->stream>>>(
+        h->gm_rt.d_cur_epoch, n_active,
+        h->d_slot_ids_batch,
+        h->d_spec_n_commit,
+        h->d_spec_emitted, B_stride,
+        h->gm_rt.d_slot_commit_seq, h->gm_rt.d_slot_emitted_count, h->gm_rt.d_slot_emitted_toks,
+        0, h->gm_rt.d_fail_closed);
+  }
 
   if (any_sampled && h->spec_state.initialized()) {
     glimmer::k_glimmer_update_tree_calib<<<1u, 32u, 0, h->stream>>>(

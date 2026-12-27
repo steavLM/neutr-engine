@@ -321,10 +321,18 @@ GLIMMER_API int32_t glimmer_host_prefix_save(
   const bool has_last_hidden = h->has_valid_last_hidden(slot_id);
   const size_t last_hid_bytes =
       has_last_hidden ? (static_cast<size_t>(kHidden) * sizeof(__nv_bfloat16)) : 0ull;
-  const size_t total = sizeof(HostPrefixV3Header) + swa_bytes + glob_bytes + 2 * df2_one + last_hid_bytes;
-  *out_bytes = total;
-  if (host_buf == nullptr) return GLIMMER_OK;
-  if (buf_cap < total) return GLIMMER_ERR_BUFFER_SMALL;
+  const size_t raw_total = sizeof(HostPrefixV3Header) + swa_bytes + glob_bytes + 2 * df2_one + last_hid_bytes;
+  const neutr_kv_codec::CodecMode cmode = h->kv_codec.mode();
+  if (cmode == neutr_kv_codec::CodecMode::OFF) {
+    *out_bytes = raw_total;
+    if (host_buf == nullptr) return GLIMMER_OK;
+    if (buf_cap < raw_total) return GLIMMER_ERR_BUFFER_SMALL;
+  } else {
+    if (host_buf == nullptr) {
+      *out_bytes = raw_total + neutr_kv_codec::max_packet_overhead_bytes(16u);
+      return GLIMMER_OK;
+    }
+  }
 
   // GLMRPFX3: 64-byte header + direct zero-bounce-vector D2H copy + compact DF2 + optional 13 KiB last_hidden!
   HostPrefixV3Header hdr{};
@@ -342,71 +350,129 @@ GLIMMER_API int32_t glimmer_host_prefix_save(
                               ? h->slot_last_argmax_tok[static_cast<size_t>(slot_id)]
                               : -1;
 
-  uint8_t* dst = static_cast<uint8_t*>(host_buf);
-  std::memcpy(dst, &hdr, sizeof(hdr));
-  dst += sizeof(hdr);
-
-  if (h->is_tp()) {
-    glimmer_attn::GlimmerKVPrefixSnapshot snap;
-    if (!h->tp->host_prefix_save_kv(slot_id, seq_len, snap)) return GLIMMER_ERR_CUDA;
-    if (snap.swa_host.size() != swa_bytes || snap.global_host.size() != glob_bytes) {
-      return GLIMMER_ERR_BAD_FORMAT;
-    }
-    if (swa_bytes > 0) std::memcpy(dst, snap.swa_host.data(), swa_bytes);
-    dst += swa_bytes;
-    if (glob_bytes > 0) std::memcpy(dst, snap.global_host.data(), glob_bytes);
-    dst += glob_bytes;
-  } else {
-    const size_t swa_per_layer = swa_bytes / static_cast<size_t>(kNumSwaLayers);
-    for (int32_t s = 0; s < kNumSwaLayers && swa_per_layer > 0; ++s) {
-      const uint8_t* src_s = reinterpret_cast<const uint8_t*>(h->kv.swa_base_ptr()) +
-                             (static_cast<size_t>(slot_id) * kNumSwaLayers + s) * h->kv.swa_layer_bytes;
-      cudaMemcpyAsync(dst + static_cast<size_t>(s) * swa_per_layer,
-                      src_s, swa_per_layer, cudaMemcpyDeviceToHost, h->stream);
-    }
-    dst += swa_bytes;
-
-    const size_t glob_per_layer = glob_bytes / static_cast<size_t>(kNumGlobLayers);
-    for (int32_t g = 0; g < kNumGlobLayers && glob_per_layer > 0; ++g) {
-      const uint8_t* src_g = h->kv.global_base_bytes() +
-                             (static_cast<size_t>(slot_id) * kNumGlobLayers + g) * h->kv.global_layer_bytes;
-      cudaMemcpyAsync(dst + static_cast<size_t>(g) * glob_per_layer,
-                      src_g, glob_per_layer, cudaMemcpyDeviceToHost, h->stream);
-    }
-    dst += glob_bytes;
-  }
-
-  if (df2_one > 0) {
-    const size_t df2_slot_elems = static_cast<size_t>(df2_slices) * df2_swa * 128;
-    const __half* src_k = h->dflash.d_kc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
-    const __half* src_v = h->dflash.d_vc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
-    if (df2_toks == df2_swa) {
-      cudaMemcpyAsync(dst, src_k, df2_one, cudaMemcpyDeviceToHost, h->stream);
-      cudaMemcpyAsync(dst + df2_one, src_v, df2_one, cudaMemcpyDeviceToHost, h->stream);
+  try {
+    std::vector<uint8_t> raw_vec;
+    uint8_t* dst = nullptr;
+    if (cmode == neutr_kv_codec::CodecMode::OFF) {
+      dst = static_cast<uint8_t*>(host_buf);
     } else {
-      // Reuse d_df2_taps (136 MiB scratch >> 40 MiB max) as contiguous pack buffer -> ZERO cudaMalloc!
-      __half* d_pk_k = reinterpret_cast<__half*>(h->d_df2_taps);
-      __half* d_pk_v = d_pk_k + (df2_one / sizeof(__half));
-      dim3 g_pk(static_cast<unsigned>((df2_toks + 3) / 4), static_cast<unsigned>(df2_slices));
-      k_glimmer_df2_kv_pack_compact<<<g_pk, 64u, 0, h->stream>>>(src_k, d_pk_k, df2_toks, df2_swa);
-      k_glimmer_df2_kv_pack_compact<<<g_pk, 64u, 0, h->stream>>>(src_v, d_pk_v, df2_toks, df2_swa);
-      cudaMemcpyAsync(dst, d_pk_k, 2 * df2_one, cudaMemcpyDeviceToHost, h->stream);
+      raw_vec.resize(raw_total);
+      dst = raw_vec.data();
     }
-    dst += 2 * df2_one;
-  }
-  if (has_last_hidden) {
-    cudaMemcpyAsync(dst,
-                    h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
-                    last_hid_bytes, cudaMemcpyDeviceToHost, h->stream);
-  }
-  {
-    const cudaError_t ce_sync = cudaStreamSynchronize(h->stream);
-    if (ce_sync != cudaSuccess) {
-      std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_sync));
-      return GLIMMER_ERR_CUDA;
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    dst += sizeof(hdr);
+
+    if (h->is_tp()) {
+      glimmer_attn::GlimmerKVPrefixSnapshot snap;
+      if (!h->tp->host_prefix_save_kv(slot_id, seq_len, snap)) return GLIMMER_ERR_CUDA;
+      if (snap.swa_host.size() != swa_bytes || snap.global_host.size() != glob_bytes) {
+        return GLIMMER_ERR_BAD_FORMAT;
+      }
+      if (swa_bytes > 0) std::memcpy(dst, snap.swa_host.data(), swa_bytes);
+      dst += swa_bytes;
+      if (glob_bytes > 0) std::memcpy(dst, snap.global_host.data(), glob_bytes);
+      dst += glob_bytes;
+    } else {
+      const size_t swa_per_layer = swa_bytes / static_cast<size_t>(kNumSwaLayers);
+      for (int32_t s = 0; s < kNumSwaLayers && swa_per_layer > 0; ++s) {
+        const uint8_t* src_s = reinterpret_cast<const uint8_t*>(h->kv.swa_base_ptr()) +
+                               (static_cast<size_t>(slot_id) * kNumSwaLayers + s) * h->kv.swa_layer_bytes;
+        cudaMemcpyAsync(dst + static_cast<size_t>(s) * swa_per_layer,
+                        src_s, swa_per_layer, cudaMemcpyDeviceToHost, h->stream);
+      }
+      dst += swa_bytes;
+
+      const size_t glob_per_layer = glob_bytes / static_cast<size_t>(kNumGlobLayers);
+      for (int32_t g = 0; g < kNumGlobLayers && glob_per_layer > 0; ++g) {
+        const uint8_t* src_g = h->kv.global_base_bytes() +
+                               (static_cast<size_t>(slot_id) * kNumGlobLayers + g) * h->kv.global_layer_bytes;
+        cudaMemcpyAsync(dst + static_cast<size_t>(g) * glob_per_layer,
+                        src_g, glob_per_layer, cudaMemcpyDeviceToHost, h->stream);
+      }
+      dst += glob_bytes;
     }
+
+    if (df2_one > 0) {
+      const size_t df2_slot_elems = static_cast<size_t>(df2_slices) * df2_swa * 128;
+      const __half* src_k = h->dflash.d_kc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
+      const __half* src_v = h->dflash.d_vc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
+      if (df2_toks == df2_swa) {
+        cudaMemcpyAsync(dst, src_k, df2_one, cudaMemcpyDeviceToHost, h->stream);
+        cudaMemcpyAsync(dst + df2_one, src_v, df2_one, cudaMemcpyDeviceToHost, h->stream);
+      } else {
+        // Reuse d_df2_taps (136 MiB scratch >> 40 MiB max) as contiguous pack buffer -> ZERO cudaMalloc!
+        __half* d_pk_k = reinterpret_cast<__half*>(h->d_df2_taps);
+        __half* d_pk_v = d_pk_k + (df2_one / sizeof(__half));
+        dim3 g_pk(static_cast<unsigned>((df2_toks + 3) / 4), static_cast<unsigned>(df2_slices));
+        k_glimmer_df2_kv_pack_compact<<<g_pk, 64u, 0, h->stream>>>(src_k, d_pk_k, df2_toks, df2_swa);
+        k_glimmer_df2_kv_pack_compact<<<g_pk, 64u, 0, h->stream>>>(src_v, d_pk_v, df2_toks, df2_swa);
+        cudaMemcpyAsync(dst, d_pk_k, 2 * df2_one, cudaMemcpyDeviceToHost, h->stream);
+      }
+      dst += 2 * df2_one;
+    }
+    if (has_last_hidden) {
+      cudaMemcpyAsync(dst,
+                      h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
+                      last_hid_bytes, cudaMemcpyDeviceToHost, h->stream);
+    }
+    {
+      const cudaError_t ce_sync = cudaStreamSynchronize(h->stream);
+      if (ce_sync != cudaSuccess) {
+        std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_sync));
+        return GLIMMER_ERR_CUDA;
+      }
+    }
+    if (cmode != neutr_kv_codec::CodecMode::OFF) {
+      neutr_kv_codec::NeutrSpanDesc descs[8]{};
+      uint32_t ndescs = 0u;
+      uint64_t cursor = 0u;
+      auto push_span = [&](uint64_t len, neutr_kv_codec::SpanKind kind,
+                           uint16_t block_bytes = 0u, uint16_t cols = 0u,
+                           uint16_t stride = 0u, uint8_t scale_w = 0u) {
+        if (len == 0u) return;
+        neutr_kv_codec::NeutrSpanDesc& d = descs[ndescs++];
+        d.byte_offset = cursor;
+        d.byte_len    = len;
+        d.kind        = static_cast<uint8_t>(kind);
+        d.scale_w     = scale_w;
+        d.cols        = cols;
+        d.stride      = stride;
+        d.block_bytes = block_bytes;
+        cursor += len;
+      };
+      push_span(static_cast<uint64_t>(sizeof(HostPrefixV3Header)), neutr_kv_codec::SpanKind::Bytes);
+      push_span(static_cast<uint64_t>(swa_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
+      if (glob_bytes > 0ull) {
+        if (eff_gmode == glimmer_attn::GlobalKVMode::NVFP4_UNIT && (glob_bytes % 2304ull) == 0ull) {
+          push_span(static_cast<uint64_t>(glob_bytes), neutr_kv_codec::SpanKind::PageSplit,
+                    /*block_bytes=*/2304u, /*cols=*/2048u, /*stride=*/2304u, /*scale_w=*/1u);
+        } else {
+          push_span(static_cast<uint64_t>(glob_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
+        }
+      }
+      push_span(static_cast<uint64_t>(2ull * df2_one), neutr_kv_codec::SpanKind::ByteShuffle2);
+      push_span(static_cast<uint64_t>(last_hid_bytes), neutr_kv_codec::SpanKind::ByteShuffle2);
+
+      size_t written = 0u;
+      const int32_t erc = h->kv_codec.encode_bytes(
+          raw_vec.data(), raw_vec.size(), descs, ndescs,
+          static_cast<uint8_t*>(host_buf), buf_cap, &written,
+          static_cast<void*>(h->stream));
+      if (erc != neutr_kv_codec::kOk) {
+        *out_bytes = 0u;
+        if (erc == neutr_kv_codec::kErrBufSmall) return GLIMMER_ERR_BUFFER_SMALL;
+        if (erc == neutr_kv_codec::kErrInvalidArg || erc == neutr_kv_codec::kErrBadDescs) {
+          return GLIMMER_ERR_INVALID_ARG;
+        }
+        return GLIMMER_ERR_CUDA;
+      }
+      *out_bytes = written;
+    }
+    return GLIMMER_OK;
+  } catch (const std::bad_alloc&) {
+    *out_bytes = 0u;
+    return GLIMMER_ERR_OOM;
   }
-  return GLIMMER_OK;
 }
 
 GLIMMER_API int32_t glimmer_host_prefix_load(
@@ -415,176 +481,253 @@ GLIMMER_API int32_t glimmer_host_prefix_load(
     const void* host_buf,
     size_t nbytes) {
   using namespace glimmer_engine;
-  if (!h || slot_id < 0 || slot_id >= h->max_slots || !host_buf || nbytes < sizeof(HostPrefixHeader)) {
+  if (!h || slot_id < 0 || slot_id >= h->max_slots || !host_buf ||
+      nbytes < sizeof(neutr_kv_codec::NeutrLosslessHeader)) {
     return GLIMMER_ERR_INVALID_ARG;
   }
   if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
   // KIVI-2 / keepkv20 store global KV in `kivi2_rt` and unmap global VMM pages (`global_vmm_pages=0`).
   if (h->is_kivi2_mode()) return GLIMMER_ERR_UNSUPPORTED;
-  HostPrefixHeader hdr{};
-  std::memcpy(&hdr, host_buf, sizeof(hdr));
+
   const size_t full_glob_blk16 = h->is_tp()
       ? (h->tp->ranks[0].kv.global_blk16_bytes * 2ull)
       : h->kv.global_blk16_bytes;
   const glimmer_attn::GlobalKVMode eff_gmode = h->is_tp()
       ? h->tp->ranks[0].kv.cfg.global_mode
       : h->kv.cfg.global_mode;
-  // Accept legacy GLMRPFX1 (full 40 MiB), compact GLMRPFX2 (56B hdr), AND GLMRPFX3 (64B hdr + optional 13 KiB last_hidden)!
-  const bool is_v1 = (std::memcmp(hdr.magic, "GLMRPFX1", 8) == 0);
-  const bool is_v2 = (std::memcmp(hdr.magic, "GLMRPFX2", 8) == 0);
-  const bool is_v3 = (std::memcmp(hdr.magic, "GLMRPFX3", 8) == 0);
-  const bool is_compact_df2 = is_v2 || is_v3;
-  if ((!is_v1 && !is_v2 && !is_v3) ||
-      hdr.seq_len <= 0 || hdr.seq_len > h->max_ctx ||
-      hdr.global_mode != static_cast<int32_t>(eff_gmode)) {
-    return GLIMMER_ERR_BAD_FORMAT;
-  }
-  bool has_last_hidden = false;
-  int32_t loaded_argmax_tok = -1;
-  size_t hdr_size = sizeof(HostPrefixHeader);
-  if (is_v3) {
-    if (nbytes < sizeof(HostPrefixV3Header)) return GLIMMER_ERR_BAD_FORMAT;
-    HostPrefixV3Header v3hdr{};
-    std::memcpy(&v3hdr, host_buf, sizeof(v3hdr));
-    if ((v3hdr.flags & ~kHostPrefixFlagHasLastHidden) != 0u) {
+
+  try {
+    std::vector<uint8_t> decoded_raw;
+    const void* eff_buf = host_buf;
+    size_t eff_nbytes   = nbytes;
+    const uint8_t* in_u8 = static_cast<const uint8_t*>(host_buf);
+    if (neutr_kv_codec::is_ntlk_packet(in_u8, nbytes)) {
+      neutr_kv_codec::NeutrLosslessHeader ntlk_hdr{};
+      const int32_t hrc = neutr_kv_codec::validate_ntlk_envelope(in_u8, nbytes, &ntlk_hdr);
+      const uint64_t max_swa_b =
+          static_cast<uint64_t>(kNumSwaLayers) *
+          glimmer_attn::GlimmerHybridKVCache::tokens_to_blk16_bytes(
+              std::min<int32_t>(h->max_ctx, GLIMMER_SLIDING_WINDOW),
+              sizeof(glimmer_attn::BF16Block16KV));
+      const uint64_t max_glob_b =
+          static_cast<uint64_t>(kNumGlobLayers) *
+          glimmer_attn::GlimmerHybridKVCache::tokens_to_blk16_bytes(h->max_ctx, full_glob_blk16);
+      const uint64_t max_df2_b = h->has_dflash
+          ? (2ull * static_cast<uint64_t>(h->dflash.cfg.num_layers * h->dflash.cfg.num_kv_heads) *
+             static_cast<uint64_t>(h->dflash.cfg.sliding_window) * 128ull * sizeof(__half))
+          : 0ull;
+      const uint64_t max_raw_b =
+          static_cast<uint64_t>(sizeof(HostPrefixV3Header)) +
+          max_swa_b + max_glob_b + max_df2_b +
+          static_cast<uint64_t>(kHidden) * sizeof(__nv_bfloat16);
+      if (hrc != neutr_kv_codec::kOk ||
+          ntlk_hdr.orig_bytes < static_cast<uint64_t>(sizeof(HostPrefixHeader)) ||
+          ntlk_hdr.orig_bytes > max_raw_b) {
+        return GLIMMER_ERR_INVALID_ARG;
+      }
+      decoded_raw.resize(static_cast<size_t>(ntlk_hdr.orig_bytes));
+      size_t decoded_len = 0u;
+      const int32_t drc = h->kv_codec.decode_bytes(
+          in_u8, nbytes, decoded_raw.data(), decoded_raw.size(), &decoded_len,
+          static_cast<void*>(h->stream));
+      if (drc != neutr_kv_codec::kOk || decoded_len != decoded_raw.size()) {
+        return GLIMMER_ERR_INVALID_ARG;
+      }
+      eff_buf    = decoded_raw.data();
+      eff_nbytes = decoded_len;
+    }
+    if (eff_nbytes < sizeof(HostPrefixHeader)) {
+      return GLIMMER_ERR_INVALID_ARG;
+    }
+
+    HostPrefixHeader hdr{};
+    std::memcpy(&hdr, eff_buf, sizeof(hdr));
+    // Accept legacy GLMRPFX1 (full 40 MiB), compact GLMRPFX2 (56B hdr), AND GLMRPFX3 (64B hdr + optional 13 KiB last_hidden)!
+    const bool is_v1 = (std::memcmp(hdr.magic, "GLMRPFX1", 8) == 0);
+    const bool is_v2 = (std::memcmp(hdr.magic, "GLMRPFX2", 8) == 0);
+    const bool is_v3 = (std::memcmp(hdr.magic, "GLMRPFX3", 8) == 0);
+    const bool is_compact_df2 = is_v2 || is_v3;
+    if ((!is_v1 && !is_v2 && !is_v3) ||
+        hdr.seq_len <= 0 || hdr.seq_len > h->max_ctx ||
+        hdr.global_mode != static_cast<int32_t>(eff_gmode)) {
       return GLIMMER_ERR_BAD_FORMAT;
     }
-    if (v3hdr.last_argmax_tok != -1 &&
-        (v3hdr.last_argmax_tok < 0 || v3hdr.last_argmax_tok >= h->cfg.vocab_size)) {
+    bool has_last_hidden = false;
+    int32_t loaded_argmax_tok = -1;
+    size_t hdr_size = sizeof(HostPrefixHeader);
+    if (is_v3) {
+      if (eff_nbytes < sizeof(HostPrefixV3Header)) return GLIMMER_ERR_BAD_FORMAT;
+      HostPrefixV3Header v3hdr{};
+      std::memcpy(&v3hdr, eff_buf, sizeof(v3hdr));
+      if ((v3hdr.flags & ~kHostPrefixFlagHasLastHidden) != 0u) {
+        return GLIMMER_ERR_BAD_FORMAT;
+      }
+      if (v3hdr.last_argmax_tok != -1 &&
+          (v3hdr.last_argmax_tok < 0 || v3hdr.last_argmax_tok >= h->cfg.vocab_size)) {
+        return GLIMMER_ERR_BAD_FORMAT;
+      }
+      has_last_hidden   = (v3hdr.flags & kHostPrefixFlagHasLastHidden) != 0u;
+      loaded_argmax_tok = has_last_hidden ? v3hdr.last_argmax_tok : -1;
+      hdr_size          = sizeof(HostPrefixV3Header);
+    }
+    const uint64_t last_hid_bytes =
+        has_last_hidden ? (static_cast<uint64_t>(kHidden) * sizeof(__nv_bfloat16)) : 0ull;
+
+    const int32_t swa_toks = std::min<int32_t>(hdr.seq_len, GLIMMER_SLIDING_WINDOW);
+    const uint64_t exp_swa =
+        static_cast<uint64_t>(kNumSwaLayers) *
+        glimmer_attn::GlimmerHybridKVCache::tokens_to_blk16_bytes(swa_toks, sizeof(glimmer_attn::BF16Block16KV));
+    const uint64_t exp_glob =
+        static_cast<uint64_t>(kNumGlobLayers) *
+        glimmer_attn::GlimmerHybridKVCache::tokens_to_blk16_bytes(hdr.seq_len, full_glob_blk16);
+    const int32_t df2_swa    = h->has_dflash ? h->dflash.cfg.sliding_window : 0;
+    const int32_t df2_slices = h->has_dflash ? (h->dflash.cfg.num_layers * h->dflash.cfg.num_kv_heads) : 0;
+    const int32_t exp_df2_toks =
+        (h->has_dflash && h->dflash.d_kc_pool != nullptr && h->dflash.d_vc_pool != nullptr)
+            ? (is_compact_df2 ? std::min<int32_t>(hdr.seq_len, df2_swa) : df2_swa)
+            : 0;
+    const uint64_t exp_df2 = (exp_df2_toks > 0)
+                                 ? (static_cast<uint64_t>(df2_slices) * exp_df2_toks * 128 * sizeof(__half))
+                                 : 0ull;
+    if (hdr.swa_bytes != exp_swa || hdr.global_bytes != exp_glob) {
       return GLIMMER_ERR_BAD_FORMAT;
     }
-    has_last_hidden   = (v3hdr.flags & kHostPrefixFlagHasLastHidden) != 0u;
-    loaded_argmax_tok = has_last_hidden ? v3hdr.last_argmax_tok : -1;
-    hdr_size          = sizeof(HostPrefixV3Header);
-  }
-  const uint64_t last_hid_bytes =
-      has_last_hidden ? (static_cast<uint64_t>(kHidden) * sizeof(__nv_bfloat16)) : 0ull;
+    if (exp_df2 == 0ull) {
+      if (hdr.df2_k_bytes != 0ull || hdr.df2_v_bytes != 0ull) return GLIMMER_ERR_BAD_FORMAT;
+    } else if (hdr.has_df2 != 0) {
+      if (is_compact_df2 && hdr.reserved0 != exp_df2_toks) return GLIMMER_ERR_BAD_FORMAT;
+      if (hdr.df2_k_bytes != exp_df2 || hdr.df2_v_bytes != exp_df2) return GLIMMER_ERR_BAD_FORMAT;
+    } else if (hdr.df2_k_bytes != 0ull || hdr.df2_v_bytes != 0ull) {
+      return GLIMMER_ERR_BAD_FORMAT;
+    }
+    auto add_checked = [](uint64_t a, uint64_t b, uint64_t& out) -> bool {
+      if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+      out = a + b;
+      return true;
+    };
+    uint64_t need = static_cast<uint64_t>(hdr_size);
+    if (!add_checked(need, hdr.swa_bytes, need) ||
+        !add_checked(need, hdr.global_bytes, need) ||
+        !add_checked(need, hdr.df2_k_bytes, need) ||
+        !add_checked(need, hdr.df2_v_bytes, need) ||
+        !add_checked(need, last_hid_bytes, need) ||
+        static_cast<uint64_t>(eff_nbytes) < need) {
+      return GLIMMER_ERR_BAD_FORMAT;
+    }
 
-  const int32_t swa_toks = std::min<int32_t>(hdr.seq_len, GLIMMER_SLIDING_WINDOW);
-  const uint64_t exp_swa =
-      static_cast<uint64_t>(kNumSwaLayers) *
-      glimmer_attn::GlimmerHybridKVCache::tokens_to_blk16_bytes(swa_toks, sizeof(glimmer_attn::BF16Block16KV));
-  const uint64_t exp_glob =
-      static_cast<uint64_t>(kNumGlobLayers) *
-      glimmer_attn::GlimmerHybridKVCache::tokens_to_blk16_bytes(hdr.seq_len, full_glob_blk16);
-  const int32_t df2_swa    = h->has_dflash ? h->dflash.cfg.sliding_window : 0;
-  const int32_t df2_slices = h->has_dflash ? (h->dflash.cfg.num_layers * h->dflash.cfg.num_kv_heads) : 0;
-  const int32_t exp_df2_toks =
-      (h->has_dflash && h->dflash.d_kc_pool != nullptr && h->dflash.d_vc_pool != nullptr)
-          ? (is_compact_df2 ? std::min<int32_t>(hdr.seq_len, df2_swa) : df2_swa)
-          : 0;
-  const uint64_t exp_df2 = (exp_df2_toks > 0)
-                               ? (static_cast<uint64_t>(df2_slices) * exp_df2_toks * 128 * sizeof(__half))
-                               : 0ull;
-  if (hdr.swa_bytes != exp_swa || hdr.global_bytes != exp_glob) {
-    return GLIMMER_ERR_BAD_FORMAT;
-  }
-  if (exp_df2 == 0ull) {
-    if (hdr.df2_k_bytes != 0ull || hdr.df2_v_bytes != 0ull) return GLIMMER_ERR_BAD_FORMAT;
-  } else if (hdr.has_df2 != 0) {
-    if (is_compact_df2 && hdr.reserved0 != exp_df2_toks) return GLIMMER_ERR_BAD_FORMAT;
-    if (hdr.df2_k_bytes != exp_df2 || hdr.df2_v_bytes != exp_df2) return GLIMMER_ERR_BAD_FORMAT;
-  } else if (hdr.df2_k_bytes != 0ull || hdr.df2_v_bytes != 0ull) {
-    return GLIMMER_ERR_BAD_FORMAT;
-  }
-  auto add_checked = [](uint64_t a, uint64_t b, uint64_t& out) -> bool {
-    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
-    out = a + b;
-    return true;
-  };
-  uint64_t need = static_cast<uint64_t>(hdr_size);
-  if (!add_checked(need, hdr.swa_bytes, need) ||
-      !add_checked(need, hdr.global_bytes, need) ||
-      !add_checked(need, hdr.df2_k_bytes, need) ||
-      !add_checked(need, hdr.df2_v_bytes, need) ||
-      !add_checked(need, last_hid_bytes, need) ||
-      static_cast<uint64_t>(nbytes) < need) {
-    return GLIMMER_ERR_BAD_FORMAT;
-  }
+    glimmer_attn::GlimmerKVPrefixSnapshot snap;
+    snap.seq_len           = hdr.seq_len;
+    snap.num_swa_layers    = kNumSwaLayers;
+    snap.num_global_layers = kNumGlobLayers;
+    snap.global_mode       = static_cast<glimmer_attn::GlobalKVMode>(hdr.global_mode);
 
-  glimmer_attn::GlimmerKVPrefixSnapshot snap;
-  snap.seq_len           = hdr.seq_len;
-  snap.num_swa_layers    = kNumSwaLayers;
-  snap.num_global_layers = kNumGlobLayers;
-  snap.global_mode       = static_cast<glimmer_attn::GlobalKVMode>(hdr.global_mode);
+    const uint8_t* src = static_cast<const uint8_t*>(eff_buf) + hdr_size;
+    snap.swa_host.assign(src, src + hdr.swa_bytes);
+    src += hdr.swa_bytes;
+    snap.global_host.assign(src, src + hdr.global_bytes);
+    src += hdr.global_bytes;
+    const uint8_t* df2_src      = src;
+    const uint8_t* last_hid_src = df2_src + hdr.df2_k_bytes + hdr.df2_v_bytes;
 
-  const uint8_t* src = static_cast<const uint8_t*>(host_buf) + hdr_size;
-  snap.swa_host.assign(src, src + hdr.swa_bytes);
-  src += hdr.swa_bytes;
-  snap.global_host.assign(src, src + hdr.global_bytes);
-  src += hdr.global_bytes;
-  const uint8_t* df2_src      = src;
-  const uint8_t* last_hid_src = df2_src + hdr.df2_k_bytes + hdr.df2_v_bytes;
-
-  if (h->is_tp()) {
-    if (!h->tp->host_prefix_load_kv(slot_id, snap)) return GLIMMER_ERR_CUDA;
-  } else {
-    if (!h->kv.restore_slot_from_host(slot_id, snap, h->stream)) return GLIMMER_ERR_CUDA;
-  }
-
-  if (h->has_dflash && h->dflash.d_kc_pool != nullptr && h->dflash.d_vc_pool != nullptr &&
-      exp_df2 > 0ull && hdr.has_df2 != 0 && hdr.df2_k_bytes > 0) {
-    const size_t df2_slot_elems = static_cast<size_t>(df2_slices) * df2_swa * 128;
-    __half* dst_k = h->dflash.d_kc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
-    __half* dst_v = h->dflash.d_vc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
-    if (!is_compact_df2 || exp_df2_toks == df2_swa) {
-      cudaMemcpyAsync(dst_k, df2_src, hdr.df2_k_bytes, cudaMemcpyHostToDevice, h->stream);
-      cudaMemcpyAsync(dst_v, df2_src + hdr.df2_k_bytes, hdr.df2_v_bytes, cudaMemcpyHostToDevice, h->stream);
+    if (h->is_tp()) {
+      if (!h->tp->host_prefix_load_kv(slot_id, snap)) return GLIMMER_ERR_CUDA;
     } else {
-      __half* d_pk_k = reinterpret_cast<__half*>(h->d_df2_taps);
-      __half* d_pk_v = d_pk_k + (hdr.df2_k_bytes / sizeof(__half));
-      cudaMemcpyAsync(d_pk_k, df2_src, hdr.df2_k_bytes + hdr.df2_v_bytes, cudaMemcpyHostToDevice, h->stream);
-      dim3 g_up(static_cast<unsigned>((exp_df2_toks + 3) / 4), static_cast<unsigned>(df2_slices));
-      k_glimmer_df2_kv_unpack_compact<<<g_up, 64u, 0, h->stream>>>(d_pk_k, dst_k, exp_df2_toks, df2_swa);
-      k_glimmer_df2_kv_unpack_compact<<<g_up, 64u, 0, h->stream>>>(d_pk_v, dst_v, exp_df2_toks, df2_swa);
+      if (!h->kv.restore_slot_from_host(slot_id, snap, h->stream)) return GLIMMER_ERR_CUDA;
     }
-    h->dflash.rollback_kv(slot_id, hdr.seq_len, h->stream);
-  }
-  const bool restored_last_hidden =
-      has_last_hidden && last_hid_bytes > 0ull && h->d_slot_last_hidden != nullptr;
-  if (restored_last_hidden) {
-    cudaMemcpyAsync(h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
-                    last_hid_src, static_cast<size_t>(last_hid_bytes),
-                    cudaMemcpyHostToDevice, h->stream);
-  }
+
+    if (h->has_dflash && h->dflash.d_kc_pool != nullptr && h->dflash.d_vc_pool != nullptr &&
+        exp_df2 > 0ull && hdr.has_df2 != 0 && hdr.df2_k_bytes > 0) {
+      const size_t df2_slot_elems = static_cast<size_t>(df2_slices) * df2_swa * 128;
+      __half* dst_k = h->dflash.d_kc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
+      __half* dst_v = h->dflash.d_vc_pool + static_cast<size_t>(slot_id) * df2_slot_elems;
+      if (!is_compact_df2 || exp_df2_toks == df2_swa) {
+        cudaMemcpyAsync(dst_k, df2_src, hdr.df2_k_bytes, cudaMemcpyHostToDevice, h->stream);
+        cudaMemcpyAsync(dst_v, df2_src + hdr.df2_k_bytes, hdr.df2_v_bytes, cudaMemcpyHostToDevice, h->stream);
+      } else {
+        __half* d_pk_k = reinterpret_cast<__half*>(h->d_df2_taps);
+        __half* d_pk_v = d_pk_k + (hdr.df2_k_bytes / sizeof(__half));
+        cudaMemcpyAsync(d_pk_k, df2_src, hdr.df2_k_bytes + hdr.df2_v_bytes, cudaMemcpyHostToDevice, h->stream);
+        dim3 g_up(static_cast<unsigned>((exp_df2_toks + 3) / 4), static_cast<unsigned>(df2_slices));
+        k_glimmer_df2_kv_unpack_compact<<<g_up, 64u, 0, h->stream>>>(d_pk_k, dst_k, exp_df2_toks, df2_swa);
+        k_glimmer_df2_kv_unpack_compact<<<g_up, 64u, 0, h->stream>>>(d_pk_v, dst_v, exp_df2_toks, df2_swa);
+      }
+      h->dflash.rollback_kv(slot_id, hdr.seq_len, h->stream);
+    }
+    const bool restored_last_hidden =
+        has_last_hidden && last_hid_bytes > 0ull && h->d_slot_last_hidden != nullptr;
+    if (restored_last_hidden) {
+      cudaMemcpyAsync(h->d_slot_last_hidden + static_cast<size_t>(slot_id) * kHidden,
+                      last_hid_src, static_cast<size_t>(last_hid_bytes),
+                      cudaMemcpyHostToDevice, h->stream);
+    }
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
-  if (!h->is_tp()) {
-    if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
-      h->qsa4m.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
-    } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
-      (void)glimmer_qsa::launch_glimmer_qsa_rebuild_slot(h->kv, h->qsa_cache, slot_id, hdr.seq_len, h->stream);
-    } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_FULL_VMM &&
-               h->selective_kv_active && h->selkv_rt.ready) {
-      (void)h->selkv_rt.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
-    } else if (h->is_nope_kv_mode()) {
-      h->nope_slots[slot_id].reset_slot(h->stream);
-      if (h->narmer_orbital.ready) h->narmer_orbital.evict_slot(slot_id, h->nvme_pager);
-      h->sync_nope_slot_from_kv(slot_id, hdr.seq_len, h->stream);
+    if (!h->is_tp()) {
+      if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
+        h->qsa4m.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
+      } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
+        (void)glimmer_qsa::launch_glimmer_qsa_rebuild_slot(h->kv, h->qsa_cache, slot_id, hdr.seq_len, h->stream);
+      } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_FULL_VMM &&
+                 h->selective_kv_active && h->selkv_rt.ready) {
+        (void)h->selkv_rt.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
+      } else if (h->is_nope_kv_mode()) {
+        h->nope_slots[slot_id].reset_slot(h->stream);
+        if (h->narmer_orbital.ready) h->narmer_orbital.evict_slot(slot_id, h->nvme_pager);
+        h->sync_nope_slot_from_kv(slot_id, hdr.seq_len, h->stream);
+      }
     }
-  }
 #endif
-  if (h->sam_ready) h->sam_pool.reset_slot(slot_id, h->stream);
-  if (!h->is_tp() && h->dynctx.active) h->dynctx.reset_slot(slot_id, h->stream);
-  {
-    const cudaError_t ce_sync = cudaStreamSynchronize(h->stream);
-    if (ce_sync != cudaSuccess) {
-      std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_sync));
-      return GLIMMER_ERR_CUDA;
+    if (h->sam_ready) h->sam_pool.reset_slot(slot_id, h->stream);
+    if (!h->is_tp() && h->dynctx.active) h->dynctx.reset_slot(slot_id, h->stream);
+    {
+      const cudaError_t ce_sync = cudaStreamSynchronize(h->stream);
+      if (ce_sync != cudaSuccess) {
+        std::fprintf(stderr, "[glimmer] CUDA sync error at line %d: %s\n", __LINE__, cudaGetErrorString(ce_sync));
+        return GLIMMER_ERR_CUDA;
+      }
     }
+    h->slot_seq_len[slot_id] = hdr.seq_len;
+    h->slot_sam_len[slot_id] = hdr.seq_len;
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
+      h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = restored_last_hidden ? 1u : 0u;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
+      h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = restored_last_hidden ? hdr.seq_len : 0;
+    }
+    if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
+      h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = restored_last_hidden ? loaded_argmax_tok : -1;
+    }
+    h->slot_tokens[slot_id].clear();
+    if (slot_id == 0) h->ar_tap_count = 0;
+    return GLIMMER_OK;
+  } catch (const std::bad_alloc&) {
+    return GLIMMER_ERR_OOM;
   }
-  h->slot_seq_len[slot_id] = hdr.seq_len;
-  h->slot_sam_len[slot_id] = hdr.seq_len;
-  if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
-    h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = restored_last_hidden ? 1u : 0u;
+}
+
+GLIMMER_API int32_t glimmer_set_kv_codec_mode(GlimmerHandle* h, int32_t mode, int32_t codec_sms) {
+  if (!h || mode < static_cast<int32_t>(neutr_kv_codec::CodecMode::OFF) ||
+      mode > static_cast<int32_t>(neutr_kv_codec::CodecMode::GPU)) {
+    return GLIMMER_ERR_INVALID_ARG;
   }
-  if (static_cast<size_t>(slot_id) < h->slot_last_hidden_seq_len.size()) {
-    h->slot_last_hidden_seq_len[static_cast<size_t>(slot_id)] = restored_last_hidden ? hdr.seq_len : 0;
-  }
-  if (static_cast<size_t>(slot_id) < h->slot_last_argmax_tok.size()) {
-    h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = restored_last_hidden ? loaded_argmax_tok : -1;
-  }
-  h->slot_tokens[slot_id].clear();
-  if (slot_id == 0) h->ar_tap_count = 0;
+  if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
+  const int32_t eff_sms = (codec_sms > 0)
+      ? std::max<int32_t>(1, std::min<int32_t>(codec_sms, 256))
+      : h->runtime_cfg.kv_codec_sms;
+  const int32_t rc = h->kv_codec.configure(
+      neutr_kv_codec::mode_from_int(mode),
+      h->runtime_cfg.kv_codec_green_ctx != 0,
+      eff_sms,
+      h->tp_dev0);
+  if (rc == neutr_kv_codec::kOk) return GLIMMER_OK;
+  if (rc == neutr_kv_codec::kErrInvalidArg) return GLIMMER_ERR_INVALID_ARG;
+  if (rc == neutr_kv_codec::kErrUnsupported) return GLIMMER_ERR_UNSUPPORTED;
+  return GLIMMER_ERR_CUDA;
+}
+
+GLIMMER_API int32_t glimmer_get_kv_codec_stats(const GlimmerHandle* h, GlimmerKvCodecStats* out_stats) {
+  if (!h || !out_stats) return GLIMMER_ERR_INVALID_ARG;
+  const neutr_kv_codec::CodecStats st = h->kv_codec.stats();
+  std::memcpy(out_stats, &st, sizeof(GlimmerKvCodecStats));
   return GLIMMER_OK;
 }
 
@@ -1923,6 +2066,103 @@ GLIMMER_API int32_t glimmer_wave8_get_telemetry(const void* h_raw, GlimmerWave8T
   }
   out->sm_count            = glimmer_engine::glimmer_device_sm_count();
   out->active_k_star_slot0 = h->wave8_active_k_star_slot0;
+  return GLIMMER_W8_OK;
+}
+
+GLIMMER_API void* glimmer_wave8_get_grammar_mailbox_ptr(GlimmerHandle* h, uint64_t* out_bytes) {
+  if (out_bytes) *out_bytes = 0ULL;
+  if (!h || h->sleep_level > 0) return nullptr;
+  if (!h->ensure_gm_ready()) return nullptr;
+  if (out_bytes) *out_bytes = h->gm_rt.layout.total_bytes;
+  return h->gm_rt.h_base;
+}
+
+GLIMMER_API int32_t glimmer_wave8_set_slot_async_grammar(
+    GlimmerHandle* h, int32_t slot_id, uint64_t generation, int32_t enable) {
+  if (!h || slot_id < 0 || slot_id >= h->max_slots) return GLIMMER_W8_ERR_INVALID;
+  if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
+  const bool want_enable = (enable != 0);
+  const bool prev_active = h->slot_async_gram_active[slot_id];
+  const uint64_t prev_gen = h->slot_async_gram_gen[slot_id];
+
+  if (!want_enable) {
+    h->slot_async_gram_active[slot_id] = false;
+    h->slot_async_gram_gen[slot_id]    = 0ULL;
+    if (h->gm_rt.initialized) {
+      if (!h->gm_rt.set_slot_state(slot_id, 0ULL, false, h->stream) ||
+          !h->gm_rt.clear_slot_carryover(slot_id, h->stream)) {
+        return GLIMMER_W8_ERR_CUDA;
+      }
+    }
+    if (slot_id == 0 && prev_active) {
+      h->invalidate_graphs(/*keep_warppda_graph=*/true);
+    }
+    return GLIMMER_W8_OK;
+  }
+
+  if (!h->ensure_gm_ready()) return GLIMMER_W8_ERR_CUDA;
+  if (!h->gm_rt.set_slot_state(slot_id, generation, true, h->stream)) {
+    return GLIMMER_W8_ERR_CUDA;
+  }
+  if (!prev_active || prev_gen != generation) {
+    if (!h->gm_rt.clear_slot_carryover(slot_id, h->stream)) {
+      return GLIMMER_W8_ERR_CUDA;
+    }
+  }
+  h->slot_async_gram_gen[slot_id]    = generation;
+  h->slot_async_gram_active[slot_id] = true;
+  if (slot_id == 0 && !prev_active) {
+    h->invalidate_graphs(/*keep_warppda_graph=*/true);
+  }
+  return GLIMMER_W8_OK;
+}
+
+GLIMMER_API int32_t glimmer_wave8_move_slot_async_grammar(
+    GlimmerHandle* h, int32_t dst_slot, int32_t src_slot) {
+  if (!h || dst_slot < 0 || dst_slot >= h->max_slots ||
+      src_slot < 0 || src_slot >= h->max_slots) {
+    return GLIMMER_W8_ERR_INVALID;
+  }
+  if (h->sleep_level > 0) return GLIMMER_ERR_STATE;
+  if (dst_slot == src_slot) return GLIMMER_W8_OK;
+
+  const bool dst_prev = h->slot_async_gram_active[dst_slot];
+  const bool src_prev = h->slot_async_gram_active[src_slot];
+  if (!src_prev) {
+    h->slot_async_gram_active[dst_slot] = false;
+    h->slot_async_gram_gen[dst_slot]    = 0ULL;
+    if (h->gm_rt.initialized) {
+      if (!h->gm_rt.set_slot_state(dst_slot, 0ULL, false, h->stream) ||
+          !h->gm_rt.clear_slot_carryover(dst_slot, h->stream)) {
+        return GLIMMER_W8_ERR_CUDA;
+      }
+    }
+    if (dst_slot == 0 && dst_prev) {
+      h->invalidate_graphs(/*keep_warppda_graph=*/true);
+    }
+    return GLIMMER_W8_OK;
+  }
+
+  if (!h->gm_rt.initialized) return GLIMMER_W8_ERR_INVALID;
+  if (!h->gm_rt.move_slot_state(dst_slot, src_slot, h->stream)) {
+    return GLIMMER_W8_ERR_CUDA;
+  }
+  h->slot_async_gram_active[dst_slot] = true;
+  h->slot_async_gram_gen[dst_slot]    = h->slot_async_gram_gen[src_slot];
+  h->slot_async_gram_active[src_slot] = false;
+  h->slot_async_gram_gen[src_slot]    = 0ULL;
+  if ((dst_slot == 0 && !dst_prev) || src_slot == 0) {
+    h->invalidate_graphs(/*keep_warppda_graph=*/true);
+  }
+  return GLIMMER_W8_OK;
+}
+
+GLIMMER_API int32_t glimmer_wave8_get_grammar_mailbox_stats(
+    const GlimmerHandle* h, GlimmerAsyncGrammarStats* out_stats) {
+  if (!h || !out_stats) return GLIMMER_W8_ERR_INVALID;
+  neutr_grammar::NeutrGmStatsPod pod{};
+  h->gm_rt.read_stats(&pod, h->count_async_grammar_slots());
+  std::memcpy(out_stats, &pod, sizeof(GlimmerAsyncGrammarStats));
   return GLIMMER_W8_OK;
 }
 

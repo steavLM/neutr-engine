@@ -811,6 +811,191 @@ pub fn writeHealthJson(writer: anytype, fields: HealthFields) !void {
     );
 }
 
+// -----------------------------------------------------------------------------
+// Shared Exact-Prefix Contract, KV Codec Mode & Async Grammar Mode Helpers
+// -----------------------------------------------------------------------------
+
+pub const MAX_PARENT_PREFIX_ID_LEN: usize = 256;
+
+pub const ExactPrefixReqOpts = struct {
+    require_exact_prefix: bool = false,
+    parent_prefix_id: ?[]const u8 = null,
+    parent_prefix_hash: u64 = 0,
+    require_exact_prefix_tokens: ?usize = null,
+
+    pub fn isEnforced(self: ExactPrefixReqOpts) bool {
+        return self.require_exact_prefix or self.require_exact_prefix_tokens != null;
+    }
+};
+
+pub const PrefixMissInfo = struct {
+    matched_tokens: usize = 0,
+    required_tokens: usize = 0,
+    prompt_tokens: usize = 0,
+    parent_not_found: bool = false,
+    exact_resume_unavailable: bool = false,
+};
+
+pub const ExactPrefixParseError = error{
+    InvalidRequireExactPrefix,
+    InvalidParentPrefixId,
+    InvalidRequireExactPrefixTokens,
+};
+
+/// Canonical 64-bit hash for `prefix_id` / `parent_prefix_id` tags across Qwen
+/// and Glimmer (`Wyhash` over trimmed UTF-8 bytes; returns `0` if blank and `1`
+/// if raw hash is `0`, matching `admin_routes.hashPrefixId`).
+pub fn hashPrefixTag(tag: []const u8) u64 {
+    const t = std.mem.trim(u8, tag, " \t\r\n");
+    if (t.len == 0) return 0;
+    const h = std.hash.Wyhash.hash(0x517cc1b727220a95, t);
+    return if (h == 0) 1 else h;
+}
+
+fn findExactPrefixField(
+    root_obj: std.json.ObjectMap,
+    extra_obj: ?std.json.ObjectMap,
+    metadata_obj: ?std.json.ObjectMap,
+    key: []const u8,
+) ?std.json.Value {
+    if (root_obj.get(key)) |v| {
+        if (v != .null) return v;
+    }
+    if (extra_obj) |eo| {
+        if (eo.get(key)) |v| {
+            if (v != .null) return v;
+        }
+    }
+    if (metadata_obj) |mo| {
+        if (mo.get(key)) |v| {
+            if (v != .null) return v;
+        }
+    }
+    return null;
+}
+
+/// Parses exact-prefix request contract fields checking `root_obj`, then
+/// `extra_obj`, then `metadata_obj`:
+/// - `require_exact_prefix`: strict boolean
+/// - `parent_prefix_id`: strict non-empty string (`len <= 256`), hashes via `hashPrefixTag`
+/// - `require_exact_prefix_tokens`: strict integer `>= 1`, implies `require_exact_prefix = true`
+pub fn parseExactPrefixOpts(
+    root_obj: std.json.ObjectMap,
+    extra_obj: ?std.json.ObjectMap,
+    metadata_obj: ?std.json.ObjectMap,
+) ExactPrefixParseError!ExactPrefixReqOpts {
+    var out: ExactPrefixReqOpts = .{};
+
+    if (findExactPrefixField(root_obj, extra_obj, metadata_obj, "require_exact_prefix")) |v| {
+        if (v != .bool) return error.InvalidRequireExactPrefix;
+        out.require_exact_prefix = v.bool;
+    }
+
+    if (findExactPrefixField(root_obj, extra_obj, metadata_obj, "parent_prefix_id")) |v| {
+        if (v != .string) return error.InvalidParentPrefixId;
+        if (v.string.len > MAX_PARENT_PREFIX_ID_LEN) return error.InvalidParentPrefixId;
+        const trimmed = std.mem.trim(u8, v.string, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidParentPrefixId;
+        out.parent_prefix_id = trimmed;
+        out.parent_prefix_hash = hashPrefixTag(trimmed);
+    }
+
+    if (findExactPrefixField(root_obj, extra_obj, metadata_obj, "require_exact_prefix_tokens")) |v| {
+        if (v != .integer or v.integer < 1) return error.InvalidRequireExactPrefixTokens;
+        out.require_exact_prefix_tokens = @intCast(v.integer);
+        out.require_exact_prefix = true;
+    }
+
+    return out;
+}
+
+/// Formats a concise diagnostic message describing an exact-prefix contract miss.
+pub fn formatPrefixMissMessage(buf: []u8, info: PrefixMissInfo) []const u8 {
+    if (info.parent_not_found) {
+        const msg = "Exact prefix cache miss: parent_prefix_id not found in prefix cache";
+        return std.fmt.bufPrint(buf, "{s}", .{msg}) catch msg;
+    }
+    if (info.exact_resume_unavailable) {
+        return std.fmt.bufPrint(
+            buf,
+            "Exact prefix cache miss: exact resume unavailable (matched {d} of {d} required tokens, prompt_tokens={d})",
+            .{ info.matched_tokens, info.required_tokens, info.prompt_tokens },
+        ) catch "Exact prefix cache miss: exact resume unavailable";
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "Exact prefix cache miss: matched {d} of {d} required tokens (prompt_tokens={d})",
+        .{ info.matched_tokens, info.required_tokens, info.prompt_tokens },
+    ) catch "Exact prefix cache miss";
+}
+
+pub const KvCodecMode = enum(i32) {
+    off = 0,
+    cpu = 1,
+    gpu = 2,
+
+    pub fn asStr(self: KvCodecMode) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .cpu => "cpu",
+            .gpu => "gpu",
+        };
+    }
+};
+
+pub fn parseKvCodecMode(raw: []const u8) ?KvCodecMode {
+    const t = std.mem.trim(u8, raw, ENV_TRIM_CHARS);
+    if (t.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(t, "off") or
+        std.mem.eql(u8, t, "0") or
+        std.ascii.eqlIgnoreCase(t, "false"))
+    {
+        return .off;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "cpu") or std.mem.eql(u8, t, "1")) {
+        return .cpu;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "gpu") or std.mem.eql(u8, t, "2")) {
+        return .gpu;
+    }
+    return null;
+}
+
+pub const AsyncGrammarMode = enum(u8) {
+    off = 0,
+    auto = 1,
+    on = 2,
+
+    pub fn asStr(self: AsyncGrammarMode) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .auto => "auto",
+            .on => "on",
+        };
+    }
+};
+
+pub fn parseAsyncGrammarMode(raw: []const u8) ?AsyncGrammarMode {
+    const t = std.mem.trim(u8, raw, ENV_TRIM_CHARS);
+    if (t.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(t, "off") or
+        std.mem.eql(u8, t, "0") or
+        std.ascii.eqlIgnoreCase(t, "false"))
+    {
+        return .off;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "auto")) {
+        return .auto;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "on") or
+        std.mem.eql(u8, t, "1") or
+        std.ascii.eqlIgnoreCase(t, "true"))
+    {
+        return .on;
+    }
+    return null;
+}
+
 // =============================================================================
 // Unit Tests
 // =============================================================================
@@ -1257,4 +1442,216 @@ test "v16.0 writeSseData and writeSseDataBuffered emit single writeAll syscall p
     try std.testing.expectEqual(@as(usize, 6 + big.len + 2), cw.out.items.len);
     try std.testing.expect(std.mem.startsWith(u8, cw.out.items, "data: xxxx"));
     try std.testing.expect(std.mem.endsWith(u8, cw.out.items, "xxxx\n\n"));
+}
+
+test "parseExactPrefixOpts handles top-level, extra_body, metadata precedence and strict validation" {
+    const alloc = std.testing.allocator;
+
+    // 1. Default empty object -> not enforced
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{}", .{});
+        defer p.deinit();
+        const opts = try parseExactPrefixOpts(p.value.object, null, null);
+        try std.testing.expect(!opts.require_exact_prefix);
+        try std.testing.expect(!opts.isEnforced());
+        try std.testing.expectEqual(@as(?[]const u8, null), opts.parent_prefix_id);
+        try std.testing.expectEqual(@as(u64, 0), opts.parent_prefix_hash);
+        try std.testing.expectEqual(@as(?usize, null), opts.require_exact_prefix_tokens);
+    }
+
+    // 2. Top-level overrides extra_obj and metadata_obj; require_exact_prefix_tokens implies require_exact_prefix
+    {
+        var root_p = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"parent_prefix_id\":\" root-parent \",\"require_exact_prefix\":null}",
+            .{},
+        );
+        defer root_p.deinit();
+        var extra_p = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"parent_prefix_id\":\"extra-parent\",\"require_exact_prefix_tokens\":2048}",
+            .{},
+        );
+        defer extra_p.deinit();
+        var meta_p = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"parent_prefix_id\":\"meta-parent\",\"require_exact_prefix\":false,\"require_exact_prefix_tokens\":512}",
+            .{},
+        );
+        defer meta_p.deinit();
+
+        const opts = try parseExactPrefixOpts(root_p.value.object, extra_p.value.object, meta_p.value.object);
+        try std.testing.expect(opts.require_exact_prefix);
+        try std.testing.expect(opts.isEnforced());
+        try std.testing.expectEqualStrings("root-parent", opts.parent_prefix_id.?);
+        try std.testing.expectEqual(hashPrefixTag("root-parent"), opts.parent_prefix_hash);
+        try std.testing.expect(opts.parent_prefix_hash != 0);
+        try std.testing.expectEqual(@as(?usize, 2048), opts.require_exact_prefix_tokens);
+    }
+
+    // 3. Fallback all the way to metadata_obj
+    {
+        var root_p = try std.json.parseFromSlice(std.json.Value, alloc, "{}", .{});
+        defer root_p.deinit();
+        var meta_p = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"require_exact_prefix\":true,\"parent_prefix_id\":\"sess-42\"}",
+            .{},
+        );
+        defer meta_p.deinit();
+
+        const opts = try parseExactPrefixOpts(root_p.value.object, null, meta_p.value.object);
+        try std.testing.expect(opts.require_exact_prefix);
+        try std.testing.expect(opts.isEnforced());
+        try std.testing.expectEqualStrings("sess-42", opts.parent_prefix_id.?);
+        try std.testing.expectEqual(hashPrefixTag(" sess-42 "), opts.parent_prefix_hash);
+        try std.testing.expectEqual(@as(?usize, null), opts.require_exact_prefix_tokens);
+    }
+
+    // 4. hashPrefixTag invariants
+    try std.testing.expectEqual(@as(u64, 0), hashPrefixTag(""));
+    try std.testing.expectEqual(@as(u64, 0), hashPrefixTag("  \t\r\n "));
+    try std.testing.expect(hashPrefixTag("sess-42") != 0);
+    try std.testing.expectEqual(hashPrefixTag("sess-42"), hashPrefixTag(" sess-42 "));
+    try std.testing.expect(hashPrefixTag("sess-42") != hashPrefixTag("sess-43"));
+
+    // 5. Strict validation rejects invalid types and bounds
+    inline for (.{
+        "{\"require_exact_prefix\":\"true\"}",
+        "{\"require_exact_prefix\":1}",
+        "{\"require_exact_prefix\":[]}",
+    }) |bad_req| {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, bad_req, .{});
+        defer p.deinit();
+        try std.testing.expectError(error.InvalidRequireExactPrefix, parseExactPrefixOpts(p.value.object, null, null));
+    }
+
+    inline for (.{
+        "{\"parent_prefix_id\":\"\"}",
+        "{\"parent_prefix_id\":\"   \\t\\n\"}",
+        "{\"parent_prefix_id\":123}",
+        "{\"parent_prefix_id\":true}",
+    }) |bad_parent| {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, bad_parent, .{});
+        defer p.deinit();
+        try std.testing.expectError(error.InvalidParentPrefixId, parseExactPrefixOpts(p.value.object, null, null));
+    }
+
+    // Over-length parent_prefix_id (> 256 bytes) rejected
+    {
+        var long_json = std.ArrayList(u8).init(alloc);
+        defer long_json.deinit();
+        try long_json.appendSlice("{\"parent_prefix_id\":\"");
+        try long_json.appendNTimes('a', MAX_PARENT_PREFIX_ID_LEN + 1);
+        try long_json.appendSlice("\"}");
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, long_json.items, .{});
+        defer p.deinit();
+        try std.testing.expectError(error.InvalidParentPrefixId, parseExactPrefixOpts(p.value.object, null, null));
+    }
+
+    // Exact 256-byte parent_prefix_id accepted
+    {
+        var max_json = std.ArrayList(u8).init(alloc);
+        defer max_json.deinit();
+        try max_json.appendSlice("{\"parent_prefix_id\":\"");
+        try max_json.appendNTimes('a', MAX_PARENT_PREFIX_ID_LEN);
+        try max_json.appendSlice("\"}");
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, max_json.items, .{});
+        defer p.deinit();
+        const opts = try parseExactPrefixOpts(p.value.object, null, null);
+        try std.testing.expectEqual(@as(usize, MAX_PARENT_PREFIX_ID_LEN), opts.parent_prefix_id.?.len);
+        try std.testing.expect(opts.parent_prefix_hash != 0);
+    }
+
+    inline for (.{
+        "{\"require_exact_prefix_tokens\":0}",
+        "{\"require_exact_prefix_tokens\":-1}",
+        "{\"require_exact_prefix_tokens\":12.5}",
+        "{\"require_exact_prefix_tokens\":\"64\"}",
+        "{\"require_exact_prefix_tokens\":true}",
+    }) |bad_toks| {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, bad_toks, .{});
+        defer p.deinit();
+        try std.testing.expectError(error.InvalidRequireExactPrefixTokens, parseExactPrefixOpts(p.value.object, null, null));
+    }
+}
+
+test "formatPrefixMissMessage formats token mismatch, missing parent, and unavailable resume" {
+    var buf: [256]u8 = undefined;
+
+    const m1 = formatPrefixMissMessage(&buf, .{
+        .matched_tokens = 1024,
+        .required_tokens = 4096,
+        .prompt_tokens = 4200,
+    });
+    try std.testing.expectEqualStrings(
+        "Exact prefix cache miss: matched 1024 of 4096 required tokens (prompt_tokens=4200)",
+        m1,
+    );
+
+    const m2 = formatPrefixMissMessage(&buf, .{
+        .parent_not_found = true,
+        .prompt_tokens = 2048,
+    });
+    try std.testing.expectEqualStrings(
+        "Exact prefix cache miss: parent_prefix_id not found in prefix cache",
+        m2,
+    );
+
+    const m3 = formatPrefixMissMessage(&buf, .{
+        .matched_tokens = 2048,
+        .required_tokens = 2048,
+        .prompt_tokens = 2048,
+        .exact_resume_unavailable = true,
+    });
+    try std.testing.expectEqualStrings(
+        "Exact prefix cache miss: exact resume unavailable (matched 2048 of 2048 required tokens, prompt_tokens=2048)",
+        m3,
+    );
+
+    // Undersized buffer falls back safely without error
+    var tiny: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("Exact prefix cache miss", formatPrefixMissMessage(&tiny, .{
+        .matched_tokens = 1,
+        .required_tokens = 2,
+        .prompt_tokens = 3,
+    }));
+}
+
+test "parseKvCodecMode and parseAsyncGrammarMode parse all canonical forms and reject invalid values" {
+    inline for (.{ "off", "OFF", "0", "false", "False", "  off\t\n" }) |raw| {
+        try std.testing.expectEqual(@as(?KvCodecMode, .off), parseKvCodecMode(raw));
+    }
+    inline for (.{ "cpu", "CPU", "1", "  cpu " }) |raw| {
+        try std.testing.expectEqual(@as(?KvCodecMode, .cpu), parseKvCodecMode(raw));
+    }
+    inline for (.{ "gpu", "GPU", "2", "\tgpu\r\n" }) |raw| {
+        try std.testing.expectEqual(@as(?KvCodecMode, .gpu), parseKvCodecMode(raw));
+    }
+    inline for (.{ "", "   ", "auto", "on", "true", "3", "-1", "lz4" }) |bad| {
+        try std.testing.expectEqual(@as(?KvCodecMode, null), parseKvCodecMode(bad));
+    }
+    try std.testing.expectEqualStrings("off", KvCodecMode.off.asStr());
+    try std.testing.expectEqualStrings("cpu", KvCodecMode.cpu.asStr());
+    try std.testing.expectEqualStrings("gpu", KvCodecMode.gpu.asStr());
+
+    inline for (.{ "off", "OFF", "0", "false", "FALSE", "  off\n" }) |raw| {
+        try std.testing.expectEqual(@as(?AsyncGrammarMode, .off), parseAsyncGrammarMode(raw));
+    }
+    inline for (.{ "auto", "AUTO", "Auto", " auto " }) |raw| {
+        try std.testing.expectEqual(@as(?AsyncGrammarMode, .auto), parseAsyncGrammarMode(raw));
+    }
+    inline for (.{ "on", "ON", "1", "true", "True", "\ton\r" }) |raw| {
+        try std.testing.expectEqual(@as(?AsyncGrammarMode, .on), parseAsyncGrammarMode(raw));
+    }
+    inline for (.{ "", "   ", "cpu", "gpu", "2", "-1", "always" }) |bad| {
+        try std.testing.expectEqual(@as(?AsyncGrammarMode, null), parseAsyncGrammarMode(bad));
+    }
+    try std.testing.expectEqualStrings("off", AsyncGrammarMode.off.asStr());
+    try std.testing.expectEqualStrings("auto", AsyncGrammarMode.auto.asStr());
+    try std.testing.expectEqualStrings("on", AsyncGrammarMode.on.asStr());
 }

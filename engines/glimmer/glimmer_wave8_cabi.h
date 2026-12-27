@@ -42,6 +42,11 @@ extern "C" {
 #  endif
 #endif
 
+#ifndef STRATA_GLIMMER_HANDLE_FWD
+#define STRATA_GLIMMER_HANDLE_FWD
+typedef struct GlimmerHandle GlimmerHandle;
+#endif
+
 /* ============================================================================
  * Wave 8 Feature Flag Bitmask
  *   Bits  0..15 : Strictly LOSSLESS (0.000000 KL / 0 ULP) — permitted on :8085 & :8086
@@ -55,6 +60,7 @@ extern "C" {
 #define GLIMMER_W8_FLAG_CHUNKED_BATCH_B64  (1ULL << 5)  /* B=64 chunked-prefill hybrid CUDA graphs */
 #define GLIMMER_W8_FLAG_WARP_PDA_SPLICE    (1ULL << 6)  /* WarpPDA-ForcedSplice constrained decoding */
 #define GLIMMER_W8_FLAG_GPU_PENALTIES      (1ULL << 7)  /* GPU-native penalties + 168B/tok top_logprobs */
+#define GLIMMER_W8_FLAG_ASYNC_GRAMMAR      (1ULL << 8)  /* Async MappedHost grammar mailbox (lossless) */
 
 #define GLIMMER_W8_LOSSLESS_MASK           (0x000000000000FFFFULL)
 #define GLIMMER_W8_DEFAULT_LOSSLESS_FLAGS  (GLIMMER_W8_FLAG_STREAMK_GEMM    | \
@@ -195,6 +201,25 @@ GLIMMER_API int32_t  glimmer_wave8_mmap_brain_load(void* h, int32_t slot_id, con
 
 /* Read 128-byte Wave 8 telemetry struct for /health and /metrics. */
 GLIMMER_API int32_t  glimmer_wave8_get_telemetry(const void* h, GlimmerWave8Telemetry* out);
+
+/* Async Mid-Graph MappedHost Grammar Mailbox (64 B POD, lossless on :8085 and :8086) */
+typedef struct GlimmerAsyncGrammarStats {
+  int32_t  initialized;
+  int32_t  active_slots;
+  int32_t  last_fail_closed;
+  int32_t  max_compact_rows;
+  uint64_t req_epoch;
+  uint64_t resp_epoch;
+  uint64_t gpu_wait_hits;
+  uint64_t gpu_wait_stalls;
+  uint64_t gpu_timeouts;
+  uint64_t gpu_wait_ns_total;
+} GlimmerAsyncGrammarStats;        /* 64 bytes */
+
+GLIMMER_API void*   glimmer_wave8_get_grammar_mailbox_ptr(GlimmerHandle* h, uint64_t* out_bytes);
+GLIMMER_API int32_t glimmer_wave8_set_slot_async_grammar(GlimmerHandle* h, int32_t slot_id, uint64_t generation, int32_t enable);
+GLIMMER_API int32_t glimmer_wave8_move_slot_async_grammar(GlimmerHandle* h, int32_t dst_slot, int32_t src_slot);
+GLIMMER_API int32_t glimmer_wave8_get_grammar_mailbox_stats(const GlimmerHandle* h, GlimmerAsyncGrammarStats* out_stats);
 
 /* ============================================================================
  * Wave 11 (:8086 Superluminal ONLY) MFlashKV + EXL3 + TQ2 POD Structs & C-ABI
@@ -397,6 +422,13 @@ static_assert(offsetof(GlimmerSelectiveKvConfig, kl_budget) == 16, "selective_kv
 static_assert(sizeof(GlimmerSelectiveKvTelemetry) == 64, "GlimmerSelectiveKvTelemetry must be 64B");
 static_assert(offsetof(GlimmerSelectiveKvTelemetry, kl_budget) == 16, "selective_kv tel kl_budget offset");
 static_assert(offsetof(GlimmerSelectiveKvTelemetry, steps_evaluated) == 32, "selective_kv steps_evaluated offset");
+static_assert((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_LOSSLESS_MASK) != 0ULL,
+              "GLIMMER_W8_FLAG_ASYNC_GRAMMAR must lie inside GLIMMER_W8_LOSSLESS_MASK");
+static_assert((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_SUPERLUMINAL_MASK) == 0ULL,
+              "GLIMMER_W8_FLAG_ASYNC_GRAMMAR must not intersect GLIMMER_W8_SUPERLUMINAL_MASK");
+static_assert(sizeof(GlimmerAsyncGrammarStats) == 64, "GlimmerAsyncGrammarStats must be 64B");
+static_assert(offsetof(GlimmerAsyncGrammarStats, req_epoch) == 16, "GlimmerAsyncGrammarStats.req_epoch offset");
+static_assert(offsetof(GlimmerAsyncGrammarStats, gpu_wait_ns_total) == 56, "GlimmerAsyncGrammarStats.gpu_wait_ns_total offset");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(GlimmerWave8TopLogprobsResult) == 168, "GlimmerWave8TopLogprobsResult must be 168B");
 _Static_assert(sizeof(GlimmerWave8SlotPenaltyConfig) == 32, "GlimmerWave8SlotPenaltyConfig must be 32B");
@@ -412,6 +444,11 @@ _Static_assert(sizeof(GlimmerWave12CalibConfig) == 32, "GlimmerWave12CalibConfig
 _Static_assert(sizeof(GlimmerWave12Orb2SpliceConfig) == 40, "GlimmerWave12Orb2SpliceConfig must be 40B");
 _Static_assert(sizeof(GlimmerSelectiveKvConfig) == 32, "GlimmerSelectiveKvConfig must be 32B");
 _Static_assert(sizeof(GlimmerSelectiveKvTelemetry) == 64, "GlimmerSelectiveKvTelemetry must be 64B");
+_Static_assert((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_LOSSLESS_MASK) != 0ULL,
+               "GLIMMER_W8_FLAG_ASYNC_GRAMMAR must lie inside lossless mask");
+_Static_assert((GLIMMER_W8_FLAG_ASYNC_GRAMMAR & GLIMMER_W8_SUPERLUMINAL_MASK) == 0ULL,
+               "GLIMMER_W8_FLAG_ASYNC_GRAMMAR must not intersect superluminal mask");
+_Static_assert(sizeof(GlimmerAsyncGrammarStats) == 64, "GlimmerAsyncGrammarStats must be 64B");
 #endif
 
 #ifdef __cplusplus

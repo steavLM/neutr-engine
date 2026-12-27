@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Included in order by engines/glimmer/strata_glimmer_spec_devloop.cuh (inside namespace glimmer).
 
+}  // temporarily close namespace glimmer for global-scope mailbox declarations
+#include "../../common/neutr_grammar_mailbox.cuh"
+namespace glimmer {
+
 // ============================================================================
 // 0. Compile-Time Constants & Stateless Fixed-Randomness PRNG (`philox_u01`)
 // ============================================================================
@@ -365,6 +369,32 @@ struct GlimmerSpecPenLogprobHooks {
     return logprobs_active && d_logprobs_out != nullptr && logprobs_cap > 0;
   }
 };
+
+// Optional async MappedHost grammar mailbox hooks for B=1 speculative decoding.
+// Defaults to disabled/nullptr -> zero overhead and zero ABI change when unused.
+struct GlimmerSpecAsyncGrammarHooks {
+  neutr_grammar::MailboxRuntime* gm_rt            = nullptr;
+  int32_t                        slot_id          = 0;
+  uint64_t                       generation       = 0ULL;
+  int8_t*                        d_tree_parent_i8 = nullptr;
+
+  bool enabled() const noexcept {
+    return gm_rt != nullptr && gm_rt->initialized;
+  }
+};
+
+// Compact 1-warp tree parent narrowing (int32_t -> int8_t) for async grammar mailbox (0 B spills).
+__global__ __launch_bounds__(64, 1)
+void k_glimmer_pack_tree_parent_i8(
+    const int32_t* __restrict__ d_parent_i32,
+    int8_t*        __restrict__ d_parent_i8,
+    int32_t                     n) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid >= n || d_parent_i8 == nullptr) return;
+  const int32_t p = (d_parent_i32 != nullptr) ? d_parent_i32[tid] : (tid - 1);
+  const int32_t clamped = (p < -128) ? -128 : ((p > 127) ? 127 : p);
+  d_parent_i8[tid] = static_cast<int8_t>(clamped);
+}
 
 // ============================================================================
 // 1. Speculative Mode Enum, Stats, Config & Result Structs

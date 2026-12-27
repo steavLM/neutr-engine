@@ -4,9 +4,9 @@
  *               (and `libstrata_qwen38_hip.so`)
  *
  * Extracted verbatim from all `extern "C"` definitions inside:
- *   - engines/qwen/qwen_runtime.cu (134 exported functions)
+ *   - engines/qwen/qwen_runtime.cu (140 exported functions)
  *   - engines/qwen/strata_ondevice_loop.cuh (8 exported functions)
- * Total: 142 exported C ABI symbols.
+ * Total: 148 exported C ABI symbols.
  *
  * Zero CUDA/HIP/device types; uses only standard `<stddef.h>` and `<stdint.h>`.
  * Struct layouts match `namespace strata` definitions and `zig/src/cabi.zig`
@@ -323,6 +323,34 @@ typedef struct StrataQwenOrbitalStats {
   int32_t  max_forced;                    /* offset 56: max forced blocks per slot (<= 128) */
   int32_t  qsa_blk_tokens;                /* offset 60: tokens per QSA block (4) */
 } StrataQwenOrbitalStats;
+
+typedef struct StrataKvCodecStats {
+  STRATA_QWEN_ALIGNAS(8) int32_t mode;    /* 0=off, 1=cpu, 2=gpu */
+  int32_t  green_ctx_active;              /* 1 if disjoint CUDA 13 Green Context active */
+  int32_t  codec_sms;                     /* SMs assigned to codec partition */
+  int32_t  reserved0;
+  uint64_t encode_calls;
+  uint64_t decode_calls;
+  uint64_t raw_bytes_total;
+  uint64_t compressed_bytes_total;
+  uint64_t literal_fallbacks;
+  uint64_t crc_errors;
+  double   encode_ms_total;
+  double   decode_ms_total;
+} StrataKvCodecStats;                     /* 80 bytes */
+
+typedef struct StrataAsyncGrammarStats {
+  STRATA_QWEN_ALIGNAS(8) int32_t initialized; /* 0 or 1 */
+  int32_t  active_slots;                  /* slots with async grammar armed */
+  int32_t  last_fail_closed;              /* 1 if last GPU wait failed closed */
+  int32_t  max_compact_rows;              /* compact mask rows per staging frame */
+  uint64_t req_epoch;
+  uint64_t resp_epoch;
+  uint64_t gpu_wait_hits;
+  uint64_t gpu_wait_stalls;
+  uint64_t gpu_timeouts;
+  uint64_t gpu_wait_ns_total;
+} StrataAsyncGrammarStats;                /* 64 bytes */
 
 typedef int32_t (*strata_token_cb_t)(const int32_t* toks, int32_t n_toks, void* user_data);
 
@@ -1162,6 +1190,17 @@ STRATA_API int32_t strata_collect_moe_hessians(
     float* out_H_dn);
 
 /* ============================================================================
+ * 13. Lossless KV + GDN Codec & Async Grammar Mailbox
+ * ============================================================================ */
+
+STRATA_API int32_t strata_set_kv_codec_mode(void* handle, int32_t mode, int32_t codec_sms);
+STRATA_API int32_t strata_get_kv_codec_stats(void* handle, StrataKvCodecStats* out_stats);
+STRATA_API void*   strata_get_grammar_mailbox_ptr(void* handle, uint64_t* out_bytes);
+STRATA_API int32_t strata_slot_set_async_grammar(void* handle, int32_t slot_id, uint64_t generation, int32_t enable);
+STRATA_API int32_t strata_slot_clear_async_grammar_carryover(void* handle, int32_t slot_id);
+STRATA_API int32_t strata_get_grammar_mailbox_stats(void* handle, StrataAsyncGrammarStats* out_stats);
+
+/* ============================================================================
  * Compile-Time ABI Layout Assertions (exact parity with `zig/src/cabi.zig`
  * and `zig/src/hyperdrive.zig`)
  * ============================================================================ */
@@ -1224,6 +1263,17 @@ static_assert(offsetof(StrataQwenOrbitalStats, enabled) == 48, "orb enabled offs
 static_assert(offsetof(StrataQwenOrbitalStats, max_slots) == 52, "orb max_slots offset");
 static_assert(offsetof(StrataQwenOrbitalStats, max_forced) == 56, "orb max_forced offset");
 static_assert(offsetof(StrataQwenOrbitalStats, qsa_blk_tokens) == 60, "orb qsa_blk_tokens offset");
+static_assert(sizeof(StrataKvCodecStats) == 80, "StrataKvCodecStats must be 80B");
+static_assert(alignof(StrataKvCodecStats) == 8, "StrataKvCodecStats must be 8B aligned");
+static_assert(offsetof(StrataKvCodecStats, mode) == 0, "kvcodec mode offset");
+static_assert(offsetof(StrataKvCodecStats, encode_calls) == 16, "kvcodec encode_calls offset");
+static_assert(offsetof(StrataKvCodecStats, encode_ms_total) == 64, "kvcodec encode_ms_total offset");
+static_assert(offsetof(StrataKvCodecStats, decode_ms_total) == 72, "kvcodec decode_ms_total offset");
+static_assert(sizeof(StrataAsyncGrammarStats) == 64, "StrataAsyncGrammarStats must be 64B");
+static_assert(alignof(StrataAsyncGrammarStats) == 8, "StrataAsyncGrammarStats must be 8B aligned");
+static_assert(offsetof(StrataAsyncGrammarStats, initialized) == 0, "async_gram initialized offset");
+static_assert(offsetof(StrataAsyncGrammarStats, req_epoch) == 16, "async_gram req_epoch offset");
+static_assert(offsetof(StrataAsyncGrammarStats, gpu_wait_ns_total) == 56, "async_gram gpu_wait_ns_total offset");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(StrataTensorSpec) == 40, "StrataTensorSpec must be 40B");
 _Static_assert(sizeof(StrataLayerSpec) == 1496, "StrataLayerSpec must be 1496B");
@@ -1282,6 +1332,17 @@ _Static_assert(offsetof(StrataQwenOrbitalStats, enabled) == 48, "orb enabled off
 _Static_assert(offsetof(StrataQwenOrbitalStats, max_slots) == 52, "orb max_slots offset");
 _Static_assert(offsetof(StrataQwenOrbitalStats, max_forced) == 56, "orb max_forced offset");
 _Static_assert(offsetof(StrataQwenOrbitalStats, qsa_blk_tokens) == 60, "orb qsa_blk_tokens offset");
+_Static_assert(sizeof(StrataKvCodecStats) == 80, "StrataKvCodecStats must be 80B");
+_Static_assert(_Alignof(StrataKvCodecStats) == 8, "StrataKvCodecStats must be 8B aligned");
+_Static_assert(offsetof(StrataKvCodecStats, mode) == 0, "kvcodec mode offset");
+_Static_assert(offsetof(StrataKvCodecStats, encode_calls) == 16, "kvcodec encode_calls offset");
+_Static_assert(offsetof(StrataKvCodecStats, encode_ms_total) == 64, "kvcodec encode_ms_total offset");
+_Static_assert(offsetof(StrataKvCodecStats, decode_ms_total) == 72, "kvcodec decode_ms_total offset");
+_Static_assert(sizeof(StrataAsyncGrammarStats) == 64, "StrataAsyncGrammarStats must be 64B");
+_Static_assert(_Alignof(StrataAsyncGrammarStats) == 8, "StrataAsyncGrammarStats must be 8B aligned");
+_Static_assert(offsetof(StrataAsyncGrammarStats, initialized) == 0, "async_gram initialized offset");
+_Static_assert(offsetof(StrataAsyncGrammarStats, req_epoch) == 16, "async_gram req_epoch offset");
+_Static_assert(offsetof(StrataAsyncGrammarStats, gpu_wait_ns_total) == 56, "async_gram gpu_wait_ns_total offset");
 #endif
 
 #ifdef __cplusplus

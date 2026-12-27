@@ -177,6 +177,7 @@ COMMON_FLAGS=(
   -std=c++17
   --use_fast_math
   -DGLIMMER_ENABLE_PDL
+  -DNEUTR_KV_CODEC_HAS_CUDA_TU=1
   -I "$HERE"
   -I "$COMMON_DIR"
   "${ARCH_FLAGS[@]}"
@@ -191,15 +192,62 @@ if (( ${#EXTRA_FLAGS[@]} > 0 )); then
   COMMON_FLAGS+=("${EXTRA_FLAGS[@]}")
 fi
 
+# Standalone lossless KV codec TU MUST compile WITHOUT --use_fast_math so IEEE-754
+# predictor kernels match the pure-host reference bit-for-bit.
+CODEC_FLAGS=(
+  -O3
+  -std=c++17
+  -DNEUTR_KV_CODEC_HAS_CUDA_TU=1
+  -I "$COMMON_DIR"
+  "${ARCH_FLAGS[@]}"
+)
+if [[ "$NVCC_THREADS" != "1" ]]; then
+  CODEC_FLAGS+=("--threads" "$NVCC_THREADS")
+fi
+for _f in ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}; do
+  case "$_f" in
+    --use_fast_math|-use_fast_math) ;;
+    *) CODEC_FLAGS+=("$_f") ;;
+  esac
+done
+
 if (( BUILD_SO == 1 )); then
   TMP_SO="${OUT_SO}.tmp.$$"
-  trap 'rm -f "$TMP_SO"' EXIT
+  OBJ_DIR="$(mktemp -d)"
+  cleanup_glimmer_build() {
+    local rc=$?
+    rm -rf "$OBJ_DIR"
+    rm -f "$TMP_SO"
+    return "$rc"
+  }
+  trap cleanup_glimmer_build EXIT
   echo "[build_glimmer_cuda] Compiling $OUT_SO (${ARCH_FLAGS[*]})..." >&2
+
   "$NVCC" "${COMMON_FLAGS[@]}" \
+    -Xcompiler "-fPIC,-fvisibility=hidden,-O3" \
+    -c "$HERE/strata_glimmer_flash.cu" \
+    -o "$OBJ_DIR/strata_glimmer_flash.o" &
+  PID_GLIMMER=$!
+
+  "$NVCC" "${CODEC_FLAGS[@]}" \
+    -Xcompiler "-fPIC,-fvisibility=hidden,-O3" \
+    -c "$COMMON_DIR/neutr_lossless_kv_codec_gpu.cu" \
+    -o "$OBJ_DIR/neutr_lossless_kv_codec_gpu.o" &
+  PID_CODEC=$!
+
+  RC_GLIMMER=0; RC_CODEC=0
+  wait "$PID_GLIMMER" || RC_GLIMMER=$?
+  wait "$PID_CODEC"   || RC_CODEC=$?
+  if (( RC_GLIMMER != 0 || RC_CODEC != 0 )); then
+    echo "[build_glimmer_cuda] ERROR: compile failed (glimmer=${RC_GLIMMER}, kv_codec=${RC_CODEC})" >&2
+    exit 1
+  fi
+
+  "$NVCC" -O3 -std=c++17 "${ARCH_FLAGS[@]}" \
     -shared -Xcompiler "-fPIC,-fvisibility=hidden,-O3" \
-    "$HERE/strata_glimmer_flash.cu" \
+    "$OBJ_DIR/strata_glimmer_flash.o" "$OBJ_DIR/neutr_lossless_kv_codec_gpu.o" \
     -L "$CUDA_LIB" -Xlinker "-rpath,$CUDA_LIB" \
-    -lcuda -lcublas -lcublasLt \
+    -lcuda -lcublas -lcublasLt -ldl \
     -o "$TMP_SO"
   echo "[build_glimmer_cuda] Built $TMP_SO ($(du -h "$TMP_SO" | awk '{print $1}'))" >&2
 
@@ -235,6 +283,7 @@ if (( BUILD_SO == 1 )); then
     --prefix glimmer_ \
     --strict
   mv -f "$TMP_SO" "$OUT_SO"
+  rm -rf "$OBJ_DIR"
   trap - EXIT
   echo "[build_glimmer_cuda] Installed $OUT_SO atomically ($(du -h "$OUT_SO" | awk '{print $1}'))" >&2
 fi

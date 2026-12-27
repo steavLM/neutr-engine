@@ -26,6 +26,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
   if (!model_dir || model_dir[0] == '\0') return nullptr;
 
   auto* h = new GlimmerHandle();
+  h->runtime_cfg       = glimmer_runtime_config_from_env();
   h->model_dir_path    = model_dir;
   h->flags             = flags;
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
@@ -109,6 +110,24 @@ GLIMMER_API GlimmerHandle* glimmer_create(
   if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
     delete h;
     return nullptr;
+  }
+
+  {
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    h->tp_dev0 = cur_dev;
+    const neutr_kv_codec::CodecMode cmode =
+        neutr_kv_codec::mode_from_int(h->runtime_cfg.kv_codec_mode);
+    if (h->kv_codec.configure(
+            cmode,
+            h->runtime_cfg.kv_codec_green_ctx != 0,
+            h->runtime_cfg.kv_codec_sms,
+            cur_dev) != neutr_kv_codec::kOk) {
+      std::fprintf(stderr, "[glimmer] Warning: KV codec init failed for mode=%d; falling back to off\n",
+                   h->runtime_cfg.kv_codec_mode);
+      (void)h->kv_codec.configure(neutr_kv_codec::CodecMode::OFF, false,
+                                  h->runtime_cfg.kv_codec_sms, cur_dev);
+    }
   }
 
   // Opt-in RTX 5090 (sm_120a) cuBLASLt NVFP4 MLP context (NEUTR_SM120_CUBLASLT_MLP=1; 0 B by default).
@@ -848,6 +867,7 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
   if (cudaSetDevice(dev_ids[0]) != cudaSuccess) return nullptr;
 
   auto* h = new GlimmerHandle();
+  h->runtime_cfg         = glimmer_runtime_config_from_env();
   h->tp_size             = tp_size;
   h->tp_dev0             = dev_ids[0];
   h->model_dir_path      = model_dir;
@@ -913,6 +933,24 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
   if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
     delete h;
     return nullptr;
+  }
+
+  {
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    h->tp_dev0 = cur_dev;
+    const neutr_kv_codec::CodecMode cmode =
+        neutr_kv_codec::mode_from_int(h->runtime_cfg.kv_codec_mode);
+    if (h->kv_codec.configure(
+            cmode,
+            h->runtime_cfg.kv_codec_green_ctx != 0,
+            h->runtime_cfg.kv_codec_sms,
+            cur_dev) != neutr_kv_codec::kOk) {
+      std::fprintf(stderr, "[glimmer] Warning: KV codec init failed for mode=%d; falling back to off\n",
+                   h->runtime_cfg.kv_codec_mode);
+      (void)h->kv_codec.configure(neutr_kv_codec::CodecMode::OFF, false,
+                                  h->runtime_cfg.kv_codec_sms, cur_dev);
+    }
   }
 
   // 1. Initialize certified NeuTR Spline Bank on Rank 0

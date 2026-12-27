@@ -84,7 +84,10 @@ typedef enum GlimmerKvMode {
  * Opaque Handle & Shared ABI Structs
  * ============================================================================ */
 
+#ifndef STRATA_GLIMMER_HANDLE_FWD
+#define STRATA_GLIMMER_HANDLE_FWD
 typedef struct GlimmerHandle GlimmerHandle;
+#endif
 
 /* Binary-identical to `neutr_splines.cuh::SplinePack` and `Inkling2SplinePack` */
 typedef struct GlimmerSplinePack {
@@ -424,6 +427,25 @@ GLIMMER_API int32_t glimmer_host_prefix_load(
     const void* host_buf,
     size_t nbytes);
 
+/* Bit-exact lossless NTLK prefix KV codec controls and telemetry (80 B POD). */
+typedef struct GlimmerKvCodecStats {
+  int32_t  mode;                   /* 0=off, 1=cpu, 2=gpu */
+  int32_t  green_ctx_active;       /* 1 if disjoint CUDA 13 Green Context active */
+  int32_t  codec_sms;              /* SMs assigned to codec partition */
+  int32_t  reserved0;
+  uint64_t encode_calls;
+  uint64_t decode_calls;
+  uint64_t raw_bytes_total;
+  uint64_t compressed_bytes_total;
+  uint64_t literal_fallbacks;
+  uint64_t crc_errors;
+  double   encode_ms_total;
+  double   decode_ms_total;
+} GlimmerKvCodecStats;             /* 80 bytes */
+
+GLIMMER_API int32_t glimmer_set_kv_codec_mode(GlimmerHandle* h, int32_t mode, int32_t codec_sms);
+GLIMMER_API int32_t glimmer_get_kv_codec_stats(const GlimmerHandle* h, GlimmerKvCodecStats* out_stats);
+
 /* ============================================================================
  * 6. Telemetry
  * ============================================================================ */
@@ -531,11 +553,16 @@ static_assert(sizeof(GlimmerTpStats) == 168, "GlimmerTpStats ABI size (168B)");
 static_assert(offsetof(GlimmerTpStats, allreduce_calls) == 16, "GlimmerTpStats.allreduce_calls offset");
 static_assert(offsetof(GlimmerTpStats, device_ids) == 40, "GlimmerTpStats.device_ids offset");
 static_assert(offsetof(GlimmerTpStats, vram_bytes_per_rank) == 104, "GlimmerTpStats.vram_bytes_per_rank offset");
+static_assert(sizeof(GlimmerKvCodecStats) == 80, "GlimmerKvCodecStats must be 80B");
+static_assert(offsetof(GlimmerKvCodecStats, encode_calls) == 16, "GlimmerKvCodecStats.encode_calls offset");
+static_assert(offsetof(GlimmerKvCodecStats, encode_ms_total) == 64, "GlimmerKvCodecStats.encode_ms_total offset");
+static_assert(offsetof(GlimmerKvCodecStats, decode_ms_total) == 72, "GlimmerKvCodecStats.decode_ms_total offset");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(GlimmerWave5Telemetry) == 72, "GlimmerWave5Telemetry must be 72B");
 _Static_assert(sizeof(GlimmerProvSpan) == 12, "GlimmerProvSpan must be 12B");
 _Static_assert(sizeof(GlimmerVisionCacheStats) == 48, "GlimmerVisionCacheStats must be 48B");
 _Static_assert(sizeof(GlimmerTpStats) == 168, "GlimmerTpStats ABI size (168B)");
+_Static_assert(sizeof(GlimmerKvCodecStats) == 80, "GlimmerKvCodecStats must be 80B");
 #endif
 
 #ifdef __cplusplus

@@ -133,17 +133,28 @@ if (( HAS_BLACKWELL_FP4 == 1 )); then
 fi
 
 # Compile the modular Qwen translation units in parallel:
-#   - qwen_device_tu.cu : single device-module owner (aggregates the 6 GPU domain modules,
-#                         hip/ excluded on NVIDIA, single c_spline_meta / c_rope_f64_cache /
-#                         ggml_quant_kernels.cuh / neutr_dist_comm.cuh instance)
-#   - qwen_loader_io.cu : standalone pure-host TU (io_uring PLE reader + caches)
-#   - qwen_runtime.cu   : standalone pure-host C ABI TU (121 extern "C" exports)
+#   - qwen_device_tu.cu               : single device-module owner (aggregates the 6 GPU domain modules,
+#                                       hip/ excluded on NVIDIA, single c_spline_meta / c_rope_f64_cache /
+#                                       ggml_quant_kernels.cuh / neutr_dist_comm.cuh instance)
+#   - qwen_loader_io.cu               : standalone pure-host TU (io_uring PLE reader + caches)
+#   - qwen_runtime.cu                 : standalone pure-host C ABI TU (extern "C" exports)
+#   - neutr_lossless_kv_codec_gpu.cu  : standalone lossless KV codec TU (compiled WITHOUT --use_fast_math)
 # Keep cicc's module-wide inline budget high enough for qwen_device_tu.cu so NVFP4 dequant
 # helpers inline before LoopUnroll across all M=1 kernels.
 # Note: strata_qwen38_cpu_moe.h (auto-included via -I "$HERE") uses runtime CPUID dispatch
 # (avx512f+avx512bw+fma / avx2+fma / scalar), so no -march=native flag is passed; one binary
 # stays portable across EPYC Zen3/Zen4/Zen5 hosts.
 CICC_OPT_FLAGS=("-Xcicc" "--Xopt=-inline-total-budget=50000000")
+
+# Strip --use_fast_math from EXTRA_FLAGS for the lossless KV codec TU so IEEE-754
+# operations match the pure-host reference codec bit-for-bit.
+CODEC_EXTRA_FLAGS=()
+for _f in ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}; do
+  case "$_f" in
+    --use_fast_math|-use_fast_math) ;;
+    *) CODEC_EXTRA_FLAGS+=("$_f") ;;
+  esac
+done
 
 # Prevent silent reuse of stale shared libraries on compile/link failure.
 rm -f "$OUT"
@@ -158,12 +169,13 @@ cleanup_build_tmp() {
 trap cleanup_build_tmp EXIT
 
 if (( ${#EXTRA_FLAGS[@]} > 0 )); then
-  echo "[build_cuda] nvcc=$NVCC out=$OUT mode=modular-3tu flags=(${ARCH_FLAGS[*]} ${CICC_OPT_FLAGS[*]} ${EXTRA_FLAGS[*]})" >&2
+  echo "[build_cuda] nvcc=$NVCC out=$OUT mode=modular-4tu flags=(${ARCH_FLAGS[*]} ${CICC_OPT_FLAGS[*]} ${EXTRA_FLAGS[*]})" >&2
 else
-  echo "[build_cuda] nvcc=$NVCC out=$OUT mode=modular-3tu flags=(${ARCH_FLAGS[*]} ${CICC_OPT_FLAGS[*]})" >&2
+  echo "[build_cuda] nvcc=$NVCC out=$OUT mode=modular-4tu flags=(${ARCH_FLAGS[*]} ${CICC_OPT_FLAGS[*]})" >&2
 fi
 
 "$NVCC" -O3 -std=c++17 --compiler-options -fPIC,-pthread \
+  -DNEUTR_KV_CODEC_HAS_CUDA_TU=1 \
   -I "$HERE" -I "$COMMON_DIR" "${ARCH_FLAGS[@]}" "${CICC_OPT_FLAGS[@]}" \
   ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} -c "$HERE/qwen_device_tu.cu" \
   -o "$OBJ_DIR/qwen_device_tu.o" &
@@ -176,24 +188,35 @@ PID_DEV=$!
 PID_IO=$!
 
 "$NVCC" -O3 -std=c++17 --compiler-options -fPIC,-pthread \
+  -DNEUTR_KV_CODEC_HAS_CUDA_TU=1 \
   -I "$HERE" -I "$COMMON_DIR" \
   ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} -c "$HERE/qwen_runtime.cu" \
   -o "$OBJ_DIR/qwen_runtime.o" &
 PID_RT=$!
 
-RC_DEV=0; RC_IO=0; RC_RT=0
-wait "$PID_DEV" || RC_DEV=$?
-wait "$PID_IO"  || RC_IO=$?
-wait "$PID_RT"  || RC_RT=$?
-if (( RC_DEV != 0 || RC_IO != 0 || RC_RT != 0 )); then
-  echo "[build_cuda] ERROR: compile failed (device_tu=${RC_DEV}, loader_io=${RC_IO}, runtime=${RC_RT})" >&2
+"$NVCC" -O3 -std=c++17 --compiler-options -fPIC,-pthread \
+  -DNEUTR_KV_CODEC_HAS_CUDA_TU=1 \
+  -I "$COMMON_DIR" "${ARCH_FLAGS[@]}" \
+  ${CODEC_EXTRA_FLAGS[@]+"${CODEC_EXTRA_FLAGS[@]}"} \
+  -c "$COMMON_DIR/neutr_lossless_kv_codec_gpu.cu" \
+  -o "$OBJ_DIR/neutr_lossless_kv_codec_gpu.o" &
+PID_CODEC=$!
+
+RC_DEV=0; RC_IO=0; RC_RT=0; RC_CODEC=0
+wait "$PID_DEV"   || RC_DEV=$?
+wait "$PID_IO"    || RC_IO=$?
+wait "$PID_RT"    || RC_RT=$?
+wait "$PID_CODEC" || RC_CODEC=$?
+if (( RC_DEV != 0 || RC_IO != 0 || RC_RT != 0 || RC_CODEC != 0 )); then
+  echo "[build_cuda] ERROR: compile failed (device_tu=${RC_DEV}, loader_io=${RC_IO}, runtime=${RC_RT}, kv_codec=${RC_CODEC})" >&2
   exit 1
 fi
 
 "$NVCC" -O3 -std=c++17 --compiler-options -fPIC,-pthread -shared \
   "${ARCH_FLAGS[@]}" \
   "$OBJ_DIR/qwen_device_tu.o" "$OBJ_DIR/qwen_loader_io.o" "$OBJ_DIR/qwen_runtime.o" \
-  -L "$CUDA_LIB" -Xlinker "--no-as-needed,-rpath,$CUDA_LIB" -lcublas -lcublasLt \
+  "$OBJ_DIR/neutr_lossless_kv_codec_gpu.o" \
+  -L "$CUDA_LIB" -Xlinker "--no-as-needed,-rpath,$CUDA_LIB" -lcublas -lcublasLt -ldl \
   -o "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT"
 

@@ -105,6 +105,8 @@ static inline int32_t strata_gqa8_nvfp4_splitk(int32_t M, int32_t Hkv = 0, bool 
 #endif
 #include "qwen_config.h"
 #include "../common/neutr_shadow_suffix.h"
+#include "../common/neutr_lossless_kv_codec.cuh"
+#include "../common/neutr_grammar_mailbox.cuh"
 #include "strata_vision_vit.cuh"
 #include "strata_qwen_orbital_c2c.cuh"
 #if STRATA_ENABLE_DENSE_INT8_ENABLED
@@ -198,6 +200,14 @@ struct ResolvedLayer {
 #endif  // QWEN_FLASH_SEC_STATE_RESOLVED_LAYER
 
 #ifdef QWEN_FLASH_SEC_STATE_ENGINE_FIELDS
+struct Qwen38Engine;
+static inline int64_t strata_slot_prefix_state_bytes_impl(
+    const Qwen38Engine* eng, int32_t slot_id, int32_t kv_len);
+static inline int64_t strata_slot_export_prefix_state_impl(
+    Qwen38Engine* eng, int32_t slot_id, int32_t kv_len, uint8_t* out_buf, int64_t buf_cap);
+static inline int32_t strata_slot_import_prefix_state_impl(
+    Qwen38Engine* eng, int32_t slot_id, const uint8_t* in_buf, int64_t in_bytes);
+
 struct Qwen38Engine {
   Qwen38Config cfg{};
   QwenEngineConfig engine_cfg{};
@@ -1727,6 +1737,20 @@ struct Qwen38Engine {
       std::lock_guard<std::mutex> orb_lk(orbital_c2c.mu);
       orbital_c2c.clear_slot(slot_id);
     }
+    if (slot_id >= 0 && slot_id < kMaxBatchSlots) {
+      std::lock_guard<std::mutex> gm_lk(gm_mu);
+      if (slot_async_gram_active[slot_id] != 0u) {
+        slot_async_gram_active[slot_id] = 0u;
+        if (async_gram_active_count > 0) --async_gram_active_count;
+      }
+      slot_async_gram_gen[slot_id] = 0ULL;
+#ifdef STRATA_GPU
+      if (gm_rt.initialized && stream != nullptr) {
+        (void)gm_rt.set_slot_state(slot_id, 0ULL, false, stream);
+        (void)gm_rt.clear_slot_carryover(slot_id, stream);
+      }
+#endif
+    }
 #ifdef STRATA_GPU
     if (hd_spec_rt.d_streak != nullptr && stream != nullptr &&
         slot_id >= 0 && slot_id < strata::hyperdrive::kHdMaxSlots) {
@@ -2568,6 +2592,107 @@ struct Qwen38Engine {
 
   strata::orbital_c2c::QwenOrbitalC2CState orbital_c2c{};              // [Tier 2 Orbital C2C, 0 B VRAM when unused]
 
+  // Lossless KV + GDN codec workspace (0 B VRAM when mode == OFF)
+  neutr_kv_codec::GpuCodecWorkspace kv_codec{};
+
+  // Async mid-graph MappedHost grammar mailbox (0 B idle memory until lazily initialized)
+  std::mutex gm_mu;
+  uint64_t slot_async_gram_gen[kMaxBatchSlots]{};
+  uint8_t  slot_async_gram_active[kMaxBatchSlots]{};
+  int32_t  async_gram_active_count = 0;
+#ifdef STRATA_GPU
+  neutr_grammar::MailboxRuntime gm_rt{};
+  int32_t* h_gm_slot_ids        = nullptr;
+  int32_t* h_gm_row_offsets     = nullptr;
+  int32_t* h_gm_row_counts      = nullptr;
+  int32_t* h_gm_ar_toks         = nullptr;
+  int32_t* h_gm_emitted_counts  = nullptr;
+  int32_t* h_gm_emitted_toks    = nullptr;
+  int32_t* d_gm_slot_ids        = nullptr;
+  int32_t* d_gm_row_offsets     = nullptr;
+  int32_t* d_gm_row_counts      = nullptr;
+  int32_t* d_gm_ar_toks         = nullptr;
+  int32_t* d_gm_emitted_counts  = nullptr;
+  int32_t* d_gm_emitted_toks    = nullptr;
+  int32_t* d_gm_step_force_stop = nullptr;
+
+  inline void destroy_gm_step_bufs_locked() {
+    auto hfree_p = [](int32_t*& p) {
+      if (p) { (void)cudaFreeHost(p); p = nullptr; }
+    };
+    auto dfree_p = [](int32_t*& p) {
+      if (p) { (void)cudaFree(p); p = nullptr; }
+    };
+    hfree_p(h_gm_slot_ids);
+    hfree_p(h_gm_row_offsets);
+    hfree_p(h_gm_row_counts);
+    hfree_p(h_gm_ar_toks);
+    hfree_p(h_gm_emitted_counts);
+    hfree_p(h_gm_emitted_toks);
+    dfree_p(d_gm_slot_ids);
+    dfree_p(d_gm_row_offsets);
+    dfree_p(d_gm_row_counts);
+    dfree_p(d_gm_ar_toks);
+    dfree_p(d_gm_emitted_counts);
+    dfree_p(d_gm_emitted_toks);
+    dfree_p(d_gm_step_force_stop);
+  }
+
+  inline bool ensure_gm_initialized() {
+    std::lock_guard<std::mutex> lk(gm_mu);
+    if (gm_rt.initialized) return true;
+    if (!cfg.use_cuda || cfg.vocab <= 0) return false;
+    if (dist_device_id >= 0) CUDA_CHECK(cudaSetDevice(dist_device_id));
+    const int32_t max_compact = std::max<int32_t>(16, std::min<int32_t>(512, engine_cfg.grammar_max_compact_rows));
+    const uint64_t timeout_ms = static_cast<uint64_t>(
+        std::max<int32_t>(10, std::min<int32_t>(30000, engine_cfg.grammar_timeout_ms)));
+    if (!gm_rt.init(cfg.vocab, kMaxBatchSlots,
+                    neutr_grammar::NEUTR_GM_DEFAULT_MAX_PACKED_ROWS,
+                    max_compact, timeout_ms)) {
+      return false;
+    }
+    const size_t lanes_b = static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(int32_t);
+    const size_t emit_b  = static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) *
+                           static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_COMMIT_TOKS) * sizeof(int32_t);
+    bool ok =
+        (cudaMallocHost(&h_gm_slot_ids,       lanes_b) == cudaSuccess) &&
+        (cudaMallocHost(&h_gm_row_offsets,    lanes_b) == cudaSuccess) &&
+        (cudaMallocHost(&h_gm_row_counts,     lanes_b) == cudaSuccess) &&
+        (cudaMallocHost(&h_gm_ar_toks,        lanes_b) == cudaSuccess) &&
+        (cudaMallocHost(&h_gm_emitted_counts, lanes_b) == cudaSuccess) &&
+        (cudaMallocHost(&h_gm_emitted_toks,   emit_b)  == cudaSuccess) &&
+        (cudaMalloc(&d_gm_slot_ids,           lanes_b) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_row_offsets,        lanes_b) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_row_counts,         lanes_b) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_ar_toks,            lanes_b) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_emitted_counts,     lanes_b) == cudaSuccess) &&
+        (cudaMalloc(&d_gm_emitted_toks,       emit_b)  == cudaSuccess) &&
+        (cudaMalloc(&d_gm_step_force_stop,    sizeof(int32_t)) == cudaSuccess);
+    if (!ok) {
+      (void)cudaGetLastError();
+      destroy_gm_step_bufs_locked();
+      gm_rt.destroy();
+      return false;
+    }
+    (void)cudaMemset(d_gm_step_force_stop, 0, sizeof(int32_t));
+    for (int32_t s = 0; s < kMaxBatchSlots; ++s) {
+      if (slot_async_gram_active[s] != 0u || slot_async_gram_gen[s] != 0ULL) {
+        (void)gm_rt.set_slot_state(s, slot_async_gram_gen[s], slot_async_gram_active[s] != 0u, stream);
+      }
+    }
+    return true;
+  }
+
+  inline void destroy_gm_runtime() {
+    std::lock_guard<std::mutex> lk(gm_mu);
+    gm_rt.destroy();
+    destroy_gm_step_bufs_locked();
+    memset(slot_async_gram_gen, 0, sizeof(slot_async_gram_gen));
+    memset(slot_async_gram_active, 0, sizeof(slot_async_gram_active));
+    async_gram_active_count = 0;
+  }
+#endif
+
   bool is_orbital_superluminal_allowed() const noexcept {
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
     return cfg.use_cuda &&
@@ -2667,6 +2792,8 @@ struct Qwen38Engine {
       UninitBuf<uint16_t> qsa_blk_k, qsa_raw_k;
     };
     std::vector<ExtraPassSnap> loop_extra;
+    // Optional bit-exact lossless NTLK compressed payload (used when kv_codec != OFF)
+    std::vector<uint8_t> compressed_ntlk;
   };
   std::vector<std::vector<int32_t>> slot_tok_hists;
   std::vector<int32_t> slot_mtp_kv_len;

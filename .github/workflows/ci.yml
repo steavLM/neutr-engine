@@ -132,6 +132,12 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
             tests/common/test_shadow_suffix.cpp -o "$RUNNER_TEMP/test_shadow_suffix"
           "$RUNNER_TEMP/test_shadow_suffix"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_lossless_kv_codec.cpp -o "$RUNNER_TEMP/test_lossless_kv_codec"
+          "$RUNNER_TEMP/test_lossless_kv_codec"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread -DNDEBUG -Iengines/common \
+            tests/common/test_grammar_mailbox.cpp -o "$RUNNER_TEMP/test_grammar_mailbox"
+          "$RUNNER_TEMP/test_grammar_mailbox"
 
   zig-server-and-tests:
     name: Zig 0.14.1 Server Build, Cross-Compile & Unit Tests
@@ -390,7 +396,7 @@ jobs:
           trap 'rm -rf "$OUT_TMP"' EXIT
 
           # Run Qwen build concurrently with Glimmer (default + superluminal) and the
-          # 4 standalone .cu unit tests so single-TU qwen_device_tu.cu dominates wall time.
+          # 5 standalone .cu unit tests so single-TU qwen_device_tu.cu dominates wall time.
           (
             if [ "${WRITE_SPILL_BASELINES:-0}" = "1" ]; then
               STRATA_CUDA_ARCH="$TARGET_ARCH" \
@@ -431,7 +437,7 @@ jobs:
           echo "=== Glimmer superluminal ($TARGET_ARCH) ==="
           cat "$OUT_TMP/glimmer_sup.log"
 
-          # Standalone CUDA unit-test compiles (run in two parallel pairs while Qwen compiles)
+          # Standalone CUDA unit-test compiles (run in parallel while Qwen compiles)
           SUFFIX="${TARGET_ARCH#sm_}"
           NVCC_FLAGS=(-O3 -std=c++17 "-gencode=arch=compute_${SUFFIX},code=${TARGET_ARCH}" -Iengines/common -Iengines/qwen -Iengines/glimmer)
           if [[ "$TARGET_ARCH" == "sm_120a" || "$TARGET_ARCH" == "sm_121a" ]]; then
@@ -454,20 +460,26 @@ jobs:
           nvcc "${NVCC_FLAGS[@]}" tests/glimmer/test_vmm_page_residency.cu -lcublas -lcuda -o "$OUT_TMP/test_vmm_page_residency" \
             >"$OUT_TMP/test4.log" 2>&1 &
           P_T4=$!
-          RC_T3=0; RC_T4=0
+          nvcc "${NVCC_FLAGS[@]}" -DNEUTR_KV_CODEC_HAS_CUDA_TU=1 \
+            tests/common/test_lossless_kv_codec_gpu.cu engines/common/neutr_lossless_kv_codec_gpu.cu \
+            -ldl -o "$OUT_TMP/test_lossless_kv_codec_gpu" \
+            >"$OUT_TMP/test5.log" 2>&1 &
+          P_T5=$!
+          RC_T3=0; RC_T4=0; RC_T5=0
           wait "$P_T3" || RC_T3=$?
           wait "$P_T4" || RC_T4=$?
+          wait "$P_T5" || RC_T5=$?
 
           echo "=== CUDA unit-test compiles ($TARGET_ARCH) ==="
-          cat "$OUT_TMP/test1.log" "$OUT_TMP/test2.log" "$OUT_TMP/test3.log" "$OUT_TMP/test4.log"
+          cat "$OUT_TMP/test1.log" "$OUT_TMP/test2.log" "$OUT_TMP/test3.log" "$OUT_TMP/test4.log" "$OUT_TMP/test5.log"
 
           RC_QWEN=0
           wait "$PID_QWEN" || RC_QWEN=$?
           echo "=== Qwen4 ($TARGET_ARCH) ==="
           cat "$OUT_TMP/qwen.log"
 
-          if (( RC_GLIM_DEF != 0 || RC_GLIM_SUP != 0 || RC_T1 != 0 || RC_T2 != 0 || RC_T3 != 0 || RC_T4 != 0 || RC_QWEN != 0 )); then
-            echo "FAIL: glimmer_def=${RC_GLIM_DEF} glimmer_sup=${RC_GLIM_SUP} tests=(${RC_T1},${RC_T2},${RC_T3},${RC_T4}) qwen=${RC_QWEN}" >&2
+          if (( RC_GLIM_DEF != 0 || RC_GLIM_SUP != 0 || RC_T1 != 0 || RC_T2 != 0 || RC_T3 != 0 || RC_T4 != 0 || RC_T5 != 0 || RC_QWEN != 0 )); then
+            echo "FAIL: glimmer_def=${RC_GLIM_DEF} glimmer_sup=${RC_GLIM_SUP} tests=(${RC_T1},${RC_T2},${RC_T3},${RC_T4},${RC_T5}) qwen=${RC_QWEN}" >&2
             exit 1
           fi
 
