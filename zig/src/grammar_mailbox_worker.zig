@@ -1561,7 +1561,7 @@ pub const AsyncGrammarWorker = struct {
         // Per-lane wall-clock deadline isolates slow tenants before the GPU watchdog fires.
         const effective_timeout_ns: u64 = if (hdr.timeout_ns > 0) hdr.timeout_ns else NEUTR_GM_FALLBACK_TIMEOUT_NS;
         const per_lane_budget_ns: u64 = @min(
-            @as(u64, 50 * std.time.ns_per_ms),
+            @as(u64, 150 * std.time.ns_per_ms),
             @max(effective_timeout_ns / 2, 1),
         );
 

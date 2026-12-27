@@ -80,6 +80,8 @@ pub const CompiledGrammar = struct {
     term_nullable: []bool,
     lit_arena: []u8,
     regexes: []CompiledRegex,
+    allowed_bytes: [256]bool,
+    has_disallowed_bytes: bool,
     aug_start_rule: u32,
     aug_start_prod: u32,
 
@@ -476,6 +478,24 @@ pub const GrammarBuilder = struct {
             }
         }
 
+        var allowed_bytes: [256]bool = [_]bool{false} ** 256;
+        for (terminals) |term| {
+            switch (term) {
+                .literal => |lit| {
+                    for (lit) |b| allowed_bytes[b] = true;
+                },
+                .byte_set => |bs| bs.fillBools(&allowed_bytes),
+                .regex => |rx_idx| owned_regexes[rx_idx].collectAllBytes(&allowed_bytes),
+            }
+        }
+        var has_disallowed_bytes = false;
+        for (allowed_bytes) |ok| {
+            if (!ok) {
+                has_disallowed_bytes = true;
+                break;
+            }
+        }
+
         const aug_prod = rules[aug_rule].prod_off;
         return .{
             .allocator = self.allocator,
@@ -486,6 +506,8 @@ pub const GrammarBuilder = struct {
             .term_nullable = term_nullable,
             .lit_arena = owned_lit_arena,
             .regexes = owned_regexes,
+            .allowed_bytes = allowed_bytes,
+            .has_disallowed_bytes = has_disallowed_bytes,
             .aug_start_rule = aug_rule,
             .aug_start_prod = aug_prod,
         };
@@ -2838,8 +2860,10 @@ pub const EarleyEvaluator = struct {
             }
 
             const bucket_may_skip = skip_class_bits != 0 and (rx_mod.bytePureClassBits(b0) & skip_class_bits) != 0;
+            const check_allowed = self.grammar.has_disallowed_bytes;
+            const allowed_any = &self.grammar.allowed_bytes;
 
-            for (bucket) |tid| {
+            tok_loop: for (bucket) |tid| {
                 if (bucket_may_skip and (pure_cls[tid] & skip_class_bits) != 0) continue;
 
                 const bytes = vocab.tokenBytes(tid);
@@ -2851,6 +2875,12 @@ pub const EarleyEvaluator = struct {
 
                 const tail = bytes[1..];
                 if (!f1_first_bytes[tail[0]]) continue;
+
+                if (check_allowed) {
+                    for (tail[1..]) |bb| {
+                        if (!allowed_any[bb]) continue :tok_loop;
+                    }
+                }
 
                 if (f1_self_loop_bits != 0) {
                     var rem_acc: u8 = f1_self_loop_bits;
@@ -3739,9 +3769,9 @@ test "grammar_cfg: SQL Lark literal-to-regex boundary mask parity" {
         \\NUM: /[1-9][0-9]{0,5}/
     ;
     const slices = [_][]const u8{
-        "<eos>", "SELECT", " ",      " id",  " The",  " 123",   " _a",    " a",      " a12345678901234567",
-        " id,",  " id!",   ", ",     "name", " FROM", " users", " WHERE", " org_id", " = ",
-        "42",    ";",      " = 42;",
+        "<eos>", "SELECT", " ",      " id",  " The",   " 123",   " _a",        " a",      " a12345678901234567",
+        " id,",  " id!",   ", ",     "name", " FROM",  " users", " WHERE",     " org_id", " = ",
+        "42",    ";",      " = 42;", "id(",  "users.", "foo\n",  "id\xc3\xa9", "foo_bar",
     };
     const specials = [_]bool{true} ++ ([_]bool{false} ** (slices.len - 1));
     var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});

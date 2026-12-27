@@ -2490,6 +2490,15 @@ pub const CompiledRegex = struct {
         self.dfa_states.items[state].allowed_bytes.fillBools(out);
     }
 
+    /// Marks every byte that appears on any NFA byte-set transition of this regex.
+    pub fn collectAllBytes(self: *const CompiledRegex, out: *[256]bool) void {
+        for (self.nfa) |st| {
+            if (st.op == .byte_set) {
+                st.bytes.fillBools(out);
+            }
+        }
+    }
+
     fn isSelfLoopOnBytes(self: *CompiledRegex, state: u32, bytes: []const u8) RegexError!bool {
         for (bytes) |b| {
             const nxt = (try self.advanceByte(state, b)) orelse return false;
