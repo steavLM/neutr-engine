@@ -2098,7 +2098,9 @@ static void auto_load_moe_input_scales(strata::Qwen38Engine* eng, int32_t n_shar
   }
 
   if (n_dn_layers > 0) {
-    STRATA_SET_DEV(eng);
+    if (eng->dist_device_id >= 0) {
+      (void)cudaSetDevice(eng->dist_device_id);
+    }
     if (eng->d_moe_down_input_scales) {
       cudaFree(eng->d_moe_down_input_scales);
       eng->d_moe_down_input_scales = nullptr;

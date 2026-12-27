@@ -578,6 +578,8 @@ def test_synthetic_hf_safetensors_roundtrip() -> None:
                     t_main[ep + ".weight"] = ("U8", (r, c // 2), rng.integers(0, 256, size=(r, c // 2), dtype=np.uint8).tobytes())
                     t_main[ep + ".weight_scale"] = ("F8_E4M3", (r, c // 16), rng.integers(0, 120, size=(r, c // 16), dtype=np.uint8).tobytes())
                     t_main[ep + ".weight_scale_2"] = ("F32", (), struct.pack("<f", 0.001))
+                    in_sc = (0.00744 + 0.01 * il) if pn == "down_proj" else (0.00158 + 0.001 * il)
+                    t_main[ep + ".input_scale"] = ("F32", (), struct.pack("<f", in_sc))
 
         # MTP dense keys
         t_main["mtp.fc_embedding.weight"] = bf16_t((H, H))
@@ -638,6 +640,14 @@ def test_synthetic_hf_safetensors_roundtrip() -> None:
         assert man["source_format"] == "hf_modelopt_safetensors"
         assert man["ple_table"]["rows"] == 2 * ple_rows_per_shard
         assert man["mtp"]["mtp_layer"]["ffn_gate_exps"]["qtype"] == 40
+        mis_path = cdir / "moe_input_scales.bin"
+        assert mis_path.is_file(), "Expected calibrated moe_input_scales.bin sidecar"
+        rl, re, r_gu, r_dn = P.read_moe_input_scales_bin(mis_path)
+        assert (rl, re) == (n_layers, n_exp)
+        for il in range(n_layers):
+            assert abs(r_gu[il] - (0.00158 + 0.001 * il)) < 1e-6
+            for e in range(n_exp):
+                assert abs(r_dn[il * n_exp + e] - (0.00744 + 0.01 * il)) < 1e-6
 
         # Verify RMSNorm +1.0 vs linear_attn.norm (NO +1.0)
         with open(cdir / "body.bin", "rb") as fb:

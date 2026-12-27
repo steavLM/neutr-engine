@@ -1589,14 +1589,14 @@ def pack_from_hf_safetensors(
                 ep = f"{p}mlp.experts.{e}."
                 for gkey in (ep + "gate_proj.input_scale", ep + "up_proj.input_scale"):
                     if gkey in wm:
-                        gv = float(read_f32(gkey).reshape(-1)[0])
-                        if math.isfinite(gv) and 0.0 < gv <= 64.0 and gv > gu_layer_max:
-                            gu_layer_max = gv
+                        gu_scale_v = float(read_f32(gkey).reshape(-1)[0])
+                        if math.isfinite(gu_scale_v) and 0.0 < gu_scale_v <= 64.0 and gu_scale_v > gu_layer_max:
+                            gu_layer_max = gu_scale_v
                 dkey = ep + "down_proj.input_scale"
                 if dkey in wm:
-                    dv = float(read_f32(dkey).reshape(-1)[0])
-                    if math.isfinite(dv) and 0.0 < dv <= 64.0:
-                        moe_down_in_s2[il * n_experts + e] = dv
+                    dn_scale_v = float(read_f32(dkey).reshape(-1)[0])
+                    if math.isfinite(dn_scale_v) and 0.0 < dn_scale_v <= 64.0:
+                        moe_down_in_s2[il * n_experts + e] = dn_scale_v
             moe_gu_in_s2[il] = gu_layer_max
             lm["ffn_gate_inp_shexp"] = bw.write_f32_arr(read_f32(p + "mlp.shared_expert_gate.weight").reshape(H))
             lm["ffn_gate_shexp"] = write_linear(p + "mlp.shared_expert.gate_proj", allow_quant_dense=True)
