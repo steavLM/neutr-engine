@@ -4201,6 +4201,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       constexpr bool cuda_small_router_fused = false;
       constexpr bool has_mixed_p6_gu_l = false;
       constexpr bool has_mixed_p6_dn_l = false;
+      constexpr bool has_mixed_p6_any_l = false;
 #else
       cudaEvent_t ev_rt_cur = ev_router_done_l[il & (kMaxOverlapEvents - 1)];
       cudaEvent_t ev_sh_cur = ev_miss_dma_done_l[il & (kMaxOverlapEvents - 1)];

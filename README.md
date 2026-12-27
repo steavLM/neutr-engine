@@ -391,6 +391,10 @@ specific components:
   investigations.
 - **`shardiolabs/recipes`** (`muse-glimmer-1.5-30b-tool-calling-rtx5090`) —
   surfacing Muse Glimmer tool-calling and tokenizer sanitizer edge cases.
+- **Yueyang (Landy) Zhong** (University of Washington) — raising the fused vs.
+  unfused shared-expert parity question in `qwen_moe.cu` that led to calibrated
+  ModelOpt `input_scale` auto-loading and the `M >= 160` mixed-P6 activation
+  parity fix.
 
 ### KV Cache Compression & Long-Context Memory
 - **KIVI** (Liu et al., ICML 2024) — asymmetric per-channel K / per-token V
