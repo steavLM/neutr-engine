@@ -1,0 +1,88 @@
+{
+  "cards": [
+    {
+      "content": "Core chemical reasoning rules: (1) Acid-Base & Nucleophilicity: equilibria ALWAYS favor the weaker acid (higher pKa: HCl ~-7, H3O+ -1.7, RCOOH ~4.5, NH4+ 9.2, ROH ~16, ketone alpha-H ~20, terminal alkyne 25, alkane ~50). SN2 prefers methyl/1 deg + polar aprotic solvent + inversion of configuration; SN1/E1 prefer 3 deg + polar protic + carbocation rearrangement risk; E2 requires anti-periplanar geometry. (2) Woodward-Hoffmann Pericyclic Rules: thermal [4+2] Diels-Alder is suprafacial-allowed (endo kinetic product); thermal [2+2] is symmetry-forbidden (photochemically allowed). (3) Kinetics: Arrhenius k = A exp(-E_a/RT); Eyring transition state k = (k_B T/h) exp(-Delta G^ddagger / RT). (4) Structure Elucidation: Degree of Unsaturation (IHD) = (2C + 2 + N - H - X)/2; 1H-NMR splitting n+1, chemical shifts (alkane 0.9-1.5, allylic/alpha-carbonyl 2-2.5, C-O 3.5-4.5, alkene 5-6, aromatic 6.5-8.5, aldehyde 9-10, COOH 10-13 ppm); IR (OH broad 3300, C=O sharp 1700 cm^-1).",
+      "id": "organic_physical_chemistry",
+      "immutable": true,
+      "tags": [
+        "organic-chemistry",
+        "woodward-hoffmann",
+        "pka",
+        "nmr",
+        "kinetics",
+        "stereochemistry"
+      ],
+      "topic": "Organic Mechanisms, Stereochemistry, Kinetics & Spectroscopy",
+      "zone": 0
+    },
+    {
+      "content": "Core molecular mechanisms: (1) Central Dogma & Gene Regulation: DNA -> pre-mRNA (RNA Pol II) -> 5' cap + intron splicing + 3' poly-A -> Ribosome 5'->3' translation (AUG start; UAA/UAG/UGA stop). Epigenetic control via DNA CpG methylation (silencing) and histone acetylation (HAT opens chromatin; HDAC compacts). (2) Michaelis-Menten Enzyme Kinetics: v = V_max [S] / (K_m + [S]), k_cat/K_m = catalytic efficiency (diffusion limit ~10^8-10^9 M^-1 s^-1). Competitive inhibitor raises apparent K_m with unchanged V_max; Non-competitive lowers V_max with unchanged K_m; Uncompetitive lowers both equally. (3) Genome Editing: CRISPR-Cas9 induces double-strand breaks (NHEJ indels vs HDR templated repair); Base Editors (deaminase + nCas9) perform clean C->T or A->G transitions without DSBs; Prime Editing (RT + pegRNA) writes arbitrary short edits with minimal off-target DSB toxicity.",
+      "id": "molecular_biology_genetics",
+      "immutable": true,
+      "tags": [
+        "biology",
+        "dna",
+        "rna",
+        "crispr",
+        "enzyme",
+        "michaelis-menten",
+        "genetics"
+      ],
+      "topic": "Molecular Biology, Enzyme Kinetics & Genome Editing",
+      "zone": 0
+    },
+    {
+      "content": "Translational medicine & trial rigor: (1) Pharmacokinetics (ADME): Bioavailability F, Volume of Distribution V_d = Dose / C_0, Clearance CL = k_e * V_d, Half-life t_{1/2} = ln(2) * V_d / CL (~4-5 half-lives to reach steady state or washout), Maintenance Dose Rate = CL * C_ss / F. Therapeutic Index = TD_50 / ED_50. (2) Immunology: Innate immunity (fast, pattern-recognition TLRs, complement, macrophages, NK cells) vs Adaptive immunity (MHC-I presents intracellular peptides to CD8+ cytotoxic T cells; MHC-II presents extracellular peptides to CD4+ helper T cells driving B-cell affinity maturation). (3) Clinical Trial Traps: Phase I (safety/MTD), Phase II (efficacy/dose-finding), Phase III (randomized controlled superiority/non-inferiority vs standard of care). Always check Intention-to-Treat (ITT) vs Per-Protocol, NNT = 1 / Absolute Risk Reduction (never confuse Relative Risk Reduction with ARR!), and Simpson's paradox.",
+      "id": "pharmacology_medicine_trials",
+      "immutable": true,
+      "tags": [
+        "pharmacology",
+        "adme",
+        "immunology",
+        "clinical-trial",
+        "biostatistics"
+      ],
+      "topic": "Pharmacology (PK/PD), Immunology & Clinical Evidence",
+      "zone": 0
+    },
+    {
+      "content": "Solid-state & electrochemical invariants: (1) Crystallography & Defects: Packing efficiency SC 52%, BCC 68%, FCC/HCP 74%; Bragg's Law n*lambda = 2d sin(theta); Hall-Petch strengthening sigma_y = sigma_0 + k_y d^{-1/2} (smaller grains impede dislocation motion). (2) Semiconductors: intrinsic carrier concentration n_i proportional to exp(-E_g / 2 k_B T); mass-action law n * p = n_i^2; n-type (Group V donors e.g. P, As in Si) vs p-type (Group III acceptors e.g. B). (3) Electrochemistry: Nernst Equation E = E^0 - (RT / nF) ln(Q) (= E^0 - (0.05916/n) log10(Q) at 298 K); Delta G^0 = -n F E^0 (spontaneous galvanic cell iff E_cell > 0). In Li-ion cells, capacity fade arises from SEI growth, lithium plating at high C-rate/low T, and cathode phase cracking.",
+      "id": "materials_electrochemistry",
+      "immutable": true,
+      "tags": [
+        "materials",
+        "semiconductor",
+        "electrochemistry",
+        "nernst",
+        "battery",
+        "crystal"
+      ],
+      "topic": "Materials Science, Solid-State Semiconductors & Electrochemistry",
+      "zone": 0
+    }
+  ],
+  "description": "High-density chemical kinetics & stereochemistry, molecular genetics & CRISPR, structural biology/pharmacology, and solid-state materials & electrochemistry.",
+  "id": "agi-bio-chem-materials",
+  "keywords": [
+    "chemistry",
+    "biology",
+    "organic",
+    "stereochemistry",
+    "pka",
+    "nmr",
+    "crispr",
+    "enzyme",
+    "michaelis-menten",
+    "pharmacology",
+    "adme",
+    "clinical-trial",
+    "materials",
+    "battery",
+    "nernst",
+    "semiconductor",
+    "protein"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 5 — Molecular Biology, Chemistry, Pharmacology & Materials Science",
+  "version": "1.0.0"
+}

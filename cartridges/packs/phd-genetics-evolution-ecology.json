@@ -1,0 +1,85 @@
+{
+  "cards": [
+    {
+      "content": "Exact population genetics formulas: (1) Hardy-Weinberg Equilibrium (p^2 + 2pq + q^2 = 1) holds under random mating, infinite N, zero mutation/selection/migration; F_ST = (H_T - H_S)/H_T quantifies population differentiation. (2) Genetic Drift & Neutral Fixation (Kimura): for a neutral allele starting at frequency p_0, fixation probability = p_0 (for a new diploid mutation, 1/(2 N_e)), mean time to fixation ~ 4 N_e generations; neutral substitution rate k equals mutation rate mu INDEPENDENT of population size! For an advantageous allele with selection s (s << 1, N_e s >> 1), fixation probability ~ 2s (diploid ~ 2s * N_e/N). (3) Coalescent Theory (Kingman): looking backward in time, two diploid lineages coalesce at rate 1/(2 N_e) per generation (expected TMRCA = 2 N_e; for n lineages, ~ 4 N_e (1 - 1/n)). (4) Molecular Selection: omega = dN/dS < 1 purifying/negative selection, ~ 1 neutral, > 1 positive/diversifying selection.",
+      "id": "population_genetics_math",
+      "immutable": true,
+      "tags": [
+        "hardy-weinberg",
+        "wright-fisher",
+        "coalescent",
+        "selection",
+        "fixation",
+        "ld"
+      ],
+      "topic": "Population Genetics (Hardy-Weinberg, Wright-Fisher, Selection & Coalescent)",
+      "zone": 0
+    },
+    {
+      "content": "Quantitative & comparative genomics: (1) Breeder's Equation: evolutionary response R = h^2 * S, where narrow-sense heritability h^2 = V_A / V_P (additive genetic variance / total phenotypic variance) vs broad-sense H^2 = V_G / V_P. (2) GWAS & Linkage Disequilibrium: LD measures non-random allele association D = p_{AB} - p_A p_B (r^2 = D^2 / (p_A p_a p_B p_b)); genome-wide significance threshold p < 5e-8 corrects for ~10^6 independent LD blocks in human genomes; ALWAYS control for population stratification (principal components / mixed models) to prevent spurious ancestry hits! (3) Phylogenetics: distinguish orthologous genes (speciation -> usually conserved function) from paralogous genes (duplication -> neofunctionalization); Maximum Likelihood & Bayesian tree models (Jukes-Cantor, HKY85, GTR+Gamma) prevent Long-Branch Attraction that fools Maximum Parsimony.",
+      "id": "genomics_gwas_phylogenetics",
+      "immutable": true,
+      "tags": [
+        "gwas",
+        "heritability",
+        "breeder-equation",
+        "phylogenetics",
+        "ld"
+      ],
+      "topic": "Quantitative Genetics, GWAS Heritability & Phylogenetic Inference",
+      "zone": 0
+    },
+    {
+      "content": "Virology & microbiology essentials: (1) Baltimore 7 Viral Classes (by genome -> mRNA path): I dsDNA (Herpes, Adeno, Pox), II ssDNA (Parvo), III dsRNA (Reo/Rota), IV (+)ssRNA (directly translatable: Corona, Flavi, Picorna), V (-)ssRNA (requires viral RdRp packaged in virion: Influenza, Ebola, Rabies), VI (+)ssRNA-RT (Retroviruses like HIV: reverse transcriptase -> proviral dsDNA), VII dsDNA-RT (Hepadna/HBV: gapped DNA via RNA intermediate). (2) Bacterial Regulation & Transfer: lac operon (negative repression by LacI + positive activation by cAMP-CAP when glucose is low); horizontal gene transfer via Transformation (naked DNA), Transduction (phage), and Conjugation (F-pilus plasmid). (3) Antibiotic Targets: Cell wall (Beta-lactams/Penicillins bind PBPs, Vancomycin binds D-Ala-D-Ala); 30S Ribosome (Aminoglycosides, Tetracyclines); 50S Ribosome (Macrolides, Clindamycin, Linezolid); DNA Gyrase/Topoisomerase (Fluoroquinolones); RNA Pol (Rifampin); Folate (TMP-SMX).",
+      "id": "virology_microbiology",
+      "immutable": true,
+      "tags": [
+        "virology",
+        "baltimore",
+        "bacteria",
+        "antibiotics",
+        "operon",
+        "resistance"
+      ],
+      "topic": "Baltimore Viral Classification, Bacterial Genetics & Antibiotic Mechanisms",
+      "zone": 0
+    },
+    {
+      "content": "Ecological & epidemiological models: (1) Kin Selection (Hamilton's Rule): altruistic trait spreads iff r * B > C (relatedness r = 0.5 full siblings/parent-offspring, 0.25 half-sibs/grandparents, 0.125 cousins). (2) Population & Predator-Prey Dynamics: Logistic dN/dt = rN(1 - N/K) (r-selected fast colonizers vs K-selected competitors); Lotka-Volterra neutral cycles dx/dt = ax - bxy, dy/dt = cxy - dy; Competitive Exclusion Principle (Gause): two species competing for the exact same limiting resource cannot stably coexist. (3) MacArthur-Wilson Island Biogeography: equilibrium species richness S* balances immigration (declines with distance) and extinction (declines with island area). (4) SIR Epidemiology: Basic Reproduction Number R_0 = beta / gamma; epidemic grows iff R_eff = R_0 * S/N > 1; Herd Immunity Threshold p_c = 1 - 1/R_0.",
+      "id": "ecology_epidemiology_math",
+      "immutable": true,
+      "tags": [
+        "ecology",
+        "lotka-volterra",
+        "sir",
+        "r0",
+        "island-biogeography",
+        "hamilton"
+      ],
+      "topic": "Quantitative Ecology, Island Biogeography & SIR Epidemiology",
+      "zone": 0
+    }
+  ],
+  "description": "Hardy-Weinberg/Wright-Fisher/coalescent math, molecular evolution (dN/dS, Kimura neutral theory), Baltimore viral classes & microbiology, and ecological dynamics.",
+  "id": "phd-genetics-evolution-ecology",
+  "keywords": [
+    "genetics",
+    "evolution",
+    "hardy-weinberg",
+    "wright-fisher",
+    "coalescent",
+    "kimura",
+    "dn-ds",
+    "gwas",
+    "linkage",
+    "virology",
+    "baltimore",
+    "microbiology",
+    "ecology",
+    "lotka-volterra",
+    "phylogenetics"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Population Genetics, Evolutionary Biology, Virology & Quantitative Ecology",
+  "version": "1.0.0"
+}

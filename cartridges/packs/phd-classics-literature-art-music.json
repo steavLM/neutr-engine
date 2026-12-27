@@ -1,0 +1,85 @@
+{
+  "cards": [
+    {
+      "content": "Musical & acoustic structure: (1) Harmonic Series & Acoustics: vibrating string/open pipe produces integer harmonics f_n = n * f_1 (closed-one-end pipe produces ODD harmonics only: 1, 3, 5...!). Pure intervals are simple frequency ratios: Octave 2:1, Perfect 5th 3:2, Perfect 4th 4:3, Major 3rd 5:4, Minor 3rd 6:5. (2) Pythagorean Comma & Equal Temperament: stacking 12 pure 3:2 fifths ((3/2)^12 = 129.746) overshoots 7 octaves (2^7 = 128) by ~23.46 cents (Pythagorean comma); 12-Tone Equal Temperament (12-TET) sets every semitone to 2^{1/12} (~100 cents), trading ~2 cents on 5ths and ~14 cents on Major 3rds for effortless modulation across all 12 keys! (3) Diatonic Modes (white keys): Ionian (C), Dorian (D), Phrygian (E), Lydian (F, #4), Mixolydian (G, b7), Aeolian (A, natural minor), Locrian (B, b2 b5). (4) Common-Practice Voice Leading: resolve leading tone (7->1), resolve chordal 7th DOWN by step, avoid parallel 5ths and octaves in independent counterpoint (preserves voice independence).",
+      "id": "music_theory_acoustics_temperament",
+      "immutable": true,
+      "tags": [
+        "music-theory",
+        "harmony",
+        "counterpoint",
+        "acoustics",
+        "temperament",
+        "modes"
+      ],
+      "topic": "Music Theory, Counterpoint, Acoustics & Tuning Temperaments",
+      "zone": 0
+    },
+    {
+      "content": "Literary & rhetorical analysis: (1) Metrical Feet: Iamb (da-DUM), Trochee (DUM-da), Anapest (da-da-DUM), Dactyl (DUM-da-da), Spondee (DUM-DUM), Pyrrhic (da-da). Blank verse = unrhymed iambic pentameter (Shakespeare/Milton); Heroic couplet = rhymed iambic pentameter (Pope/Dryden); Classical epic = dactylic hexameter (Homer/Virgil). Sonnet forms: Petrarchan/Italian (octave ABBAABBA + volta + sestet CDECDE/CDCDCD) vs Shakespearean/English (3 quatrains ABAB CDCD EFEF + closing couplet GG). (2) Classical Rhetoric & Figures: Ethos/Pathos/Logos; Chiasmus (ABBA reversal), Zeugma (one verb governing two disparate objects), Synecdoche (part for whole) vs Metonymy (associated attribute), Anaphora (repeated opening), Litotes (understatement via double negative), Ekphrasis (vivid verbal description of visual art). (3) Narratology: Fabula (chronological story events) vs Syuzhet (arranged plot presentation); Free Indirect Discourse blends 3rd-person narration seamlessly with character's internal voice.",
+      "id": "literature_prosody_rhetoric",
+      "immutable": true,
+      "tags": [
+        "literature",
+        "meter",
+        "prosody",
+        "sonnet",
+        "rhetoric",
+        "narratology"
+      ],
+      "topic": "Prosody, Poetic Meter, Narrative Theory & Classical Rhetoric",
+      "zone": 0
+    },
+    {
+      "content": "Visual art, optics & history: (1) Projective Linear Perspective (Brunelleschi/Alberti, early 15th c.): parallel receding lines converge to vanishing points on the horizon line (1-point, 2-point, 3-point); foreshortening & aerial/atmospheric perspective (Rayleigh scattering shifts distant landscapes cooler & lower-contrast). (2) Historical Trajectory: Classical Greco-Roman (contrapposto, golden ratios) -> Gothic (pointed arches, flying buttresses, stained glass) -> Renaissance (humanism, oil glazing, chiaroscuro/sfumato) -> Baroque (tenebrism, diagonal drama: Caravaggio/Rembrandt) -> Neoclassicism vs Romanticism -> Impressionism (en plein air broken optical color: Monet) -> Post-Impressionism / Cubism / Abstract Expressionism / Bauhaus Modernism ('form follows function'). (3) Colorimetry: Additive RGB (light/displays) vs Subtractive CMYK (pigments); CIE 1931 XYZ / CIELAB (perceptually uniform Delta E); sRGB gamma (~2.2) — ALWAYS linearize sRGB before lighting/blending math in rendering!",
+      "id": "art_history_perspective_color",
+      "immutable": true,
+      "tags": [
+        "art-history",
+        "renaissance",
+        "perspective",
+        "color-science",
+        "pigments"
+      ],
+      "topic": "Art History Movements, Linear Perspective & Color Science",
+      "zone": 0
+    },
+    {
+      "content": "Civil & architectural structural laws: (1) Mechanics of Materials: Normal stress sigma = F/A, Strain eps = Delta L/L, Young's Modulus E = sigma/eps (Hooke's law in elastic regime); Poisson's ratio nu = -eps_trans / eps_axial (~0.3 steel, ~0.5 incompressible rubber); Von Mises yield criterion predicts ductile failure under 3D stress. (2) Beam Bending (Euler-Bernoulli): sigma = -M * y / I (bending stress grows linearly with distance y from neutral axis -> I-beams put area at top/bottom flanges to maximize second moment of area I = bh^3/12 for minimal weight!); deflection scales as L^4 / (E*I). (3) Slender Column Buckling (Euler): critical compressive load P_cr = pi^2 E I / (K L)^2 (pinned-pinned K=1, fixed-fixed K=0.5, cantilever K=2 — doubling length cuts buckling load 4x!). (4) Catenary Arch (y = a cosh(x/a)): pure compression with zero bending moment under uniform self-weight (inverted hanging chain).",
+      "id": "structural_architecture_mechanics",
+      "immutable": true,
+      "tags": [
+        "structural",
+        "architecture",
+        "beam",
+        "truss",
+        "buckling",
+        "stress-strain"
+      ],
+      "topic": "Structural Mechanics, Beams, Trusses, Arches & Euler Buckling",
+      "zone": 0
+    }
+  ],
+  "description": "Harmonic theory & acoustics/temperament, poetic meter/prosody & literary theory, art history & color/perspective tech, and architectural/structural mechanics.",
+  "id": "phd-classics-literature-art-music",
+  "keywords": [
+    "music-theory",
+    "counterpoint",
+    "temperament",
+    "acoustics",
+    "overtones",
+    "meter",
+    "prosody",
+    "literature",
+    "rhetoric",
+    "art-history",
+    "perspective",
+    "architecture",
+    "buckling",
+    "truss",
+    "structural"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Music Theory, Acoustics, Literature, Art History & Structural Architecture",
+  "version": "1.0.0"
+}

@@ -1,0 +1,90 @@
+{
+  "cards": [
+    {
+      "content": "Core QFT machinery: (1) Spin-Statistics: integer spin = bosons (commutators), half-integer spin = fermions (anticommutators, Grassmann path integrals -> closed fermion loop carries factor -1). Dirac algebra {gamma^mu, gamma^nu} = 2 eta^{mu nu} I; chiral projector P_{L,R} = (1 -/+ gamma^5)/2. (2) Gauge Invariance & Symmetries: Ward-Takahashi (QED) and Slavnov-Taylor (non-Abelian) identities protect photon/gluon masslessness; Goldstone's Theorem yields 1 massless scalar per broken continuous global symmetry; Anderson-Higgs mechanism lets gauge bosons eat Goldstone modes to become massive. (3) Renormalization Group: beta(g) = mu dg/dmu. QED is IR-free (beta > 0, Landau pole in UV); non-Abelian Yang-Mills SU(N_c) with N_f fundamental fermions has 1-loop beta_0 = (11/3)N_c - (2/3)N_f > 0 for QCD (N_c=3, N_f=6 -> beta_0=7 > 0: Asymptotic Freedom in UV, Confinement in IR!).",
+      "id": "qft_renormalization_symmetries",
+      "immutable": true,
+      "tags": [
+        "qft",
+        "feynman",
+        "renormalization",
+        "ward",
+        "goldstone",
+        "dirac"
+      ],
+      "topic": "QFT Path Integrals, Spinors, Renormalization & Ward Identities",
+      "zone": 0
+    },
+    {
+      "content": "Standard Model structure: Gauge group SU(3)_C x SU(2)_L x U(1)_Y spontaneously broken by Higgs doublet (v = 246 GeV, m_H = 125.1 GeV) to SU(3)_C x U(1)_EM with Q = T_3 + Y (or T_3 + Y/2 depending on convention). Electroweak mixing angle theta_W links m_W = m_Z cos(theta_W) at tree level (m_W ~ 80.4 GeV, m_Z ~ 91.2 GeV), e = g sin(theta_W). Chiral anomaly cancellation Tr(Y^3)=0, Tr(T_a^2 Y)=0 requires exact cancellation between quarks (3 colors) and leptons in each generation! Strong/EM preserve flavor, P, C, CP; Weak charged current (W+/-) couples ONLY to left-handed particles/right-handed antiparticles, violating P & C maximally and mixing quark generations via unitary CKM matrix (1 CP-violating phase for 3 generations) and neutrinos via PMNS oscillations (Delta m^2 L / 4E).",
+      "id": "standard_model_particles",
+      "immutable": true,
+      "tags": [
+        "standard-model",
+        "su3",
+        "electroweak",
+        "ckm",
+        "neutrino",
+        "anomalies"
+      ],
+      "topic": "Standard Model Gauge Group, CKM/PMNS & Conservation Laws",
+      "zone": 0
+    },
+    {
+      "content": "Astrophysical benchmarks: (1) Virial Theorem for self-gravitating ideal gas: 2K + U = 0 (negative heat capacity: radiating energy makes a star contract and heat up!). (2) Eddington Luminosity L_Edd = 4*pi*G*M*m_p*c / sigma_T ~ 1.26e38 (M/M_sun) erg/s sets radiative pressure limit on accretion. (3) Degeneracy Limits: White dwarf electron-degeneracy Chandrasekhar mass M_Ch ~ 1.44 M_sun (Type Ia supernovae); Neutron star Tolman-Oppenheimer-Volkoff (TOV) limit ~2.1-2.3 M_sun. (4) Black Hole Thermodynamics: Schwarzschild r_s = 2GM/c^2, ISCO = 3 r_s (non-rotating) down to 0.5 r_s (extremal prograde Kerr); Hawking temperature T_H = hbar c^3 / (8*pi*G*M*k_B) (smaller BHs are hotter!); Bekenstein-Hawking entropy S_BH = k_B A / (4 l_P^2).",
+      "id": "astrophysics_stars_compact",
+      "immutable": true,
+      "tags": [
+        "astrophysics",
+        "stars",
+        "chandrasekhar",
+        "eddington",
+        "black-hole",
+        "hawking"
+      ],
+      "topic": "Stellar Structure, Compact Objects & Black Hole Thermodynamics",
+      "zone": 0
+    },
+    {
+      "content": "Relativistic cosmology: (1) FLRW scale factor a(t) with redshift 1 + z = a_0 / a(t); Hubble parameter H = a_dot/a. First Friedmann Equation: H^2 = (8*pi*G/3) rho - k c^2 / a^2 + Lambda c^2 / 3. Fluid equation rho_dot + 3H(rho + p/c^2) = 0 gives scaling rho ~ a^{-3(1+w)}: non-relativistic matter (w=0) ~ a^{-3}, radiation (w=1/3) ~ a^{-4}, cosmological constant Lambda (w=-1) ~ const. (2) Thermal History: BBN (T ~ 0.1 MeV, t ~ 3 min -> ~75% H, ~25% He-4 by mass); Matter-Radiation equality (z ~ 3400); Recombination & CMB last scattering (z ~ 1100, T ~ 3000 K -> today T_0 = 2.7255 K). (3) Concordance Lambda-CDM: Omega_b ~ 0.049, Omega_cdm ~ 0.265, Omega_Lambda ~ 0.685, spatially flat (Omega_k ~ 0), primordial nearly scale-invariant spectrum n_s ~ 0.965.",
+      "id": "cosmology_friedmann_cmb",
+      "immutable": true,
+      "tags": [
+        "cosmology",
+        "friedmann",
+        "flrw",
+        "cmb",
+        "redshift",
+        "lcdm",
+        "inflation"
+      ],
+      "topic": "FLRW Cosmology, Friedmann Equations, BBN & CMB",
+      "zone": 0
+    }
+  ],
+  "description": "QFT path integrals, renormalization/beta functions, Standard Model gauge structure, stellar evolution, relativistic cosmology (LCDM/CMB), and black hole thermodynamics.",
+  "id": "phd-qft-particle-astro-cosmo",
+  "keywords": [
+    "qft",
+    "feynman",
+    "renormalization",
+    "beta-function",
+    "gauge",
+    "higgs",
+    "standard-model",
+    "dirac",
+    "astrophysics",
+    "cosmology",
+    "friedmann",
+    "cmb",
+    "black-hole",
+    "hawking",
+    "chandrasekhar",
+    "redshift",
+    "qcd",
+    "qed"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Quantum Field Theory, Standard Model, Astrophysics & Cosmology",
+  "version": "1.0.0"
+}

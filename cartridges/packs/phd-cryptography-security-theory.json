@@ -1,0 +1,125 @@
+{
+  "cards": [
+    {
+      "content": "Cryptographic invariants (never roll ad-hoc crypto): (1) Always use AEAD (AES-256-GCM or XChaCha20-Poly1305) — unauthenticated CBC/CTR fails chosen-ciphertext attacks (padding oracles / bit-flipping). NEVER reuse an AES-GCM nonce with the same key (catastrophic instant recovery of GHASH auth key H + XOR of plaintexts!). (2) Security Definitions: IND-CPA (semantic security against passive eavesdroppers) < IND-CCA2 (adaptive chosen-ciphertext security; standard bar for public-key encryption); EUF-CMA for signatures; use HKDF for key derivation and Argon2id/scrypt for passwords (NEVER plain SHA-256). (3) Elliptic Curves: Curve25519/Ed25519 (Montgomery ladder -> constant-time, twist-secure, complete addition formulas); BLS12-381 bilinear pairings e(g^a, h^b) = e(g,h)^{ab} enable short aggregatable signatures and KZG polynomial commitments.",
+      "id": "symmetric_asymmetric_primitives",
+      "immutable": true,
+      "tags": [
+        "aead",
+        "aes-gcm",
+        "ecc",
+        "ind-cca",
+        "hkdf",
+        "tls13"
+      ],
+      "topic": "Authenticated Encryption, Hashing, ECC & Security Reductions",
+      "zone": 0
+    },
+    {
+      "content": "NIST PQC standards (resistant to Shor's algorithm): (1) Hard Problem: Learning With Errors (LWE) / Module-LWE asks to distinguish (A, A*s + e mod q) from uniform random, reducing worst-case GapSVP lattice problems to average-case LWE (Regev). (2) FIPS 203 ML-KEM (Kyber): IND-CCA2 KEM via Fujisaki-Okamoto transform over R_q = Z_q[X]/(X^256+1), q=3329; ML-KEM-768 (NIST Cat 3, k=3): pk=1184 B, ct=1088 B, ss=32 B. (3) FIPS 204 ML-DSA (Dilithium): Fiat-Shamir with Aborts lattice signatures; FIPS 205 SLH-DSA (SPHINCS+): stateless hash-based signatures relying ONLY on hash preimage/collision resistance. (4) Hybrid deployment: combine X25519 + ML-KEM-768 via KDF so breaking either classical OR lattice alone breaks nothing.",
+      "id": "post_quantum_lattices",
+      "immutable": true,
+      "tags": [
+        "post-quantum",
+        "lwe",
+        "ml-kem",
+        "kyber",
+        "ml-dsa",
+        "dilithium",
+        "fips-203"
+      ],
+      "topic": "Post-Quantum Lattice Cryptography (LWE, ML-KEM / FIPS 203 & ML-DSA / FIPS 204)",
+      "zone": 0
+    },
+    {
+      "content": "ZK & MPC architecture: (1) Three ZK properties: Completeness, Soundness (knowledge extractor exists), Zero-Knowledge (simulator indistinguishable from real transcript). Fiat-Shamir turns public-coin interactive proofs into non-interactive proofs in the Random Oracle Model (ALWAYS hash ALL public inputs + protocol commitments into the challenge — omitting public inputs causes Frozen Heart forging attacks!). (2) Proof Systems: Groth16 (tiny ~192 B proof, fast pairing verify, circuit-specific trusted setup); PLONK + KZG (universal updatable SRS, custom gates + lookup arguments); STARKs + FRI (transparent zero trusted setup, post-quantum hash-only, larger proofs ~50-200 KB). (3) MPC: Shamir (t,n) secret sharing over F_p uses degree-(t-1) polynomial (information-theoretic security for <t colluding parties); Garbled Circuits (Yao) for constant-round 2PC; Oblivious Transfer (OT) + Beaver triples for arithmetic MPC.",
+      "id": "zero_knowledge_and_mpc",
+      "immutable": true,
+      "tags": [
+        "zk",
+        "snark",
+        "plonk",
+        "stark",
+        "fri",
+        "kzg",
+        "shamir",
+        "mpc"
+      ],
+      "topic": "Zero-Knowledge Proofs (SNARKs, PLONK, STARKs) & Secure MPC",
+      "zone": 0
+    },
+    {
+      "content": "Implementation-level security traps: (1) Constant-Time Crypto Law: secret-dependent branches (`if (secret_bit)`) AND secret-dependent memory indices (`SBOX[secret_byte]` -> cache timing Flush+Reload / Prime+Probe) leak keys completely; use bitwise masks and bit-sliced/constant-time routines; verify zero secret branches in compiled assembly (compilers sometimes re-introduce branches at -O3!). (2) Memory Safety & Binary Mitigations: stack canaries, DEP/NX (W^X), ASLR, PAC (ARM64 Pointer Authentication), MTE, and CFI defend against buffer overflow/ROP/UAF, but memory-safe languages (Rust/Zig bounds-checked) eliminate spatial bugs at the source. (3) Protocol Logic Bugs: watch for TOCTOU races, integer overflow before malloc, signature malleability (enforce low-S on ECDSA/Ed25519), and JWT `alg:none` / key-confusion flaws.",
+      "id": "side_channels_and_binary_sec",
+      "immutable": true,
+      "tags": [
+        "side-channel",
+        "constant-time",
+        "memory-safety",
+        "aslr",
+        "cfi",
+        "timing"
+      ],
+      "topic": "Constant-Time Implementation, Side Channels & Systems Exploitation Defenses",
+      "zone": 0
+    },
+    {
+      "content": "(1) (eps, delta)-Differential Privacy guarantees P[M(D) in S] <= exp(eps)*P[M(D') in S] + delta for all adjacent datasets D ~ D'; Laplace mechanism adds Lap(Delta_1 / eps) for L1 sensitivity, Gaussian mechanism adds N(0, sigma^2 I) for L2 sensitivity Delta_2. (2) Renyi Differential Privacy (RDP) of order alpha > 1 bounds D_alpha(M(D) || M(D')) = (1/(alpha-1)) * ln E[(P/Q)^alpha] <= eps_RDP; for Gaussian noise sigma (Delta_2 = 1), eps_RDP(alpha) = alpha / (2 * sigma^2) (e.g., sigma=2, alpha=5 -> eps_RDP = 0.625). (3) Tight Composition & Conversion: RDP composes strictly ADDITIVELY across T adaptive mechanisms (T * eps_RDP) and converts to (eps, delta)-DP via eps = eps_RDP + ln(1/delta) / (alpha - 1) (at delta=1e-5, alpha=5 -> eps ~ 3.503); Poisson subsampling at rate q amplifies privacy by O(q). (4) Orthogonal Separators: DP is a quantitative statistical indistinguishability bound on probability measures — NEVER conflate with Homotopy Type Theory path equivalences or deterministic Compressed Sensing RIP.",
+      "id": "differential_privacy_renyi_composition",
+      "immutable": true,
+      "tags": [
+        "differential-privacy",
+        "renyi",
+        "rdp",
+        "composition",
+        "gaussian-mechanism",
+        "moments-accountant"
+      ],
+      "topic": "Differential Privacy, Renyi Divergence (RDP) & Tight Composition Bounds",
+      "zone": 0
+    },
+    {
+      "content": "(1) Interactive Zero-Knowledge Soundness is PROBABILISTIC: repeating a single-round protocol of soundness error eps independently k times drives cheating probability down exponentially as eps_k = eps^k (e.g., eps=1/2, k=13 -> 1/8192 < 1.25e-4). KZG polynomial commitments achieve algebraic extractability via bilinear pairing verification e([p(tau)]_1 - y[1]_1, [1]_2) = e([q(tau)]_1, [tau - z]_2) under q-SDH. (2) Compressed Sensing & Sparse L1 Recovery is DETERMINISTIC given Restricted Isometry Property (RIP): a sensing matrix A with RIP constant delta_{2s} < sqrt(2) - 1 (~0.4142) guarantees EXACT deterministic recovery of every s-sparse signal via convex L1 minimization (Basis Pursuit) using m = O(s * ln(n/s)) measurements. (3) Boundary Rule: probabilistic interactive soundness (cryptographic adversarial games) is strictly orthogonal to deterministic geometric RIP recovery and continuous hemodynamic control loops.",
+      "id": "zk_soundness_vs_compressed_sensing_separator",
+      "immutable": true,
+      "tags": [
+        "zk",
+        "soundness",
+        "kzg",
+        "compressed-sensing",
+        "rip",
+        "l1-recovery",
+        "separator"
+      ],
+      "topic": "Zero-Knowledge Probabilistic Soundness & KZG vs Deterministic Compressed Sensing RIP",
+      "zone": 0
+    }
+  ],
+  "description": "Provable security reductions (CPA/CCA), ECC/pairings, NIST post-quantum LWE/ML-KEM/ML-DSA, ZK-SNARKs/PLONK/STARKs, MPC, and systems/binary exploitation defenses.",
+  "id": "phd-cryptography-security-theory",
+  "keywords": [
+    "cryptography",
+    "zk",
+    "snark",
+    "stark",
+    "plonk",
+    "lwe",
+    "ml-kem",
+    "kyber",
+    "dilithium",
+    "ecc",
+    "bls",
+    "aes-gcm",
+    "chacha20",
+    "mpc",
+    "shamir",
+    "fiat-shamir",
+    "ind-cca",
+    "side-channel",
+    "rop",
+    "aslr"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Modern Cryptography, Zero-Knowledge Proofs, Post-Quantum Lattices & AppSec",
+  "version": "1.0.0"
+}

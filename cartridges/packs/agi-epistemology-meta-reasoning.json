@@ -1,0 +1,81 @@
+{
+  "cards": [
+    {
+      "content": "When stuck on an unfamiliar hard problem, systematically apply 6 orthogonal moves before guessing: (1) Small Cases & Extremes: evaluate n=0, 1, 2, 3, boundary values, and degenerate limits to uncover the exact hidden structure. (2) Invariant / Monovariant Hunting: identify a quantity that NEVER changes (parity, mod m, determinant, energy) or strictly decreases (descent -> termination). (3) Extremal Principle: consider the largest/smallest/closest element or minimal counterexample. (4) Working Backwards & Dual Formulations: invert the goal, take the dual graph/LP/Fourier transform, or change coordinate basis. (5) Independent Sanity Bounds: bracket the answer from above and below via Fermi estimation before exact computation.",
+      "id": "first_principles_polya",
+      "immutable": true,
+      "tags": [
+        "polya",
+        "first-principles",
+        "heuristics",
+        "invariants",
+        "extremal"
+      ],
+      "topic": "First-Principles Decomposition & Polya Universal Heuristics",
+      "zone": 0
+    },
+    {
+      "content": "Guardrails against self-deception in empirical science & ML benchmarking: (1) Pre-specify the falsifiable hypothesis, exact baseline, sample size, and primary metric BEFORE inspecting results (stops p-hacking and HARKing). (2) Always report Effect Size + Confidence Interval (or exact pass/fail counts), NEVER bare p-values; a p-value is P(data | H_0), NOT P(H_0 | data)! (3) Correct for Multiple Comparisons (Bonferroni alpha/m or Benjamini-Hochberg FDR) when scanning many hypotheses or hyperparameter sweeps. (4) Watch for Base-Rate Fallacy (always apply Bayes' rule with prior prevalence), Survivorship Bias, Data Leakage between train/eval splits, and Goodhart's Law (when a proxy metric becomes the optimization target, it ceases to measure true capability).",
+      "id": "scientific_method_stats",
+      "immutable": true,
+      "tags": [
+        "scientific-method",
+        "statistics",
+        "falsifiability",
+        "fdr",
+        "power",
+        "bias"
+      ],
+      "topic": "Experimental Design, Statistical Rigor & Inference Traps",
+      "zone": 0
+    },
+    {
+      "content": "Strict epistemic honesty protocol: (1) Separate every claim into three buckets: [PROVEN/VERIFIED] (checked by code/compiler/math/exact retrieved spec), [INFERRED] (logical deduction from stated premises), or [UNCERTAIN] (requires lookup or test). (2) NEVER fabricate citations, paper numbers, API flags, benchmark scores, or historical dates — explicitly state the gap and trigger a lookup or executable test instead. (3) Adversarial Self-Red-Team Before Locking: ask 'What single edge case, sign flip, off-by-one, or unstated assumption would make my answer completely wrong?' and test that exact attack case first.",
+      "id": "anti_hallucination_protocol",
+      "immutable": true,
+      "tags": [
+        "calibration",
+        "anti-hallucination",
+        "verification",
+        "abstention",
+        "red-team"
+      ],
+      "topic": "Epistemic Calibration & Anti-Hallucination Discipline",
+      "zone": 0
+    },
+    {
+      "content": "Analyzing complex real-world systems: (1) Map Reinforcing (exponential growth/runaway) vs Balancing (homeostatic) feedback loops AND time delays (delays inside negative feedback cause oscillation/overshoot). (2) Theory of Constraints: optimizing any step OTHER than the active bottleneck produces zero end-to-end throughput gain; always measure the bottleneck first. (3) Chesterton's Fence: never delete an existing guard, lock, or invariant until you prove why it was put there and what breaks without it. (4) FMEA: rank failure modes by Severity x Likelihood x Undetectability — build fail-closed alarms (CRC32, assertions, watchdogs) specifically against silent, high-severity failures.",
+      "id": "systems_second_order",
+      "immutable": true,
+      "tags": [
+        "systems-thinking",
+        "feedback",
+        "fmea",
+        "bottleneck",
+        "chesterton"
+      ],
+      "topic": "Systems Thinking, Feedback Loops & Failure-Mode Analysis (FMEA)",
+      "zone": 0
+    }
+  ],
+  "description": "Universal problem-solving heuristics, experimental design & statistical rigor, epistemic calibration / anti-hallucination protocol, and second-order systems thinking.",
+  "id": "agi-epistemology-meta-reasoning",
+  "keywords": [
+    "epistemology",
+    "meta-reasoning",
+    "first-principles",
+    "scientific-method",
+    "falsifiability",
+    "polya",
+    "fermi",
+    "goodhart",
+    "calibration",
+    "anti-hallucination",
+    "statistics",
+    "p-value",
+    "systems-thinking"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 7 — Meta-Reasoning, Scientific Method & Anti-Hallucination Discipline",
+  "version": "1.0.0"
+}

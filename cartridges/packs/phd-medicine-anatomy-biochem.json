@@ -1,0 +1,86 @@
+{
+  "cards": [
+    {
+      "content": "Rate-limiting regulatory checkpoints: (1) Glycolysis (cytosol): PFK-1 (activated by F-2,6-BP & AMP; inhibited by ATP & citrate) — net 2 ATP, 2 NADH, 2 pyruvate. (2) Gluconeogenesis (liver/kidney cortex): Fructose-1,6-bisphosphatase (inhibited by F-2,6-BP & AMP; glucagon lowers F-2,6-BP via PKA). (3) TCA Cycle (mitochondrial matrix): Isocitrate dehydrogenase (activated by ADP/Ca2+, inhibited by ATP/NADH); per acetyl-CoA yields 3 NADH, 1 FADH2, 1 GTP (~10 ATP via ETC). (4) Electron Transport Chain: Complexes I, III, IV pump H+ (Complex II = succinate dehydrogenase pumps 0 H+); Cyanide/CO inhibit Complex IV; Oligomycin blocks ATP synthase; 2,4-DNP/UCP-1 uncouple gradient into heat. (5) Pentose Phosphate Pathway (G6PD rate-limiting -> NADPH for glutathione antioxidant defense & ribose-5-P); Urea Cycle (CPS-I in mitochondria requires N-acetylglutamate; ornithine transcarbamylase deficiency causes hyperammonemia + elevated orotic acid!).",
+      "id": "metabolic_biochemistry_regulation",
+      "immutable": true,
+      "tags": [
+        "biochemistry",
+        "glycolysis",
+        "gluconeogenesis",
+        "tca",
+        "etc",
+        "urea-cycle"
+      ],
+      "topic": "Core Metabolic Pathways, Rate-Limiting Enzymes & Allosteric Control",
+      "zone": 0
+    },
+    {
+      "content": "Organ-system exact equations: (1) Cardiovascular: MAP = CO * TPR = (HR * SV) * TPR (~ DBP + (SBP-DBP)/3); Poiseuille Resistance R = 8 eta L / (pi r^4) (halving arteriolar radius multiplies resistance 16x!); Frank-Starling Law (higher preload/EDV increases SV); Ejection Fraction EF = SV/EDV (normal 55-70%); Fick Principle CO = VO_2 / (C_aO2 - C_vO2). (2) Pulmonary: Alveolar Gas Equation P_AO2 = F_iO2(P_atm - 47) - P_aCO2 / 0.8 (A-a gradient normal ~ 5-15 mmHg; elevated in V/Q mismatch, shunt, diffusion defect); Bohr Effect (high CO2/H+/2,3-BPG/T shifts Hb-O2 curve RIGHT -> easier O2 unloading to tissues). (3) Renal: Clearance C_x = (U_x * V) / P_x; Inulin/Creatinine measures GFR (~120 mL/min); PAH measures RPF (~600 mL/min); Filtration Fraction FF = GFR/RPF (~20%); Starling filtration forces across capillaries J_v = K_f[(P_c - P_i) - sigma(pi_c - pi_i)].",
+      "id": "cardiac_pulmonary_renal_phys",
+      "immutable": true,
+      "tags": [
+        "physiology",
+        "cardiac",
+        "renal",
+        "pulmonary",
+        "starling",
+        "gfr",
+        "fick"
+      ],
+      "topic": "Cardiovascular, Pulmonary & Renal Quantitative Physiology",
+      "zone": 0
+    },
+    {
+      "content": "Systematic acid-base analysis (never guess mixed disorders!): (1) Normal ABG: pH 7.35-7.45, PaCO2 35-45 mmHg, HCO3- 22-26 mEq/L; Henderson-Hasselbalch pH = 6.1 + log10([HCO3-] / (0.03 * PaCO2)). (2) Metabolic Acidosis Compensation (Winter's Formula): Expected PaCO2 = 1.5 * [HCO3-] + 8 +/- 2 (if actual PaCO2 > expected -> concomitant respiratory acidosis; if < expected -> concomitant respiratory alkalosis). (3) Serum Anion Gap AG = Na+ - (Cl- + HCO3-) (normal 8-12; correct +2.5 per 1 g/dL albumin drop below 4.0!). High-AG causes (MUDPILES): Methanol, Uremia, DKA, Propylene glycol, Isoniazid/Iron, Lactic acidosis, Ethylene glycol, Salicylates; Normal-AG (hyperchloremic): diarrhea, Renal Tubular Acidosis (RTA types 1/2/4). (4) Delta-Delta ratio (Delta AG / Delta HCO3-): <1 implies added non-AG acidosis; >2 implies concurrent metabolic alkalosis.",
+      "id": "acid_base_and_electrolytes",
+      "immutable": true,
+      "tags": [
+        "acid-base",
+        "anion-gap",
+        "winters-formula",
+        "alkalosis",
+        "acidosis"
+      ],
+      "topic": "Acid-Base Diagnostics (Henderson-Hasselbalch, Anion Gap & Winter's Formula)",
+      "zone": 0
+    },
+    {
+      "content": "Receptor signaling & diagnostic math: (1) Autonomic GPCRs: G_q (IP3/DAG -> Ca2+): alpha_1 (vasoconstriction, pupil dilation), M_1, M_3 (smooth muscle contraction, exocrine secretions), H_1; G_i (decreases cAMP): alpha_2 (presynaptic NE inhibition), M_2 (decreases HR/AV conduction), D_2; G_s (increases cAMP): beta_1 (increases HR, contractility, renin), beta_2 (bronchodilation, vasodilation, uterine relaxation), D_1, H_2. (2) Diagnostic Bayes Math: Sensitivity = TP/(TP+FN) (high Sn -> SpPin/SnNout: negative result rules OUT); Specificity = TN/(TN+FP) (high Sp -> positive result rules IN); Positive Likelihood Ratio LR+ = Sens / (1 - Spec); Negative LR- = (1 - Sens) / Spec; Post-test Odds = Pre-test Odds * LR (PPV depends heavily on disease prevalence — screening rare diseases with 95% spec yields mostly false positives!).",
+      "id": "autonomic_and_bayesian_dx",
+      "immutable": true,
+      "tags": [
+        "autonomic",
+        "receptors",
+        "gpcr",
+        "bayesian-diagnosis",
+        "sensitivity",
+        "specificity"
+      ],
+      "topic": "Autonomic Receptor Pharmacology & Bayesian Clinical Diagnostics",
+      "zone": 0
+    }
+  ],
+  "description": "Metabolic pathway biochemistry & rate-limiting regulation, cardiac/renal/pulmonary/endocrine physiology, acid-base math, autonomic pharmacology, and Bayesian clinical diagnosis.",
+  "id": "phd-medicine-anatomy-biochem",
+  "keywords": [
+    "biochemistry",
+    "glycolysis",
+    "tca",
+    "urea-cycle",
+    "physiology",
+    "starling",
+    "acid-base",
+    "winter-formula",
+    "henderson-hasselbalch",
+    "renal",
+    "cardiac",
+    "autonomic",
+    "receptors",
+    "diagnosis",
+    "likelihood-ratio"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Metabolic Biochemistry, Organ Physiology & Clinical Diagnostic Reasoning",
+  "version": "1.0.0"
+}

@@ -1,0 +1,102 @@
+{
+  "cards": [
+    {
+      "content": "Fundamental dynamical structure: (1) Stationary Action delta S = delta int L(q, q_dot, t) dt = 0 yields Euler-Lagrange d/dt(dL/dq_dot) - dL/dq = 0. (2) Legendre transform H(q,p) = p*q_dot - L yields Hamilton's equations q_dot = dH/dp, p_dot = -dH/dq preserving symplectic 2-form omega = dq ^ dp and phase-space volume (Liouville's Theorem). (3) Noether's Theorem: every continuous symmetry of the action yields an exact conserved current (time translation -> energy, space translation -> momentum, rotation -> angular momentum, U(1) phase -> electric charge). (4) Numerical integration of long-horizon physics MUST use symplectic integrators (Stormer-Verlet / Leapfrog / Yoshida) so energy oscillates boundedly instead of drifting exponentially like Euler/RK4.",
+      "id": "symplectic_lagrangian_noether",
+      "immutable": true,
+      "tags": [
+        "lagrangian",
+        "hamiltonian",
+        "symplectic",
+        "noether",
+        "verlet",
+        "action"
+      ],
+      "topic": "Lagrangian/Hamiltonian Mechanics, Symplectic Geometry & Noether's Theorem",
+      "zone": 0
+    },
+    {
+      "content": "Core quantum rules: (1) Canonical commutation [x, p] = i*hbar, generalized uncertainty Delta A * Delta B >= (1/2)|<[A,B]>|. (2) Time evolution: unitary |psi(t)> = exp(-iHt/hbar)|psi(0)>; open dissipative systems obey GKSL Lindblad master equation d(rho)/dt = -(i/hbar)[H,rho] + sum gamma_k (L_k rho L_k^dag - 1/2 {L_k^dag L_k, rho}) preserving trace and complete positivity. (3) Perturbation Theory: E_n^(1) = <n|V|n>, E_n^(2) = sum_{m!=n} |<m|V|n>|^2 / (E_n^(0) - E_m^(0)) (ground state 2nd-order shift is ALWAYS <= 0); Variational Principle <psi|H|psi>/<psi|psi> >= E_0. (4) Quantum Info: Von Neumann entropy S(rho) = -Tr(rho log rho); No-Cloning Theorem; Bell/CHSH classical bound <= 2, Tsirelson quantum bound 2*sqrt(2).",
+      "id": "quantum_mechanics_and_qinfo",
+      "immutable": true,
+      "tags": [
+        "quantum",
+        "hilbert",
+        "perturbation",
+        "bell",
+        "lindblad",
+        "entanglement"
+      ],
+      "topic": "Quantum Mechanics, Open Quantum Systems & Quantum Information",
+      "zone": 0
+    },
+    {
+      "content": "Bridge from microstates to macro-laws: (1) Canonical Partition Function Z = sum exp(-beta E_i), beta = 1/(k_B T); Helmholtz free energy F = -k_B T ln Z; <E> = -d(ln Z)/d(beta); Var(E) = k_B T^2 C_V (Fluctuation-Dissipation). (2) Thermodynamic potentials & Maxwell relations: dU = T dS - P dV + mu dN, dF = -S dT - P dV, dG = -S dT + V dP (spontaneous at const T,P iff dG < 0). (3) Information Physics: Shannon entropy H = -sum p log_2 p; KL divergence D_KL(P||Q) >= 0 (Gibbs inequality); Landauer's Principle: erasing 1 bit of information irreversibly dissipates at least k_B T ln 2 of heat (~2.87e-21 J at 300 K). (4) Critical Phenomena: universal critical exponents near continuous phase transitions depend ONLY on spatial dimension d and order-parameter symmetry (Renormalization Group fixed points).",
+      "id": "statmech_thermo_infophysics",
+      "immutable": true,
+      "tags": [
+        "statmech",
+        "thermodynamics",
+        "partition-function",
+        "landauer",
+        "shannon",
+        "rg"
+      ],
+      "topic": "Statistical Mechanics, Thermodynamics & Information Physics",
+      "zone": 0
+    },
+    {
+      "content": "Field & spacetime invariants: (1) Special Relativity: metric signature (+,-,-,-) or (-,+,+,+), invariant energy-momentum E^2 - (pc)^2 = (mc^2)^2, Lorentz invariants E^2 - c^2 B^2 and E dot B. (2) Maxwell Equations: div E = rho/eps_0, div B = 0, curl E = -dB/dt, curl B = mu_0 J + mu_0 eps_0 dE/dt; Poynting flux S = (E x B)/mu_0. (3) General Relativity: Einstein field equations G_{mu nu} + Lambda g_{mu nu} = (8*pi*G/c^4) T_{mu nu}; Schwarzschild radius r_s = 2GM/c^2; gravitational time dilation d(tau) = sqrt(1 - r_s/r) dt. (4) Condensed Matter: Bloch's theorem psi_k(r) = e^{i k dot r} u_k(r) creates electronic band gaps; Fermi-Dirac f(E) = 1/(exp((E-mu)/k_B T)+1) vs Bose-Einstein (minus sign).",
+      "id": "em_relativity_condensed",
+      "immutable": true,
+      "tags": [
+        "maxwell",
+        "relativity",
+        "lorentz",
+        "schwarzschild",
+        "bloch",
+        "condensed-matter"
+      ],
+      "topic": "Covariant Electromagnetism, Relativity & Condensed Matter",
+      "zone": 0
+    },
+    {
+      "content": "Never trust a physical derivation before passing 4 fast sanity checks: (1) Unit & Dimensional Consistency on EVERY term (Buckingham Pi Theorem: n variables with k fundamental dimensions yield n-k dimensionless groups like Reynolds Re, Mach Ma, Knudsen Kn, Peclet Pe). (2) Extreme Asymptotic Limits: check hbar -> 0 (classical limit), c -> infinity (non-relativistic), T -> 0 and T -> infinity, coupling g -> 0, and symmetry swaps (m_1 <-> m_2). (3) Conservation Law Checks: verify total energy, momentum, angular momentum, charge, and probability normalization (=1) hold identically. (4) Order-of-Magnitude Fermi Check: cross-check numerical magnitude against exact CODATA 2022 physical constants.",
+      "id": "dimensional_analysis_limits",
+      "immutable": true,
+      "tags": [
+        "dimensional-analysis",
+        "buckingham",
+        "scaling",
+        "asymptotics",
+        "fermi"
+      ],
+      "topic": "Dimensional Analysis, Scaling Laws & Sanity-Check Limits",
+      "zone": 0
+    }
+  ],
+  "description": "First-principles physical laws, symplectic/Lagrangian mechanics, quantum mechanics & quantum info, statistical mechanics/information physics, covariant EM/GR, and dimensional scaling laws.",
+  "id": "agi-physics-world-model",
+  "keywords": [
+    "physics",
+    "lagrangian",
+    "hamiltonian",
+    "symplectic",
+    "noether",
+    "quantum",
+    "schrodinger",
+    "lindblad",
+    "thermodynamics",
+    "statmech",
+    "entropy",
+    "landauer",
+    "maxwell",
+    "relativity",
+    "schwarzschild",
+    "buckingham",
+    "dimensional"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 2 — Theoretical & Applied Physics (Symplectic, Quantum, StatMech & Relativity)",
+  "version": "1.0.0"
+}

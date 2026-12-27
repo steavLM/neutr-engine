@@ -198,8 +198,10 @@ STRATA_GLIMMER_NVME_DIR=/path/to/nvme_spill STRATA_GLIMMER_NVME_MAX_GB=64 \
   the speculative verify loop (exact with respect to the checkpoint's quantized
   target distribution).
 - **Memory & Prefix Efficiency:** Tier-isolated `RadixCoW` GPU + NVMe prefix
-  caching, hybrid SWA/NoPE VMM KV paging, and sink-protected eviction for long
-  conversations and multi-agent workloads.
+  caching, hybrid SWA/NoPE VMM KV paging, sink-protected eviction, and
+  standalone zero-Python **Knowledge Cartridges** (`NCRT0002`, deterministic
+  KV prefix blocks for `POST /v1/prefill` reuse; see
+  [docs/CARTRIDGES.md](docs/CARTRIDGES.md)).
 - **Strict Dual-Port Isolation:** Hard firewall separating lossless (`:8085`)
   from experimental high-speed tiers (`:8086`) — experimental features fail
   closed on lossless endpoints.
@@ -307,8 +309,11 @@ make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal header
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 21 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 22 host C++20 tests, Zig, Lean 4)
 make preflight
+
+# Build and self-test the standalone C++20 Knowledge Cartridge CLI
+make -C cartridges test
 ```
 
 Run `make help` for all targets. Compiled binaries in `zig/zig-out/bin/`:
@@ -344,12 +349,13 @@ PDF, arXiv LaTeX sources, and GitHub Markdown—are indexed in
 - **[docs/papers/non-evicting-kv-and-halting/](docs/papers/non-evicting-kv-and-halting/)** — Non-evicting `MXFP4+KIVI2` KV rescue, diagonal Fisher rank allocation, Weitzman hybrid Bellman adaptive-depth halting, token-0 branching, and calibration.
 
 ```text
-engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
-zig/       Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
-formal/    6 Lean 4.35 formal specification certificates
-tests/     CUDA, ROCm/HIP, and host C++20 test suites
-tools/     Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
-docs/      Architecture reference, comparison diagrams, and technical report
+engines/     CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
+zig/         Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
+cartridges/  Standalone C++20 Knowledge Cartridge engine (NCRT0002), CLI, and 25 starter packs
+formal/      6 Lean 4.35 formal specification certificates
+tests/       CUDA, ROCm/HIP, and host C++20 test suites
+tools/       Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
+docs/        Architecture reference, cartridge spec, comparison diagrams, and technical reports
 ```
 
 ---

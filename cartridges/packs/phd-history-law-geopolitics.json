@@ -1,0 +1,86 @@
+{
+  "cards": [
+    {
+      "content": "Key structural anchors in world history: (1) Classical & Medieval: Bronze Age Collapse (~1200 BCE), Peloponnesian War (431-404 BCE, Thucydides' Trap), Pax Romana & Diocletian/Constantine reforms, Tang-Song economic/printing revolution, Mongol Pax Mongolica (13th-14th c.) linking Eurasian trade & Black Death (1347-51) raising European real wages. (2) Early Modern State System: Printing Press (1440s) + Columbian Exchange (1492) + Peace of Westphalia (1648, sovereign territorial state & non-interference) + Glorious Revolution (1688, parliamentary credibility & Bank of England 1694) + Industrial Revolution (coal + Watt steam + textile mechanization). (3) Modern Orders: Congress of Vienna (1815, Concert of Europe multipolar balance), Meiji Restoration (1868), WWI & Treaty of Versailles (1919), Bretton Woods (1944, USD-gold peg, IMF, World Bank; ended by 1971 Nixon Shock -> fiat floating rates), Decolonization & Cold War (1947-1991), China's 1978 Reform & Opening.",
+      "id": "world_history_turning_points",
+      "immutable": true,
+      "tags": [
+        "history",
+        "westphalia",
+        "vienna",
+        "versailles",
+        "bretton-woods",
+        "industrial"
+      ],
+      "topic": "World History Structural Inflections & Landmark Treaties",
+      "zone": 0
+    },
+    {
+      "content": "Core legal architecture (educational framework — always confirm jurisdiction-specific statutes with counsel): (1) Legal Families: Common Law (US/UK/Commonwealth: judge-made precedent / stare decisis + adversarial trials) vs Civil Law (Continental Europe/Japan/Latin America: comprehensive statutory codes + inquisitorial fact-finding). (2) Contract Formation: requires Offer + Acceptance + Consideration (bargained-for exchange) + Mutual Assent + Capacity + Legality; Statute of Frauds requires writing for real estate, >1-year performance, and goods >=$500 (UCC Art. 2). Remedies: Expectation damages (put non-breaching party in promised position), Reliance, Restitution, or Specific Performance (unique goods/land). (3) Tort & Fiduciary Duties: Negligence requires Duty + Breach + Actual/Proximate Causation + Damages; Corporate directors owe Fiduciary Duties of Care (protected by Business Judgment Rule unless grossly negligent) and Loyalty (no self-dealing, corporate opportunity doctrine; conflicts trigger strict Entire Fairness review in Delaware!).",
+      "id": "comparative_constitutional_contract_law",
+      "immutable": true,
+      "tags": [
+        "law",
+        "common-law",
+        "civil-law",
+        "contracts",
+        "torts",
+        "constitutional"
+      ],
+      "topic": "Common Law vs Civil Law, Constitutional Doctrine & Contract Essentials",
+      "zone": 0
+    },
+    {
+      "content": "IP & competition law essentials: (1) Four IP Regimes: Patents (20-year statutory monopoly from filing for novel, useful, non-obvious inventions — requires public enabling disclosure; Alice/Mayo restrict abstract software/natural-law claims unless tied to concrete technical improvement); Copyright (protects original expression fixed in tangible medium — NOT facts, ideas, or algorithms! US Fair Use balances 4 factors: purpose/transformativeness, nature of work, amount taken, market effect); Trade Secrets (indefinite protection under DTSA/UTSA ONLY while kept secret with reasonable measures — reverse engineering & independent discovery are legal!); Trademarks (source identifiers, indefinite while used in commerce, tested by likelihood of confusion). (2) US Antitrust: Sherman Act Sec. 1 bans price-fixing/bid-rigging/market-allocation cartels (per se illegal!) and unreasonable restraints of trade (Rule of Reason); Sec. 2 targets monopolization via exclusionary conduct (not mere superior product!).",
+      "id": "ip_patent_copyright_antitrust",
+      "immutable": true,
+      "tags": [
+        "patent",
+        "copyright",
+        "fair-use",
+        "trade-secret",
+        "antitrust",
+        "sherman"
+      ],
+      "topic": "Intellectual Property (Patents, Copyright, Trade Secrets) & Antitrust Law",
+      "zone": 0
+    },
+    {
+      "content": "Strategic & geopolitical frameworks: (1) Classical Strategy: Clausewitz ('war is continuation of politics by other means'; friction, fog, culminating point of victory, center of gravity); Sun Tzu (asymmetric information, winning without fighting); Schelling's Nuclear/Credible Deterrence (commitment devices, brinkmanship, Mutually Assured Destruction requires survivable second-strike capability & clear signaling). (2) IR Schools: Realism (anarchy, security dilemma, balance of power), Liberal Institutionalism (trade interdependence, international regimes), Constructivism (norms & identity). (3) International Macro: Ricardo's Comparative Advantage (gains from trade depend on opportunity cost ratios, NOT absolute productivity!); Impossible Trinity / Mundell-Fleming Trilemma (a country can pick AT MOST TWO of: Fixed Exchange Rate, Free Capital Mobility, Independent Monetary Policy!); Triffin Dilemma (global reserve currency issuer must supply liquidity via persistent deficits, eventually undermining confidence in reserve backing).",
+      "id": "geopolitics_strategy_macro",
+      "immutable": true,
+      "tags": [
+        "geopolitics",
+        "clausewitz",
+        "deterrence",
+        "triffin",
+        "comparative-advantage",
+        "realism"
+      ],
+      "topic": "Strategic Theory, Deterrence, International Trade & Monetary Regimes",
+      "zone": 0
+    }
+  ],
+  "description": "Major historical turning points & treaties, constitutional & common/civil legal frameworks, IP/antitrust doctrine, monetary history, and classical/modern strategic theory.",
+  "id": "phd-history-law-geopolitics",
+  "keywords": [
+    "history",
+    "treaty",
+    "westphalia",
+    "bretton-woods",
+    "constitutional-law",
+    "common-law",
+    "patent",
+    "copyright",
+    "fair-use",
+    "antitrust",
+    "geopolitics",
+    "clausewitz",
+    "deterrence",
+    "monetary",
+    "trade"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD World History, Comparative Law, IP/Antitrust & Strategic Geopolitics",
+  "version": "1.0.0"
+}

@@ -1,0 +1,105 @@
+{
+  "cards": [
+    {
+      "content": "Foundations of logic & computability: (1) First-Order Logic (FOL) is Sound, Complete (Godel 1929), Compact (a theory has a model iff every finite subset does), and obeys Lowenheim-Skolem (any infinite theory has models of every infinite cardinality — hence FOL cannot uniquely characterize R or N up to isomorphism!). (2) Godel's Incompleteness Theorems: any consistent, recursively axiomatizable system strong enough for Robinson/Peano arithmetic (Q/PA) is incomplete (1st) and cannot prove its own consistency (2nd); Tarski's Undefinability Theorem proves arithmetic truth cannot be defined inside arithmetic itself. (3) Modal Logic Kripke Frames (W, R): K (all frames), T (reflexive: []p -> p), S4 (reflexive + transitive: []p -> [][]p), S5 (equivalence relation: <>p -> []<>p). (4) Computability: Halting Problem undecidable; Rice's Theorem: EVERY non-trivial semantic property of partial computable functions is undecidable; Post Correspondence Problem & Wang tiling undecidable.",
+      "id": "mathematical_logic_godel",
+      "immutable": true,
+      "tags": [
+        "logic",
+        "godel",
+        "tarski",
+        "kripke",
+        "compactness",
+        "rice-theorem"
+      ],
+      "topic": "First-Order Logic, Modal Logic (Kripke), Godel & Computability",
+      "zone": 0
+    },
+    {
+      "content": "Foundations of formal computation: (1) Untyped Lambda Calculus: beta-reduction (\\x.M)N -> M[x:=N]; Church-Rosser (Confluence): if M reduces to N1 and N2, both reduce to a common term P (unique normal form if one exists!); Normal-Order (leftmost-outermost) reduction is guaranteed to find a normal form if one exists; Y combinator Y = \\f.(\\x.f(xx))(\\x.f(xx)) enables recursion. (2) Typed Lambda Calculi & Curry-Howard: Simply Typed Lambda Calculus (STLC) is strongly normalizing (every program halts!) and corresponds to Intuitionistic Propositional Logic; System F (polymorphism) <-> 2nd-order logic; Martin-Lof Dependent Types / Calculus of Constructions (Lean 4 / Coq) <-> Higher-Order Constructive Logic (Pi-types = forall, Sigma-types = exists; Double Negation Elimination ~~P -> P requires Classical axiom of excluded middle).",
+      "id": "lambda_calculus_type_foundations",
+      "immutable": true,
+      "tags": [
+        "lambda-calculus",
+        "church-rosser",
+        "curry-howard",
+        "system-f",
+        "intuitionistic"
+      ],
+      "topic": "Lambda Calculus, Church-Rosser, Curry-Howard & Dependent Types",
+      "zone": 0
+    },
+    {
+      "content": "Linguistic structure & sound change: (1) Phonetics/Phonology: minimal pairs prove phonemic contrast vs complementary distribution (allophones); sonority hierarchy guides syllable structure; assimilation, epenthesis, lenition, metathesis. (2) Syntax & Morphology: agglutinative vs fusional vs isolating vs polysynthetic typology; Ergative-Absolutive alignment (marks S=O vs A, e.g. Basque/Dyirbal) vs Nominative-Accusative (S=A vs O); X-bar / Minimalist Merge & Binding Theory (Principle A: anaphors bound locally; B: pronouns free locally; C: R-expressions free everywhere). (3) Pragmatics (Grice's Cooperative Principle): 4 Maxims — Quantity, Quality, Relation, Manner (flouting generates conversational implicatures, distinct from entailment & presupposition which survives negation!). (4) Historical Linguistics: Comparative Method reconstructs proto-languages via regular sound laws (Grimm's Law First Germanic Sound Shift: PIE *p,*t,*k -> *f,*th,*h; *b,*d,*g -> *p,*t,*k; *bh,*dh,*gh -> *b,*d,*g; Verner's Law explains voicing exceptions via original PIE stress!).",
+      "id": "theoretical_historical_linguistics",
+      "immutable": true,
+      "tags": [
+        "linguistics",
+        "phonology",
+        "syntax",
+        "pragmatics",
+        "grice",
+        "grimm-law",
+        "ipa"
+      ],
+      "topic": "Phonology, Morphology, Syntax, Pragmatics & Historical Linguistics",
+      "zone": 0
+    },
+    {
+      "content": "Core analytical philosophy distinctions: (1) Epistemology: Gettier counterexamples broke 'Justified True Belief = Knowledge'; A priori vs A posteriori (epistemic), Analytic vs Synthetic (semantic), Necessary vs Contingent (metaphysical — Kripke showed necessary a posteriori truths exist like 'Water = H2O' via rigid designators!). (2) Philosophy of Science: Hume's Problem of Induction; Popper's Falsificationism; Quine-Duhem Thesis (hypotheses are never tested in isolation, always alongside auxiliary assumptions); Kuhn's Paradigms & Incommensurability. (3) Decision Theory Paradoxes: Newcomb's Problem pits Causal Decision Theory (two-box dominance) vs Evidential Decision Theory (one-box conditional EV); Sleeping Beauty splits Thirder (1/3 via self-indication/Elga) vs Halfer (1/2 via Lewis); Veil of Ignorance (Rawls Maximin) vs Harsanyi Utilitarianism; Arrow's Impossibility Theorem (no ranked voting system with >=3 candidates satisfies Unanimity, IIA, and Non-Dictatorship).",
+      "id": "analytic_philosophy_decision_paradoxes",
+      "immutable": true,
+      "tags": [
+        "philosophy",
+        "epistemology",
+        "popper",
+        "kuhn",
+        "newcomb",
+        "sleeping-beauty",
+        "rawls"
+      ],
+      "topic": "Epistemology, Philosophy of Science & Formal Decision Paradoxes",
+      "zone": 0
+    },
+    {
+      "content": "(1) Paraconsistent Logic rejects the Principle of Explosion (ex falso quodlibet: A, ~A |- B fails!): Belnap's 4-valued logic F4 = {True, False, Neither (gap), Both (glut)} forms a bilattice separating truth order from knowledge/information order; Priest's LP designates {True, Both} so local contradictions remain isolated instead of trivializing the entire theory. (2) Categorical & SMT Bridges: Intuitionistic negation lives in a Heyting algebra (right adjoint to meet), while paraconsistent co-negation lives in the dual Co-Heyting algebra (left adjoint to join — bi-Heyting boundary operator d(a) = a & ~a!); in SMT/compiler verification, minimal UNSAT cores isolate local conflicting clauses without invalidating disjoint constraints. (3) Strict Separators: NEVER conflate paraconsistent truth gluts with Active Inference / Variational Free Energy, where beliefs MUST lie on the Kolmogorov probability simplex (sum p_i = 1, p_i >= 0, forbidding simultaneous P(A)=1 and P(~A)=1), nor with deterministic Compressed Sensing RIP.",
+      "id": "paraconsistent_logic_adjunctions_separators",
+      "immutable": true,
+      "tags": [
+        "paraconsistent",
+        "belnap",
+        "bi-heyting",
+        "adjunction",
+        "dialetheism",
+        "unsat-core",
+        "active-inference"
+      ],
+      "topic": "Paraconsistent Logic, Belnap F4, Bi-Heyting Adjunctions & Simplex Separators",
+      "zone": 0
+    }
+  ],
+  "description": "Mathematical logic (Godel/Tarski/Modal Kripke), lambda calculus & computability, theoretical & historical linguistics, and epistemology/decision paradoxes.",
+  "id": "phd-linguistics-logic-philosophy",
+  "keywords": [
+    "logic",
+    "godel",
+    "tarski",
+    "kripke",
+    "modal",
+    "lambda-calculus",
+    "computability",
+    "rice-theorem",
+    "linguistics",
+    "phonology",
+    "syntax",
+    "grice",
+    "grimm-law",
+    "philosophy",
+    "epistemology",
+    "newcomb",
+    "sleeping-beauty"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Formal Logic, Computability, Linguistics & Analytical Philosophy",
+  "version": "1.0.0"
+}

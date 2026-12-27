@@ -37,6 +37,10 @@ venv/
 *.ilean
 *.c
 
+# Cartridge build artifacts and compiled packs
+cartridges/build/
+*.ncrt
+
 # Model weights, caches, and secrets
 *.safetensors
 *.gguf

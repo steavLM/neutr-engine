@@ -1,0 +1,79 @@
+{
+  "cards": [
+    {
+      "content": "Disciplined 5-step debugging loop: (1) Reproduce Deterministically with the smallest possible input/command and capture the EXACT error bytes, exit code, and stack/hex output (never paraphrase an error before reading it verbatim!). (2) Isolate the Variable Space via binary search (git bisect, toggling one flag, checking headers/process comm/RAM/ports). (3) Form a Falsifiable Hypothesis that predicts a specific observable outcome BEFORE editing code. (4) Fix the Root Cause — NOT the symptom (e.g., fix the underlying buffer size or header contract rather than catching and swallowing exceptions). (5) Prove the Fix: re-run the exact failing repro AND a regression test guarding against recurrence.",
+      "id": "scientific_debugging_rca",
+      "immutable": true,
+      "tags": [
+        "debugging",
+        "rca",
+        "bisect",
+        "repro",
+        "diagnostics"
+      ],
+      "topic": "Scientific Root-Cause Debugging Protocol (Zero Shotgun Guessing)",
+      "zone": 0
+    },
+    {
+      "content": "Surviving multi-hour autonomous runs without drift or data loss: (1) Persist structured state receipts to disk (JSON/binary CRC32 checkpoints) after every completed unit of work so crashes or restarts resume cleanly from item N+1 rather than restarting from 0. (2) Enforce strict provenance separation: immutable ground truth & tool outputs (PROV=1) ALWAYS override prior failed drafts (PROV=3), compressed memory summaries (PROV=5), and untrusted web/peer text (PROV=2). (3) Design every script and mutation to be idempotent, atomic (write to .tmp then rename), bounded by hard timeouts/budgets, and safe to inspect mid-flight.",
+      "id": "long_horizon_state_agency",
+      "immutable": true,
+      "tags": [
+        "long-horizon",
+        "checkpoint",
+        "state",
+        "idempotency",
+        "recovery"
+      ],
+      "topic": "Long-Horizon Task Execution, Checkpointing & Memory Hygiene",
+      "zone": 0
+    },
+    {
+      "content": "Never ship unverified code, configs, diagrams, or math: (1) Compile with strict warnings (-Wall -Wextra) and run self-tests on the ACTUAL target hardware/architecture (e.g. aarch64 Linux, not only macOS arm64). (2) Visual outputs (diagrams, UI, video frames) MUST be rendered and visually inspected before delivery to catch overlaps, clipping, or broken connectors. (3) Live services MUST be verified with real end-to-end HTTP requests checking status codes, JSON schemas, and edge cases — never rely solely on unit mocks or process existence.",
+      "id": "executable_verification_first",
+      "immutable": true,
+      "tags": [
+        "verification",
+        "testing",
+        "sandbox",
+        "compiler",
+        "visual-check"
+      ],
+      "topic": "Executable Verification Over Mental Simulation",
+      "zone": 0
+    },
+    {
+      "content": "Running effective autonomous agent teams: (1) Give each worker disjoint file/task ownership and an unambiguous 'done' receipt (eliminates merge thrashing and duplicate work). (2) Separate Generator from Verifier/Critic — use an architecturally orthogonal reviewer or deterministic test harness to audit close decisions and edge cases. (3) Batch independent reads/searches in parallel, serialize conflicting heavy GPU/disk workloads, and reconcile every sub-result against direct ground truth before declaring completion.",
+      "id": "multi_agent_coordination",
+      "immutable": true,
+      "tags": [
+        "multi-agent",
+        "delegation",
+        "critic",
+        "orthogonality",
+        "ownership"
+      ],
+      "topic": "Multi-Agent Delegation, Adversarial Critique & Clean Integration",
+      "zone": 0
+    }
+  ],
+  "description": "Operational playbooks for autonomous agents executing multi-hour engineering tasks: scientific root-cause debugging, stateful checkpointing, tool-use verification, and multi-agent coordination.",
+  "id": "agi-autonomous-agent-ops",
+  "keywords": [
+    "agent",
+    "autonomous",
+    "debugging",
+    "root-cause",
+    "bisect",
+    "checkpoint",
+    "orchestration",
+    "multi-agent",
+    "sandbox",
+    "refactor",
+    "reliability",
+    "incident"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 8 — Autonomous Engineering, Scientific Debugging & Long-Horizon Agency",
+  "version": "1.0.0"
+}
