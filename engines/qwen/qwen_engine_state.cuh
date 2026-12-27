@@ -733,6 +733,67 @@ struct Qwen38Engine {
   };
   strata::hyperdrive::HyperdriveSpecRuntime hd_spec_rt{};              // [Wave 11 / H1]
 #endif
+  // [Q1/Q2] Cached Hyperdrive & Orbital telemetry snapshots refreshed ONLY on the GPU scheduler thread
+  // outside CUDA Graph capture so HTTP /health never calls cudaStreamSynchronize(stream) on worker threads.
+  mutable std::mutex hd_stats_mu;
+  StrataHyperdriveCStats cached_hd_stats{};
+  bool cached_hd_stats_valid = false;
+
+  void refresh_hyperdrive_stats_on_gpu_thread() {
+    StrataHyperdriveCStats snap{};
+    snap.avg_k_eff = static_cast<double>(std::max<int32_t>(1, cfg.n_experts_used));
+#ifdef STRATA_GPU
+    if (cfg.use_cuda && stream != nullptr) {
+      if (is_stream_capturing(stream)) {
+        return;
+      }
+      const bool spec_active =
+          (hd_spec_rt.cfg.is_lenient_active() || hd_spec_rt.cfg.is_trust_burst_active());
+      if (spec_active && hd_spec_rt.d_tel != nullptr) {
+        strata::hyperdrive::HyperdriveSpecTelemetry spec_tel{};
+        if (hd_spec_rt.fetch_telemetry(&spec_tel, stream) == cudaSuccess) {
+          snap.lenient_accepts  = spec_tel.lenient_accepts;
+          snap.exact_accepts    = spec_tel.exact_accepts;
+          snap.mean_lenient_nll = spec_tel.mean_lenient_nll();
+        }
+      }
+      snap.lenient_eps = hd_spec_rt.cfg.is_lenient_active() ? hd_spec_rt.cfg.lenient_eps : 0.0f;
+
+      if (hd_sparsity.any_active() && d_hd_sparsity_tel != nullptr) {
+        strata::hyperdrive::HyperdriveSparsityTelemetry sp_tel{};
+        if (cudaMemcpyAsync(&sp_tel, d_hd_sparsity_tel, sizeof(sp_tel), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+            cudaStreamSynchronize(stream) == cudaSuccess && sp_tel.total_tokens > 0ULL) {
+          snap.avg_k_eff = sp_tel.avg_k_eff();
+        }
+      }
+      snap.skipped_moe_layers = strata::hyperdrive::popcount_u64(hd_sparsity.moe_skip_mask);
+      snap.shortlist_vocab    = target_lm_shortlist.active ? target_lm_shortlist.v_short : 0;
+      if (target_lm_shortlist.active) {
+        const auto sl_tel = target_lm_shortlist.fetch_telemetry(stream);
+        snap.shortlist_fallbacks = sl_tel.full_fallback_rounds;
+      }
+    }
+#endif
+    snap.pad0 = 0u;
+    std::lock_guard<std::mutex> lk(hd_stats_mu);
+    cached_hd_stats = snap;
+    cached_hd_stats_valid = true;
+  }
+
+  void refresh_orbital_stats_on_gpu_thread() {
+#if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
+    if (!cfg.use_cuda || stream == nullptr) return;
+    if (!orbital_c2c.armed.load(std::memory_order_acquire)) return;
+    if (is_stream_capturing(stream)) return;
+    std::lock_guard<std::mutex> lk(orbital_c2c.mu);
+    if (!orbital_c2c.armed.load(std::memory_order_acquire) || orbital_c2c.d_tel == nullptr) return;
+    strata::orbital_c2c::QwenOrbitalDeviceTelemetry dt{};
+    if (cudaMemcpyAsync(&dt, orbital_c2c.d_tel, sizeof(dt), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess) {
+      orbital_c2c.cached_tel = dt;
+    }
+#endif
+  }
   bool w2_draft_env_override = false;
   bool w2_draft_sw2v_autoloaded = false;  // [W6-A] true when <cache_dir>/lm_head_w2_96k_freq.sw2v was auto-preferred
   bool v123_moe_swap_enabled = true;

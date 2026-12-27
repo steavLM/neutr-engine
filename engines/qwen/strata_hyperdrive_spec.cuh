@@ -1628,6 +1628,12 @@ struct HyperdriveSpecRuntime {
     if (!out_tel) return cudaErrorInvalidValue;
     std::memset(out_tel, 0, sizeof(HyperdriveSpecTelemetry));
     if (!d_tel) return cudaSuccess;
+    if (stream != nullptr) {
+      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        return cudaErrorStreamCaptureInvalidated;
+      }
+    }
     cudaError_t err = cudaMemcpyAsync(out_tel, d_tel, sizeof(HyperdriveSpecTelemetry),
                                       cudaMemcpyDeviceToHost, stream);
     if (err != cudaSuccess) return err;

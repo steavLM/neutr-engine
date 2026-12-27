@@ -665,6 +665,9 @@ struct NoPeGistFrameDevice {
   NoPeGistFrameDevice& operator=(const NoPeGistFrameDevice&) = delete;
 };
 
+static inline void prewarm_nope_gist_compact_smem(
+    int32_t head_dim, int32_t pool_cap, bool use_cosine_cost, cudaStream_t stream = nullptr) noexcept;
+
 // Shared across all multi-tenant slots (only 1 slot compacts at a time).
 // Default Ward L2 mode uses 13.0 MiB for Glimmer 1.5 (26 heads) or 24.0 MiB
 // for wide 48-head (100% L2-resident on GB10's 24 MiB L2 cache!).
@@ -696,6 +699,7 @@ struct NoPeGistCompactionWorkspace {
       destroy();
       return false;
     }
+    prewarm_nope_gist_compact_smem(cfg.head_dim, pool_cap, cfg.use_cosine_cost, nullptr);
     return true;
   }
 
@@ -2308,6 +2312,63 @@ void k_glimmer_nope_gist_attn_decode(
 // 8. Host Kernel Launchers
 // =============================================================================
 
+template <int HD, int MP, bool D2>
+static inline cudaError_t ensure_nope_gist_compact_smem_once(cudaStream_t stream) {
+  constexpr size_t smem_bytes = sizeof(detail::CompactSmem<HD, MP, D2>);
+  static_assert(smem_bytes <= 99u * 1024u, "CompactSmem must fit inside 99 KiB SMEM");
+  if constexpr (smem_bytes <= 48u * 1024u) {
+    (void)stream;
+    return cudaSuccess;
+  } else {
+    static std::atomic<uint64_t> s_attr_mask{0ULL};
+    int dev = 0;
+    cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess) return derr;
+    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << static_cast<uint32_t>(dev)) : 0ULL;
+    if (bit != 0ULL && (s_attr_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+      return cudaSuccess;
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+    if (cap_q == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+      cudaError_t attr_err = cudaFuncSetAttribute(
+          k_glimmer_nope_gist_compact_nvfp4<HD, MP, D2>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(smem_bytes));
+      if (attr_err != cudaSuccess) return attr_err;
+      if (bit != 0ULL) {
+        s_attr_mask.fetch_or(bit, std::memory_order_release);
+      }
+    } else if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+    return cudaSuccess;
+  }
+}
+
+static inline void prewarm_nope_gist_compact_smem(
+    int32_t head_dim, int32_t pool_cap, bool use_cosine_cost, cudaStream_t stream) noexcept {
+  auto warm_pair = [&](auto dim_tag) {
+    constexpr int HD = decltype(dim_tag)::value;
+    if (!use_cosine_cost) {
+      (void)ensure_nope_gist_compact_smem_once<HD, kMaxMergePoolFast, true>(stream);
+      if (pool_cap > kMaxMergePoolFast) {
+        (void)ensure_nope_gist_compact_smem_once<HD, kMaxMergePoolExt, true>(stream);
+      }
+    } else {
+      (void)ensure_nope_gist_compact_smem_once<HD, kMaxMergePoolFast, false>(stream);
+      if (pool_cap > kMaxMergePoolFast) {
+        (void)ensure_nope_gist_compact_smem_once<HD, kMaxMergePoolExt, false>(stream);
+      }
+    }
+  };
+  if (head_dim == 256) {
+    warm_pair(std::integral_constant<int, 256>{});
+  } else if (head_dim == 128) {
+    warm_pair(std::integral_constant<int, 128>{});
+  }
+}
+
 static inline cudaError_t launch_nope_gist_compact_nvfp4(
     NoPeGistFrameDevice& frame,
     NoPeGistCompactionWorkspace& ws,
@@ -2364,13 +2425,8 @@ static inline cudaError_t launch_nope_gist_compact_nvfp4(
     constexpr bool D2 = decltype(fp16_d2_tag)::value;
     constexpr size_t smem_bytes = sizeof(detail::CompactSmem<HD, MP, D2>);
     static_assert(smem_bytes <= 99u * 1024u, "CompactSmem must fit inside 99 KiB SMEM");
-    if constexpr (smem_bytes > 48u * 1024u) {
-      cudaError_t attr_err = cudaFuncSetAttribute(
-          k_glimmer_nope_gist_compact_nvfp4<HD, MP, D2>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(smem_bytes));
-      if (attr_err != cudaSuccess) return attr_err;
-    }
+    cudaError_t attr_err = ensure_nope_gist_compact_smem_once<HD, MP, D2>(stream);
+    if (attr_err != cudaSuccess) return attr_err;
     k_glimmer_nope_gist_compact_nvfp4<HD, MP, D2><<<grid, block, smem_bytes, stream>>>(
         frame.d_k_q, frame.d_k_sc, frame.d_v_q, frame.d_v_sc,
         frame.d_mass, frame.d_attn_bias,

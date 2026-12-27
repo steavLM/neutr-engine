@@ -13,6 +13,21 @@ Drop-in compatible with OpenAI (`/v1/chat/completions`, `/v1/completions`,
 
 ---
 
+## What's New (`v1.3` → `v1.6`)
+
+High-level release highlights — see [CHANGELOG.md](CHANGELOG.md) for full details and benchmarks.
+
+| Release | Highlights |
+| --- | --- |
+| **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, and `T>1` CUDA Graph capture hardening. |
+| **`v1.5.1`** | Bit-exact GPU lossless KV & GDN compression (`NTLK`), async mid-graph arbitrary grammar delivery (`W > 1`), fail-closed `require_exact_prefix`, and calibrated ModelOpt MoE `input_scale` auto-loading. |
+| **`v1.5.0`** | Lossless Shadow Suffix (`W=16/32/64`), exact `T > 0` Exponential-Race speculative verification, Qwen4 `NVFP4_SH9` shared-expert fusion, zero-recapture VMM GPU sleep/wake, streaming prefill (`POST /v1/prefill`), and grammar-only `allowed_tools`. |
+| **`v1.4.0`–`1.4.1`** | Rolling circular `ORB1` (`10M–100M+` tok) with async auto-ingest, certified selective global-KV attention (`--selective-kv`) + 6th Lean 4 formal certificate, and deterministic host-RAM `VisionCache`. |
+| **`v1.3.1`** | Engine-native Three-Tier Orbital Memory (`ORB1`/`ORB2` + in-process embedder), portable `x86_64_v3` AVX2 release binaries (zero AVX-512), and five research whitepapers under [`docs/papers/`](docs/papers/README.md). |
+| **`v1.3.0`** | Initial public desktop release: Glimmer `WarpPDA` Tree-16 & `CascadeDF2`, Qwen4 `K=15` speculative devloop, `ORB2` multimodal recall, `strata-orbital-router`, and tiered-cache VRAM auto-fallback. |
+
+---
+
 ## Why NeuTR Engine?
 
 Most inference engines layer a Python scheduler over a general-purpose runtime,

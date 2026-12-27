@@ -2842,6 +2842,34 @@ k_kivi2_rt_attn_prefill_q16(
 }
 
 template <bool IS_KEEPKV, bool HI_IS_KIVI4, bool SPARSE = false>
+static inline void ensure_kivi2_rt_attn_prefill_q16_smem(cudaStream_t stream = nullptr) noexcept {
+  static constexpr size_t kDynSmem = (64u + 64u + 16u * kGqaRatio) * kHd * sizeof(uint16_t);
+  static std::atomic<uint32_t> s_attr_mask{0u};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+    (void)cudaGetLastError();
+    return;
+  }
+  const uint32_t bit = 1u << static_cast<uint32_t>(dev);
+  if ((s_attr_mask.load(std::memory_order_acquire) & bit) != 0u) return;
+
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+  if (cap_q == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+    if (cudaFuncSetAttribute(
+            k_kivi2_rt_attn_prefill_q16<IS_KEEPKV, HI_IS_KIVI4, SPARSE>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDynSmem)) == cudaSuccess) {
+      s_attr_mask.fetch_or(bit, std::memory_order_release);
+    } else {
+      (void)cudaGetLastError();
+    }
+  } else if (cap_q != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+}
+
+template <bool IS_KEEPKV, bool HI_IS_KIVI4, bool SPARSE = false>
 static inline void launch_kivi2_rt_attn_prefill_q16(
     const __nv_bfloat16*                d_q,
     const __nv_bfloat16*                d_gate,
@@ -2869,18 +2897,7 @@ static inline void launch_kivi2_rt_attn_prefill_q16(
     int32_t                             prov_n_tags = 0,
     int32_t                             prov_max_ctx = 0) {
   static constexpr size_t kDynSmem = (64u + 64u + 16u * kGqaRatio) * kHd * sizeof(uint16_t);
-  static std::atomic<uint32_t> s_attr_mask{0u};
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) dev = 0;
-  const uint32_t bit = 1u << static_cast<uint32_t>(dev);
-  if ((s_attr_mask.load(std::memory_order_acquire) & bit) == 0u) {
-    if (cudaFuncSetAttribute(
-            k_kivi2_rt_attn_prefill_q16<IS_KEEPKV, HI_IS_KIVI4, SPARSE>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(kDynSmem)) == cudaSuccess) {
-      s_attr_mask.fetch_or(bit, std::memory_order_release);
-    }
-  }
+  ensure_kivi2_rt_attn_prefill_q16_smem<IS_KEEPKV, HI_IS_KIVI4, SPARSE>(stream);
   const dim3 grid(static_cast<unsigned>((M + 15) / 16), kHkv);
   k_kivi2_rt_attn_prefill_q16<IS_KEEPKV, HI_IS_KIVI4, SPARSE><<<grid, 256u, kDynSmem, stream>>>(
       d_q, d_gate, d_attn_out, d_pre_f16,
@@ -3061,6 +3078,12 @@ struct GlimmerKivi2Runtime {
                    sp_cfg.ring_max_tok, sp_cfg.ttl_turns, sp_cfg.keep_pct,
                    sperling_ring.total_allocated_bytes());
     }
+    // Prewarm opt-in dynamic SMEM attributes for all k_kivi2_rt_attn_prefill_q16 instantiations
+    // outside capture so graph capture never invokes cudaFuncSetAttribute lazily.
+    ensure_kivi2_rt_attn_prefill_q16_smem<true, true, false>(nullptr);
+    ensure_kivi2_rt_attn_prefill_q16_smem<true, false, false>(nullptr);
+    ensure_kivi2_rt_attn_prefill_q16_smem<false, false, false>(nullptr);
+    ensure_kivi2_rt_attn_prefill_q16_smem<false, false, true>(nullptr);
     clear_pending_verify();
     last_commit_ok = true;
     ready = true;

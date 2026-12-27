@@ -3544,6 +3544,14 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
 #ifdef STRATA_GPU
   init_cuda_iq_tables();
   upload_fast_spline_meta_const(eng->h_spline_meta);
+#ifndef STRATA_HIP_AMD
+  // Pre-warm W3 FC2 S4 shared-memory carveout outside any CUDA Graph capture.
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaGetLastError();
+#endif
   {
     int cur_dev = (eng->dist_device_id >= 0) ? eng->dist_device_id : 0;
     (void)cudaGetDevice(&cur_dev);
@@ -3564,7 +3572,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     {
       // [LANE-B] Fallback SM-partitioned CUDA Green Context streams or standard streams
       if (!eng->green_ctx.try_init(&eng->stream, &eng->copy_stream)) {
-        CUDA_CHECK(cudaStreamCreate(&eng->stream));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&eng->copy_stream, cudaStreamNonBlocking));
       }
       CUDA_CHECK(cudaStreamCreateWithFlags(&eng->df2_proj_stream, cudaStreamNonBlocking));
@@ -6330,7 +6338,8 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
           const char* pg1_ev = getenv("STRATA_SBM_MOE_PASS_GE1");
           eng->sbm_pack.pass_ge1_only = (pg1_ev && pg1_ev[0] && atoi(pg1_ev) != 0);
           const int32_t max_r = eng->sbm_pack.max_rank();
-          CUDA_CHECK(eng->sbm_ws.allocate(std::max<int32_t>(64, cfg.n_experts_used), std::max<int32_t>(cfg.n_experts_used, 8),
+          const int32_t init_sbm_m = std::max<int32_t>(std::max<int32_t>(64, kMaxBatchVerM), cfg.n_experts_used);
+          CUDA_CHECK(eng->sbm_ws.allocate(init_sbm_m, std::max<int32_t>(cfg.n_experts_used, 8),
                                           cfg.hidden, cfg.moe_inter, cfg.n_experts, max_r));
           fprintf(stderr, "[qwen:sbm] Loaded %s (v%u, %zu layers, max_r_gu=%d max_r_dn=%d, %s, pass_ge1_only=%d, %.2f GiB VRAM)\n",
                   sbm_ev, eng->sbm_pack.hdr.version, eng->sbm_pack.layers.size(),
@@ -6692,6 +6701,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
             L0.hc_ffn_down.qtype, static_cast<unsigned>(L0.hc_ffn_down.p5_bf16_active),
             L0.hc_ffn_up.qtype, static_cast<unsigned>(L0.hc_ffn_up.p5_bf16_active));
   }
+  eng->refresh_hyperdrive_stats_on_gpu_thread();
   strata_host_malloc_trim();
   return true;
 #else

@@ -371,21 +371,21 @@ inline void gemm_w4a16_prefill_f16(
     if (use_gm4) {
       if constexpr (P6) {
         auto kfn = k_nvfp4_w4a16_prefill_f16_128x64<P6, OBF, 4, 3>;
-        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
         glimmer_tc::detail::launch_pdl(
             kfn, dim3(gy, gx), dim3(256), smem_b, stream,
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
             W.seg_desc, W.p6_base_off, x_f16, M, y_bf16, y_f32, out_scale);
       } else if (p8_occ3) {
         auto kfn = k_nvfp4_w4a16_prefill_f16_128x64<P6, OBF, 4, 3>;
-        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
         glimmer_tc::detail::launch_pdl(
             kfn, dim3(gy, gx), dim3(256), smem_b, stream,
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
             W.seg_desc, W.p6_base_off, x_f16, M, y_bf16, y_f32, out_scale);
       } else {
         auto kfn = k_nvfp4_w4a16_prefill_f16_128x64<P6, OBF, 4, 2>;
-        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
         glimmer_tc::detail::launch_pdl(
             kfn, dim3(gy, gx), dim3(256), smem_b, stream,
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
@@ -394,21 +394,21 @@ inline void gemm_w4a16_prefill_f16(
     } else {
       if constexpr (P6) {
         auto kfn = k_nvfp4_w4a16_prefill_f16_128x64<P6, OBF, 8, 3>;
-        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
         glimmer_tc::detail::launch_pdl(
             kfn, dim3(gy, gx), dim3(256), smem_b, stream,
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
             W.seg_desc, W.p6_base_off, x_f16, M, y_bf16, y_f32, out_scale);
       } else if (p8_occ3) {
         auto kfn = k_nvfp4_w4a16_prefill_f16_128x64<P6, OBF, 8, 3>;
-        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
         glimmer_tc::detail::launch_pdl(
             kfn, dim3(gy, gx), dim3(256), smem_b, stream,
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
             W.seg_desc, W.p6_base_off, x_f16, M, y_bf16, y_f32, out_scale);
       } else {
         auto kfn = k_nvfp4_w4a16_prefill_f16_128x64<P6, OBF, 8, 2>;
-        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+        glimmer_tc::detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
         glimmer_tc::detail::launch_pdl(
             kfn, dim3(gy, gx), dim3(256), smem_b, stream,
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,

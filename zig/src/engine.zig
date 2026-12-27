@@ -2287,6 +2287,8 @@ pub const HealthSnapshot = struct {
     default_loop_cd_omega: f32 = 0.0,
     loop_core_start: i32 = 0,
     loop_core_end: i32 = 0,
+    loop_halt_eps_enabled: bool = false,
+    loop_halt_eps_by_pass: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
     photon_loaded: bool = false,
     photon_mode: PhotonServerMode = .always,
     photon_compress_factor: i32 = 0,
@@ -2597,6 +2599,8 @@ pub const NeuTRServingEngine = struct {
     default_loop_cd_omega: f32 = 0.0,
     loop_core_start: i32 = 0,
     loop_core_end: i32 = 0,
+    loop_halt_eps_enabled: bool = false,
+    loop_halt_eps_by_pass: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
     photon_loaded: bool = false,
     photon_mode: PhotonServerMode = .always,
     photon_compress_factor: i32 = 0,
@@ -2698,6 +2702,9 @@ pub const NeuTRServingEngine = struct {
     cached_last_hotswap_done_ns: i128 = 0,
     cached_cost_planner_stats: batch_affinity.CostPlannerStats = (batch_affinity.CostPlannedScheduler.init(.{})).snapshotStats(),
     cached_orbital_stats: cabi.StrataQwenOrbitalStats = .{},
+    cached_hd_cstats: hyperdrive.HyperdriveCStats = .{},
+    hd_stats_poll_enabled: bool = false,
+    hd_stats_valid: bool = false,
     cached_sleeping: bool = false,
     cached_sleep_level: i32 = 0,
     cached_sleep_count: u64 = 0,
@@ -2942,7 +2949,54 @@ pub const NeuTRServingEngine = struct {
             @max(@as(f32, 0.0), @min(@as(f32, 1.0), cfg.default_loop_cd_omega))
         else
             0.0;
+        var init_halt_eps_enabled: bool = false;
+        var init_halt_eps_by_pass: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         if (loop_loaded_ok) {
+            // Mirror strata_weitzman_halt_eps.h resolve_weitzman_halt_eps_env() so GET /v1/admin/loop_halt_eps
+            // and /health reflect the true GPU startup schedule before the first POST override.
+            const default_wz: [8]f32 = .{ 0.0, 0.0, 0.0, 0.1416, 0.3848, 0.4553, 0.3420, 0.0 };
+            const ev_en = std.posix.getenv("NEUTR_WEITZMAN_HALT_EPS");
+            const ev_vec = std.posix.getenv("NEUTR_WEITZMAN_HALT_EPS_VEC");
+            const ev_scalar = std.posix.getenv("STRATA_LOOP_HALT_EPS");
+            const en_disabled = blk_wz: {
+                if (ev_en) |s| {
+                    const tr = std.mem.trim(u8, s, " \t\r\n");
+                    if (std.ascii.eqlIgnoreCase(tr, "0") or std.ascii.eqlIgnoreCase(tr, "false") or
+                        std.ascii.eqlIgnoreCase(tr, "off") or std.ascii.eqlIgnoreCase(tr, "no"))
+                    {
+                        break :blk_wz true;
+                    }
+                }
+                break :blk_wz false;
+            };
+            if (!en_disabled) {
+                if (ev_vec) |vs| {
+                    if (vs.len > 0) {
+                        var parsed: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+                        var n_p: usize = 0;
+                        var it = std.mem.tokenizeAny(u8, vs, " ,;\t\r\n");
+                        while (it.next()) |tok| {
+                            if (n_p >= 8) break;
+                            const fv = std.fmt.parseFloat(f32, tok) catch break;
+                            parsed[n_p] = if (std.math.isFinite(fv) and fv > 0.0) fv else 0.0;
+                            n_p += 1;
+                        }
+                        if (n_p == 6) {
+                            for (0..6) |i| init_halt_eps_by_pass[i + 1] = parsed[i];
+                            init_halt_eps_enabled = true;
+                        } else if (n_p > 0) {
+                            for (1..n_p) |i| init_halt_eps_by_pass[i] = parsed[i];
+                            init_halt_eps_enabled = true;
+                        }
+                    }
+                }
+                const en_unset = (ev_en == null or ev_en.?.len == 0);
+                const scalar_explicit = (ev_scalar != null and ev_scalar.?.len > 0);
+                if (!init_halt_eps_enabled and !(en_unset and scalar_explicit)) {
+                    init_halt_eps_by_pass = default_wz;
+                    init_halt_eps_enabled = true;
+                }
+            }
             std.log.info("[ZIG-STRATA] Looped-Core Sidecar ACTIVE (core=[{d}..{d}), default_T={d}, max_T={d}, default_cd_omega={d:.3})", .{
                 lp_cs_i,
                 lp_ce_i,
@@ -3287,6 +3341,14 @@ pub const NeuTRServingEngine = struct {
                 _ = orb_st_fn(eng_handle, &init_orb_stats);
             }
         }
+        const init_hd_poll_ok = (lib.strata_get_hyperdrive_stats != null);
+        var init_hd_cstats: hyperdrive.HyperdriveCStats = .{};
+        var init_hd_valid = false;
+        if (lib.strata_get_hyperdrive_stats) |fn_hd| {
+            if (fn_hd(eng_handle, &init_hd_cstats) >= 0) {
+                init_hd_valid = true;
+            }
+        }
 
         self.* = .{
             .allocator = allocator,
@@ -3306,6 +3368,8 @@ pub const NeuTRServingEngine = struct {
             .default_loop_cd_omega = loop_def_cd_omega,
             .loop_core_start = lp_cs_i,
             .loop_core_end = lp_ce_i,
+            .loop_halt_eps_enabled = init_halt_eps_enabled,
+            .loop_halt_eps_by_pass = init_halt_eps_by_pass,
             .photon_loaded = photon_loaded_ok,
             .photon_mode = cfg.photon_mode,
             .photon_compress_factor = ph_cf_i,
@@ -3365,6 +3429,9 @@ pub const NeuTRServingEngine = struct {
             .cached_default_moe_mode = init_moe_mode,
             .cached_cost_planner_stats = init_cost_planner.snapshotStats(),
             .cached_orbital_stats = init_orb_stats,
+            .cached_hd_cstats = init_hd_cstats,
+            .hd_stats_poll_enabled = init_hd_poll_ok,
+            .hd_stats_valid = init_hd_valid,
             .kv_codec_stats_poll_enabled = kv_codec_poll_ok,
             .async_grammar_cabi_enabled = async_gram_cabi_ok,
             .async_grammar_stats_poll_enabled = async_gram_poll_ok,
@@ -3688,13 +3755,6 @@ pub const NeuTRServingEngine = struct {
         }
 
         const disk_stats = if (self.disk_prefix_cache) |dpc| dpc.stats() else nvme_pck.DiskCacheStats{};
-        var hd_stats = hyperdrive.HyperdriveHealthStats.fromPreset(self.cfg.hyperdrive_cfg);
-        if (self.lib.strata_get_hyperdrive_stats) |fn_hd| {
-            var c_hd: hyperdrive.HyperdriveCStats = .{};
-            if (fn_hd(self.eng_handle, &c_hd) >= 0) {
-                hd_stats = hyperdrive.HyperdriveHealthStats.fromCStats(self.cfg.hyperdrive_cfg, c_hd);
-            }
-        }
         const corpus_health: GraceCorpusHealthStats = if (self.grace_corpus_idx) |gci| blk_gc: {
             const cst = gci.stats();
             break :blk_gc .{
@@ -3721,6 +3781,10 @@ pub const NeuTRServingEngine = struct {
         grace_stats.ple_prefetch_rows = self.grace_ple.rows_prefetched.load(.monotonic);
         grace_stats.ple_prefetch_bytes = self.grace_ple.bytes_touched.load(.monotonic);
         const ok = (self.cfg.mode != .neutr) or (self.latched_unsafe_excess == 0.0);
+        const hd_stats = if (self.codec_grammar_magic == CODEC_GRAMMAR_STATE_MAGIC and self.hd_stats_valid)
+            hyperdrive.HyperdriveHealthStats.fromCStats(self.cfg.hyperdrive_cfg, self.cached_hd_cstats)
+        else
+            hyperdrive.HyperdriveHealthStats.fromPreset(self.cfg.hyperdrive_cfg);
         const cd_ns: i128 = @as(i128, @intCast(self.cfg.hotswap_cooldown_ms)) * std.time.ns_per_ms;
         const rem_cd_ns = computeCooldownRemainingNs(std.time.nanoTimestamp(), self.cached_last_hotswap_done_ns, cd_ns);
         return .{
@@ -3744,6 +3808,8 @@ pub const NeuTRServingEngine = struct {
             .default_loop_cd_omega = self.default_loop_cd_omega,
             .loop_core_start = self.loop_core_start,
             .loop_core_end = self.loop_core_end,
+            .loop_halt_eps_enabled = self.loop_halt_eps_enabled,
+            .loop_halt_eps_by_pass = self.loop_halt_eps_by_pass,
             .photon_loaded = self.photon_loaded,
             .photon_mode = self.photon_mode,
             .photon_compress_factor = self.photon_compress_factor,
@@ -4033,6 +4099,22 @@ pub const NeuTRServingEngine = struct {
                 self.async_grammar_stats_valid = true;
             }
             self.status_mu.unlock();
+        }
+    }
+
+    /// Refreshes cached Hyperdrive C-ABI stats on the owning GPU scheduler thread ONLY.
+    /// HTTP `/health` worker threads read `cached_hd_cstats` under `status_mu` and NEVER
+    /// invoke `strata_get_hyperdrive_stats` directly from worker threads.
+    fn refreshHyperdriveTelemetryOnGpuThread(self: *NeuTRServingEngine) void {
+        if (self.codec_grammar_magic != CODEC_GRAMMAR_STATE_MAGIC or !self.hd_stats_poll_enabled) return;
+        if (self.lib.strata_get_hyperdrive_stats) |fn_hd| {
+            var c_hd: hyperdrive.HyperdriveCStats = .{};
+            if (fn_hd(self.eng_handle, &c_hd) >= 0) {
+                self.status_mu.lock();
+                self.cached_hd_cstats = c_hd;
+                self.hd_stats_valid = true;
+                self.status_mu.unlock();
+            }
         }
     }
 
@@ -4361,6 +4443,53 @@ pub const NeuTRServingEngine = struct {
             error.SleepUnsupported => error.Unsupported,
             else => error.BackendFailure,
         };
+    }
+
+    pub const LoopHaltEpsState = struct {
+        enabled: bool = false,
+        eps_by_pass: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+        loop_pack_loaded: bool = false,
+    };
+
+    pub fn getLoopHaltEpsState(self: *NeuTRServingEngine) LoopHaltEpsState {
+        self.status_mu.lock();
+        defer self.status_mu.unlock();
+        return .{
+            .enabled = self.loop_halt_eps_enabled,
+            .eps_by_pass = self.loop_halt_eps_by_pass,
+            .loop_pack_loaded = self.loop_pack_loaded,
+        };
+    }
+
+    pub fn setLoopHaltEpsByPass(
+        self: *NeuTRServingEngine,
+        enabled: bool,
+        eps_by_pass: [8]f32,
+    ) error{ InvalidLoopHaltEps, LoopPackNotLoaded, LoopHaltEpsUnsupported, BackendFailure }!LoopHaltEpsState {
+        if (!std.math.isFinite(eps_by_pass[0]) or eps_by_pass[0] != 0.0) {
+            return error.InvalidLoopHaltEps;
+        }
+        for (eps_by_pass) |v| {
+            if (!std.math.isFinite(v) or v < 0.0) return error.InvalidLoopHaltEps;
+        }
+        if (!self.loop_pack_loaded) return error.LoopPackNotLoaded;
+        const set_fn = self.lib.strata_set_loop_halt_eps_by_pass orelse return error.LoopHaltEpsUnsupported;
+
+        self.gpu_access_mu.lock();
+        const rc = set_fn(self.eng_handle, if (enabled) 1 else 0, &eps_by_pass);
+        self.gpu_access_mu.unlock();
+        if (rc != 0) return error.BackendFailure;
+
+        self.status_mu.lock();
+        self.loop_halt_eps_enabled = enabled;
+        self.loop_halt_eps_by_pass = eps_by_pass;
+        const st = LoopHaltEpsState{
+            .enabled = self.loop_halt_eps_enabled,
+            .eps_by_pass = self.loop_halt_eps_by_pass,
+            .loop_pack_loaded = self.loop_pack_loaded,
+        };
+        self.status_mu.unlock();
+        return st;
     }
 
     pub fn evictPrefixEntries(
@@ -4999,6 +5128,13 @@ pub const NeuTRServingEngine = struct {
             }
         }
         const fern_st = queryFernDualBankStatsOnHandle(self.lib, self.eng_handle, self.cfg.fern_dual_bank);
+        var orb_st: cabi.StrataQwenOrbitalStats = .{};
+        const poll_orb = self.orbital_c2c_armed and self.cfg.orbital_c2c_armed;
+        if (poll_orb) {
+            if (self.lib.strata_qwen_orbital_get_stats) |orb_st_fn| {
+                _ = orb_st_fn(self.eng_handle, &orb_st);
+            }
+        }
         var sum: f64 = 0.0;
         for (ex) |v| sum += @floatCast(v);
 
@@ -5010,9 +5146,13 @@ pub const NeuTRServingEngine = struct {
         self.cached_grace_stats = grace_soc.collectStats(&self.grace_suffix, self.grace_ple);
         self.cached_vmm_stats = vmm_st;
         self.cached_fern_dual_bank = fern_st;
+        if (poll_orb) {
+            self.cached_orbital_stats = orb_st;
+        }
         self.cached_cost_planner_stats = self.cost_planner.snapshotStats();
         self.status_mu.unlock();
         self.pollCodecAndGrammarTelemetry();
+        self.refreshHyperdriveTelemetryOnGpuThread();
 
         if (tot != 0.0 and self.cfg.mode == .neutr) {
             std.log.err("[ZIG-STRATA] NeuTR domain telemetry violation! sum={d} latched={d} active={d}", .{
@@ -5067,6 +5207,7 @@ pub const NeuTRServingEngine = struct {
         self.cached_cost_planner_stats = self.cost_planner.snapshotStats();
         self.status_mu.unlock();
         self.pollCodecAndGrammarTelemetry();
+        self.refreshHyperdriveTelemetryOnGpuThread();
     }
 
     pub fn releaseSlot(self: *NeuTRServingEngine, req: *GenRequest) void {
@@ -14320,6 +14461,7 @@ test "require_exact_prefix fails closed with zero prefill layers and zero cache 
     lib.strata_get_vmm_stats = null;
     lib.strata_get_vmm_warm_cap = null;
     lib.strata_get_fern_dual_bank_stats = null;
+    lib.strata_get_hyperdrive_stats = null;
     lib.strata_set_single_loop_passes = null;
     lib.strata_set_single_loop_cd_omega = null;
     lib.strata_set_single_yarn = null;
@@ -15281,4 +15423,88 @@ test "Qwen4 LINE_STRIP prompt cue detection and PrefixCache O(1) fast-reject" {
     const h2 = pc.findLongestPrefixVis(&q_hit, 1, 1, 0, &.{}, false, false, false, false);
     try std.testing.expect(h2 != null);
     try std.testing.expectEqual(@as(i32, 1), h2.?.snap_id);
+}
+
+test "healthSnapshot reads cached hyperdrive stats without invoking C ABI on HTTP threads" {
+    const alloc = std.testing.allocator;
+    const Mock = struct {
+        calls: usize = 0,
+        fn freeSnap(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn hdStats(h: *anyopaque, out: *hyperdrive.HyperdriveCStats) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(h));
+            self.calls += 1;
+            out.* = .{
+                .lenient_accepts = 123,
+                .exact_accepts = 456,
+                .mean_lenient_nll = 0.042,
+                .avg_k_eff = 5.5,
+                .skipped_moe_layers = 4,
+                .shortlist_vocab = 65536,
+                .shortlist_fallbacks = 7,
+                .lenient_eps = 0.85,
+            };
+            return 0;
+        }
+    };
+    var m = Mock{};
+    var lib: cabi.StrataLib = undefined;
+    lib.strata_prefix_free = Mock.freeSnap;
+    lib.strata_get_vision_info = null;
+    lib.strata_get_vision_mode = null;
+    lib.strata_get_hyperdrive_stats = Mock.hdStats;
+
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 2, false, 0);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", -1, false);
+    defer grace_ple.deinit();
+
+    var eng = NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&m),
+        .model_cfg = .{ .n_layers = 40, .use_cuda = 0, .use_cuda_graph = 0, .max_context = 4096 },
+        .tokenizer = undefined,
+        .cfg = .{ .served_models = &.{"m"}, .hyperdrive_cfg = hyperdrive.forTier(.superluminal) },
+        .created_ts = 0,
+        .max_slots = 2,
+        .prefix_cache = PrefixCache.init(alloc, &lib, @ptrCast(&m), 0, 16, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{}),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = undefined,
+        .host_grammar_scratch = &.{},
+        .hd_stats_poll_enabled = true,
+    };
+    defer {
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    // 1. healthSnapshot() before any GPU-thread refresh MUST NOT invoke strata_get_hyperdrive_stats
+    const snap0 = eng.healthSnapshot();
+    try std.testing.expectEqual(@as(usize, 0), m.calls);
+    try std.testing.expectEqual(hyperdrive.Tier.superluminal, snap0.hyperdrive.tier);
+    try std.testing.expectEqual(@as(u64, 0), snap0.hyperdrive.lenient_accepts);
+
+    // 2. Refresh on GPU scheduler thread updates cached snapshot; subsequent healthSnapshot()
+    //    serves refreshed values without touching the C ABI again.
+    eng.refreshHyperdriveTelemetryOnGpuThread();
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+    const snap1 = eng.healthSnapshot();
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+    try std.testing.expectEqual(@as(u64, 123), snap1.hyperdrive.lenient_accepts);
+    try std.testing.expectEqual(@as(u64, 456), snap1.hyperdrive.exact_accepts);
+    try std.testing.expectEqual(@as(i32, 65536), snap1.hyperdrive.shortlist_vocab);
+    try std.testing.expectEqual(@as(u64, 7), snap1.hyperdrive.shortlist_fallbacks);
+    try std.testing.expectEqual(@as(u8, 4), snap1.hyperdrive.skipped_moe_layers);
 }

@@ -269,6 +269,20 @@ struct GlimmerHandle {
   mutable uint64_t               cached_audit_rounds = 0ULL;
   mutable double                 cached_audit_ms_sum = -1.0;
   mutable Clock::time_point      cached_audit_tp{};
+  mutable uint64_t               cached_cascade_m16_steps     = 0ULL;
+  mutable uint64_t               cached_cascade_m32_df2_steps = 0ULL;
+  mutable uint64_t               cached_cascade_m32_sam_steps = 0ULL;
+  mutable uint64_t               cached_orbital_injected_tot  = 0ULL;
+
+  bool is_stream_capturing() const noexcept {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t err = cudaStreamIsCapturing(stream, &cs);
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return true;
+    }
+    return cs != cudaStreamCaptureStatusNone;
+  }
   strata::FastSplineTables       df2_spline_tbl{};
   int32_t                        df2_is_neutr       = 0;
   strata::FastSplineMeta*        d_ext_sp_meta      = nullptr;
@@ -2143,9 +2157,9 @@ struct GlimmerHandle {
         pda.d_table, pda.d_tok_cls, pda.d_cursor, d_logits,
         pda.h_table.get(), pda.h_cursor, pda.desynced);
 
-    // Keep SAM pool synchronized with anchor_tok BEFORE the burst starts
+    // Keep SAM pool synchronized with anchor_tok BEFORE the burst/capture starts
     if (sam_ready && use_sam) {
-      sam_pool.wait_async_ingest(0, stream);
+      sam_pool.sync_async_ingest_before_capture(stream);
       if (slot_sam_len[0] == pos0) {
         cudaMemcpyAsync(d_df2_anchor_dev, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         sam_pool.enqueue_ingest(0, d_df2_anchor_dev, 1, stream);

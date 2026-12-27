@@ -1908,8 +1908,11 @@ struct GlimmerTpEngine {
     m1_key.r0_dst_argmax   = r0_dst_argmax;
     m1_key.r0_dst_avals    = r0_dst_avals;
 
-    if (can_graph && (!m1_graph_valid || !(m1_graph_key == m1_key) || ranks[0].exec_m1 == nullptr)) {
-      sync_all_ranks();
+    bool all_m1_ready = true;
+    for (int32_t r = 0; r < tp_size; ++r) {
+      if (ranks[r].exec_m1 == nullptr) { all_m1_ready = false; break; }
+    }
+    if (can_graph && (!m1_graph_valid || !(m1_graph_key == m1_key) || !all_m1_ready)) {
       std::atomic<bool> ok{true};
       static const bool tp_env_parity_strict_m1 = []() {
         const char* ev = std::getenv("NEUTR_PARITY_STRICT");
@@ -1924,6 +1927,7 @@ struct GlimmerTpEngine {
                                                                std::max<int32_t>(16, ranks[0].sm_count / 2)));
       uint64_t cap_sk_cnt  = 0ULL;
       uint64_t cap_pdl_cnt = 0ULL;
+      sync_all_ranks();
       pool.run_all([&](int32_t r) {
         auto& rk = ranks[r];
         if (rk.exec_m1)  { cudaGraphExecDestroy(rk.exec_m1);  rk.exec_m1  = nullptr; }

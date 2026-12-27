@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1052,6 +1053,8 @@ struct D63FastWeightConfig {
   float mem_gate     = 1.0f;     // Output residual scale beta_mem
 };
 
+static inline void prewarm_d63_optin_smem(cudaStream_t stream = nullptr) noexcept;
+
 struct D63FastWeightMemory {
   float* d_S = nullptr;  // [5, 2, 128, 128] FP32 = EXACTLY 655,360 B (640 KiB!)
 
@@ -1061,6 +1064,7 @@ struct D63FastWeightMemory {
       d_S = nullptr;
       return false;
     }
+    prewarm_d63_optin_smem(stream);
     return reset(stream);
   }
 
@@ -1373,6 +1377,40 @@ static inline cudaError_t launch_b51_online_head_update_from_f32_1cta(
   return cudaGetLastError();
 }
 
+template <int Tag, typename KernelT>
+static inline cudaError_t ensure_d63_optin_smem_once(
+    KernelT kernel, int smem_bytes, cudaStream_t stream) {
+  if (smem_bytes <= 49152) return cudaSuccess;
+  static std::atomic<uint64_t> s_attr_mask{0ULL};
+  int dev = 0;
+  cudaError_t derr = cudaGetDevice(&dev);
+  if (derr != cudaSuccess) return derr;
+  const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << static_cast<uint32_t>(dev)) : 0ULL;
+  if (bit != 0ULL && (s_attr_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+    return cudaSuccess;
+  }
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+  if (cap_q == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+    cudaError_t ce = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    if (ce != cudaSuccess) return ce;
+    if (bit != 0ULL) {
+      s_attr_mask.fetch_or(bit, std::memory_order_release);
+    }
+  } else if (cap_q != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  return cudaSuccess;
+}
+
+static inline void prewarm_d63_optin_smem(cudaStream_t stream) noexcept {
+  (void)ensure_d63_optin_smem_once<0>(
+      k_glimmer_d63_fw_read, static_cast<int>(kD63ReadSmemBytes), stream);
+  (void)ensure_d63_optin_smem_once<1>(
+      k_glimmer_d63_fw_update, static_cast<int>(kD63UpdateSmemBytes), stream);
+}
+
 static inline cudaError_t launch_d63_fw_read(
     const float* d_S_all,
     const float* d_Q,
@@ -1384,10 +1422,8 @@ static inline cudaError_t launch_d63_fw_read(
     float mem_gate = 1.0f,
     cudaStream_t stream = nullptr) {
   if (num_layers <= 0 || M_draft <= 0) return cudaSuccess;
-  cudaError_t ce = cudaFuncSetAttribute(
-      k_glimmer_d63_fw_read,
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(kD63ReadSmemBytes));
+  cudaError_t ce = ensure_d63_optin_smem_once<0>(
+      k_glimmer_d63_fw_read, static_cast<int>(kD63ReadSmemBytes), stream);
   if (ce != cudaSuccess) return ce;
   const dim3 grid(kD63NumHeads, static_cast<uint32_t>(num_layers), 1);
   k_glimmer_d63_fw_read<<<grid, 256, kD63ReadSmemBytes, stream>>>(
@@ -1405,10 +1441,8 @@ static inline cudaError_t launch_d63_fw_update(
     const D63FastWeightConfig& cfg = D63FastWeightConfig{},
     cudaStream_t stream = nullptr) {
   if (d_tau == nullptr && tau_host <= 0) return cudaSuccess;
-  cudaError_t ce = cudaFuncSetAttribute(
-      k_glimmer_d63_fw_update,
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(kD63UpdateSmemBytes));
+  cudaError_t ce = ensure_d63_optin_smem_once<1>(
+      k_glimmer_d63_fw_update, static_cast<int>(kD63UpdateSmemBytes), stream);
   if (ce != cudaSuccess) return ce;
   const dim3 grid(kD63NumHeads, kD63NumLayers, 1);
   k_glimmer_d63_fw_update<<<grid, 512, kD63UpdateSmemBytes, stream>>>(

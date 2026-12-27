@@ -693,11 +693,14 @@ static int32_t run_spec_devloop_slot0(
 #endif
   }
 
-  // Ensure initial anchor_tok is ingested into SAM once before the WHILE loop starts!
-  if (h->sam_ready && h->use_sam && h->slot_sam_len[0] == pos0) {
-    cudaMemcpyAsync(h->d_df2_anchor_dev, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, h->stream);
-    h->sam_pool.enqueue_ingest(0, h->d_df2_anchor_dev, 1, h->stream);
-    h->slot_sam_len[0] = pos0 + 1;
+  // Drain any prior async SAM ingest and ensure initial anchor_tok is ingested before WHILE capture/launch!
+  if (h->sam_ready && h->use_sam) {
+    h->sam_pool.sync_async_ingest_before_capture(h->stream);
+    if (h->slot_sam_len[0] == pos0) {
+      cudaMemcpyAsync(h->d_df2_anchor_dev, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, h->stream);
+      h->sam_pool.enqueue_ingest(0, h->d_df2_anchor_dev, 1, h->stream);
+      h->slot_sam_len[0] = pos0 + 1;
+    }
   }
   if (!h->is_tp() && h->is_superluminal_tier() && h->dynctx.active) {
     (void)h->dynctx.ingest_and_pack_host(h->lm_weight_view(), 0, &anchor_tok, 1, h->stream);

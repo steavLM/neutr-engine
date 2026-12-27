@@ -2566,9 +2566,9 @@ static inline int resolve_prefill_stages() {
 }
 
 template <typename KernelT>
-static inline cudaError_t ensure_smem_sm8x(KernelT fn, int bytes) {
+static inline cudaError_t ensure_smem_sm8x(KernelT fn, int bytes, cudaStream_t stream = nullptr) {
   if (bytes <= 49152) return cudaSuccess;
-  return glimmer_tc::detail::ensure_optin_smem_tc(fn, bytes);
+  return glimmer_tc::detail::ensure_optin_smem_tc(fn, bytes, stream);
 }
 
 // Configure 100 KiB SMEM carveout on sm_86 (enables 3 CTAs/SM @ 32 KiB NT=4 and 6 CTAs/SM @ 16 KiB WARPS=2 NT=2).
@@ -2904,14 +2904,14 @@ inline void dispatch_w4a16_peak(
       if (detail::resolve_prefill_stages() == 3) {
         constexpr size_t smem_b = sizeof(detail::Sm8xPrefillSmem<P6, 3>);
         auto kfn = detail::k_sm8x_prefill_f16_wg8x1<P6, OBF, false, 3, S4>;
-        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b));
+        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b), stream);
         kfn<<<dim3(gy, gx), dim3(256), smem_b, stream>>>(
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
             W.seg_desc, W.p6_base_off, xf, M, y_bf16, y_f32, out_scale, nullptr);
       } else {
         constexpr size_t smem_b = sizeof(detail::Sm8xPrefillSmem<P6, 2>);
         auto kfn = detail::k_sm8x_prefill_f16_wg8x1<P6, OBF, false, 2, S4>;
-        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b));
+        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b), stream);
         kfn<<<dim3(gy, gx), dim3(256), smem_b, stream>>>(
             W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
             W.seg_desc, W.p6_base_off, xf, M, y_bf16, y_f32, out_scale, nullptr);
@@ -3036,7 +3036,7 @@ inline void dispatch_fused_gate_up_swiglu_peak(
       if (detail::resolve_prefill_stages() == 3) {
         constexpr size_t smem_b = sizeof(detail::Sm8xPrefillSmem<P6, 3>);
         auto kfn = detail::k_sm8x_prefill_f16_wg8x1<P6, true, true, 3, S4>;
-        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b));
+        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b), stream);
         kfn<<<dim3(gy, gx), dim3(256), smem_b, stream>>>(
             W_gate_up.q_tiles, W_gate_up.s_tiles, inter_N, W_gate_up.K,
             W_gate_up.n_k128_tiles, W_gate_up.n_k256_tiles,
@@ -3044,7 +3044,7 @@ inline void dispatch_fused_gate_up_swiglu_peak(
       } else {
         constexpr size_t smem_b = sizeof(detail::Sm8xPrefillSmem<P6, 2>);
         auto kfn = detail::k_sm8x_prefill_f16_wg8x1<P6, true, true, 2, S4>;
-        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b));
+        detail::ensure_smem_sm8x(kfn, static_cast<int>(smem_b), stream);
         kfn<<<dim3(gy, gx), dim3(256), smem_b, stream>>>(
             W_gate_up.q_tiles, W_gate_up.s_tiles, inter_N, W_gate_up.K,
             W_gate_up.n_k128_tiles, W_gate_up.n_k256_tiles,

@@ -3213,14 +3213,27 @@ static inline cudaError_t enqueue_dflash_stage_ctx_kv_async(
     const float*                d_target_hidden_5xH,
     int32_t                     M_max,
     int32_t                     is_neutr,
-    strata::FastSplineTables    tbl) {
+    strata::FastSplineTables    tbl,
+    cudaStream_t                main_stream = nullptr) {
   if (!dflash.loaded || d_target_hidden_5xH == nullptr || M_max <= 0 || M_max > kSpecMaxVerifyNodes) {
     return cudaErrorInvalidValue;
   }
-  cudaError_t ce = state.init_async_ctx_stream();
-  if (ce != cudaSuccess) return ce;
+  if (state.s_ctx == nullptr || state.d_ctx_kv_stage == nullptr ||
+      state.ev_tap49 == nullptr || state.ev_ctx_done == nullptr) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(main_stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return cudaErrorStreamCaptureUnsupported;
+    }
+    if (cs != cudaStreamCaptureStatusNone) {
+      return cudaErrorStreamCaptureUnsupported;
+    }
+    cudaError_t init_ce = state.init_async_ctx_stream(main_stream);
+    if (init_ce != cudaSuccess) return init_ce;
+  }
 
-  ce = cudaStreamWaitEvent(state.s_ctx, state.ev_tap49, 0);
+  cudaError_t ce = cudaStreamWaitEvent(state.s_ctx, state.ev_tap49, 0);
   if (ce != cudaSuccess) return ce;
 
   const int32_t H     = dflash.cfg.hidden_size;

@@ -445,7 +445,7 @@ inline void GlimmerHandle::enqueue_base_layers(
               tap_idx == cfg.dflash.n_taps - 1 && tap_cnt <= glimmer::kSpecMaxVerifyNodes) {
             (void)spec_runner->record_tap49_event(s);
             (void)spec_runner->launch_async_ctx_kv_stage(
-                dflash, d_df2_taps, tap_cnt, df2_is_neutr, df2_spline_tbl);
+                dflash, d_df2_taps, tap_cnt, df2_is_neutr, df2_spline_tbl, s);
           }
         }
       }
@@ -2036,6 +2036,13 @@ inline void GlimmerHandle::enqueue_lm_head(
 
 inline bool GlimmerHandle::fetch_audit_once(glimmer_neutr::GlimmerNeutrAuditSnapshot* out) const {
   if (!out || !spline_bank.is_initialized()) return false;
+  if (is_stream_capturing()) {
+    if (cached_audit_valid) {
+      *out = cached_audit_snap;
+      return true;
+    }
+    return false;
+  }
   const uint64_t cur_gen    = spline_bank.audit_generation();
   const uint64_t cur_toks   = prefill_tokens_total + decode_tokens_total;
   const uint64_t cur_rounds = spec_rounds;

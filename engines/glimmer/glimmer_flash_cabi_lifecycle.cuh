@@ -749,13 +749,14 @@ GLIMMER_API GlimmerHandle* glimmer_create(
     h->wave8_l2_policy.register_region(
         glimmer_streamk::L2HotRegionKind::SLOT0_NOPE_KV,
         h->kv.global_base_bytes(), l2_pin_bytes);
-    h->wave8_l2_policy.cached_device_id      = dev_prof.device_id;
-    h->wave8_l2_policy.cached_policy_epoch   = h->wave8_l2_policy.policy_epoch;
-    h->wave8_l2_policy.cached_hw_limit_bytes = l2_pin_bytes;
-    h->wave8_l2_policy.cached_stream         = h->stream;
-    h->wave8_l2_policy.cached_win_ptr        = h->kv.global_base_bytes();
-    h->wave8_l2_policy.cached_win_bytes      = l2_pin_bytes;
-    h->wave8_l2_policy.cached_hit_ratio      = 1.0f;
+    h->wave8_l2_policy.seed_cached_window(
+        dev_prof.device_id,
+        h->wave8_l2_policy.policy_epoch,
+        l2_pin_bytes,
+        h->stream,
+        h->kv.global_base_bytes(),
+        l2_pin_bytes,
+        1.0f);
   }
 
   if (cudaStreamSynchronize(h->stream) != cudaSuccess) {
@@ -2811,13 +2812,14 @@ GLIMMER_API int32_t glimmer_wake_up(GlimmerHandle* h) {
         attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
         if (cudaStreamSetAttribute(h->stream, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
           const auto& dev_prof = glimmer_hw::glimmer_device_profile();
-          h->wave8_l2_policy.cached_device_id      = dev_prof.device_id;
-          h->wave8_l2_policy.cached_policy_epoch   = h->wave8_l2_policy.policy_epoch;
-          h->wave8_l2_policy.cached_hw_limit_bytes = h->l2_persist_win_bytes;
-          h->wave8_l2_policy.cached_stream         = h->stream;
-          h->wave8_l2_policy.cached_win_ptr        = h->kv.global_base_bytes();
-          h->wave8_l2_policy.cached_win_bytes      = h->l2_persist_win_bytes;
-          h->wave8_l2_policy.cached_hit_ratio      = 1.0f;
+          h->wave8_l2_policy.seed_cached_window(
+              dev_prof.device_id,
+              h->wave8_l2_policy.policy_epoch,
+              h->l2_persist_win_bytes,
+              h->stream,
+              h->kv.global_base_bytes(),
+              h->l2_persist_win_bytes,
+              1.0f);
         } else {
           (void)cudaGetLastError();
         }

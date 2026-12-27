@@ -826,6 +826,7 @@ struct QwenOrbitalC2CState {
   QwenOrbitalForcedBlocks*    h_ring           = nullptr;  // cudaHostAllocMapped host ptr
   QwenOrbitalForcedBlocks*    d_ring           = nullptr;  // device alias (0 B GPU VRAM!)
   QwenOrbitalDeviceTelemetry* d_tel            = nullptr;  // 40 B device telemetry (allocated ONLY on init)
+  QwenOrbitalDeviceTelemetry  cached_tel{};                // host snapshot refreshed on GPU thread outside capture
   uint64_t                    tier_commit_hash = 0ULL;
   int32_t                     n_slots          = 0;
   int32_t                     max_forced       = kMaxOrbitalForced;
@@ -867,6 +868,7 @@ struct QwenOrbitalC2CState {
       return -4;
     }
     (void)cudaMemset(d_tel, 0, sizeof(QwenOrbitalDeviceTelemetry));
+    cached_tel       = QwenOrbitalDeviceTelemetry{};
     tier_commit_hash = commit_hash;
     n_slots          = req_max_slots;
     max_forced       = req_max_forced;
@@ -910,6 +912,7 @@ struct QwenOrbitalC2CState {
     d_ring = nullptr;
     d_tel  = nullptr;
 #endif
+    cached_tel       = QwenOrbitalDeviceTelemetry{};
     tier_commit_hash = 0ULL;
     n_slots          = 0;
     max_forced       = kMaxOrbitalForced;

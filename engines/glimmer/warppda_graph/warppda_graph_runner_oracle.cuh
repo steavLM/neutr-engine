@@ -477,6 +477,8 @@ class WarpPdaGraphRunner {
     } else if (!cfg.split_graph_for_tp) {
       // TP=1 Unified Single-Graph: entire round in ONE `cudaGraphLaunch`!
       if (!graph_valid_ || !(graph_key_ == key)) {
+        ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) return ce;
         invalidate_graphs();
         ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
         if (ce != cudaSuccess) return ce;
@@ -505,6 +507,8 @@ class WarpPdaGraphRunner {
       // TP=2 / TP=4 Split-Graph: Rank 0 `exec_pre` + Multi-GPU `verify_fn` (own rk.exec_verify!)
       // + Rank 0 `exec_post` + `commit_fn`, STILL ONLY 1 host sync per round!
       if (!graph_valid_ || !(graph_key_ == key)) {
+        ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) return ce;
         invalidate_graphs();
         ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
         if (ce != cudaSuccess) return ce;

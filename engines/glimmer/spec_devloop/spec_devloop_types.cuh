@@ -1390,8 +1390,20 @@ struct GlimmerSpecDevLoopState {
   }
 
   // Lazy initializer for low-priority overlapped Context KV Inject stream (`s_ctx`) + isolated staging (M <= 32!)
-  cudaError_t init_async_ctx_stream() {
-    if (s_ctx != nullptr && d_ctx_kv_stage != nullptr) return cudaSuccess;
+  cudaError_t init_async_ctx_stream(cudaStream_t check_stream = nullptr) {
+    if (s_ctx != nullptr && d_ctx_kv_stage != nullptr &&
+        ev_tap49 != nullptr && ev_ctx_done != nullptr) {
+      return cudaSuccess;
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(check_stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return cudaErrorStreamCaptureUnsupported;
+    }
+    if (cs != cudaStreamCaptureStatusNone) {
+      return cudaErrorStreamCaptureUnsupported;
+    }
     destroy_async_ctx_stream();
     int low_p = 0, high_p = 0;
     cudaDeviceGetStreamPriorityRange(&low_p, &high_p);

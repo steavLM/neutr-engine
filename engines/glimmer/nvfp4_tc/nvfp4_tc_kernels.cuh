@@ -243,7 +243,8 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 
 template <typename KernelT>
-static inline cudaError_t ensure_optin_smem_tc(KernelT kernel, int bytes) {
+static inline cudaError_t ensure_optin_smem_tc(
+    KernelT kernel, int bytes, cudaStream_t stream = nullptr) {
   if (bytes <= 49152) return cudaSuccess;
   int dev = 0;
   cudaError_t derr = cudaGetDevice(&dev);
@@ -255,19 +256,32 @@ static inline cudaError_t ensure_optin_smem_tc(KernelT kernel, int bytes) {
   static int        cnt       = 0;
   const void* fn = reinterpret_cast<const void*>(kernel);
   std::lock_guard<std::mutex> lk(s_mu);
+  int found_idx = -1;
   for (int i = 0; i < cnt; ++i) {
     if (keys[i].dev == dev && keys[i].fn == fn) {
       if (vals[i] >= bytes) return cudaSuccess;
-      cudaError_t err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-      if (err == cudaSuccess) vals[i] = bytes;
-      return err;
+      found_idx = i;
+      break;
     }
   }
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+  if (cap_q != cudaSuccess) {
+    (void)cudaGetLastError();
+    return cudaSuccess;
+  }
+  if (cs != cudaStreamCaptureStatusNone) {
+    return cudaSuccess;
+  }
   cudaError_t err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-  if (err == cudaSuccess && cnt < 128) {
-    keys[cnt] = SmemKey{dev, fn};
-    vals[cnt] = bytes;
-    ++cnt;
+  if (err == cudaSuccess) {
+    if (found_idx >= 0) {
+      vals[found_idx] = bytes;
+    } else if (cnt < 128) {
+      keys[cnt] = SmemKey{dev, fn};
+      vals[cnt] = bytes;
+      ++cnt;
+    }
   }
   return err;
 }

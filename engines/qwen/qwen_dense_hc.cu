@@ -7,15 +7,156 @@
 #ifdef QWEN_FLASH_SEC_DENSE_HC_KERNELS
 #ifdef STRATA_GPU
 
+namespace detail_cap {
+static inline int& capture_depth_tls() {
+  static thread_local int depth = 0;
+  return depth;
+}
+static inline cudaError_t& capture_err_tls() {
+  static thread_local cudaError_t err = cudaSuccess;
+  return err;
+}
+static inline bool is_capture_error(cudaError_t err) {
+#ifdef STRATA_HIP_AMD
+  return err == cudaErrorStreamCaptureInvalidated;
+#else
+  return err == cudaErrorStreamCaptureUnsupported ||
+         err == cudaErrorStreamCaptureInvalidated ||
+         err == cudaErrorStreamCaptureMerge ||
+         err == cudaErrorStreamCaptureUnmatched ||
+         err == cudaErrorStreamCaptureUnjoined ||
+         err == cudaErrorStreamCaptureIsolation ||
+         err == cudaErrorStreamCaptureImplicit ||
+         err == cudaErrorCapturedEvent ||
+         err == cudaErrorStreamCaptureWrongThread;
+#endif
+}
+}  // namespace detail_cap
+
+static inline bool is_stream_capturing(cudaStream_t s) {
+  if (s == nullptr) return false;
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  const cudaError_t err = cudaStreamIsCapturing(s, &cs);
+  return (err != cudaSuccess || cs != cudaStreamCaptureStatusNone);
+}
+
+struct CudaCaptureScopeGuard {
+  cudaStream_t st = nullptr;
+  bool active = false;
+  explicit CudaCaptureScopeGuard(cudaStream_t s) : st(s) {
+    ++detail_cap::capture_depth_tls();
+    detail_cap::capture_err_tls() = cudaSuccess;
+  }
+  ~CudaCaptureScopeGuard() {
+    if (active && st != nullptr) {
+      cudaGraph_t orphan = nullptr;
+      (void)cudaStreamEndCapture(st, &orphan);
+      if (orphan != nullptr) (void)cudaGraphDestroy(orphan);
+      (void)cudaGetLastError();
+    }
+    --detail_cap::capture_depth_tls();
+  }
+};
+
 #define CUDA_CHECK(call)                                                     \
   do {                                                                       \
     cudaError_t err__ = (call);                                              \
     if (err__ != cudaSuccess) {                                              \
-      fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,          \
-              cudaGetErrorString(err__));                                    \
-      abort();                                                               \
+      if (::strata::detail_cap::capture_depth_tls() > 0) {                   \
+        if (::strata::detail_cap::capture_err_tls() == cudaSuccess) {        \
+          ::strata::detail_cap::capture_err_tls() = err__;                   \
+        }                                                                    \
+        fprintf(stderr,                                                      \
+                "[qwen:graph-cap] WARNING: CUDA error during capture %s:%d: %s\n", \
+                __FILE__, __LINE__, cudaGetErrorString(err__));              \
+      } else {                                                               \
+        fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,        \
+                cudaGetErrorString(err__));                                  \
+        abort();                                                             \
+      }                                                                      \
     }                                                                        \
   } while (0)
+
+#define CAP_CHECK(call)                                                      \
+  do {                                                                       \
+    cudaError_t err__ = (call);                                              \
+    if (err__ != cudaSuccess) {                                              \
+      if (::strata::detail_cap::capture_depth_tls() > 0 ||                   \
+          ::strata::detail_cap::is_capture_error(err__)) {                   \
+        if (::strata::detail_cap::capture_err_tls() == cudaSuccess) {        \
+          ::strata::detail_cap::capture_err_tls() = err__;                   \
+        }                                                                    \
+        fprintf(stderr,                                                      \
+                "[qwen:graph-cap] WARNING: capture-scope CUDA error %s:%d: %s\n", \
+                __FILE__, __LINE__, cudaGetErrorString(err__));              \
+      } else {                                                               \
+        fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,        \
+                cudaGetErrorString(err__));                                  \
+        abort();                                                             \
+      }                                                                      \
+    }                                                                        \
+  } while (0)
+
+template <typename Fn>
+static inline bool try_capture_and_instantiate_graph(
+    cudaStream_t st,
+    cudaGraph_t* out_graph,
+    cudaGraphExec_t* out_exec,
+    const char* tag,
+    Fn&& body_fn,
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal,
+    bool release_graph_after_instantiate = true) {
+  if (out_exec) *out_exec = nullptr;
+  if (out_graph) *out_graph = nullptr;
+  cudaError_t err = cudaStreamSynchronize(st);
+  if (err != cudaSuccess) {
+    fprintf(stderr,
+            "[qwen:graph-cap] WARNING: pre-capture sync failed (%s): %s (falling back to eager)\n",
+            tag ? tag : "?", cudaGetErrorString(err));
+    (void)cudaGetLastError();
+    return false;
+  }
+  CudaCaptureScopeGuard guard(st);
+  err = cudaStreamBeginCapture(st, mode);
+  if (err != cudaSuccess) {
+    fprintf(stderr,
+            "[qwen:graph-cap] WARNING: cudaStreamBeginCapture failed (%s): %s (falling back to eager)\n",
+            tag ? tag : "?", cudaGetErrorString(err));
+    (void)cudaGetLastError();
+    return false;
+  }
+  guard.active = true;
+  body_fn();
+  cudaGraph_t g = nullptr;
+  const cudaError_t end_err = cudaStreamEndCapture(st, &g);
+  guard.active = false;
+  const cudaError_t mid_err = detail_cap::capture_err_tls();
+  if (end_err != cudaSuccess || mid_err != cudaSuccess || g == nullptr) {
+    const cudaError_t eff = (mid_err != cudaSuccess) ? mid_err : end_err;
+    fprintf(stderr,
+            "[qwen:graph-cap] WARNING: graph capture failed (%s): %s (falling back to eager)\n",
+            tag ? tag : "?", cudaGetErrorString(eff));
+    if (g != nullptr) (void)cudaGraphDestroy(g);
+    (void)cudaGetLastError();
+    return false;
+  }
+  cudaGraphExec_t ex = nullptr;
+  const cudaError_t inst_err = release_graph_after_instantiate
+      ? instantiate_and_release_graph(&ex, &g)
+      : cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+  if (inst_err != cudaSuccess || ex == nullptr) {
+    fprintf(stderr,
+            "[qwen:graph-cap] WARNING: cudaGraphInstantiate failed (%s): %s (falling back to eager)\n",
+            tag ? tag : "?", cudaGetErrorString(inst_err));
+    if (ex != nullptr) (void)cudaGraphExecDestroy(ex);
+    if (g != nullptr) (void)cudaGraphDestroy(g);
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (out_graph) *out_graph = g;
+  if (out_exec) *out_exec = ex;
+  return true;
+}
 
 #define CUBLAS_CHECK(call)                                                   \
   do {                                                                       \
@@ -4096,8 +4237,17 @@ void k_ple_conv_state_save(
         }
         prof_mark(p_shexp);
       }
-      if (overlap_shexp && ((shexp_late_join && (shexp_stream_isolated_f16 || w8_shexp_stream_iso_nv)) || (shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2) || m1_shexp_late)) {  // [W8-A]
-        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+      if (!shexp_joined && shexp_forked && overlap_shexp &&
+          ((shexp_late_join && (shexp_stream_isolated_f16 || w8_shexp_stream_iso_nv)) ||
+           (shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2) ||
+           m1_shexp_late)) {  // [W8-A]
+        CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+        shexp_joined = true;
+        prof_mark(p_shexp);
+      } else if (!shexp_joined && shexp_forked) {
+        // Defense-in-depth: never leave a forked copy_stream unjoined inside CUDA Graph capture.
+        CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+        shexp_joined = true;
         prof_mark(p_shexp);
       }
 #ifdef STRATA_GPU

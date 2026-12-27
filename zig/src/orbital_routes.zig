@@ -3044,6 +3044,7 @@ test "orbital_routes: fail-closed :8085 rejection, CRUD + /query lifecycle, chat
         lib.strata_get_vmm_stats = null;
         lib.strata_get_vmm_warm_cap = null;
         lib.strata_get_fern_dual_bank_stats = null;
+        lib.strata_get_hyperdrive_stats = null;
 
         var fake_eng: eng_mod.NeuTRServingEngine = undefined;
         fake_eng.allocator = alloc;

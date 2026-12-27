@@ -2250,6 +2250,10 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                                  const LoopLayerLoras* loop_loras = nullptr,
                                  bool shexp_group_stage1_ready = false) {
     cudaStream_t s = st ? st : stream;
+    const bool use_s2_lane     = (s != stream);
+    cublasHandle_t disp_cublas = use_s2_lane ? nullptr : cublas;
+    __half* disp_fp16_w        = use_s2_lane ? nullptr : d_fp16_w;
+    __half* disp_fp16_x        = use_s2_lane ? nullptr : d_fp16_x;
 #ifndef STRATA_HIP_AMD
     (void)hip_ac_scratch;
 #endif
@@ -2300,11 +2304,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         (shexp_force_parity_unfused && M < 256)) {
       // Exact LoRA-adapted Shared Expert: stacked gate+up LoRA BEFORE SwiGLU, down LoRA AFTER down proj!
       // When s == copy_stream (overlap_shexp), isolates onto Lane-2 (_s2) scratch & cublas_s2 with ZERO races!
-      const bool use_s2_lane = (s != stream);
-      cublasHandle_t sh_cublas   = use_s2_lane ? loop_pack.cublas_s2 : cublas;
-      cublasHandle_t disp_cublas = use_s2_lane ? nullptr : cublas;
-      __half* disp_fp16_w        = use_s2_lane ? nullptr : d_fp16_w;
-      __half* disp_fp16_x        = use_s2_lane ? nullptr : d_fp16_x;
+      // Defense-in-depth (Q4): never invoke cublas_s2 on copy_stream for M > kLoopSmallMMax during stream capture.
+      const bool s2_cublas_blocked = (use_s2_lane && M > kLoopSmallMMax && is_stream_capturing(s));
+      cublasHandle_t sh_cublas   = use_s2_lane ? (s2_cublas_blocked ? nullptr : loop_pack.cublas_s2) : cublas;
       const NVFP4Mat nv_in = (!use_s2_lane && has_blackwell_fp4_tc && M >= d_nv_min) ? nv_mixed : NVFP4Mat{};
       const Q8_1Mat q_in = force_q8_1 ? Q8_1Mat{q_mixed.q, nullptr, q_mixed.ds32, q_mixed.cols} : q_mixed;
       const bool sh_g_rb_ok = ((L.ffn_gate_shexp.p6_dense_active != 0u && !strata_no_fp4_prefill())
@@ -2360,11 +2362,11 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         (L.ffn_gate_shexp.rows & 31) == 0 && (L.ffn_gate_shexp.cols & 127) == 0 &&
         (L.ffn_down_shexp.rows & 31) == 0 && (L.ffn_down_shexp.cols & 127) == 0 &&
         L.ffn_down_shexp.cols == L.ffn_gate_shexp.rows &&
-        (w3_scratch_override != nullptr || d_fp16_x != nullptr)) {
+        (w3_scratch_override != nullptr || disp_fp16_x != nullptr)) {
       const int32_t K_in = L.ffn_gate_shexp.cols;
       const int32_t N_sh = L.ffn_gate_shexp.rows;
       auto align256_s = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
-      uint8_t* sc_base = w3_scratch_override ? w3_scratch_override : reinterpret_cast<uint8_t*>(d_fp16_x);
+      uint8_t* sc_base = w3_scratch_override ? w3_scratch_override : reinterpret_cast<uint8_t*>(disp_fp16_x);
       const uint8_t* xq_in_p = nullptr;
       const float*   xs_in_p = nullptr;
       size_t off_hq = 0u;
@@ -2375,10 +2377,10 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       } else {
         const size_t xq_b = align256_s(static_cast<size_t>(M) * static_cast<size_t>(K_in));
         const size_t xs_b = align256_s(static_cast<size_t>(M) * static_cast<size_t>(K_in >> 5) * sizeof(float));
-        if (skip_x_conv && d_fp16_x != nullptr) {
-          xq_in_p = reinterpret_cast<const uint8_t*>(d_fp16_x);
+        if (skip_x_conv && disp_fp16_x != nullptr) {
+          xq_in_p = reinterpret_cast<const uint8_t*>(disp_fp16_x);
           xs_in_p = reinterpret_cast<const float*>(xq_in_p + xq_b);
-          off_hq = (sc_base == reinterpret_cast<uint8_t*>(d_fp16_x)) ? (xq_b + xs_b) : 0u;
+          off_hq = (sc_base == reinterpret_cast<uint8_t*>(disp_fp16_x)) ? (xq_b + xs_b) : 0u;
         } else {
           uint8_t* xq_w = sc_base;
           float*   xs_w = reinterpret_cast<float*>(sc_base + xq_b);
@@ -2473,7 +2475,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         else              launch_sh_nv(std::integral_constant<int, 4>{});
         if (fg) gate_fused = true;
         launch_quant_nvfp4(d_shexp_g, nv_shexp_act, cfg.shexp_inter, M, s);
-        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas, d_fp16_w, d_fp16_x, false, nv_shexp_act, d_nv_min);
+        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, false, nv_shexp_act, d_nv_min);
       } else
 #endif
       if (mixed_h != nullptr && M <= 128 && L.ffn_down_shexp.qtype == GGML_NVFP4 &&
@@ -2574,7 +2576,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         else if (M <= 24) launch_sh_mma(std::integral_constant<int, 3>{}, 1);
         else              launch_sh_mma(std::integral_constant<int, 4>{}, (M + 31) / 32);
         if (fg) gate_fused = true;
-        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas, d_fp16_w, d_fp16_x, false, NVFP4Mat{}, d_nv_min);
+        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, false, NVFP4Mat{}, d_nv_min);
       }
     } else if (((v135_lt_mask & 16) != 0) && v124_prefill_enabled && has_blackwell_fp4_tc && s == stream &&
                cublas_lt != nullptr && d_cublas_ws != nullptr && d_fp16_w != nullptr && d_fp16_x != nullptr &&
@@ -2607,7 +2609,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                      L.ffn_down_shexp, nv_shexp_act, M, reinterpret_cast<__half*>(d_shexp_out), 1.0f, s)) {
         out_is_f16 = true;
       } else {
-        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas, d_fp16_w, d_fp16_x, false, nv_shexp_act, d_nv_min);
+        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, false, nv_shexp_act, d_nv_min);
       }
 #endif
     } else if (v124_prefill_enabled && has_blackwell_fp4_tc && M >= 64 && M >= d_nv_min &&
@@ -2628,7 +2630,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               L.ffn_down_shexp, nv_shexp_act, M, reinterpret_cast<__half*>(d_shexp_out), 1.0f, s)) {
         out_is_f16 = true;
       } else {
-        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas, d_fp16_w, d_fp16_x, false, nv_shexp_act, d_nv_min);
+        dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, false, nv_shexp_act, d_nv_min);
       }
 #ifdef STRATA_HIP_AMD
     } else if (M >= 12 && L.ffn_gate_shexp.qtype == GGML_I4_H && L.ffn_up_shexp.qtype == GGML_I4_H &&
@@ -2744,7 +2746,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                (L.ffn_gate_shexp.rows & 31) == 0 && (L.ffn_gate_shexp.cols & 127) == 0 &&
                (L.ffn_up_shexp.rows & 31) == 0 && (L.ffn_up_shexp.cols & 127) == 0 &&
                (L.ffn_down_shexp.rows & 31) == 0 && (L.ffn_down_shexp.cols & 127) == 0 &&
-               d_fp16_x != nullptr) {
+               disp_fp16_x != nullptr) {
 #if (defined(STRATA_HAS_BLACKWELL_FP4) && (STRATA_HAS_BLACKWELL_FP4 != 0))
       if (w3_fp4_prefill_enabled() && M >= 256 && L.ffn_gate_shexp.qtype == GGML_W3 &&
           L.ffn_up_shexp.qtype == GGML_W3 && L.ffn_down_shexp.qtype == GGML_W3 &&
@@ -2816,7 +2818,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas,
                               nullptr, reinterpret_cast<__half*>(sh_x_raw), false, NVFP4Mat{}, d_nv_min, false);
 #endif
-    } else if (shexp_fast_unsupported || is_w3_qtype(L.ffn_gate_shexp.qtype) || use_nv_mm || (M >= 12 && cublas && d_fp16_w && d_fp16_x &&
+    } else if (shexp_fast_unsupported || is_w3_qtype(L.ffn_gate_shexp.qtype) || use_nv_mm || (M >= 12 && disp_cublas && disp_fp16_w && disp_fp16_x &&
                              !(L.ffn_gate_shexp.qtype == GGML_I4_H && M <= 11)) ||
                (L.ffn_gate_shexp.qtype == GGML_NVFP4 &&
                 L.ffn_down_shexp.qtype != GGML_NVFP4 && L.ffn_down_shexp.qtype != GGML_F16 &&
@@ -2828,7 +2830,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                || (hip_ac_scratch != nullptr && L.ffn_gate_shexp.qtype == GGML_NVFP4 && M >= 2)
 #endif
     ) {
-      const NVFP4Mat nv_in = (has_blackwell_fp4_tc && M >= d_nv_min) ? nv_mixed : NVFP4Mat{};
+      const NVFP4Mat nv_in = (!use_s2_lane && has_blackwell_fp4_tc && M >= d_nv_min) ? nv_mixed : NVFP4Mat{};
 #ifdef STRATA_HIP_AMD
       const bool sh_iso = (hip_ac_scratch != nullptr &&
                            L.ffn_gate_shexp.qtype == GGML_NVFP4 &&
@@ -2842,17 +2844,17 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                             L.ffn_gate_shexp.q8_prefill_i4h_blk == L.ffn_up_shexp.q8_prefill_i4h_blk) ? true : skip_x_conv;
       dispatch_gemm_q8_1_cuda(L.ffn_up_shexp,   q_mixed, d_mixed, M, d_shexp_u, 1.0f, s, cublas, sh_w_buf, sh_x_buf, skip_up, nv_in, d_nv_min, false, mixed_is_bf16);
 #else
-      dispatch_gemm_q8_1_cuda(L.ffn_gate_shexp, q_mixed, d_mixed, M, d_shexp_g, 1.0f, s, cublas, d_fp16_w, d_fp16_x, skip_x_conv, nv_in, d_nv_min, false, mixed_is_bf16);
+      dispatch_gemm_q8_1_cuda(L.ffn_gate_shexp, q_mixed, d_mixed, M, d_shexp_g, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, skip_x_conv, nv_in, d_nv_min, false, mixed_is_bf16);
       const bool skip_up = (L.ffn_gate_shexp.qtype == L.ffn_up_shexp.qtype && L.ffn_gate_shexp.qtype != GGML_NVFP4) ? true : skip_x_conv;
-      dispatch_gemm_q8_1_cuda(L.ffn_up_shexp,   q_mixed, d_mixed, M, d_shexp_u, 1.0f, s, cublas, d_fp16_w, d_fp16_x, skip_up, nv_in, d_nv_min, false, mixed_is_bf16);
+      dispatch_gemm_q8_1_cuda(L.ffn_up_shexp,   q_mixed, d_mixed, M, d_shexp_u, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, skip_up, nv_in, d_nv_min, false, mixed_is_bf16);
 #endif
       k_swiglu_f32_batch<<<dim3((cfg.shexp_inter + 255) / 256, M), 256, 0, s>>>(
           d_shexp_g, d_shexp_u, d_shexp_g, cfg.shexp_inter, M, cfg.is_neutr, d_tbl, d_excess, d_tail);
       NVFP4Mat nv_ac{};
-      if (has_blackwell_fp4_tc && M >= d_nv_min && L.ffn_down_shexp.qtype == GGML_NVFP4) {
+      if (!use_s2_lane && has_blackwell_fp4_tc && M >= d_nv_min && L.ffn_down_shexp.qtype == GGML_NVFP4) {
         launch_quant_nvfp4(d_shexp_g, nv_shexp_act, cfg.shexp_inter, M, s);
         nv_ac = nv_shexp_act;
-      } else if ((M < 12 || !cublas || !d_fp16_w || !d_fp16_x) && qtype_supports_dp4a(L.ffn_down_shexp.qtype)) {
+      } else if ((M < 12 || !disp_cublas || !disp_fp16_w || !disp_fp16_x) && qtype_supports_dp4a(L.ffn_down_shexp.qtype)) {
         launch_quant_q8_1(d_shexp_g, q_shexp_act, cfg.shexp_inter, M, s);
       }
 #ifdef STRATA_HIP_AMD
@@ -2862,7 +2864,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas, sh_w_buf, sh_x_buf, false, nv_ac, d_nv_min, hip_sh_dn_f16);
       if (hip_sh_dn_f16) out_is_f16 = true;
 #else
-      dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, cublas, d_fp16_w, d_fp16_x, false, nv_ac, d_nv_min);
+      dispatch_gemm_q8_1_cuda(L.ffn_down_shexp, q_shexp_act, d_shexp_g, M, d_shexp_out, 1.0f, s, disp_cublas, disp_fp16_w, disp_fp16_x, false, nv_ac, d_nv_min);
 #endif
     } else {
       const Q8_1Mat q_in = force_q8_1 ? Q8_1Mat{q_mixed.q, nullptr, q_mixed.ds32, q_mixed.cols} : q_mixed;
@@ -3043,11 +3045,18 @@ static __global__ void k_moe_reduce_hits_add_cpu(
 #ifndef STRATA_HIP_AMD
           static bool s4_carveout_set = false;
           if (!s4_carveout_set) {
-            cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            s4_carveout_set = true;
+            cudaStreamCaptureStatus cs_s4 = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cs_s4) == cudaSuccess && cs_s4 == cudaStreamCaptureStatusNone) {
+              const cudaError_t e0 = cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+              const cudaError_t e1 = cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+              const cudaError_t e2 = cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+              const cudaError_t e3 = cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+              if (e0 == cudaSuccess && e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) {
+                s4_carveout_set = true;
+              } else {
+                (void)cudaGetLastError();
+              }
+            }
           }
 #endif
           const int gx_s4 = H >> 9;  // V14.7 L2-sliced grid dim3(max_tiles, gx_s4) + 256B coalesced BF162 atomics!
@@ -3855,6 +3864,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       constexpr bool hd_photon_protect = false;
       constexpr bool hd_skip_routed_moe = false;
 #endif
+      bool shexp_forked = false;
+      bool shexp_joined = false;
 #ifdef STRATA_HIP_AMD
       static const int32_t hip_overlap_shexp_mode = []() {
         const char* ev = getenv("STRATA_HIP_OVERLAP_SHEXP");
@@ -3972,8 +3983,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       cudaEvent_t ev_sh_cur = ev_miss_dma_done_l[il & (kMaxOverlapEvents - 1)];
       auto launch_hip_shexp_ov = [&]() {
         if (!shexp_v16_iso_hip) ensure_hip_x_i4h(nullptr, nullptr);
-        CUDA_CHECK(cudaEventRecord(ev_rt_cur, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
+        CAP_CHECK(cudaEventRecord(ev_rt_cur, stream));
+        CAP_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
         const bool next_can_f16_sh =
             (!lstep.force_no_fuse_next) &&
             (!shexp_v17_dec_iso_hip && M >= 128 && !save_verify_bufs) &&
@@ -3983,7 +3994,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             L, M, copy_stream, !shexp_v16_iso_hip, b_fast_q8, ffn_mixed_is_bf16, next_can_f16_sh, ffn_shexp_gate_done,
             nullptr, eff_dense_nv_min_m, ffn_mixed_nv_s2,
             shexp_v16_iso_hip ? static_cast<void*>(d_hip_shexp_xq) : static_cast<void*>(d_shexp_u));
-        CUDA_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        CAP_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        shexp_forked = true;
       };
       if (shexp_stream_isolated_hip && hip_overlap_shexp_mode == 2 && !use_hip_rt_q8 && !use_hip_rt_q8_wmma_small) {
         launch_hip_shexp_ov();
@@ -4190,12 +4202,13 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       if (shexp_stream_isolated_hip && (hip_overlap_shexp_mode != 2 || use_hip_rt_q8 || use_hip_rt_q8_wmma_small)) {
         launch_hip_shexp_ov();
       } else if (overlap_shexp && !shexp_stream_isolated_hip) {
-        CUDA_CHECK(cudaEventRecord(ev_rt_cur, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
+        CAP_CHECK(cudaEventRecord(ev_rt_cur, stream));
+        CAP_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
         launch_shexp_batch(L, M, copy_stream, false, b_fast_q8, false, false, ffn_shexp_gate_done,
                            shexp_stream_isolated_f16 ? ffn_mixed_h_ptr : nullptr, eff_dense_nv_min_m,
                            0.0f, nullptr, nullptr, nullptr, w3_shexp_iso ? d_w3_scratch_s2 : nullptr);
-        CUDA_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        CAP_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        shexp_forked = true;
       }
       constexpr bool cuda_m1_router_fused = false;
       constexpr bool cuda_small_router_fused = false;
@@ -4233,11 +4246,12 @@ static __global__ void k_moe_reduce_hits_add_cpu(
 #else
       constexpr bool w3_shexp_early = false;
 #endif
+      const bool shexp_cap_now = (shexp_has_lora && M > kLoopSmallMMax) ? is_stream_capturing(stream) : false;
       const bool shexp_lora_ov_safe =
           (!shexp_has_lora ||
            (!is_w3_qtype(L.ffn_gate_shexp.qtype) && !is_w3_qtype(L.ffn_up_shexp.qtype) && !is_w3_qtype(L.ffn_down_shexp.qtype) &&
             L.ffn_gate_shexp.qtype != GGML_FP8_MMA && L.ffn_up_shexp.qtype != GGML_FP8_MMA && L.ffn_down_shexp.qtype != GGML_FP8_MMA &&
-            (M <= kLoopSmallMMax || loop_pack.cublas_s2 != nullptr)));
+            (M <= kLoopSmallMMax || (!shexp_cap_now && loop_pack.cublas_s2 != nullptr))));
       // [M9-B1/B2] Opt-in sub-4-bit MIX1/E8P or Shared-Basis MoE active for this layer (default OFF -> 0 overhead)
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
       const bool use_mix1_moe = (cfg.exec_mode == 0 && ep_size <= 1 && !ffn_mixed_is_bf16 && mix1_moe_pack.has_layer(il));
@@ -4369,11 +4383,12 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       if (!hd_skip_routed_moe) {
       if (w3_shexp_early) {
         // Wave V14.3: Start 2-kernel fused W3 Shared Expert BEFORE router! Reads read-only d_w3_xq/xs + private d_w3_scratch_s2!
-        CUDA_CHECK(cudaEventRecord(ev_rt_cur, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
+        CAP_CHECK(cudaEventRecord(ev_rt_cur, stream));
+        CAP_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
         launch_shexp_batch(L, M, copy_stream, true, b_fast_q8, false, false, ffn_shexp_gate_done,
                            nullptr, eff_dense_nv_min_m, 0.0f, nullptr, d_w3_xq, d_w3_xs, d_w3_scratch_s2);
-        CUDA_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        CAP_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        shexp_forked = true;
       }
       const bool rt_preserves_e4m3 = (L.ffn_gate_inp.qtype == GGML_FP8_MMA || is_w3_qtype(L.ffn_gate_inp.qtype) || M < 12);
       rt_preserves_e4m3_ov = rt_preserves_e4m3;
@@ -4911,13 +4926,14 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       }
 #ifndef STRATA_HIP_AMD
       if (!hd_skip_routed_moe && overlap_shexp && !w3_shexp_early) {
-        CUDA_CHECK(cudaEventRecord(ev_rt_cur, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
+        CAP_CHECK(cudaEventRecord(ev_rt_cur, stream));
+        CAP_CHECK(cudaStreamWaitEvent(copy_stream, ev_rt_cur, 0));
         const bool skip_sh_ov = (ffn_mixed_e4m3_ready && rt_preserves_e4m3_ov && is_w3_qtype(L.ffn_gate_shexp.qtype));
         launch_shexp_batch(L, M, copy_stream, skip_sh_ov, b_fast_q8, ffn_mixed_is_bf16, false, ffn_shexp_gate_done,
                            shexp_stream_isolated_f16 ? ffn_mixed_h_ptr : nullptr, eff_dense_nv_min_m,
                            0.0f, nullptr, nullptr, nullptr, nullptr, cur_loras, false);
-        CUDA_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        CAP_CHECK(cudaEventRecord(ev_sh_cur, copy_stream));
+        shexp_forked = true;
       }
 #endif
 
@@ -4942,8 +4958,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         const Q8_1Mat moe_q_ac = (L.ffn_down_exps.qtype == GGML_NVFP4 || is_sub4_moe) ? Q8_1Mat{} : moe_q_ac_base;
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
         if (use_mix1_moe) {
-          if (overlap_shexp) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
           }
           prof_mark(p_moe_rt);
           const auto& ML = mix1_moe_pack.layers[static_cast<size_t>(il)];
@@ -5013,19 +5030,32 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           }
           moe_fused_acc = true;
         } else if (use_sbm_moe) {
-          if (overlap_shexp) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
           }
           prof_mark(p_moe_rt);
-          if (M > sbm_ws.max_M) {
-            const int32_t new_m = std::max<int32_t>(M, std::max<int32_t>(64, sbm_ws.max_M * 2));
-            const int32_t max_r = sbm_pack.max_rank();
-            CUDA_CHECK(sbm_ws.allocate(new_m, std::max<int32_t>(K_exp, 8), H, cfg.moe_inter, cfg.n_experts, max_r));
+          bool sbm_ws_ok = (M <= sbm_ws.max_M);
+          if (!sbm_ws_ok) {
+            if (!is_stream_capturing(stream)) {
+              const int32_t new_m = std::max<int32_t>(M, std::max<int32_t>(64, sbm_ws.max_M * 2));
+              const int32_t max_r = sbm_pack.max_rank();
+              const cudaError_t ae = sbm_ws.allocate(new_m, std::max<int32_t>(K_exp, 8), H, cfg.moe_inter, cfg.n_experts, max_r);
+              if (ae == cudaSuccess) {
+                sbm_ws_ok = true;
+              } else {
+                CAP_CHECK(ae);
+              }
+            } else {
+              CAP_CHECK(cudaErrorStreamCaptureUnsupported);
+            }
           }
-          strata::sbm::strata_sbm_moe_forward_layer(
-              sbm_pack, il, loop_pass, M, K_exp, H, cfg.moe_inter, cfg.n_experts,
-              d_mixed, d_sel_ids, d_sel_weights, d_block_out, sbm_ws, stream,
-              /*use_tc_nvfp4_base=*/(M >= 8));
+          if (sbm_ws_ok) {
+            strata::sbm::strata_sbm_moe_forward_layer(
+                sbm_pack, il, loop_pass, M, K_exp, H, cfg.moe_inter, cfg.n_experts,
+                d_mixed, d_sel_ids, d_sel_weights, d_block_out, sbm_ws, stream,
+                /*use_tc_nvfp4_base=*/(M >= 8));
+          }
           prof_mark(p_moe_dn);
           moe_fused_acc = true;
         } else
@@ -5075,8 +5105,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               k_moe_group_entries<<<1, 256, 0, stream>>>(
                   d_sel_ids, n_ent, E, d_n_unique[0], d_grp_eid[0], d_grp_off[0], d_grp_cnt[0], d_sorted_entry[0], w3_grp_tile);
             }
-            if (overlap_shexp && !(shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2)) {
-              CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            if (shexp_forked && !shexp_joined && overlap_shexp && !(shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2)) {
+              CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+              shexp_joined = true;
             }
             if (!use_direct_fc1) {
               ensure_hip_x_i4h(nullptr, nullptr);
@@ -5340,8 +5371,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             const char* ev = getenv("STRATA_SHEXP_JOIN_PRE_MOE");
             return (ev && ev[0] == '1');
           }();
-          if (overlap_shexp && join_shexp_pre_moe) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp && join_shexp_pre_moe) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
             prof_mark(p_shexp);
           }
           // Keep deterministic atomic-free per-entry d_moe_down_tmp for M <= kMaxBatchVerM (-2.8 ms vs atomicAdd on B=4!)
@@ -5351,8 +5383,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               w3_grp_ready, want_w3_bf16, &moe_fused_bf16, false,
               (prof_on && !prof_async) ? &pev_a : nullptr, (prof_on && !prof_async) ? &pev_b : nullptr, (prof_on && !prof_async) ? &p_moe_gu : nullptr);
           prof_mark((prof_on && p_moe_gu > pre_fc1) ? p_moe_dn : p_moe_gu);
-          if (overlap_shexp && !join_shexp_pre_moe) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp && !join_shexp_pre_moe) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
             prof_mark(p_shexp);
           }
           }
@@ -5373,8 +5406,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           k_moe_group_entries_ep<<<1, 256, 0, stream>>>(
               d_sel_ids, M * K_exp, ep_e_beg, ep_e_local,
               d_n_unique[0], d_grp_eid[0], d_grp_off[0], d_grp_cnt[0], d_sorted_entry[0], grp_tile);
-          if (overlap_shexp) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
           }
           const bool use_moe_nv_fp4 = has_blackwell_fp4_tc && (moe_prefill_mode >= 2 || (moe_hybrid_fp4 && moe_prefill_mode == 1));
           if (use_moe_nv_fp4 && !use_nv_dense) {
@@ -5429,8 +5463,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           }
           moe_fused_acc = true;
         } else if (M == 1 && !has_mixed_p6_gu_l && !has_mixed_p6_dn_l) {
-          if (overlap_shexp && !m1_shexp_late && !(shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2)) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp && !m1_shexp_late && !(shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2)) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
           }
           prof_mark(p_moe_rt);
           // [W8-A] Fused M=1 MoE + Shared Expert + Gate Scalar on CUDA (and HIP I4_H)
@@ -5538,8 +5573,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           prof_mark(p_moe_rt);
           const bool hip_shexp_late = (shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2);
           // [W8-A] Allow M=2..5 stream-isolated NVFP4 shexp to late-join after MoE!
-          if (overlap_shexp && !(shexp_late_join && (shexp_stream_isolated_f16 || w8_shexp_stream_iso_nv)) && !hip_shexp_late) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+          if (shexp_forked && !shexp_joined && overlap_shexp && !(shexp_late_join && (shexp_stream_isolated_f16 || w8_shexp_stream_iso_nv)) && !hip_shexp_late) {
+            CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
+            shexp_joined = true;
             prof_mark(p_shexp);
           }
           const bool use_moe_nv_fp4 = (is_q3_nv_tc || (!is_sub4_moe && has_blackwell_fp4_tc && (moe_prefill_mode >= 2 || (moe_hybrid_fp4 && moe_prefill_mode == 1))));
@@ -5571,13 +5607,16 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             if (l2_pin.active && !strata_no_l2_pin()) {
               l2_pin.pin_moe_prefill_x(stream, moe_nv_in.q, static_cast<size_t>(M) * (H >> 1));
             } else {
-              cudaStreamAttrValue xattr{};
-              xattr.accessPolicyWindow.base_ptr = const_cast<uint8_t*>(moe_nv_in.q);
-              xattr.accessPolicyWindow.num_bytes = std::min<size_t>(persisting_l2_max, static_cast<size_t>(M) * (H >> 1));
-              xattr.accessPolicyWindow.hitRatio = 1.0f;
-              xattr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-              xattr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-              (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &xattr);
+              cudaStreamCaptureStatus cs_l2x = cudaStreamCaptureStatusNone;
+              if (cudaStreamIsCapturing(stream, &cs_l2x) == cudaSuccess && cs_l2x == cudaStreamCaptureStatusNone) {
+                cudaStreamAttrValue xattr{};
+                xattr.accessPolicyWindow.base_ptr = const_cast<uint8_t*>(moe_nv_in.q);
+                xattr.accessPolicyWindow.num_bytes = std::min<size_t>(persisting_l2_max, static_cast<size_t>(M) * (H >> 1));
+                xattr.accessPolicyWindow.hitRatio = 1.0f;
+                xattr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+                xattr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+                (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &xattr);
+              }
             }
           }
           const __half* moe_x_h_ptr = ffn_mixed_h_ready ? ffn_mixed_h_ptr : nullptr;
@@ -5713,13 +5752,16 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             if (l2_pin.active && !strata_no_l2_pin()) {
               l2_pin.pin_default(stream);
             } else {
-              cudaStreamAttrValue rattr{};
-              rattr.accessPolicyWindow.base_ptr = d_spline_buf;
-              rattr.accessPolicyWindow.num_bytes = d_spline_bytes;
-              rattr.accessPolicyWindow.hitRatio = 1.0f;
-              rattr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-              rattr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
-              (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &rattr);
+              cudaStreamCaptureStatus cs_l2r = cudaStreamCaptureStatusNone;
+              if (cudaStreamIsCapturing(stream, &cs_l2r) == cudaSuccess && cs_l2r == cudaStreamCaptureStatusNone) {
+                cudaStreamAttrValue rattr{};
+                rattr.accessPolicyWindow.base_ptr = d_spline_buf;
+                rattr.accessPolicyWindow.num_bytes = d_spline_bytes;
+                rattr.accessPolicyWindow.hitRatio = 1.0f;
+                rattr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+                rattr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+                (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &rattr);
+              }
             }
           }
           prof_mark(p_moe_gu);

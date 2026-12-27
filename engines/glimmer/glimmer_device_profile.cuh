@@ -210,6 +210,14 @@ struct GlimmerDeviceProfile {
   // Strictly 0.000000 KL (pure cache hint). No-op on devices without persisting L2.
   inline size_t apply_l2_persistence_window(
       cudaStream_t stream, void* base_ptr, size_t num_bytes, float hit_ratio = 1.0f) const noexcept {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    if (cs != cudaStreamCaptureStatusNone) return 0;
+
     const size_t persist_bytes = recommended_l2_persist_bytes();
     if (persist_bytes == 0 || base_ptr == nullptr || num_bytes == 0) return 0;
     const size_t max_win = (access_policy_max_window > 0) ? access_policy_max_window : persist_bytes;
@@ -234,6 +242,14 @@ struct GlimmerDeviceProfile {
   }
 
   inline void reset_l2_persistence_window(cudaStream_t stream) const noexcept {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (cs != cudaStreamCaptureStatusNone) return;
+
     if (!l2_persist_enabled || persisting_l2_max_bytes == 0) return;
     cudaStreamAttrValue attr{};
     attr.accessPolicyWindow.num_bytes = 0;

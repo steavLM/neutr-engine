@@ -1218,6 +1218,27 @@ struct GlimmerNgramSamPool {
     }
   }
 
+  // Drain all pending async SAM ingest work before entering CUDA Graph capture or
+  // launching a captured graph whose body skips wait_async_ingest() during capture.
+  inline void sync_async_ingest_before_capture(cudaStream_t stream = 0) const noexcept {
+    if (!async_ready || !async_any_pending) return;
+    if (!stream_is_capturing(stream)) {
+      wait_async_ingest_all(stream);
+    }
+    if (sam_async_stream != nullptr && !stream_is_capturing(sam_async_stream)) {
+      (void)cudaStreamSynchronize(sam_async_stream);
+      for (int32_t s = 0; s < num_slots && s < kAsyncMaxSlots; ++s) {
+        slot_async_pending[s] = false;
+        slot_waited[s]        = false;
+        slot_waited_stream[s] = nullptr;
+      }
+      for (int32_t b = 0; b < kAsyncRingSlots; ++b) {
+        buf_in_use[b] = false;
+      }
+      async_any_pending = false;
+    }
+  }
+
   static inline size_t align128(size_t n) noexcept { return (n + 127u) & ~size_t(127u); }
 
   static inline GlimmerNgramSamConfig resolve_slot0_cfg(const GlimmerNgramSamConfig& c) noexcept {
