@@ -4077,10 +4077,12 @@ void k_ple_conv_state_save(
         }
 #endif
         if (!shexp_hop_done) {
+          // Only skip x conversion when the exact quantized activation buffer is guaranteed
+          // valid right before shared-expert dispatch (never assume BF16/FP16 d_fp16_x was
+          // populated by the router, since fused M=2..16 Planar-P5/V17 routers read FP32
+          // d_mixed directly and routed MoE kernels may overwrite d_fp16_x).
           const bool skip_sh = !hd_skip_routed_moe && ((M >= 17 && L.ffn_gate_shexp.qtype == GGML_I4_H && moe_x_i4h_ready && L.ffn_gate_shexp.cols == H) ||
-                                (ffn_mixed_e4m3_ready && (L.ffn_gate_inp.qtype == GGML_FP8_MMA || is_w3_qtype(L.ffn_gate_inp.qtype) || M < 12) && is_w3_qtype(L.ffn_gate_shexp.qtype)) ||
-                                (M >= 12 && L.ffn_gate_inp.qtype == L.ffn_gate_shexp.qtype &&
-                                 L.ffn_gate_inp.qtype != GGML_NVFP4 && L.ffn_gate_inp.qtype != GGML_I4_H));
+                                (ffn_mixed_e4m3_ready && (L.ffn_gate_inp.qtype == GGML_FP8_MMA || is_w3_qtype(L.ffn_gate_inp.qtype) || M < 12) && is_w3_qtype(L.ffn_gate_shexp.qtype)));
 #ifdef STRATA_HIP_AMD
           const bool want_sh_f16 = (can_fuse_next_rms && use_prefill_hc && (!batch_seqs || is_batch_prefill) && !save_verify_bufs);
 #else

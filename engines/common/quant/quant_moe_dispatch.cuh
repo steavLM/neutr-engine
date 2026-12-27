@@ -494,10 +494,9 @@ static inline void dispatch_moe_gate_up_swiglu_grouped_cuda(
           k_moe_gate_up_swiglu_nvfp4_mma<2, P6><<<g_mma, 256, 0, stream>>>(
               gate.ptr, gate.row_bytes, gate_eb, up.ptr, up.row_bytes, up_eb,
               grp_g, grp_u, d_n_unique, grp_eid, grp_off, grp_cnt, sorted_entry,
-              K_exp, gate.rows, gate.cols, x_nv, nullptr, is_neutr, tbl, d_ex, d_tl, 0, nullptr,
+              K_exp, gate.rows, gate.cols, x_nv, const_cast<float*>(eff_down_in_s2), is_neutr, tbl, d_ex, d_tl, 0, nullptr,
               act_nv, strata_v125_moe_nv_s2(),
-              gate.p6_exp_s2, gate.p6_exp_base_off, up.p6_exp_s2, up.p6_exp_base_off, moe_ef_mma,
-              eff_down_in_s2);
+              gate.p6_exp_s2, gate.p6_exp_base_off, up.p6_exp_s2, up.p6_exp_base_off, moe_ef_mma);
         } else if (use_contig) {
           k_moe_gate_up_swiglu_nvfp4_mma<1, P6><<<g_mma, 256, 0, stream>>>(
               gate.ptr, gate.row_bytes, gate_eb, up.ptr, up.row_bytes, up_eb,

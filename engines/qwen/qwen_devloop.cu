@@ -2606,7 +2606,8 @@ void k_sdl_hist_append_step_batch(
                                   int32_t* out_tokens) {
     if (n_gen <= 0) return 0;
     const bool use_df2 = (df2.loaded && df2.enabled);
-    if ((!use_df2 && !has_mtp && !cfg.suffix_lookup) || draft_k <= 0) {
+    const bool has_verify_bak = (d_gdn_conv_bak != nullptr && d_gdn_S_bak != nullptr);
+    if ((!use_df2 && !has_mtp && !cfg.suffix_lookup) || !has_verify_bak || draft_k <= 0) {
       int32_t tok = first_tok;
       int32_t pos = start_pos;
       int32_t written = 0;
