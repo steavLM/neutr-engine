@@ -19,7 +19,7 @@ High-level release highlights — see [CHANGELOG.md](CHANGELOG.md) for full deta
 
 | Release | Highlights |
 | --- | --- |
-| **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, and `T>1` CUDA Graph capture hardening. |
+| **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, CUDA Graph capture hardening, Qwen4 `v4_s4` `W>16` fix, and fresh max-watt 4-GPU benchmarks. |
 | **`v1.5.1`** | Bit-exact GPU lossless KV & GDN compression (`NTLK`), async mid-graph arbitrary grammar delivery (`W > 1`), fail-closed `require_exact_prefix`, and calibrated ModelOpt MoE `input_scale` auto-loading. |
 | **`v1.5.0`** | Lossless Shadow Suffix (`W=16/32/64`), exact `T > 0` Exponential-Race speculative verification, Qwen4 `NVFP4_SH9` shared-expert fusion, zero-recapture VMM GPU sleep/wake, streaming prefill (`POST /v1/prefill`), and grammar-only `allowed_tools`. |
 | **`v1.4.0`–`1.4.1`** | Rolling circular `ORB1` (`10M–100M+` tok) with async auto-ingest, certified selective global-KV attention (`--selective-kv`) + 6th Lean 4 formal certificate, and deterministic host-RAM `VisionCache`. |
@@ -52,9 +52,42 @@ accelerator behind a minimal native Zig server.
 
 ## Performance
 
-**Four engines on one RTX 5090.** Muse Glimmer 1.5 30B, one request at a time,
+### NeuTR Engine `v1.6.0` Max-Watt Multi-GPU Benchmarks (2026-12-27)
+
+Fresh standalone `:8085` Lossless (`--hyperdrive lossless`) benchmarks across all
+four supported NVIDIA desktop/workstation GPUs at maximum factory/enforced TDP,
+CUDA 13.0, prefix cache off (`prefix_cache_hits = 0`), temperature `0`, medians
+of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
+`unsafe_excess_total = 0.0` verified before and after every workload.
+
+**Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (`0 B` PTX register spills across all 4 archs; `5/5` valid tool calls & `1/1` needle PASS on every GPU):**
+
+| GPU (Arch, TDP) | Prose | Code | Math | Tool call | JSON | Raw decode | TTFT prose | TTFT tool | Prefill 1K | Prefill 8K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RTX 5090** (`sm_120a`, 600W/600W) | **270.1** | **321.5** | **531.8** | **762.9** | **1,143.2** | **97.5** | **49.1 ms** | **197.7 ms** | **8.62K** | **9.60K** |
+| **RTX 4090** (`sm_89`, 600W/600W) | 129.6 | 138.9 | 250.9 | 323.6 | 491.4 | 58.2 | 142.7 ms | 729.5 ms | 2.13K | 2.65K |
+| **RTX 3090** (`sm_86`, 420W/450W) | 133.8 | 147.4 | 235.2 | 317.0 | 481.7 | 51.5 | 176.3 ms | 951.9 ms | 1.62K | 1.88K |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | 53.9 | 53.4 | 97.2 | 119.8 | 175.9 | 16.4 | 189.1 ms | 728.9 ms | 2.48K | 2.78K |
+
+**Qwen4-35B-A3B-NVFP4 + DFlash-2 (`0` spill regressions across all 4 archs; `1/1` 1.5K needle PASS & bit-exact parity on every GPU):**
+
+| GPU (Arch, TDP) | Placement (`--exec-mode`) | Raw decode | Prose | Code | Math | Prefill 2K | TTFT | Needle |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **181.2** | **296.1** | **462.8** | **371.2** | **15.50K** | **27.2 ms** | PASS |
+| **RTX 4090** (`sm_89`, 600W/600W) | `strata_tiered_cache` (24 GiB) | 61.7 | 41.4 | 25.9 | 48.5 | 1.41K | 90.6 ms | PASS |
+| **RTX 3090** (`sm_86`, 420W/450W) | `strata_tiered_cache` (24 GiB) | 89.2 | 111.8 | 164.2 | 196.6 | 731 | 153.2 ms | PASS |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 41.6 | 68.3 | 111.2 | 100.2 | 4.82K | 94.8 ms | PASS |
+
+- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090). Drivers: `580.178.04` (5090, GB10), `610.57.04` (4090), `620.73.04` (3090); RTX 3090 ran at its full 420 W factory TDP (450 W VBIOS ceiling locked inside unprivileged container).
+- **24 GiB Qwen4 tiered-cache behavior:** Because Qwen4-35B-A3B `all_in_vram` needs ~27.7 GiB VRAM, 24 GiB cards (`RTX 4090`, `RTX 3090`) automatically fall back to lossless `strata_tiered_cache` (~8,320–8,400 hot expert slots in VRAM + hybrid CPU-cold MoE overlap). Decode throughput in tiered mode depends strongly on host CPU/RAM speed (the 3090 test host used an i5-11600K while the 4090 host used a slower single-thread EPYC 7K62), whereas GPU-bound `Prefill 2K` (`1.41K` vs. `731`) and `TTFT` (`90.6 ms` vs. `153.2 ms`) reflect raw GPU compute.
+
+### Same-Machine Cross-Engine Baseline (`v1.3.0`, 2026-12-25)
+
+**Four engines on one RTX 5090 (400 W).** Muse Glimmer 1.5 30B, one request at a time,
 prefix and prompt caches off, each engine run in turn on the same machine
-(2026-12-25). Decode speed in tok/s; lower is better for first token.
+(2026-12-25; kept as our apples-to-apples cross-engine reference — `v1.6.0` numbers
+above are standalone max-watt runs on different prompts). Decode speed in tok/s;
+lower is better for first token.
 
 | Engine | Prose | Code | Math | Tool call | Raw decode | First token, prose | First token, tool call |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -21,10 +21,34 @@ This project uses [Semantic Versioning](https://semver.org/).
     - `k_nvfp4_w4a16_bf16_mma_mb_cutlass` (`M=5..16`, runtime-dispatched to `sm_8x` only): **`+4.0%..+5.6%`** (RTX 4090), **`+5.5%..+6.2%`** (RTX 3090); Blackwell (`sm_12x`) remains on the plain kernel to avoid a `-1.4%..-2.0%` GB10 regression.
     - Roofline probes: `k_probe_fp4_mma_tflops_cutlass` (**`+7.9%`**, `+137 TF` on RTX 5090) and `k_probe_bf16_mma_tflops_cutlass` (**`+5.1%`** RTX 4090, **`+4.8%`** RTX 3090).
   - Bandwidth-bound decode and 128-register-capped kernels remain untouched where A/B measurements were flat or negative.
+- **Runtime Looped-Transformer Halting Admin API (`GET`/`POST /v1/admin/loop_halt_eps`) & `/health` Telemetry:**
+  - Added admin-authenticated `GET`/`POST /v1/admin/loop_halt_eps` in `zig/src/admin_routes.zig` and `zig/src/engine.zig` (`strata_set_loop_halt_eps_schedule` C-ABI hook) allowing runtime updates and inspection of per-pass Weitzman halting thresholds (`halt_eps[0..7]`) with startup state synchronization and `/health` `loop_pack.halt_eps_enabled` / `halt_eps_by_pass` reporting.
+
+### Fixed
+
+- **Permanent Qwen4 & Muse Glimmer 1.5 CUDA Graph Capture Hardening (`engines/qwen/`, `engines/glimmer/`, `zig/`):**
+  - Eliminated concurrent `/health` stream-capture invalidation (`cudaErrorStreamCaptureInvalidated`) by caching HyperDrive, Orbital C2C, and Glimmer telemetry snapshots on the owning GPU scheduler thread outside capture so HTTP `/health` worker threads never call `cudaMemcpyAsync` or `cudaStreamSynchronize` on an actively capturing compute stream.
+  - Switched engine compute streams to `cudaStreamNonBlocking`, pre-warmed `cublas_s2` before graph capture, isolated `copy_stream` shared-expert scratch (`disp_cublas` / `disp_fp16_w` / `disp_fp16_x`), deduplicated `ev_sh_cur` fork/join guards, guarded Stream-K L2 attributes and `cudaFuncSetAttribute` carveouts against active capture, fixed `lmhead_0kl_turbo` capture-abort double-free, and added graceful eager fallback on any capture/instantiation failure.
+  - Verified live on RTX 5090 (`sm_120a`) under a `20 req/s` × `10 s` concurrent `/health` capture hammer (`200/200` HTTP 200, `max=1.35 ms`, `0` crashes, `unsafe_excess=0.0`).
+- **Qwen4 `>= 80`-SM GDN `v4_s4` Silent Early-Return for `sb > 16` (`engines/qwen/qwen_attn_gdn.cu`):**
+  - Removed the stray `sb > kMaxVerifyM` early return in `k_gdn_recurrence_batch_seqs_v4_s4` (matching `v4_s2`, as all `kMaxVerifyM`-sized shared arrays in `v4_s4` are already guarded by `pre_splines`, `do_defer_now`, and `sb <= kMaxVerifyM`). Fixes silent skipping of all 30 GDN layers during `WIDE_VERIFY_32/64` suffix bursts (`sb = 18..64`) and ragged batch prefills (`16 < len < 64`) on RTX 5090 / 4090 / 3090, restoring 100% bit-exact parity (`needle 3/3 PASS`, RTX 5090 Qwen4 code **`462.8 tok/s`**, math **`371.2 tok/s`**, `unsafe_excess = 0.0`) and reducing `sm_120a` spilling kernels (`0` regressions, `6` improved).
+
+### Verified (`v1.6.0` Max-Watt Multi-GPU Benchmarks, `unsafe_excess = 0.0`, `needle = PASS` Everywhere)
+
+- **Muse Glimmer 1.5 30B NVFP4 (`:8085` Lossless + DFlash-2, `0 B` spills across all 4 archs, `5/5` valid tool calls):**
+  - RTX 5090 (`sm_120a`, 600W): Prose **270.1** · Code **321.5** · Math **531.8** · Tool **762.9** · JSON **1,143.2** · Raw **97.5 tok/s** · Prefill 8K **9.60K tok/s**
+  - RTX 4090 (`sm_89`, 600W): Prose **129.6** · Code **138.9** · Math **250.9** · Tool **323.6** · JSON **491.4** · Raw **58.2 tok/s** · Prefill 8K **2.65K tok/s**
+  - RTX 3090 (`sm_86`, 420W): Prose **133.8** · Code **147.4** · Math **235.2** · Tool **317.0** · JSON **481.7** · Raw **51.5 tok/s** · Prefill 8K **1.88K tok/s**
+  - DGX Spark GB10 (`sm_121a`, UMA): Prose **53.9** · Code **53.4** · Math **97.2** · Tool **119.8** · JSON **175.9** · Raw **16.4 tok/s** · Prefill 8K **2.78K tok/s**
+- **Qwen4-35B-A3B-NVFP4 (`:8085` Lossless + DFlash-2, `0` spill regressions across all 4 archs, `needle PASS` 4/4):**
+  - RTX 5090 (`sm_120a`, 600W, `all_in_vram`): Raw **181.2** · Prose **296.1** · Code **462.8** · Math **371.2 tok/s** · Prefill 2K **15.50K tok/s**
+  - DGX Spark GB10 (`sm_121a`, `all_in_vram`): Raw **41.6** · Prose **68.3** · Code **111.2** · Math **100.2 tok/s** · Prefill 2K **4.82K tok/s**
+  - RTX 3090 (`sm_86`, 420W, `strata_tiered_cache`): Raw **89.2** · Prose **111.8** · Code **164.2** · Math **196.6 tok/s** · Prefill 2K **731 tok/s**
+  - RTX 4090 (`sm_89`, 600W, `strata_tiered_cache`): Raw **61.7** · Prose **41.4** · Code **25.9** · Math **48.5 tok/s** · Prefill 2K **1.41K tok/s**
 
 ### Documentation
 
-- Added **[chenglou/handwired](https://github.com/chenglou/handwired)** (Cheng Lou — affine and ReGLU neural arithmetic circuit foundations) and **Henry Zhu (`maknee`)** to `README.md` Acknowledgments, along with the 4-GPU `ptxas` A/B benchmark table and Knowledge Cartridges + `ORB1` integration guide.
+- Added high-level `What's New (v1.3 -> v1.6)` table and max-watt 4-GPU `v1.6.0` benchmark tables to `README.md`, plus **[chenglou/handwired](https://github.com/chenglou/handwired)** (Cheng Lou — affine and ReGLU neural arithmetic circuit foundations) and **Henry Zhu (`maknee`)** to Acknowledgments, the 4-GPU `ptxas` A/B benchmark table, and the Knowledge Cartridges + `ORB1` integration guide.
 
 ## [1.5.1] - 2026-12-27
 
