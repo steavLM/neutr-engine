@@ -783,10 +783,10 @@ inline cudaError_t calibrate_roofline_profile(
   const int32_t iters = 512;
 
   if (prop.major >= 12) {
-    detail::k_probe_fp4_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_fp4_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaStreamSynchronize(stream);
     cudaEventRecord(e0, stream);
-    detail::k_probe_fp4_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_fp4_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaEventRecord(e1, stream);
     cudaEventSynchronize(e1);
     float fp4_ms = 0.0f;
@@ -798,10 +798,10 @@ inline cudaError_t calibrate_roofline_profile(
   }
 
   {
-    detail::k_probe_bf16_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_bf16_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaStreamSynchronize(stream);
     cudaEventRecord(e0, stream);
-    detail::k_probe_bf16_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_bf16_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaEventRecord(e1, stream);
     cudaEventSynchronize(e1);
     float bf16_ms = 0.0f;

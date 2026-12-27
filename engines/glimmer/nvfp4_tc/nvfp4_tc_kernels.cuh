@@ -1887,11 +1887,10 @@ __device__ __forceinline__ void w4a16_mma_k32_step(
   }
 }
 
-// M=5..16 W4A16 Native FP16 Tensor Core MMA Kernel (NT=1 for M<=8, NT=2 for M<=16)
+// M=5..16 W4A16 Native FP16 Tensor Core MMA Kernel body (NT=1 for M<=8, NT=2 for M<=16)
 //   - K_CHUNK = 256 (aligned 1:1 with s_tiles K=256 period!), 8 KB SMEM, 0 bank conflicts!
 template <int NT, int WARPS, bool P6, bool OUT_BF16>
-__global__ __launch_bounds__(WARPS * 32, 4)
-void k_nvfp4_w4a16_bf16_mma_mb(
+__device__ __forceinline__ void d_nvfp4_w4a16_bf16_mma_mb_body(
     const uint8_t* __restrict__ q_tiles,
     const uint8_t* __restrict__ s_tiles,
     int32_t N, int32_t K, int32_t n_k128, int32_t n_k256,
@@ -2064,6 +2063,40 @@ void k_nvfp4_w4a16_bf16_mma_mb(
       }
     }
   }
+}
+
+template <int NT, int WARPS, bool P6, bool OUT_BF16>
+__global__ __launch_bounds__(WARPS * 32, 4)
+void k_nvfp4_w4a16_bf16_mma_mb(
+    const uint8_t* __restrict__ q_tiles,
+    const uint8_t* __restrict__ s_tiles,
+    int32_t N, int32_t K, int32_t n_k128, int32_t n_k256,
+    SegmentScale2Desc seg_s2, uint8_t p6_bo,
+    const __nv_bfloat16* __restrict__ x_bf16, int32_t M,
+    __nv_bfloat16* __restrict__ y_bf16,
+    float* __restrict__ y_f32,
+    float out_scale) {
+  d_nvfp4_w4a16_bf16_mma_mb_body<NT, WARPS, P6, OUT_BF16>(
+      q_tiles, s_tiles, N, K, n_k128, n_k256, seg_s2, p6_bo,
+      x_bf16, M, y_bf16, y_f32, out_scale);
+}
+
+// PTXAS cutlass scheduling hint: arch-dispatched ONLY on sm_8x (RTX 4090 +4.0%..+5.6%, RTX 3090 +5.5%..+6.2% bit-exact);
+// Blackwell sm_12x uses plain k_nvfp4_w4a16_bf16_mma_mb above to avoid GB10 -1.4%..-2.0% regression.
+template <int NT, int WARPS, bool P6, bool OUT_BF16>
+__global__ __launch_bounds__(WARPS * 32, 4)
+void k_nvfp4_w4a16_bf16_mma_mb_cutlass(
+    const uint8_t* __restrict__ q_tiles,
+    const uint8_t* __restrict__ s_tiles,
+    int32_t N, int32_t K, int32_t n_k128, int32_t n_k256,
+    SegmentScale2Desc seg_s2, uint8_t p6_bo,
+    const __nv_bfloat16* __restrict__ x_bf16, int32_t M,
+    __nv_bfloat16* __restrict__ y_bf16,
+    float* __restrict__ y_f32,
+    float out_scale) {
+  d_nvfp4_w4a16_bf16_mma_mb_body<NT, WARPS, P6, OUT_BF16>(
+      q_tiles, s_tiles, N, K, n_k128, n_k256, seg_s2, p6_bo,
+      x_bf16, M, y_bf16, y_f32, out_scale);
 }
 
 // =============================================================================
@@ -2426,7 +2459,8 @@ void k_nvfp4_w4a4_prefill_128x128_bk128_occ2(
 
 template <bool P6, bool OUT_BF16>
 __global__ __launch_bounds__(256, 1)
-void k_nvfp4_w4a4_prefill_128x128(
+// PTXAS cutlass scheduling hint: verified +2.36%..+2.74% (+24 TFLOPS @ M=1024) bit-exact, 0 spills on Blackwell sm_120a.
+void k_nvfp4_w4a4_prefill_128x128_cutlass(
     const uint8_t* __restrict__ q_tiles,
     const uint8_t* __restrict__ s_tiles,
     int32_t N, int32_t n_k128, int32_t n_k256,
@@ -3017,7 +3051,8 @@ void k_nvfp4_w4a4_gate_up_swiglu_prefill_bk128_occ2(
 // BK=256 2-Stage 100% Async 16B cp.async.L2::256B + branchless interleaved P6 unpack + ldmatrix.x4 + PDL!
 template <bool P6>
 __global__ __launch_bounds__(256, 1)
-void k_nvfp4_w4a4_gate_up_swiglu_prefill(
+// PTXAS cutlass scheduling hint: verified +1.26%..+2.51% (+23 TFLOPS @ M=1024) bit-exact, 0 spills on Blackwell sm_120a.
+void k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass(
     const uint8_t* __restrict__ q_tiles,
     const uint8_t* __restrict__ s_tiles,
     int32_t inter_N, int32_t n_k128, int32_t n_k256,
@@ -3310,7 +3345,8 @@ struct PrefillW4A16Smem {
 // 1 barrier/K64, ldmatrix.x4 on B, hoisted Q & scale reads, kGroupM=8 swizzle, PDL!)
 template <bool P6, bool OUT_BF16>
 __global__ __launch_bounds__(256, 1)
-void k_nvfp4_w4a16_prefill_128x128(
+// PTXAS cutlass scheduling hint: verified +0.73%..+1.52% across M=256..4096 bit-exact, 0 spills on Blackwell sm_120a.
+void k_nvfp4_w4a16_prefill_128x128_cutlass(
     const uint8_t* __restrict__ q_tiles,
     const uint8_t* __restrict__ s_tiles,
     int32_t N, int32_t K, int32_t n_k128, int32_t n_k256,

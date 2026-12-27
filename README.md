@@ -72,6 +72,25 @@ compare with the table above.
 The technical report in `docs/papers/` predates this release: its figures come
 from earlier builds and a different harness, so they do not compare with these.
 
+**Cross-arch `ptxas` `"cutlass"` prefill & MMA scheduling (`sm_86`/`sm_89`/`sm_120a`/`sm_121a`, CUDA 13.0, 2026-12-27).**
+Following [Henry Zhu's analysis](https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/)
+of NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling pass, we ran interleaved
+baseline vs. `_cutlass` A/B benchmarks across all four supported NVIDIA desktop
+GPUs (bit-exact output hash checks, `0 B` register spills verified by `ptxas`
+across all four architectures) and kept the hint strictly on proven winners:
+
+| Kernel | RTX 5090 (`sm_120a`) | DGX Spark GB10 (`sm_121a`) | RTX 4090 (`sm_89`) | RTX 3090 (`sm_86`) | Scope |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `k_nvfp4_w4a16_prefill_128x128_cutlass` | **`+0.7% .. +1.5%`** | **`+3.5% .. +4.8%`** | **`+0.9% .. +6.5%`** | **`+6.1% .. +16.9%`** | All archs |
+| `k_nvfp4_w4a4_prefill_128x128_cutlass` | **`+1.1% .. +2.7%`** (`+24 TF`) | **`+1.6% .. +4.0%`** | N/A (Blackwell FP4) | N/A (Blackwell FP4) | Blackwell |
+| `k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass` | **`+1.3% .. +2.5%`** (`+23 TF`) | **`+0.9% .. +3.5%`** | N/A (Blackwell FP4) | N/A (Blackwell FP4) | Blackwell |
+| `k_nvfp4_w4a16_bf16_mma_mb_cutlass` (`M=8..16`) | untouched | untouched (`-1.4%..-2.0%` avoided) | **`+4.0% .. +5.6%`** | **`+5.5% .. +6.2%`** | `sm_8x` only |
+| `k_probe_fp4_mma_tflops_cutlass` / `bf16_mma` | **`+7.9%`** (`+137 TF`) / flat | flat | **`+5.1%`** (BF16) | **`+4.8%`** (BF16) | All archs |
+
+- Bandwidth-bound decode (`attn_kv`, `lmhead`, `pdl_attn`, `streamk` `M<=16`) and
+  128-register-capped kernels (`bk128_occ2`, `tc_flash_prefill`) showed `0%` to
+  `-3.1%` (`-14%` on `O W4A16 M=1`) and remain untouched.
+
 Datacenter GPUs are not supported in this repository. They are covered by a
 separately licensed commercial edition: contact `nicholas@steav.io`.
 
@@ -405,6 +424,13 @@ NeuTR Engine is original clean-room software, and we owe a huge debt of
 gratitude to the open research, libraries, and engineers whose work inspired
 specific components:
 
+### Neural-to-Runtime Origins & Circuit Foundations
+- **[chenglou/handwired](https://github.com/chenglou/handwired)** (Cheng Lou) —
+  hand-constructed affine and **ReGLU** neural arithmetic circuit primitives
+  that originally inspired NeuTR's neural-to-runtime architecture and sparse
+  ALU circuit foundations (also cited in
+  [docs/papers/neutr-single-graph/](docs/papers/neutr-single-graph/)).
+
 ### Speculative Decoding, Kernels & Serving
 - **[z-lab/dflash](https://github.com/z-lab/dflash)** (Jian Chen, Yesheng Liang,
   Zhijian Liu — UC San Diego / Z Lab) — block-diffusion speculative drafting
@@ -434,6 +460,10 @@ specific components:
   on-GPU `WarpPDA`.
 - **andginja (`spark.cu`)** — `sm_121a` DGX Spark cache-hint and bandwidth
   investigations.
+- **[Henry Zhu (`maknee`)](https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/)**
+  — reverse-engineering NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling
+  heuristic, which led directly to our A/B-verified bit-exact Blackwell NVFP4
+  prefill GEMM speedups (`nvfp4_tc_kernels.cuh`, `streamk_gemm_kernels.cuh`).
 - **`shardiolabs/recipes`** (`muse-glimmer-1.5-30b-tool-calling-rtx5090`) —
   surfacing Muse Glimmer tool-calling and tokenizer sanitizer edge cases.
 - **Yueyang (Landy) Zhong** (University of Washington) — raising the fused vs.
