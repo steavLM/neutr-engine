@@ -29,6 +29,7 @@ pub const MAX_TOTAL_FRAMES: usize = 65536;
 pub const MAX_TOTAL_POOL_BYTES: usize = 16 * 1024 * 1024;
 pub const COMPACT_THRESHOLD_FRAMES: usize = 4096;
 pub const MASK_CACHE_CAPACITY: usize = 256;
+pub const SHARED_MASK_CACHE_CAPACITY: usize = 512;
 
 pub const CfgError = error{
     InvalidGrammarSyntax,
@@ -79,6 +80,8 @@ pub const CompiledGrammar = struct {
     term_nullable: []bool,
     lit_arena: []u8,
     regexes: []CompiledRegex,
+    allowed_bytes: [256]bool,
+    has_disallowed_bytes: bool,
     aug_start_rule: u32,
     aug_start_prod: u32,
 
@@ -475,6 +478,24 @@ pub const GrammarBuilder = struct {
             }
         }
 
+        var allowed_bytes: [256]bool = [_]bool{false} ** 256;
+        for (terminals) |term| {
+            switch (term) {
+                .literal => |lit| {
+                    for (lit) |b| allowed_bytes[b] = true;
+                },
+                .byte_set => |bs| bs.fillBools(&allowed_bytes),
+                .regex => |rx_idx| owned_regexes[rx_idx].collectAllBytes(&allowed_bytes),
+            }
+        }
+        var has_disallowed_bytes = false;
+        for (allowed_bytes) |ok| {
+            if (!ok) {
+                has_disallowed_bytes = true;
+                break;
+            }
+        }
+
         const aug_prod = rules[aug_rule].prod_off;
         return .{
             .allocator = self.allocator,
@@ -485,6 +506,8 @@ pub const GrammarBuilder = struct {
             .term_nullable = term_nullable,
             .lit_arena = owned_lit_arena,
             .regexes = owned_regexes,
+            .allowed_bytes = allowed_bytes,
+            .has_disallowed_bytes = has_disallowed_bytes,
             .aug_start_rule = aug_rule,
             .aug_start_prod = aug_prod,
         };
@@ -1545,7 +1568,21 @@ const Frame = struct {
     exp_terms_off: u32,
     exp_terms_len: u32,
     is_accepting: bool,
+    hash_valid: bool = false,
     summary_hash: [16]u8,
+};
+
+const CanonItem = struct {
+    is_self: u8,
+    prod_id: u32,
+    dot: u16,
+    origin_hash: [16]u8,
+};
+
+const CanonScan = struct {
+    term_id: u32,
+    sub_state: u32,
+    origin_hash: [16]u8,
 };
 
 const ArenaMark = struct {
@@ -1555,78 +1592,327 @@ const ArenaMark = struct {
     exp_terms_len: usize,
 };
 
-const CfgMaskCacheEntry = struct {
+pub const CfgMaskCacheEntry = struct {
     valid: bool = false,
     hash: [16]u8 = .{0} ** 16,
     vocab_ptr: usize = 0,
     bitmap_words: usize = 0,
-    allowed_count: usize = 0,
+    allowed_count: u32 = 0,
     all_ones: bool = false,
-    last_use: u64 = 0,
+    mask_wyhash: u64 = 0,
     bits: []u32 = &.{},
+    hash_next: i16 = -1,
+    hash_bucket: u16 = 0,
+    lru_prev: i16 = -1,
+    lru_next: i16 = -1,
 };
 
-const CfgMaskCache = struct {
-    entries: [MASK_CACHE_CAPACITY]CfgMaskCacheEntry = [_]CfgMaskCacheEntry{.{}} ** MASK_CACHE_CAPACITY,
-    tick: u64 = 0,
+fn CfgMaskCacheImpl(comptime CAP: usize) type {
+    comptime {
+        std.debug.assert(CAP > 0 and CAP <= 4096);
+        std.debug.assert((CAP & (CAP - 1)) == 0);
+    }
+    const BUCKET_COUNT: usize = CAP * 2;
+    return struct {
+        const Self = @This();
 
-    fn deinit(self: *CfgMaskCache, allocator: std.mem.Allocator) void {
-        for (&self.entries) |*e| {
-            if (e.bits.len > 0) allocator.free(e.bits);
-            e.* = .{};
+        entries: [CAP]CfgMaskCacheEntry = [_]CfgMaskCacheEntry{.{}} ** CAP,
+        buckets: [BUCKET_COUNT]i16 = [_]i16{-1} ** BUCKET_COUNT,
+        lru_head: i16 = -1,
+        lru_tail: i16 = -1,
+        free_head: i16 = -1,
+        next_fresh: u16 = 0,
+        used_count: u16 = 0,
+
+        fn hashBucket(hash: [16]u8, vocab_ptr: usize, bitmap_words: usize) u16 {
+            const lo = std.mem.readInt(u64, hash[0..8], .little);
+            const hi = std.mem.readInt(u64, hash[8..16], .little);
+            var x: u64 = lo ^ (hi *% 0x9E37_79B9_7F4A_7C15);
+            x ^= @as(u64, vocab_ptr) *% 0xBF58_476D_1CE4_E5B9;
+            x ^= @as(u64, bitmap_words) *% 0x94D0_49BB_1331_11EB;
+            x ^= x >> 30;
+            x *%= 0xBF58_476D_1CE4_E5B9;
+            x ^= x >> 27;
+            return @intCast(x & (BUCKET_COUNT - 1));
         }
+
+        fn unlinkLru(self: *Self, idx: i16) void {
+            const e = &self.entries[@intCast(idx)];
+            if (e.lru_prev != -1) {
+                self.entries[@intCast(e.lru_prev)].lru_next = e.lru_next;
+            } else {
+                self.lru_head = e.lru_next;
+            }
+            if (e.lru_next != -1) {
+                self.entries[@intCast(e.lru_next)].lru_prev = e.lru_prev;
+            } else {
+                self.lru_tail = e.lru_prev;
+            }
+            e.lru_prev = -1;
+            e.lru_next = -1;
+        }
+
+        fn pushLruFront(self: *Self, idx: i16) void {
+            const e = &self.entries[@intCast(idx)];
+            e.lru_prev = -1;
+            e.lru_next = self.lru_head;
+            if (self.lru_head != -1) {
+                self.entries[@intCast(self.lru_head)].lru_prev = idx;
+            } else {
+                self.lru_tail = idx;
+            }
+            self.lru_head = idx;
+        }
+
+        fn touchLru(self: *Self, idx: i16) void {
+            if (self.lru_head == idx) return;
+            self.unlinkLru(idx);
+            self.pushLruFront(idx);
+        }
+
+        fn unlinkHash(self: *Self, idx: i16) void {
+            const b = self.entries[@intCast(idx)].hash_bucket;
+            var cur = self.buckets[b];
+            var prev: i16 = -1;
+            while (cur != -1) {
+                const next = self.entries[@intCast(cur)].hash_next;
+                if (cur == idx) {
+                    if (prev == -1) {
+                        self.buckets[b] = next;
+                    } else {
+                        self.entries[@intCast(prev)].hash_next = next;
+                    }
+                    self.entries[@intCast(idx)].hash_next = -1;
+                    return;
+                }
+                prev = cur;
+                cur = next;
+            }
+        }
+
+        fn pushHash(self: *Self, idx: i16, b: u16) void {
+            const e = &self.entries[@intCast(idx)];
+            e.hash_bucket = b;
+            e.hash_next = self.buckets[b];
+            self.buckets[b] = idx;
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            for (&self.entries) |*e| {
+                if (e.bits.len > 0) allocator.free(e.bits);
+                e.* = .{};
+            }
+            self.buckets = [_]i16{-1} ** BUCKET_COUNT;
+            self.lru_head = -1;
+            self.lru_tail = -1;
+            self.free_head = -1;
+            self.next_fresh = 0;
+            self.used_count = 0;
+        }
+
+        pub fn lookup(self: *Self, hash: [16]u8, vocab_ptr: usize, bitmap_words: usize) ?*CfgMaskCacheEntry {
+            const b = hashBucket(hash, vocab_ptr, bitmap_words);
+            var cur = self.buckets[b];
+            while (cur != -1) {
+                const e = &self.entries[@intCast(cur)];
+                if (e.valid and e.vocab_ptr == vocab_ptr and e.bitmap_words == bitmap_words and
+                    std.mem.eql(u8, &e.hash, &hash))
+                {
+                    self.touchLru(cur);
+                    return e;
+                }
+                cur = e.hash_next;
+            }
+            return null;
+        }
+
+        pub fn insertWithHash(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            hash: [16]u8,
+            vocab_ptr: usize,
+            bits: []const u32,
+            allowed_count: usize,
+            all_ones: bool,
+            mask_wyhash: u64,
+        ) !void {
+            const b = hashBucket(hash, vocab_ptr, bits.len);
+            var cur = self.buckets[b];
+            while (cur != -1) {
+                const e = &self.entries[@intCast(cur)];
+                if (e.valid and e.vocab_ptr == vocab_ptr and e.bitmap_words == bits.len and
+                    std.mem.eql(u8, &e.hash, &hash))
+                {
+                    @memcpy(e.bits, bits);
+                    e.allowed_count = @intCast(allowed_count);
+                    e.all_ones = all_ones;
+                    e.mask_wyhash = mask_wyhash;
+                    self.touchLru(cur);
+                    return;
+                }
+                cur = e.hash_next;
+            }
+
+            const slot_idx: i16 = blk: {
+                if (self.free_head != -1) {
+                    const idx = self.free_head;
+                    self.free_head = self.entries[@intCast(idx)].lru_next;
+                    self.entries[@intCast(idx)].lru_next = -1;
+                    break :blk idx;
+                }
+                if (self.next_fresh < CAP) {
+                    const idx: i16 = @intCast(self.next_fresh);
+                    self.next_fresh += 1;
+                    break :blk idx;
+                }
+                break :blk self.lru_tail;
+            };
+
+            const slot = &self.entries[@intCast(slot_idx)];
+            if (slot.valid) {
+                self.unlinkHash(slot_idx);
+                self.unlinkLru(slot_idx);
+                slot.valid = false;
+                self.used_count -= 1;
+            }
+
+            if (slot.bits.len != bits.len) {
+                if (slot.bits.len > 0) allocator.free(slot.bits);
+                slot.bits = &.{};
+                slot.bits = allocator.alloc(u32, bits.len) catch |err| {
+                    slot.lru_next = self.free_head;
+                    self.free_head = slot_idx;
+                    return err;
+                };
+            }
+
+            @memcpy(slot.bits, bits);
+            slot.valid = true;
+            slot.hash = hash;
+            slot.vocab_ptr = vocab_ptr;
+            slot.bitmap_words = bits.len;
+            slot.allowed_count = @intCast(allowed_count);
+            slot.all_ones = all_ones;
+            slot.mask_wyhash = mask_wyhash;
+            self.pushHash(slot_idx, b);
+            self.pushLruFront(slot_idx);
+            self.used_count += 1;
+        }
+
+        pub fn insert(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            hash: [16]u8,
+            vocab_ptr: usize,
+            bits: []const u32,
+            allowed_count: usize,
+            all_ones: bool,
+        ) !void {
+            const wy = std.hash.Wyhash.hash(rx_mod.MASK_WYHASH_SEED, std.mem.sliceAsBytes(bits));
+            try self.insertWithHash(allocator, hash, vocab_ptr, bits, allowed_count, all_ones, wy);
+        }
+    };
+}
+
+const CfgMaskCache = CfgMaskCacheImpl(MASK_CACHE_CAPACITY);
+
+pub const SharedCfgMaskCache = struct {
+    mu: std.Thread.Mutex = .{},
+    allocator: std.mem.Allocator,
+    cache: CfgMaskCacheImpl(SHARED_MASK_CACHE_CAPACITY) = .{},
+
+    pub fn init(allocator: std.mem.Allocator) SharedCfgMaskCache {
+        return .{ .allocator = allocator };
     }
 
-    fn lookup(self: *CfgMaskCache, hash: [16]u8, vocab_ptr: usize, bitmap_words: usize) ?*CfgMaskCacheEntry {
-        for (&self.entries) |*e| {
-            if (e.valid and e.vocab_ptr == vocab_ptr and e.bitmap_words == bitmap_words and
-                std.mem.eql(u8, &e.hash, &hash))
-            {
-                self.tick += 1;
-                e.last_use = self.tick;
-                return e;
-            }
+    pub fn deinit(self: *SharedCfgMaskCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.cache.deinit(self.allocator);
+    }
+
+    pub fn lookupCopy(
+        self: *SharedCfgMaskCache,
+        hash: [16]u8,
+        vocab_ptr: usize,
+        out_words: []u32,
+    ) ?rx_mod.MaskFillResult {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.cache.lookup(hash, vocab_ptr, out_words.len)) |hit| {
+            @memcpy(out_words, hit.bits);
+            return .{
+                .allowed_count = hit.allowed_count,
+                .mask_wyhash = hit.mask_wyhash,
+                .all_ones = hit.all_ones,
+            };
         }
         return null;
     }
 
-    fn insert(
-        self: *CfgMaskCache,
-        allocator: std.mem.Allocator,
+    pub fn isAllOnes(self: *SharedCfgMaskCache, hash: [16]u8, vocab_ptr: usize, bitmap_words: usize) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.cache.lookup(hash, vocab_ptr, bitmap_words)) |hit| {
+            return hit.all_ones;
+        }
+        return false;
+    }
+
+    pub fn insert(
+        self: *SharedCfgMaskCache,
         hash: [16]u8,
         vocab_ptr: usize,
         bits: []const u32,
-        allowed_count: usize,
-        all_ones: bool,
+        res: rx_mod.MaskFillResult,
     ) !void {
-        var victim: usize = 0;
-        var oldest: u64 = std.math.maxInt(u64);
-        for (&self.entries, 0..) |*e, i| {
-            if (!e.valid) {
-                victim = i;
-                break;
-            }
-            if (e.last_use < oldest) {
-                oldest = e.last_use;
-                victim = i;
-            }
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.cache.insertWithHash(
+            self.allocator,
+            hash,
+            vocab_ptr,
+            bits,
+            res.allowed_count,
+            res.all_ones,
+            res.mask_wyhash,
+        );
+    }
+};
+
+/// Reference-counted compiled CFG + thread-safe regex-DFA synchronization and
+/// warmed 512-entry cross-request mask cache.
+pub const SharedCompiledGrammar = struct {
+    allocator: std.mem.Allocator,
+    refs: std.atomic.Value(u32),
+    grammar_mu: std.Thread.Mutex = .{},
+    grammar: CompiledGrammar,
+    shared_cache: SharedCfgMaskCache,
+
+    /// Transfers ownership of `grammar` into a ref-counted handle (refs = 1).
+    /// On allocation failure, caller retains ownership of `grammar`.
+    pub fn create(allocator: std.mem.Allocator, grammar: CompiledGrammar) !*SharedCompiledGrammar {
+        const ptr = try allocator.create(SharedCompiledGrammar);
+        ptr.* = .{
+            .allocator = allocator,
+            .refs = std.atomic.Value(u32).init(1),
+            .grammar = grammar,
+            .shared_cache = SharedCfgMaskCache.init(allocator),
+        };
+        return ptr;
+    }
+
+    pub fn acquire(self: *SharedCompiledGrammar) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *SharedCompiledGrammar) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            self.shared_cache.deinit();
+            self.grammar.deinit();
+            alloc.destroy(self);
         }
-        const slot = &self.entries[victim];
-        if (slot.bits.len != bits.len) {
-            if (slot.bits.len > 0) allocator.free(slot.bits);
-            slot.bits = &.{};
-            slot.valid = false;
-            slot.bits = try allocator.alloc(u32, bits.len);
-        }
-        @memcpy(slot.bits, bits);
-        self.tick += 1;
-        slot.valid = true;
-        slot.hash = hash;
-        slot.vocab_ptr = vocab_ptr;
-        slot.bitmap_words = bits.len;
-        slot.allowed_count = allowed_count;
-        slot.all_ones = all_ones;
-        slot.last_use = self.tick;
     }
 };
 
@@ -1645,6 +1931,8 @@ pub const EarleyEvaluator = struct {
     allocator: std.mem.Allocator,
     grammar: *CompiledGrammar,
     owns_grammar: bool,
+    shared_grammar: ?*SharedCompiledGrammar = null,
+    shared_mask_cache: ?*SharedCfgMaskCache = null,
 
     // Persistent parent-linked Earley chart arena (committed prefix + speculative tail)
     frames: std.ArrayListUnmanaged(Frame) = .{},
@@ -1660,13 +1948,17 @@ pub const EarleyEvaluator = struct {
     hash_computations: usize = 0,
     compaction_attempts: usize = 0,
 
-    // Reusable per-step deduplication scratch buffers (zero per-byte heap allocs)
+    // Reusable per-step deduplication & structural-hash scratch buffers (zero per-byte heap allocs)
     scratch_items: std.ArrayListUnmanaged(EarleyItem) = .{},
     scratch_item_set: std.AutoHashMapUnmanaged(EarleyItem, void) = .{},
     scratch_scans: std.ArrayListUnmanaged(ActiveScan) = .{},
     scratch_scan_set: std.AutoHashMapUnmanaged(ActiveScan, void) = .{},
     scratch_exp_terms: std.ArrayListUnmanaged(u32) = .{},
     scratch_exp_set: std.AutoHashMapUnmanaged(u32, void) = .{},
+    hash_items_scratch: std.ArrayListUnmanaged(CanonItem) = .{},
+    hash_scans_scratch: std.ArrayListUnmanaged(CanonScan) = .{},
+    hash_bytes_scratch: std.ArrayListUnmanaged(u8) = .{},
+    hash_work_stack: std.ArrayListUnmanaged(u32) = .{},
 
     mask_cache: CfgMaskCache = .{},
 
@@ -1703,6 +1995,37 @@ pub const EarleyEvaluator = struct {
         return self;
     }
 
+    /// Creates an evaluator backed by a ref-counted `SharedCompiledGrammar` with
+    /// thread-safe regex-DFA synchronization and cross-request warmed mask cache.
+    pub fn initShared(allocator: std.mem.Allocator, shared: *SharedCompiledGrammar) CfgError!EarleyEvaluator {
+        shared.acquire();
+        var self = EarleyEvaluator{
+            .allocator = allocator,
+            .grammar = &shared.grammar,
+            .owns_grammar = false,
+            .shared_grammar = shared,
+            .shared_mask_cache = &shared.shared_cache,
+        };
+        errdefer self.deinit();
+
+        self.clearScratch();
+        const start_item = EarleyItem{
+            .prod_id = shared.grammar.aug_start_prod,
+            .dot = 0,
+            .origin = 0,
+        };
+        try self.addScratchItem(start_item);
+        const s0 = try self.finalizeFrame(0, true);
+        self.committed_state = s0;
+        self.committed_mark = self.mark();
+        return self;
+    }
+
+    /// Attaches an optional thread-safe shared mask cache consulted on thread-local misses.
+    pub fn attachSharedMaskCache(self: *EarleyEvaluator, shared_cache: ?*SharedCfgMaskCache) void {
+        self.shared_mask_cache = shared_cache;
+    }
+
     pub fn deinit(self: *EarleyEvaluator) void {
         self.frames.deinit(self.allocator);
         self.items_pool.deinit(self.allocator);
@@ -1714,8 +2037,15 @@ pub const EarleyEvaluator = struct {
         self.scratch_scan_set.deinit(self.allocator);
         self.scratch_exp_terms.deinit(self.allocator);
         self.scratch_exp_set.deinit(self.allocator);
+        self.hash_items_scratch.deinit(self.allocator);
+        self.hash_scans_scratch.deinit(self.allocator);
+        self.hash_bytes_scratch.deinit(self.allocator);
+        self.hash_work_stack.deinit(self.allocator);
         self.mask_cache.deinit(self.allocator);
-        if (self.owns_grammar) {
+        if (self.shared_grammar) |sh| {
+            sh.release();
+            self.shared_grammar = null;
+        } else if (self.owns_grammar) {
             self.grammar.deinit();
             self.allocator.destroy(self.grammar);
         }
@@ -1723,6 +2053,14 @@ pub const EarleyEvaluator = struct {
 
     pub inline fn cloneCursor(self: *const EarleyEvaluator) EarleyCursor {
         return .{ .state = self.committed_state, .finished = self.finished };
+    }
+
+    /// Returns the 128-bit structural summary hash of `state` when already computed.
+    pub inline fn frameSummaryHash(self: *const EarleyEvaluator, state: u32) ?[16]u8 {
+        if (state >= self.frames.items.len) return null;
+        const f = self.frames.items[state];
+        if (!f.hash_valid) return null;
+        return f.summary_hash;
     }
 
     inline fn mark(self: *const EarleyEvaluator) ArenaMark {
@@ -1902,12 +2240,6 @@ pub const EarleyEvaluator = struct {
             return error.GrammarComplexityExceeded;
         }
 
-        // Compute deterministic 128-bit structural bisimulation hash only for retained frames
-        const summary_hash: [16]u8 = if (compute_hash)
-            try self.computeSummaryHash(new_state_id, is_acc)
-        else
-            .{0} ** 16;
-
         const saved_mark = self.mark();
         errdefer self.rewindTo(saved_mark);
 
@@ -1932,39 +2264,76 @@ pub const EarleyEvaluator = struct {
             .exp_terms_off = exp_off,
             .exp_terms_len = exp_len,
             .is_accepting = is_acc,
-            .summary_hash = summary_hash,
+            .hash_valid = false,
+            .summary_hash = .{0} ** 16,
         });
+        if (compute_hash) {
+            _ = try self.ensureFrameSummaryHash(id);
+        }
         return id;
     }
 
-    fn computeSummaryHash(self: *EarleyEvaluator, new_state_id: u32, is_acc: bool) ![16]u8 {
-        self.hash_computations += 1;
-        // Canonical ordering of items & scans using origin's summary hash (not raw frame index)
-        const CanonItem = struct {
-            is_self: u8,
-            prod_id: u32,
-            dot: u16,
-            origin_hash: [16]u8,
-        };
-        const CanonScan = struct {
-            term_id: u32,
-            sub_state: u32,
-            origin_hash: [16]u8,
-        };
+    /// Lazily computes `summary_hash` for `root_fid` and only the strictly
+    /// reachable unhashed origin frames it depends on (post-order iterative DAG
+    /// walk; origins strictly decrease so termination is guaranteed).
+    fn ensureFrameSummaryHash(self: *EarleyEvaluator, root_fid: u32) CfgError![16]u8 {
+        if (self.frames.items[root_fid].hash_valid) {
+            return self.frames.items[root_fid].summary_hash;
+        }
+        self.hash_work_stack.clearRetainingCapacity();
+        try self.hash_work_stack.append(self.allocator, root_fid);
+        while (self.hash_work_stack.items.len > 0) {
+            const fid = self.hash_work_stack.items[self.hash_work_stack.items.len - 1];
+            if (self.frames.items[fid].hash_valid) {
+                _ = self.hash_work_stack.pop();
+                continue;
+            }
+            const f = self.frames.items[fid];
+            var pushed_dep = false;
+            const items = self.items_pool.items[f.items_off .. f.items_off + f.items_len];
+            for (items) |it| {
+                if (it.origin != fid and !self.frames.items[it.origin].hash_valid) {
+                    try self.hash_work_stack.append(self.allocator, it.origin);
+                    pushed_dep = true;
+                }
+            }
+            const scans = self.scans_pool.items[f.scans_off .. f.scans_off + f.scans_len];
+            for (scans) |sc| {
+                if (!self.frames.items[sc.origin].hash_valid) {
+                    try self.hash_work_stack.append(self.allocator, sc.origin);
+                    pushed_dep = true;
+                }
+            }
+            if (!pushed_dep) {
+                _ = self.hash_work_stack.pop();
+                const h = try self.computeSummaryHashForFrame(fid);
+                self.frames.items[fid].summary_hash = h;
+                self.frames.items[fid].hash_valid = true;
+            }
+        }
+        return self.frames.items[root_fid].summary_hash;
+    }
 
-        var citems = std.ArrayListUnmanaged(CanonItem){};
-        defer citems.deinit(self.allocator);
-        try citems.ensureTotalCapacity(self.allocator, self.scratch_items.items.len);
-        for (self.scratch_items.items) |it| {
-            if (it.origin == new_state_id) {
-                citems.appendAssumeCapacity(.{
+    /// Computes a deterministic 128-bit dual-seed Wyhash bisimulation digest
+    /// for frame `fid` using reusable scratch buffers (zero per-byte heap allocs).
+    fn computeSummaryHashForFrame(self: *EarleyEvaluator, fid: u32) CfgError![16]u8 {
+        self.hash_computations += 1;
+        const f = self.frames.items[fid];
+        const items = self.items_pool.items[f.items_off .. f.items_off + f.items_len];
+        const scans = self.scans_pool.items[f.scans_off .. f.scans_off + f.scans_len];
+
+        self.hash_items_scratch.clearRetainingCapacity();
+        try self.hash_items_scratch.ensureTotalCapacity(self.allocator, items.len);
+        for (items) |it| {
+            if (it.origin == fid) {
+                self.hash_items_scratch.appendAssumeCapacity(.{
                     .is_self = 1,
                     .prod_id = it.prod_id,
                     .dot = it.dot,
                     .origin_hash = .{0} ** 16,
                 });
             } else {
-                citems.appendAssumeCapacity(.{
+                self.hash_items_scratch.appendAssumeCapacity(.{
                     .is_self = 0,
                     .prod_id = it.prod_id,
                     .dot = it.dot,
@@ -1972,7 +2341,7 @@ pub const EarleyEvaluator = struct {
                 });
             }
         }
-        std.sort.pdq(CanonItem, citems.items, {}, struct {
+        std.sort.pdq(CanonItem, self.hash_items_scratch.items, {}, struct {
             fn lessThan(_: void, a: CanonItem, b: CanonItem) bool {
                 if (a.is_self != b.is_self) return a.is_self < b.is_self;
                 if (a.prod_id != b.prod_id) return a.prod_id < b.prod_id;
@@ -1981,17 +2350,16 @@ pub const EarleyEvaluator = struct {
             }
         }.lessThan);
 
-        var cscans = std.ArrayListUnmanaged(CanonScan){};
-        defer cscans.deinit(self.allocator);
-        try cscans.ensureTotalCapacity(self.allocator, self.scratch_scans.items.len);
-        for (self.scratch_scans.items) |sc| {
-            cscans.appendAssumeCapacity(.{
+        self.hash_scans_scratch.clearRetainingCapacity();
+        try self.hash_scans_scratch.ensureTotalCapacity(self.allocator, scans.len);
+        for (scans) |sc| {
+            self.hash_scans_scratch.appendAssumeCapacity(.{
                 .term_id = sc.term_id,
                 .sub_state = sc.sub_state,
                 .origin_hash = self.frames.items[sc.origin].summary_hash,
             });
         }
-        std.sort.pdq(CanonScan, cscans.items, {}, struct {
+        std.sort.pdq(CanonScan, self.hash_scans_scratch.items, {}, struct {
             fn lessThan(_: void, a: CanonScan, b: CanonScan) bool {
                 if (a.term_id != b.term_id) return a.term_id < b.term_id;
                 if (a.sub_state != b.sub_state) return a.sub_state < b.sub_state;
@@ -1999,26 +2367,39 @@ pub const EarleyEvaluator = struct {
             }
         }.lessThan);
 
-        var hasher = std.crypto.hash.Blake3.init(.{});
-        const acc_byte = [_]u8{if (is_acc) 1 else 0};
-        hasher.update(&acc_byte);
-        const icnt = std.mem.asBytes(&@as(u32, @intCast(citems.items.len)));
-        hasher.update(icnt);
-        for (citems.items) |ci| {
-            hasher.update(&[_]u8{ci.is_self});
-            hasher.update(std.mem.asBytes(&ci.prod_id));
-            hasher.update(std.mem.asBytes(&ci.dot));
-            hasher.update(&ci.origin_hash);
+        const total_bytes = 1 + 4 + self.hash_items_scratch.items.len * 23 +
+            4 + self.hash_scans_scratch.items.len * 24;
+        self.hash_bytes_scratch.clearRetainingCapacity();
+        try self.hash_bytes_scratch.ensureTotalCapacity(self.allocator, total_bytes);
+        self.hash_bytes_scratch.items.len = total_bytes;
+        const buf = self.hash_bytes_scratch.items;
+
+        var off: usize = 0;
+        buf[off] = if (f.is_accepting) 1 else 0;
+        off += 1;
+        std.mem.writeInt(u32, buf[off..][0..4], @intCast(self.hash_items_scratch.items.len), .little);
+        off += 4;
+        for (self.hash_items_scratch.items) |ci| {
+            buf[off] = ci.is_self;
+            std.mem.writeInt(u32, buf[off + 1 ..][0..4], ci.prod_id, .little);
+            std.mem.writeInt(u16, buf[off + 5 ..][0..2], ci.dot, .little);
+            @memcpy(buf[off + 7 ..][0..16], &ci.origin_hash);
+            off += 23;
         }
-        const scnt = std.mem.asBytes(&@as(u32, @intCast(cscans.items.len)));
-        hasher.update(scnt);
-        for (cscans.items) |cs| {
-            hasher.update(std.mem.asBytes(&cs.term_id));
-            hasher.update(std.mem.asBytes(&cs.sub_state));
-            hasher.update(&cs.origin_hash);
+        std.mem.writeInt(u32, buf[off..][0..4], @intCast(self.hash_scans_scratch.items.len), .little);
+        off += 4;
+        for (self.hash_scans_scratch.items) |cs| {
+            std.mem.writeInt(u32, buf[off..][0..4], cs.term_id, .little);
+            std.mem.writeInt(u32, buf[off + 4 ..][0..4], cs.sub_state, .little);
+            @memcpy(buf[off + 8 ..][0..16], &cs.origin_hash);
+            off += 24;
         }
+
+        const w0 = std.hash.Wyhash.hash(0x9E37_79B9_7F4A_7C15, buf);
+        const w1 = std.hash.Wyhash.hash(0xBF58_476D_1CE4_E5B9, buf);
         var out: [16]u8 = undefined;
-        hasher.final(&out);
+        std.mem.writeInt(u64, out[0..8], w0, .little);
+        std.mem.writeInt(u64, out[8..16], w1, .little);
         return out;
     }
 
@@ -2122,9 +2503,16 @@ pub const EarleyEvaluator = struct {
     }
 
     fn stepSliceWithHash(self: *EarleyEvaluator, state: u32, bytes: []const u8, compute_hash: bool) CfgError!?u32 {
+        if (bytes.len == 0) {
+            if (compute_hash and state < self.frames.items.len) {
+                _ = try self.ensureFrameSummaryHash(state);
+            }
+            return state;
+        }
         var cur = state;
-        for (bytes) |b| {
-            cur = (try self.stepByte(cur, b, compute_hash)) orelse return null;
+        for (bytes, 0..) |b, i| {
+            const is_last = (i + 1 == bytes.len);
+            cur = (try self.stepByte(cur, b, compute_hash and is_last)) orelse return null;
         }
         return cur;
     }
@@ -2185,7 +2573,11 @@ pub const EarleyEvaluator = struct {
         }
         const bytes = vocab.tokenBytes(utok);
         if (bytes.len == 0) return .invalid;
-        const nxt = (try self.stepSlice(c.state, bytes)) orelse return .invalid;
+        const nxt = if (self.shared_grammar) |sh| blk: {
+            sh.grammar_mu.lock();
+            defer sh.grammar_mu.unlock();
+            break :blk (try self.stepSlice(c.state, bytes)) orelse return .invalid;
+        } else (try self.stepSlice(c.state, bytes)) orelse return .invalid;
         return .{ .advanced = .{ .state = nxt, .finished = false } };
     }
 
@@ -2317,6 +2709,7 @@ pub const EarleyEvaluator = struct {
                 .exp_terms_off = e_off,
                 .exp_terms_len = old_f.exp_terms_len,
                 .is_accepting = old_f.is_accepting,
+                .hash_valid = old_f.hash_valid,
                 .summary_hash = old_f.summary_hash,
             });
         }
@@ -2335,57 +2728,144 @@ pub const EarleyEvaluator = struct {
         self.next_compact_at = @max(self.frames.items.len *| 2, COMPACT_THRESHOLD_FRAMES);
     }
 
-    /// Computes exact allowed-token bitmask for `c` using first-byte CSR filtering,
-    /// pure-regex-scan fast path, and 128-bit structural-hash LRU caching.
-    pub fn fillMaskForCursor(
+    fn computeMaskNoCache(
         self: *EarleyEvaluator,
-        c: EarleyCursor,
+        state: u32,
         vocab: *const TokenVocabView,
         out_words: []u32,
-    ) CfgError!usize {
-        std.debug.assert(out_words.len >= vocab.bitmap_words);
-        if (c.finished or c.state >= self.frames.items.len) {
-            @memset(out_words[0..vocab.bitmap_words], 0);
-            return 0;
+    ) CfgError!rx_mod.MaskFillResult {
+        const bw = vocab.bitmap_words;
+
+        var skip_class_bits: u8 = 0;
+        if (vocab.has_pure_masks) {
+            const f0 = self.frames.items[state];
+            const scans0 = self.scans_pool.items[f0.scans_off .. f0.scans_off + f0.scans_len];
+            for (scans0) |sc| {
+                switch (self.grammar.terminals[sc.term_id]) {
+                    .regex => |rx_idx| {
+                        skip_class_bits |= try self.grammar.regexes[rx_idx].detectEnterSelfLoopClasses(sc.sub_state);
+                    },
+                    else => {},
+                }
+            }
+            const exps0 = self.exp_terms_pool.items[f0.exp_terms_off .. f0.exp_terms_off + f0.exp_terms_len];
+            for (exps0) |tid| {
+                switch (self.grammar.terminals[tid]) {
+                    .regex => |rx_idx| {
+                        const rx = &self.grammar.regexes[rx_idx];
+                        const s0 = rx.startState();
+                        if (s0 != DEAD_STATE) {
+                            skip_class_bits |= try rx.detectEnterSelfLoopClasses(s0);
+                        }
+                    },
+                    else => {},
+                }
+            }
         }
 
-        const hash = self.frames.items[c.state].summary_hash;
-        const vocab_ptr = @intFromPtr(vocab);
-        if (self.mask_cache.lookup(hash, vocab_ptr, vocab.bitmap_words)) |hit| {
-            @memcpy(out_words[0..vocab.bitmap_words], hit.bits);
-            return hit.allowed_count;
-        }
-
-        @memset(out_words[0..vocab.bitmap_words], 0);
-        var allowed: usize = 0;
+        var allowed = rx_mod.applyPureClassMasks(vocab, skip_class_bits, out_words[0..bw]);
+        const pure_cls = vocab.tok_pure_class;
 
         var first_bytes: [256]bool = [_]bool{false} ** 256;
-        self.fillAllowedFirstBytes(c.state, &first_bytes);
+        self.fillAllowedFirstBytes(state, &first_bytes);
 
         const mask_mark = self.mark();
         defer self.rewindTo(mask_mark);
 
+        const RxScanRef = struct { rx_idx: u32, dfa_state: u32 };
+        const LitScanRef = struct { lit: []const u8, off: u32 };
+
         for (0..256) |bi| {
             if (!first_bytes[bi]) continue;
-            self.rewindTo(mask_mark);
             const b0: u8 = @intCast(bi);
-            const s1 = (try self.stepByte(c.state, b0, false)) orelse continue;
+            const bucket = vocab.firstByteBucket(b0);
+            if (bucket.len == 0) continue;
+
+            self.rewindTo(mask_mark);
+            const s1 = (try self.stepByte(state, b0, false)) orelse continue;
             const s1_mark = self.mark();
 
             const f1 = self.frames.items[s1];
-            const pure_rx_scan: ?struct { rx_idx: u32, dfa_state: u32 } = blk: {
-                if (f1.items_len == 0 and f1.scans_len == 1) {
-                    const sc = self.scans_pool.items[f1.scans_off];
+            const f1_scans = self.scans_pool.items[f1.scans_off .. f1.scans_off + f1.scans_len];
+            const f1_exps = self.exp_terms_pool.items[f1.exp_terms_off .. f1.exp_terms_off + f1.exp_terms_len];
+
+            var f1_first_bytes: [256]bool = [_]bool{false} ** 256;
+            self.fillAllowedFirstBytes(s1, &f1_first_bytes);
+
+            const pure_rx_scan: ?RxScanRef = blk: {
+                if (f1.items_len == 0 and f1_scans.len == 1) {
+                    const sc = f1_scans[0];
                     switch (self.grammar.terminals[sc.term_id]) {
                         .regex => |rx_idx| break :blk .{ .rx_idx = rx_idx, .dfa_state = sc.sub_state },
+                        else => {},
+                    }
+                } else if (f1_scans.len == 0 and f1_exps.len == 1) {
+                    switch (self.grammar.terminals[f1_exps[0]]) {
+                        .regex => |rx_idx| {
+                            const rx = &self.grammar.regexes[rx_idx];
+                            const s0 = rx.startState();
+                            if (s0 != DEAD_STATE and !rx.isAccepting(s0)) break :blk .{ .rx_idx = rx_idx, .dfa_state = s0 };
+                        },
                         else => {},
                     }
                 }
                 break :blk null;
             };
 
-            const bucket = vocab.firstByteBucket(b0);
-            for (bucket) |tid| {
+            var f1_rx_scans: [4]RxScanRef = undefined;
+            var f1_rx_len: usize = 0;
+            var f1_lit_scans: [4]LitScanRef = undefined;
+            var f1_lit_len: usize = 0;
+            var f1_self_loop_bits: u8 = 0;
+
+            for (f1_scans) |sc| {
+                switch (self.grammar.terminals[sc.term_id]) {
+                    .regex => |rx_idx| {
+                        if (f1_rx_len < f1_rx_scans.len) {
+                            f1_rx_scans[f1_rx_len] = .{ .rx_idx = rx_idx, .dfa_state = sc.sub_state };
+                            f1_rx_len += 1;
+                        }
+                        f1_self_loop_bits |= try self.grammar.regexes[rx_idx].detectSelfLoopClasses(sc.sub_state);
+                    },
+                    .literal => |lit| {
+                        if (f1_lit_len < f1_lit_scans.len and sc.sub_state < lit.len) {
+                            f1_lit_scans[f1_lit_len] = .{ .lit = lit, .off = sc.sub_state };
+                            f1_lit_len += 1;
+                        }
+                    },
+                    .byte_set => {},
+                }
+            }
+            for (f1_exps) |etid| {
+                switch (self.grammar.terminals[etid]) {
+                    .regex => |rx_idx| {
+                        const rx = &self.grammar.regexes[rx_idx];
+                        const s0 = rx.startState();
+                        if (s0 != DEAD_STATE) {
+                            if (f1_rx_len < f1_rx_scans.len) {
+                                f1_rx_scans[f1_rx_len] = .{ .rx_idx = rx_idx, .dfa_state = s0 };
+                                f1_rx_len += 1;
+                            }
+                            f1_self_loop_bits |= try rx.detectEnterSelfLoopClasses(s0);
+                        }
+                    },
+                    .literal => |lit| {
+                        if (f1_lit_len < f1_lit_scans.len and lit.len > 0) {
+                            f1_lit_scans[f1_lit_len] = .{ .lit = lit, .off = 0 };
+                            f1_lit_len += 1;
+                        }
+                    },
+                    .byte_set => {},
+                }
+            }
+
+            const bucket_may_skip = skip_class_bits != 0 and (rx_mod.bytePureClassBits(b0) & skip_class_bits) != 0;
+            const check_allowed = self.grammar.has_disallowed_bytes;
+            const allowed_any = &self.grammar.allowed_bytes;
+
+            tok_loop: for (bucket) |tid| {
+                if (bucket_may_skip and (pure_cls[tid] & skip_class_bits) != 0) continue;
+
                 const bytes = vocab.tokenBytes(tid);
                 if (bytes.len == 1) {
                     rx_mod.setMaskBit(out_words, tid);
@@ -2393,25 +2873,61 @@ pub const EarleyEvaluator = struct {
                     continue;
                 }
 
+                const tail = bytes[1..];
+                if (!f1_first_bytes[tail[0]]) continue;
+
+                if (check_allowed) {
+                    for (tail[1..]) |bb| {
+                        if (!allowed_any[bb]) continue :tok_loop;
+                    }
+                }
+
+                if (f1_self_loop_bits != 0) {
+                    var rem_acc: u8 = f1_self_loop_bits;
+                    for (tail) |bb| {
+                        rem_acc &= rx_mod.bytePureClassBits(bb);
+                        if (rem_acc == 0) break;
+                    }
+                    if (rem_acc != 0) {
+                        rx_mod.setMaskBit(out_words, tid);
+                        allowed += 1;
+                        continue;
+                    }
+                }
+
                 if (pure_rx_scan) |prs| {
-                    // Fast path: advance directly in the regex DFA while non-accepting
+                    // Pure regex scan fast-path: accept whenever the sole scan survives
+                    // all remaining bytes (even on final accept), reject immediately if
+                    // it dies without ever reaching an accepting state.
                     const rx = &self.grammar.regexes[prs.rx_idx];
                     var q = prs.dfa_state;
+                    var saw_accept = false;
                     var decided = false;
                     var ok = false;
-                    for (bytes[1..]) |bb| {
+                    for (tail, 0..) |bb, ti| {
                         const qn = (try rx.advanceByte(q, bb)) orelse {
-                            decided = true;
-                            ok = false;
+                            if (!saw_accept) {
+                                decided = true;
+                                ok = false;
+                            }
                             break;
                         };
                         if (rx.isAccepting(qn)) {
-                            // Terminal can close/transition: fall back to exact Earley step
-                            break;
+                            saw_accept = true;
                         }
-                        if (!rx.hasOutgoingBytes(qn)) {
-                            decided = true;
-                            ok = false;
+                        if (ti + 1 < tail.len) {
+                            if (!rx.hasOutgoingBytes(qn)) {
+                                if (!saw_accept) {
+                                    decided = true;
+                                    ok = false;
+                                }
+                                break;
+                            }
+                        } else if (!rx.isAccepting(qn) and !rx.hasOutgoingBytes(qn)) {
+                            if (!saw_accept) {
+                                decided = true;
+                                ok = false;
+                            }
                             break;
                         }
                         q = qn;
@@ -2426,9 +2942,45 @@ pub const EarleyEvaluator = struct {
                         }
                         continue;
                     }
+                } else {
+                    // Active scan survival fast-accept: if any active regex or literal
+                    // scan in f1 survives every byte in `tail`, the Earley frame is
+                    // guaranteed non-empty without executing Earley closures.
+                    var survived = false;
+                    for (f1_rx_scans[0..f1_rx_len]) |rs| {
+                        const rx = &self.grammar.regexes[rs.rx_idx];
+                        var q = rs.dfa_state;
+                        for (tail, 0..) |bb, ti| {
+                            const qn = (try rx.advanceByte(q, bb)) orelse break;
+                            if (ti + 1 < tail.len) {
+                                if (!rx.hasOutgoingBytes(qn)) break;
+                            } else if (!rx.isAccepting(qn) and !rx.hasOutgoingBytes(qn)) {
+                                break;
+                            }
+                            q = qn;
+                        } else {
+                            survived = true;
+                            break;
+                        }
+                    }
+                    if (!survived) {
+                        for (f1_lit_scans[0..f1_lit_len]) |ls| {
+                            if (ls.off + tail.len <= ls.lit.len and
+                                std.mem.eql(u8, ls.lit[ls.off .. ls.off + tail.len], tail))
+                            {
+                                survived = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (survived) {
+                        rx_mod.setMaskBit(out_words, tid);
+                        allowed += 1;
+                        continue;
+                    }
                 }
 
-                const end_s = try self.stepSliceWithHash(s1, bytes[1..], false);
+                const end_s = try self.stepSliceWithHash(s1, tail, false);
                 self.rewindTo(s1_mark);
                 if (end_s != null) {
                     rx_mod.setMaskBit(out_words, tid);
@@ -2437,7 +2989,7 @@ pub const EarleyEvaluator = struct {
             }
         }
 
-        if (self.frames.items[c.state].is_accepting) {
+        if (self.frames.items[state].is_accepting) {
             for (vocab.eos_ids) |eid| {
                 if (eid < vocab.vocab_size and !rx_mod.getMaskBit(out_words, eid)) {
                     rx_mod.setMaskBit(out_words, eid);
@@ -2446,24 +2998,106 @@ pub const EarleyEvaluator = struct {
             }
         }
 
-        rx_mod.clearPaddingBits(vocab.vocab_size, out_words[0..vocab.bitmap_words]);
-        const all_ones = rx_mod.isAllOnesMask(vocab.vocab_size, out_words[0..vocab.bitmap_words]);
-        try self.mask_cache.insert(
+        rx_mod.clearPaddingBits(vocab.vocab_size, out_words[0..bw]);
+        const all_ones = rx_mod.isAllOnesMask(vocab.vocab_size, out_words[0..bw]);
+        const wy = std.hash.Wyhash.hash(rx_mod.MASK_WYHASH_SEED, std.mem.sliceAsBytes(out_words[0..bw]));
+        return .{
+            .allowed_count = allowed,
+            .mask_wyhash = wy,
+            .all_ones = all_ones,
+        };
+    }
+
+    /// Computes exact allowed-token bitmask for `c` and returns allowed count,
+    /// precomputed Wyhash, and all-ones flag. Consults thread-local O(1) cache,
+    /// optional shared cache, and self-loop/active-scan fast-paths.
+    pub fn fillMaskForCursorHashed(
+        self: *EarleyEvaluator,
+        c: EarleyCursor,
+        vocab: *const TokenVocabView,
+        out_words: []u32,
+    ) CfgError!rx_mod.MaskFillResult {
+        const bw = vocab.bitmap_words;
+        std.debug.assert(out_words.len >= bw);
+        if (c.finished or c.state >= self.frames.items.len) {
+            @memset(out_words[0..bw], 0);
+            return .{
+                .allowed_count = 0,
+                .mask_wyhash = std.hash.Wyhash.hash(rx_mod.MASK_WYHASH_SEED, std.mem.sliceAsBytes(out_words[0..bw])),
+                .all_ones = (vocab.vocab_size == 0),
+            };
+        }
+
+        const hash = try self.ensureFrameSummaryHash(c.state);
+        const vocab_ptr = @intFromPtr(vocab);
+
+        if (self.mask_cache.lookup(hash, vocab_ptr, bw)) |hit| {
+            @memcpy(out_words[0..bw], hit.bits);
+            return .{
+                .allowed_count = hit.allowed_count,
+                .mask_wyhash = hit.mask_wyhash,
+                .all_ones = hit.all_ones,
+            };
+        }
+
+        if (self.shared_mask_cache) |sc| {
+            if (sc.lookupCopy(hash, vocab_ptr, out_words[0..bw])) |hit| {
+                self.mask_cache.insertWithHash(
+                    self.allocator,
+                    hash,
+                    vocab_ptr,
+                    out_words[0..bw],
+                    hit.allowed_count,
+                    hit.all_ones,
+                    hit.mask_wyhash,
+                ) catch {};
+                return hit;
+            }
+        }
+
+        const res = if (self.shared_grammar) |sh| blk: {
+            sh.grammar_mu.lock();
+            defer sh.grammar_mu.unlock();
+            break :blk try self.computeMaskNoCache(c.state, vocab, out_words);
+        } else try self.computeMaskNoCache(c.state, vocab, out_words);
+
+        try self.mask_cache.insertWithHash(
             self.allocator,
             hash,
             vocab_ptr,
-            out_words[0..vocab.bitmap_words],
-            allowed,
-            all_ones,
+            out_words[0..bw],
+            res.allowed_count,
+            res.all_ones,
+            res.mask_wyhash,
         );
-        return allowed;
+        if (self.shared_mask_cache) |sc| {
+            try sc.insert(hash, vocab_ptr, out_words[0..bw], res);
+        }
+        return res;
+    }
+
+    /// Computes exact allowed-token bitmask for `c` using first-byte CSR filtering,
+    /// self-loop/active-scan fast paths, and O(1) 128-bit structural-hash LRU caching.
+    pub fn fillMaskForCursor(
+        self: *EarleyEvaluator,
+        c: EarleyCursor,
+        vocab: *const TokenVocabView,
+        out_words: []u32,
+    ) CfgError!usize {
+        const res = try self.fillMaskForCursorHashed(c, vocab, out_words);
+        return res.allowed_count;
     }
 
     pub fn isAllOnesForCursor(self: *EarleyEvaluator, c: EarleyCursor, vocab: *const TokenVocabView) bool {
         if (c.finished or c.state >= self.frames.items.len) return false;
-        const hash = self.frames.items[c.state].summary_hash;
-        if (self.mask_cache.lookup(hash, @intFromPtr(vocab), vocab.bitmap_words)) |hit| {
+        const f = self.frames.items[c.state];
+        if (!f.hash_valid) return false;
+        const vocab_ptr = @intFromPtr(vocab);
+        if (self.mask_cache.lookup(f.summary_hash, vocab_ptr, vocab.bitmap_words)) |hit| {
             return hit.all_ones;
+        }
+        if (self.shared_mask_cache) |sc| {
+            return sc.isAllOnes(f.summary_hash, vocab_ptr, vocab.bitmap_words);
         }
         return false;
     }
@@ -2836,4 +3470,339 @@ test "grammar_cfg: multi-line Lark/GBNF rules and OOM safety without leaks or do
         );
         try std.testing.expect(cache.lookup([_]u8{0} ** 16, 1, small_bits.len) == null);
     }
+}
+
+fn refFillCfgTokenMask(
+    eval: *EarleyEvaluator,
+    state: u32,
+    vocab: *const TokenVocabView,
+    out_words: []u32,
+) CfgError!usize {
+    const bw = vocab.bitmap_words;
+    @memset(out_words[0..bw], 0);
+    if (state >= eval.frames.items.len) return 0;
+
+    const saved = eval.mark();
+    defer eval.rewindTo(saved);
+
+    var allowed: usize = 0;
+    for (0..vocab.tok_count) |tid| {
+        if (!vocab.isTextToken(tid)) continue;
+        const bytes = vocab.tokenBytes(tid);
+        if (bytes.len == 0) continue;
+        const end_s = try eval.stepSliceWithHash(state, bytes, false);
+        eval.rewindTo(saved);
+        if (end_s != null) {
+            rx_mod.setMaskBit(out_words, tid);
+            allowed += 1;
+        }
+    }
+    if (eval.frames.items[state].is_accepting) {
+        for (vocab.eos_ids) |eid| {
+            if (eid < vocab.vocab_size and !rx_mod.getMaskBit(out_words, eid)) {
+                rx_mod.setMaskBit(out_words, eid);
+                allowed += 1;
+            }
+        }
+    }
+    rx_mod.clearPaddingBits(vocab.vocab_size, out_words[0..bw]);
+    return allowed;
+}
+
+test "grammar_cfg: differential fast-path matches brute-force Earley bit-for-bit across Lark SQL and GBNF" {
+    const alloc = std.testing.allocator;
+
+    const tokens = [_][]const u8{
+        "<eos>",         "<pad>",        "SELECT",       "SELECT ",
+        "FROM",          " FROM ",       "WHERE",        " WHERE ",
+        "id",            "name",         "user_id",      "users",
+        "age",           "a",            "_",            " ",
+        "  ",            "\t",           "\r\n",         ",",
+        ", ",            "=",            " = ",          "0",
+        "1",             "42",           "007",          "123,",
+        "id,",           "id, name",     "age = 30",     "(",
+        ")",             "[",            "]",            "{",
+        "}",             ":",            "\"",           "\"hello",
+        "hello\"",       "\"ok\"",       "\"a\":",       "\",",
+        "\"}",           "\"]",          "a\\nb",        "bad\n",
+        "12,34]",        "34]",          "true",         "true,",
+        "false",         "null",         "1.5",          "01",
+        "\xC3\xA9",      "\xE4\xB8\xAD", "SELECT_extra", "foo bar",
+        "\"hello world", "world\"",      ";",            "+",
+        "-",             "*",
+    };
+    var specials = [_]bool{false} ** tokens.len;
+    specials[0] = true;
+    specials[1] = true;
+
+    var vocab = try TokenVocabView.initFromSlices(alloc, tokens.len + 5, &tokens, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const bw = vocab.bitmap_words;
+    const fast_mask = try alloc.alloc(u32, bw);
+    defer alloc.free(fast_mask);
+    const ref_mask = try alloc.alloc(u32, bw);
+    defer alloc.free(ref_mask);
+
+    // 1. Lark SQL grammar (CNAME, INT, WS, %ignore WS, keywords vs identifiers)
+    {
+        const lark =
+            \\start: "SELECT" cols "FROM" CNAME ["WHERE" cond]
+            \\cols: CNAME ("," CNAME)*
+            \\cond: CNAME "=" INT
+            \\%import common.CNAME
+            \\%import common.INT
+            \\%import common.WS
+            \\%ignore WS
+        ;
+        var g = try compileLark(alloc, lark);
+        defer g.deinit();
+        var eval = try EarleyEvaluator.initBorrowed(alloc, &g);
+        defer eval.deinit();
+
+        const trace_toks = [_]i32{ 3, 10, 20, 9, 5, 11, 7, 12, 22, 25 };
+        for (trace_toks) |tid| {
+            const c = eval.cloneCursor();
+            const fast_res = try eval.fillMaskForCursorHashed(c, &vocab, fast_mask);
+            const ref_cnt = try refFillCfgTokenMask(&eval, c.state, &vocab, ref_mask);
+            try std.testing.expectEqual(ref_cnt, fast_res.allowed_count);
+            try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+            const expected_wy = std.hash.Wyhash.hash(rx_mod.MASK_WYHASH_SEED, std.mem.sliceAsBytes(ref_mask));
+            try std.testing.expectEqual(expected_wy, fast_res.mask_wyhash);
+
+            const step = try eval.advanceToken(&vocab, tid);
+            try std.testing.expect(step == .advanced);
+        }
+        // Check final accepting state
+        const c_end = eval.cloneCursor();
+        const fast_end = try eval.fillMaskForCursorHashed(c_end, &vocab, fast_mask);
+        const ref_end = try refFillCfgTokenMask(&eval, c_end.state, &vocab, ref_mask);
+        try std.testing.expectEqual(ref_end, fast_end.allowed_count);
+        try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+    }
+
+    // 2. GBNF grammar with overlapping regexes, literals, strings, and recursion
+    {
+        const gbnf =
+            \\root ::= obj | arr
+            \\obj ::= "{" ws pair (ws "," ws pair)* ws "}"
+            \\pair ::= str ws ":" ws val
+            \\arr ::= "[" ws val (ws "," ws val)* ws "]"
+            \\val ::= str | num | "true" | "false" | "null" | obj | arr
+            \\str ::= "\"" ([^"\\\x00-\x1f] | "\\" ["\\/bfnrt])* "\""
+            \\num ::= [0-9]+ ("." [0-9]+)?
+            \\ws ::= [ \t\r\n]*
+        ;
+        var g = try compileGbnf(alloc, gbnf);
+        defer g.deinit();
+        var eval = try EarleyEvaluator.initBorrowed(alloc, &g);
+        defer eval.deinit();
+
+        const trace_toks = [_]i32{ 35, 38, 13, 40, 37, 15, 39, 15, 61, 36 };
+        for (trace_toks) |tid| {
+            const c = eval.cloneCursor();
+            const fast_res = try eval.fillMaskForCursorHashed(c, &vocab, fast_mask);
+            const ref_cnt = try refFillCfgTokenMask(&eval, c.state, &vocab, ref_mask);
+            try std.testing.expectEqual(ref_cnt, fast_res.allowed_count);
+            try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+
+            const step = try eval.advanceToken(&vocab, tid);
+            try std.testing.expect(step == .advanced);
+        }
+        const c_end = eval.cloneCursor();
+        const fast_end = try eval.fillMaskForCursorHashed(c_end, &vocab, fast_mask);
+        const ref_end = try refFillCfgTokenMask(&eval, c_end.state, &vocab, ref_mask);
+        try std.testing.expectEqual(ref_end, fast_end.allowed_count);
+        try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+    }
+}
+
+test "grammar_cfg: lazy summary_hash matches byte-by-byte hash and never collides across origins" {
+    const alloc = std.testing.allocator;
+    const gbnf =
+        \\root ::= "{" "a" ":" str "}" | "[" str "]"
+        \\str ::= "\"" [a-z]+ "\""
+    ;
+    var g = try compileGbnf(alloc, gbnf);
+    defer g.deinit();
+
+    // Compare multi-byte token `:"he` against single-byte steps `:`, `"`, `h`, `e`
+    var ev_multi = try EarleyEvaluator.initBorrowed(alloc, &g);
+    defer ev_multi.deinit();
+    var ev_single = try EarleyEvaluator.initBorrowed(alloc, &g);
+    defer ev_single.deinit();
+
+    const s_m0 = (try ev_multi.stepSlice(ev_multi.committed_state, "{a")).?;
+    const s_m1 = (try ev_multi.stepSlice(s_m0, ":\"he")).?;
+
+    var s_s = ev_single.committed_state;
+    for ("{a:\"he") |b| {
+        s_s = (try ev_single.stepByte(s_s, b, true)).?;
+    }
+
+    try std.testing.expectEqualSlices(
+        u8,
+        &ev_single.frameSummaryHash(s_s).?,
+        &ev_multi.frameSummaryHash(s_m1).?,
+    );
+
+    // Distinct outer contexts `:"he` (expects `}` after `"`) vs `["he` (expects `]` after `"`)
+    // MUST produce distinct summary_hash values and distinct masks even when started mid-token.
+    const s_arr = (try ev_multi.stepSlice(ev_multi.committed_state, "[\"he")).?;
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &ev_multi.frameSummaryHash(s_m1).?,
+        &ev_multi.frameSummaryHash(s_arr).?,
+    ));
+
+    const slices = [_][]const u8{ "<eos>", "llo\"}", "llo\"]", "x" };
+    const specials = [_]bool{ true, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    var m_obj = [_]u32{0} ** 2;
+    var m_arr = [_]u32{0} ** 2;
+    _ = try ev_multi.fillMaskForCursor(.{ .state = s_m1 }, &vocab, &m_obj);
+    _ = try ev_multi.fillMaskForCursor(.{ .state = s_arr }, &vocab, &m_arr);
+    try std.testing.expect(rx_mod.getMaskBit(&m_obj, 1));
+    try std.testing.expect(!rx_mod.getMaskBit(&m_obj, 2));
+    try std.testing.expect(!rx_mod.getMaskBit(&m_arr, 1));
+    try std.testing.expect(rx_mod.getMaskBit(&m_arr, 2));
+}
+
+test "grammar_cfg: SharedCfgMaskCache warm hits, SharedCompiledGrammar concurrency, and OOM safety" {
+    const alloc = std.testing.allocator;
+    const lark =
+        \\start: "{" CNAME ":" INT "}"
+        \\%import common.CNAME
+        \\%import common.INT
+        \\%import common.WS
+        \\%ignore WS
+    ;
+    const slices = [_][]const u8{ "<eos>", "{", "foo", ":", "123", "}" };
+    const specials = [_]bool{ true, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    var g = try compileLark(alloc, lark);
+    errdefer g.deinit();
+    const shared = try SharedCompiledGrammar.create(alloc, g);
+    defer shared.release();
+
+    // Evaluator 1 warms the shared mask cache
+    var ev1 = try EarleyEvaluator.initShared(alloc, shared);
+    defer ev1.deinit();
+    var m1 = [_]u32{0} ** 2;
+    const r1 = try ev1.fillMaskForCursorHashed(ev1.cloneCursor(), &vocab, &m1);
+    try std.testing.expectEqual(@as(usize, 1), r1.allowed_count);
+    try std.testing.expect(rx_mod.getMaskBit(&m1, 1));
+
+    // Evaluator 2 hits the warmed shared cache immediately with exact parity
+    var ev2 = try EarleyEvaluator.initShared(alloc, shared);
+    defer ev2.deinit();
+    var m2 = [_]u32{0} ** 2;
+    const r2 = try ev2.fillMaskForCursorHashed(ev2.cloneCursor(), &vocab, &m2);
+    try std.testing.expectEqual(r1.allowed_count, r2.allowed_count);
+    try std.testing.expectEqual(r1.mask_wyhash, r2.mask_wyhash);
+    try std.testing.expectEqualSlices(u32, &m1, &m2);
+
+    // Concurrent stepping and mask projection across 4 threads sharing one SharedCompiledGrammar
+    const ThreadCtx = struct {
+        shared: *SharedCompiledGrammar,
+        vocab: *const TokenVocabView,
+        alloc: std.mem.Allocator,
+        ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+
+        fn run(ctx: *@This()) void {
+            var ev = EarleyEvaluator.initShared(ctx.alloc, ctx.shared) catch {
+                ctx.ok.store(false, .release);
+                return;
+            };
+            defer ev.deinit();
+            var mask = [_]u32{0} ** 2;
+            const seq = [_]i32{ 1, 2, 3, 4, 5 };
+            for (seq) |tid| {
+                _ = ev.fillMaskForCursorHashed(ev.cloneCursor(), ctx.vocab, &mask) catch {
+                    ctx.ok.store(false, .release);
+                    return;
+                };
+                const st = ev.advanceToken(ctx.vocab, tid) catch {
+                    ctx.ok.store(false, .release);
+                    return;
+                };
+                if (st != .advanced) {
+                    ctx.ok.store(false, .release);
+                    return;
+                }
+            }
+            const end_res = ev.fillMaskForCursorHashed(ev.cloneCursor(), ctx.vocab, &mask) catch {
+                ctx.ok.store(false, .release);
+                return;
+            };
+            if (!rx_mod.getMaskBit(&mask, 0) or end_res.allowed_count != 1) {
+                ctx.ok.store(false, .release);
+            }
+        }
+    };
+
+    var tctx = ThreadCtx{ .shared = shared, .vocab = &vocab, .alloc = alloc };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, ThreadCtx.run, .{&tctx});
+    for (&threads) |*th| th.join();
+    try std.testing.expect(tctx.ok.load(.acquire));
+
+    // OOM safety for EarleyEvaluator.initShared
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: std.mem.Allocator, sh: *SharedCompiledGrammar) !void {
+            var ev = try EarleyEvaluator.initShared(a, sh);
+            ev.deinit();
+        }
+    }.run, .{shared});
+}
+
+test "grammar_cfg: SQL Lark literal-to-regex boundary mask parity" {
+    const alloc = std.testing.allocator;
+    const lark =
+        \\start: "SELECT " cols " FROM " IDENT " WHERE " IDENT " = " NUM ";"
+        \\cols: IDENT (", " IDENT)*
+        \\IDENT: /[a-z_][a-z0-9_]{1,15}/
+        \\NUM: /[1-9][0-9]{0,5}/
+    ;
+    const slices = [_][]const u8{
+        "<eos>", "SELECT", " ",      " id",  " The",   " 123",   " _a",        " a",      " a12345678901234567",
+        " id,",  " id!",   ", ",     "name", " FROM",  " users", " WHERE",     " org_id", " = ",
+        "42",    ";",      " = 42;", "id(",  "users.", "foo\n",  "id\xc3\xa9", "foo_bar",
+    };
+    const specials = [_]bool{true} ++ ([_]bool{false} ** (slices.len - 1));
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    var g = try compileLark(alloc, lark);
+    defer g.deinit();
+    var ev = try EarleyEvaluator.initBorrowed(alloc, &g);
+    defer ev.deinit();
+
+    // Step through a full valid SQL sequence, verifying computeTokenMask matches brute-force stepToken at every state.
+    const seq = [_]i32{ 1, 3, 11, 12, 13, 14, 15, 16, 20 }; // "SELECT" + " id" + ", " + "name" + " FROM" + " users" + " WHERE" + " org_id" + " = 42;"
+    var fast_mask = [_]u32{0} ** 2;
+    for (seq) |step_tok| {
+        const cur = ev.cloneCursor();
+        _ = try ev.fillMaskForCursorHashed(cur, &vocab, &fast_mask);
+        for (0..slices.len) |ti| {
+            const want = blk: {
+                if (ti == 0) break :blk ev.isAccepting(cur.state);
+                const s = try ev.stepSlice(cur.state, slices[ti]);
+                ev.rewindSpeculative();
+                break :blk s != null;
+            };
+            const got = rx_mod.getMaskBit(&fast_mask, ti);
+            try std.testing.expectEqual(want, got);
+        }
+        const st = try ev.advanceToken(&vocab, step_tok);
+        try std.testing.expectEqual(EarleyStepResult{ .advanced = .{ .state = ev.committed_state, .finished = false } }, st);
+    }
+    const end_cur = ev.cloneCursor();
+    const end_res = try ev.fillMaskForCursorHashed(end_cur, &vocab, &fast_mask);
+    try std.testing.expect(rx_mod.getMaskBit(&fast_mask, 0));
+    try std.testing.expectEqual(@as(usize, 1), end_res.allowed_count);
 }

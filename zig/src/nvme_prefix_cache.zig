@@ -450,6 +450,10 @@ pub fn hashTokensBlake3(tokens: []const i32) [32]u8 {
     return out;
 }
 
+pub fn hashTokensXxh64(tokens: []const i32) u64 {
+    return std.hash.XxHash64.hash(0x9E3779B97F4A7C15, std.mem.sliceAsBytes(tokens));
+}
+
 pub fn hashPayloadDigests(payload: []const u8) struct { blake3: [32]u8, xxh64: u64 } {
     var b3: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(payload, &b3, .{});
@@ -504,13 +508,19 @@ pub const DiskHit = struct {
     }
 
     pub fn deinit(self: *DiskHit, allocator: std.mem.Allocator) void {
-        allocator.free(self.payload);
+        if (self.payload.len > 0) {
+            allocator.free(self.payload);
+            self.payload = &.{};
+        }
     }
 };
 
 const DiskEntry = struct {
     file_name: []u8,
     tokens: []i32,
+    last_tok: i32,
+    mid_tok: i32,
+    exact_tok_xxh64: u64,
     tokens_blake3: [32]u8,
     vision_hash: [32]u8,
     header_flags: u32 = 0,
@@ -798,6 +808,9 @@ pub const NvmePrefixCache = struct {
             self.entries.append(.{
                 .file_name = name_dup,
                 .tokens = tok_buf,
+                .last_tok = tok_buf[tok_buf.len - 1],
+                .mid_tok = tok_buf[tok_buf.len >> 1],
+                .exact_tok_xxh64 = hashTokensXxh64(tok_buf),
                 .tokens_blake3 = hdr.tokens_blake3,
                 .vision_hash = hdr.vision_hash,
                 .header_flags = hdr.flags,
@@ -876,19 +889,24 @@ pub const NvmePrefixCache = struct {
         loop_cd_key: u16,
         vis_spans: []const vision.ImageSpanHash,
     ) bool {
+        if (tokens.len == 0) return false;
         const vh = vision.computeVisionPrefixHash(vis_spans, tokens.len) orelse return false;
+        const last_tok = tokens[tokens.len - 1];
+        const mid_tok = tokens[tokens.len >> 1];
+        var query_xxh64: ?u64 = null;
         self.mu.lock();
         defer self.mu.unlock();
         for (self.entries.items) |e| {
-            if (e.yarn_tier == yarn_tier and
-                e.loop_passes == loop_passes and
-                e.loop_cd_key == loop_cd_key and
-                e.tokens.len == tokens.len and
-                std.mem.eql(u8, &e.vision_hash, &vh) and
-                std.mem.eql(i32, e.tokens, tokens))
-            {
-                return true;
-            }
+            if (e.yarn_tier != yarn_tier or
+                e.loop_passes != loop_passes or
+                e.loop_cd_key != loop_cd_key or
+                e.tokens.len != tokens.len or
+                e.last_tok != last_tok or
+                e.mid_tok != mid_tok) continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (query_xxh64 == null) query_xxh64 = hashTokensXxh64(tokens);
+            if (e.exact_tok_xxh64 != query_xxh64.?) continue;
+            if (std.mem.eql(i32, e.tokens, tokens)) return true;
         }
         return false;
     }
@@ -907,7 +925,8 @@ pub const NvmePrefixCache = struct {
         for (self.entries.items) |e| {
             if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
             const klen = e.tokens.len;
-            if (klen >= tokens.len) continue;
+            if (klen == 0 or klen >= tokens.len) continue;
+            if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
             const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
             if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
             if (std.mem.eql(i32, tokens[0..klen], e.tokens)) return true;
@@ -932,6 +951,7 @@ pub const NvmePrefixCache = struct {
         if (tokens.len == 0 or (!allow_exact and tokens.len < 2)) return null;
 
         const t0 = std.time.nanoTimestamp();
+        var query_xxh64: ?u64 = null;
 
         // Loop in case a matched file turns out corrupted on disk (auto-evicts corrupt entry & retries next best!)
         while (true) {
@@ -956,9 +976,14 @@ pub const NvmePrefixCache = struct {
                     } else {
                         if (klen >= tokens.len) continue;
                     }
-                    if (klen <= best_len) continue;
+                    if (klen == 0 or klen <= best_len) continue;
+                    if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
                     const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
                     if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+                    if (klen == tokens.len) {
+                        if (query_xxh64 == null) query_xxh64 = hashTokensXxh64(tokens);
+                        if (e.exact_tok_xxh64 != query_xxh64.?) continue;
+                    }
                     if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
                         best_idx = idx;
                         best_len = klen;
@@ -1236,6 +1261,9 @@ pub const NvmePrefixCache = struct {
         try self.entries.append(.{
             .file_name = final_name,
             .tokens = toks_copy,
+            .last_tok = toks_copy[toks_copy.len - 1],
+            .mid_tok = toks_copy[toks_copy.len >> 1],
+            .exact_tok_xxh64 = hashTokensXxh64(toks_copy),
             .tokens_blake3 = tokens_b3,
             .vision_hash = vision_hash,
             .header_flags = hdr.flags,
@@ -1975,4 +2003,61 @@ test "NvmePrefixCache auto-sets and preserves HEADER_FLAG_COMPRESSED_NTLK on NTL
         try std.testing.expect(!hit_raw2.isCompressedNtlk());
         try std.testing.expectEqualSlices(u8, &raw_payload, hit_raw2.payload);
     }
+}
+
+test "NvmePrefixCache DiskEntry fast-reject distinguishes last_tok, mid_tok, and exact_tok_xxh64 mismatches" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const id = makeTestIdentity(.nvfp4, false, 0);
+    const cache = try NvmePrefixCache.init(alloc, .{
+        .dir_path = dir_path,
+        .max_disk_gb = 1.0,
+        .min_tokens = 32,
+        .spawn_writer_thread = false,
+    }, id);
+    defer cache.deinit();
+
+    var base: [64]i32 = undefined;
+    for (&base, 0..) |*t, i| t.* = @intCast(1000 + i);
+    const pay = [_]u8{0x5A} ** 4096;
+    try std.testing.expect(try cache.saveSync(&base, &pay, 1, 1, 0));
+
+    // Exact match hits
+    try std.testing.expect(cache.hasKeyVis(&base, 1, 1, 0, &.{}));
+
+    // Mismatch at last_tok rejected
+    var diff_last = base;
+    diff_last[63] += 1;
+    try std.testing.expect(!cache.hasKeyVis(&diff_last, 1, 1, 0, &.{}));
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&diff_last, 1, 1, 0, true) == null);
+
+    // Mismatch at mid_tok rejected
+    var diff_mid = base;
+    diff_mid[32] += 1;
+    try std.testing.expect(!cache.hasKeyVis(&diff_mid, 1, 1, 0, &.{}));
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&diff_mid, 1, 1, 0, true) == null);
+
+    // Same last_tok and mid_tok but different early token rejected via exact_tok_xxh64
+    var diff_early = base;
+    diff_early[1] += 1;
+    try std.testing.expect(!cache.hasKeyVis(&diff_early, 1, 1, 0, &.{}));
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&diff_early, 1, 1, 0, true) == null);
+
+    // Strict prefix hit works and mismatch on prefix tail rejects
+    var ext_ok: [80]i32 = undefined;
+    @memcpy(ext_ok[0..64], &base);
+    for (64..80) |i| ext_ok[i] = @intCast(9000 + i);
+    try std.testing.expect(cache.hasStrictPrefixVis(&ext_ok, 1, 1, 0, &.{}));
+    var ext_hit = cache.findAndLoadLongestPrefix(&ext_ok, 1, 1, 0, false) orelse return error.ExpectedPrefixHit;
+    defer ext_hit.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 64), ext_hit.n_tokens);
+
+    var ext_bad = ext_ok;
+    ext_bad[32] += 1;
+    try std.testing.expect(!cache.hasStrictPrefixVis(&ext_bad, 1, 1, 0, &.{}));
+    try std.testing.expect(cache.findAndLoadLongestPrefix(&ext_bad, 1, 1, 0, false) == null);
 }

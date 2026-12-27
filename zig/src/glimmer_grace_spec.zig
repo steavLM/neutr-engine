@@ -2652,6 +2652,7 @@ pub const GraceCorpusIndex = struct {
 // =============================================================================
 
 pub const DecodeTokensFn = *const fn (?*anyopaque, std.mem.Allocator, []const i32) anyerror![]u8;
+pub const DecodeTokensIntoFn = *const fn (?*anyopaque, []const i32, []u8) usize;
 pub const EncodeTextFn = *const fn (?*anyopaque, std.mem.Allocator, []const u8) anyerror![]i32;
 
 inline fn hash4GramMasked(t0: i32, t1: i32, t2: i32, t3: i32, mask: usize) usize {
@@ -2854,6 +2855,7 @@ const SlotShadowState = struct {
         allocator: std.mem.Allocator,
         toks: []const i32,
         decode_fn: ?DecodeTokensFn,
+        decode_into_fn: ?DecodeTokensIntoFn,
         encode_fn: ?EncodeTextFn,
         codec_ctx: ?*anyopaque,
     ) void {
@@ -2869,15 +2871,33 @@ const SlotShadowState = struct {
         self.appendHist(toks);
         self.reply_count += toks.len;
 
-        // Lightweight cue scan over decoded recent reply tail (dormant if codec unset!)
-        if (decode_fn != null and encode_fn != null and self.prompt_tokens != null) {
+        // Lightweight cue scan over decoded recent reply tail (dormant if codec unset,
+        // short-circuited once both JSON and DIFF cues are already armed, and stack-buffered
+        // to avoid heap allocations on plain prose commit rounds).
+        const all_reply_cues = shadow_mod.ShadowCueFlags.JSON | shadow_mod.ShadowCueFlags.DIFF;
+        if ((self.detected_cues & all_reply_cues) != all_reply_cues and
+            (decode_into_fn != null or decode_fn != null) and encode_fn != null and self.prompt_tokens != null)
+        {
             const scan_n = @min(self.reply_count, @min(self.hist_len, 64));
             if (scan_n > 0) {
                 const tail_ids = self.hist_tail[self.hist_len - scan_n .. self.hist_len];
-                if (decode_fn.?(codec_ctx, allocator, tail_ids)) |tail_utf8| {
-                    defer allocator.free(tail_utf8);
-                    self.detected_cues |= shadow_mod.detectShadowCues(tail_utf8);
-                } else |_| {}
+                var stack_buf: [512]u8 = undefined;
+                if (decode_into_fn) |dec_into| {
+                    const n = dec_into(codec_ctx, tail_ids, &stack_buf);
+                    if (n > 0) {
+                        self.detected_cues |= shadow_mod.detectShadowCues(stack_buf[0..@min(n, stack_buf.len)]);
+                    }
+                } else if (decode_fn) |dec_alloc| {
+                    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+                    if (dec_alloc(codec_ctx, fba.allocator(), tail_ids)) |tail_utf8| {
+                        self.detected_cues |= shadow_mod.detectShadowCues(tail_utf8);
+                    } else |_| {
+                        if (dec_alloc(codec_ctx, allocator, tail_ids)) |tail_utf8| {
+                            defer allocator.free(tail_utf8);
+                            self.detected_cues |= shadow_mod.detectShadowCues(tail_utf8);
+                        } else |_| {}
+                    }
+                }
             }
         }
     }
@@ -3058,6 +3078,7 @@ pub const GraceWorkerConfig = struct {
     digit0_tok: i32 = -1,
     wide_policy: shadow_mod.WideVerifyPolicy = .{},
     decode_fn: ?DecodeTokensFn = null,
+    decode_into_fn: ?DecodeTokensIntoFn = null,
     encode_fn: ?EncodeTextFn = null,
     codec_ctx: ?*anyopaque = null,
 };
@@ -3513,6 +3534,7 @@ pub const GlimmerGraceWorker = struct {
                             self.allocator,
                             toks,
                             self.cfg.decode_fn,
+                            self.cfg.decode_into_fn,
                             self.cfg.encode_fn,
                             self.cfg.codec_ctx,
                         );
@@ -4628,4 +4650,71 @@ test "glimmer_grace_spec: shadow suffix dormancy, JSON/Diff/Strip shadow views, 
     try std.testing.expect(st.shadow_hits >= 2);
     try std.testing.expect(st.numeric_hits >= 1);
     try std.testing.expect(st.wide64_publishes >= 2);
+}
+
+test "glimmer_grace_spec: SlotShadowState.onCommitTokens is zero-alloc on plain prose and short-circuits once JSON|DIFF armed" {
+    const alloc = std.testing.allocator;
+
+    const ZeroAllocCodec = struct {
+        into_calls: usize = 0,
+        alloc_calls: usize = 0,
+
+        fn decodeInto(raw: ?*anyopaque, ids: []const i32, out_buf: []u8) usize {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            c.into_calls += 1;
+            const n = @min(ids.len, out_buf.len);
+            for (0..n) |i| {
+                const id = ids[ids.len - n + i];
+                out_buf[i] = if (id >= 1000 and id < 1256) @intCast(id - 1000) else '?';
+            }
+            return n;
+        }
+        fn decodeAlloc(raw: ?*anyopaque, a: std.mem.Allocator, ids: []const i32) ![]u8 {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            c.alloc_calls += 1;
+            const out = try a.alloc(u8, ids.len);
+            for (ids, 0..) |id, i| {
+                out[i] = if (id >= 1000 and id < 1256) @intCast(id - 1000) else '?';
+            }
+            return out;
+        }
+        fn encodeAlloc(_: ?*anyopaque, a: std.mem.Allocator, utf8: []const u8) ![]i32 {
+            const out = try a.alloc(i32, utf8.len);
+            for (utf8, 0..) |b, i| out[i] = 1000 + @as(i32, b);
+            return out;
+        }
+    };
+    var codec = ZeroAllocCodec{};
+
+    var slot = SlotShadowState{};
+    defer slot.reset(alloc);
+
+    const prompt_txt = "Plain prose prompt context.";
+    var prompt_ids: [prompt_txt.len]i32 = undefined;
+    for (prompt_txt, 0..) |b, i| prompt_ids[i] = 1000 + @as(i32, b);
+    slot.onSeedPrompt(alloc, &prompt_ids, true);
+
+    // 1. Plain prose commit with decode_into_fn uses ZERO heap allocations (failing_allocator proves it)
+    const prose_txt = "This is plain prose with no cues.";
+    var prose_ids: [prose_txt.len]i32 = undefined;
+    for (prose_txt, 0..) |b, i| prose_ids[i] = 1000 + @as(i32, b);
+    slot.onCommitTokens(std.testing.failing_allocator, &prose_ids, ZeroAllocCodec.decodeAlloc, ZeroAllocCodec.decodeInto, ZeroAllocCodec.encodeAlloc, @ptrCast(&codec));
+    try std.testing.expectEqual(@as(usize, 1), codec.into_calls);
+    try std.testing.expectEqual(@as(usize, 0), codec.alloc_calls);
+    try std.testing.expectEqual(shadow_mod.ShadowCueFlags.NONE, slot.detected_cues);
+
+    // 2. Fallback path without decode_into_fn still uses stack FixedBufferAllocator with ZERO heap allocations
+    slot.onCommitTokens(std.testing.failing_allocator, &prose_ids, ZeroAllocCodec.decodeAlloc, null, ZeroAllocCodec.encodeAlloc, @ptrCast(&codec));
+    try std.testing.expectEqual(@as(usize, 1), codec.alloc_calls);
+
+    // 3. Arm both JSON and DIFF cues -> subsequent commit rounds short-circuit completely
+    const cue_txt = "{\"k\":\"a\\nb\"}\n@@ -1 +1 @@\n+x";
+    var cue_ids: [cue_txt.len]i32 = undefined;
+    for (cue_txt, 0..) |b, i| cue_ids[i] = 1000 + @as(i32, b);
+    slot.onCommitTokens(std.testing.failing_allocator, &cue_ids, ZeroAllocCodec.decodeAlloc, ZeroAllocCodec.decodeInto, ZeroAllocCodec.encodeAlloc, @ptrCast(&codec));
+    try std.testing.expectEqual(shadow_mod.ShadowCueFlags.JSON | shadow_mod.ShadowCueFlags.DIFF, slot.detected_cues & (shadow_mod.ShadowCueFlags.JSON | shadow_mod.ShadowCueFlags.DIFF));
+    const calls_after_armed = codec.into_calls;
+
+    slot.onCommitTokens(std.testing.failing_allocator, &prose_ids, ZeroAllocCodec.decodeAlloc, ZeroAllocCodec.decodeInto, ZeroAllocCodec.encodeAlloc, @ptrCast(&codec));
+    try std.testing.expectEqual(calls_after_armed, codec.into_calls);
 }

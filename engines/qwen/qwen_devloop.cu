@@ -2606,7 +2606,8 @@ void k_sdl_hist_append_step_batch(
                                   int32_t* out_tokens) {
     if (n_gen <= 0) return 0;
     const bool use_df2 = (df2.loaded && df2.enabled);
-    if ((!use_df2 && !has_mtp && !cfg.suffix_lookup) || draft_k <= 0) {
+    const bool has_verify_bak = (d_gdn_conv_bak != nullptr && d_gdn_S_bak != nullptr);
+    if ((!use_df2 && !has_mtp && !cfg.suffix_lookup) || !has_verify_bak || draft_k <= 0) {
       int32_t tok = first_tok;
       int32_t pos = start_pos;
       int32_t written = 0;
@@ -4520,19 +4521,15 @@ void k_sdl_hist_append_step_batch(
           batch_async_tail_pending = false;
         }
         for (int32_t b = 0; b < B; ++b) {
-          h_gm_slot_ids[b]    = slot_ids[b];
-          h_gm_row_offsets[b] = b;
-          h_gm_row_counts[b]  = 1;
-          h_gm_ar_toks[b]     = cur_toks[b];
+          h_gm_slot_ids[b] = slot_ids[b];
+          h_gm_ar_toks[b]  = cur_toks[b];
         }
         CUDA_CHECK(cudaMemcpyAsync(d_gm_slot_ids, h_gm_slot_ids, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_gm_row_offsets, h_gm_row_offsets, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_gm_row_counts, h_gm_row_counts, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_gm_ar_toks, h_gm_ar_toks, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         neutr_grammar::k_neutr_grammar_publish_batch<<<static_cast<unsigned>(B), 64, 0, stream>>>(
             gm_rt.arena_dev_ptr(), B, d_gm_slot_ids,
             gm_rt.d_slot_active, gm_rt.d_slot_gen,
-            d_gm_row_offsets, d_gm_row_counts,
+            nullptr, nullptr,
             d_gm_ar_toks, nullptr, nullptr,
             gm_rt.d_slot_commit_seq, gm_rt.d_slot_emitted_count, gm_rt.d_slot_emitted_toks);
         neutr_grammar::k_neutr_grammar_publish_release<<<1, 32, 0, stream>>>(
@@ -5643,7 +5640,7 @@ void k_sdl_hist_append_step_batch(
         const uint32_t* eff_gram_bm = use_async_gram ? nullptr : d_grammar_bitmaps;
         const int32_t   eff_gram_w  = use_async_gram ? 0 : grammar_bitmap_words;
         const int32_t   eff_gram_c  = use_async_gram ? 0 : grammar_bitmap_cap;
-        const bool use_splitv_p1 = (M_eff <= 24 && d_flm_val != nullptr && d_ver_p1_max_l != nullptr);
+        const bool use_splitv_p1 = (M_eff <= 64 && d_flm_val != nullptr && d_ver_p1_max_l != nullptr);
         const bool use_splitv_p2 = (use_splitv_p1 && any_sampled && splitv_pass2_enabled() && has_splitv_p2_bufs());
         if (use_splitv_p1) {
           k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M_eff)), 256, 0, stream>>>(
@@ -9513,6 +9510,10 @@ void k_sdl_hist_append_step_batch(
 #ifdef STRATA_GPU
     if (cfg.use_cuda) {
       if (slot_id >= batch_pool_cap) return 0;
+      if (batch_async_tail_pending) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        batch_async_tail_pending = false;
+      }
       if (kv_codec.mode() != neutr_kv_codec::CodecMode::OFF) {
         const int64_t cap = strata_slot_prefix_state_bytes_impl(this, slot_id, klen);
         if (cap > 0) {
@@ -9545,10 +9546,6 @@ void k_sdl_hist_append_step_batch(
             return id;
           }
         }
-      }
-      if (batch_async_tail_pending) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        batch_async_tail_pending = false;
       }
       PrefixSnapshot snap;
       snap.kv_len = klen;

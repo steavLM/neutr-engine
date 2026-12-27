@@ -354,6 +354,19 @@ inline fn isDigitTok(tok: i32, digit0: i32) bool {
 /// token IDs `[digit0, digit0 + 9]`. Strictly lossless (verified by target model).
 pub fn numericProgressionDraft(hist: []const i32, digit0: i32, out: []i32) usize {
     if (out.len == 0 or digit0 < 0 or hist.len < 9) return 0;
+
+    // Fast early gate: scan the 32-token tail and require at least 3 single-digit
+    // tokens before running the 512-token segmentation and period search.
+    const gate_start: usize = if (hist.len > 32) hist.len - 32 else 0;
+    var tail_digit_hits: usize = 0;
+    for (hist[gate_start..]) |tok| {
+        if (isDigitTok(tok, digit0)) {
+            tail_digit_hits += 1;
+            if (tail_digit_hits >= 3) break;
+        }
+    }
+    if (tail_digit_hits < 3) return 0;
+
     const cap_k = @min(out.len, 63);
 
     const TokSeg = struct {
@@ -560,6 +573,31 @@ test "numericProgressionDraft predicts degree 0..2 progressions and zero-padding
     try std.testing.expectEqual(digit0 + 4, out[9]);
     try std.testing.expectEqual(digit0 + 9, out[10]);
     try std.testing.expectEqual(tok_nl, out[11]);
+
+    // Early gate skips non-numeric prose tails (0, 1, or 2 digits in last 32 tokens)
+    var prose: [128]i32 = undefined;
+    for (&prose, 0..) |*t, idx| t.* = @intCast(1000 + idx);
+    try std.testing.expectEqual(@as(usize, 0), numericProgressionDraft(&prose, digit0, &out));
+    prose[120] = digit0 + 1;
+    prose[125] = digit0 + 2;
+    try std.testing.expectEqual(@as(usize, 0), numericProgressionDraft(&prose, digit0, &out));
+
+    // Zero-padded degree-1 progression with partial literal tail passes early gate
+    const zpad_hist = [_]i32{
+        tok_row, digit0 + 0, digit0 + 1, tok_nl,
+        tok_row, digit0 + 0, digit0 + 2, tok_nl,
+        tok_row, digit0 + 0, digit0 + 3, tok_nl,
+        tok_row,
+    };
+    const nz = numericProgressionDraft(&zpad_hist, digit0, &out);
+    try std.testing.expect(nz >= 7);
+    try std.testing.expectEqual(digit0 + 0, out[0]);
+    try std.testing.expectEqual(digit0 + 4, out[1]);
+    try std.testing.expectEqual(tok_nl, out[2]);
+    try std.testing.expectEqual(tok_row, out[3]);
+    try std.testing.expectEqual(digit0 + 0, out[4]);
+    try std.testing.expectEqual(digit0 + 5, out[5]);
+    try std.testing.expectEqual(tok_nl, out[6]);
 
     // Unified-diff shadow transform
     const diff = try shadowUnifiedDiff(std.testing.allocator, "line1\nline2\n", '+');

@@ -334,6 +334,29 @@ NEUTR_GM_HD const uint32_t* arena_masks(
                  static_cast<size_t>(hdr.mask_words);
 }
 
+// Resolve effective slot ID for single-slot kernels (supports device-resident
+// slot ID override so one captured CUDA/HIP graph can serve all slots).
+NEUTR_GM_HD int32_t resolve_effective_slot(
+    int32_t slot_id, const int32_t* slot_id_opt) noexcept {
+  return (slot_id_opt != nullptr) ? slot_id_opt[0] : slot_id;
+}
+
+// Resolve per-lane row_offset and row_count for batch publish kernels.
+// Null `row_counts` defaults to 1 row per lane; null `row_offsets` defaults to
+// `lane_idx * row_count` (so `(nullptr, nullptr)` yields unit-stride `b, 1`).
+NEUTR_GM_HD void resolve_batch_lane_rows(
+    int32_t        lane_idx,
+    const int32_t* row_offsets,
+    const int32_t* row_counts,
+    int32_t&       out_row_offset,
+    int32_t&       out_row_count) noexcept {
+  int32_t rc = (row_counts != nullptr) ? row_counts[lane_idx] : 1;
+  if (rc < 0) rc = 0;
+  if (rc > NEUTR_GM_MAX_PROPOSED_TOKS) rc = NEUTR_GM_MAX_PROPOSED_TOKS;
+  out_row_count  = rc;
+  out_row_offset = (row_offsets != nullptr) ? row_offsets[lane_idx] : (lane_idx * rc);
+}
+
 // =============================================================================
 // 4. Host Atomic & C2C Ordering Helpers + Reference Evaluator
 // =============================================================================
@@ -979,8 +1002,9 @@ __device__ __forceinline__ void dev_poll_backoff() noexcept {
 }  // namespace detail
 
 // 1. Publish a single-slot request (lane 0) and release `hdr->req_epoch`.
-//    Supports optional `d_dynamic_row_count` (for adaptive speculative K) and
-//    optional `d_tree_parent` (when `is_tree != 0`).
+//    Supports optional `d_dynamic_row_count` (for adaptive speculative K),
+//    optional `d_tree_parent` (when `is_tree != 0`), and optional
+//    `d_slot_id_opt` (device-resident slot ID for slot-independent graphs).
 __global__ __launch_bounds__(64, 1)
 void k_neutr_grammar_publish_single(
     void* __restrict__           d_arena,
@@ -996,12 +1020,14 @@ void k_neutr_grammar_publish_single(
     int32_t                      static_row_count,
     const int32_t* __restrict__  d_dynamic_row_count,
     const int8_t* __restrict__   d_tree_parent,
-    int32_t                      is_tree) {
+    int32_t                      is_tree,
+    const int32_t* __restrict__  d_slot_id_opt = nullptr) {
   if (d_arena == nullptr || d_cur_epoch == nullptr) return;
 
-  const int32_t  tid  = static_cast<int32_t>(threadIdx.x);
-  NeutrGmHeader* hdr  = reinterpret_cast<NeutrGmHeader*>(d_arena);
-  NeutrGmLaneReq* lane = reinterpret_cast<NeutrGmLaneReq*>(
+  const int32_t  eff_slot = resolve_effective_slot(slot_id, d_slot_id_opt);
+  const int32_t  tid      = static_cast<int32_t>(threadIdx.x);
+  NeutrGmHeader* hdr      = reinterpret_cast<NeutrGmHeader*>(d_arena);
+  NeutrGmLaneReq* lane    = reinterpret_cast<NeutrGmLaneReq*>(
       static_cast<uint8_t*>(d_arena) + hdr->lanes_offset);
 
   int32_t rc = (d_dynamic_row_count != nullptr) ? d_dynamic_row_count[0] : static_row_count;
@@ -1010,7 +1036,7 @@ void k_neutr_grammar_publish_single(
   const int32_t max_rows = hdr->max_packed_rows;
   if (rc > max_rows) rc = max_rows;
 
-  int32_t ec = (d_slot_emitted_count != nullptr && slot_id >= 0) ? d_slot_emitted_count[slot_id] : 0;
+  int32_t ec = (d_slot_emitted_count != nullptr && eff_slot >= 0) ? d_slot_emitted_count[eff_slot] : 0;
   if (ec < 0) ec = 0;
   if (ec > NEUTR_GM_MAX_COMMIT_TOKS) ec = NEUTR_GM_MAX_COMMIT_TOKS;
 
@@ -1026,8 +1052,8 @@ void k_neutr_grammar_publish_single(
     }
   }
   if (tid < NEUTR_GM_MAX_COMMIT_TOKS) {
-    lane->emitted[tid] = (tid < ec && d_slot_emitted_toks != nullptr && slot_id >= 0)
-                             ? d_slot_emitted_toks[static_cast<size_t>(slot_id) *
+    lane->emitted[tid] = (tid < ec && d_slot_emitted_toks != nullptr && eff_slot >= 0)
+                             ? d_slot_emitted_toks[static_cast<size_t>(eff_slot) *
                                                        static_cast<size_t>(NEUTR_GM_MAX_COMMIT_TOKS) +
                                                    static_cast<size_t>(tid)]
                              : 0;
@@ -1035,22 +1061,22 @@ void k_neutr_grammar_publish_single(
 
   if (tid == 0) {
     const bool is_active =
-        (d_slot_active == nullptr) || (slot_id >= 0 && d_slot_active[slot_id] != 0u);
+        (d_slot_active == nullptr) || (eff_slot >= 0 && d_slot_active[eff_slot] != 0u);
     uint32_t flags = is_active ? NEUTR_GM_LANE_CONSTRAINED : 0u;
     if (is_tree != 0) flags |= NEUTR_GM_LANE_IS_TREE;
 
     const uint64_t eff_gen =
         (generation != 0ULL)
             ? generation
-            : ((d_slot_gen != nullptr && slot_id >= 0) ? d_slot_gen[slot_id] : 0ULL);
+            : ((d_slot_gen != nullptr && eff_slot >= 0) ? d_slot_gen[eff_slot] : 0ULL);
 
-    lane->slot_id       = slot_id;
+    lane->slot_id       = eff_slot;
     lane->lane_flags    = flags;
     lane->generation    = eff_gen;
     lane->row_offset    = 0;
     lane->row_count     = rc;
-    lane->commit_seq    = (d_slot_commit_seq != nullptr && slot_id >= 0)
-                              ? d_slot_commit_seq[slot_id]
+    lane->commit_seq    = (d_slot_commit_seq != nullptr && eff_slot >= 0)
+                              ? d_slot_commit_seq[eff_slot]
                               : 0ULL;
     lane->emitted_count = ec;
     lane->pad0          = 0;
@@ -1103,10 +1129,9 @@ void k_neutr_grammar_publish_batch(
                               b;
 
   const int32_t slot_id = d_slot_ids[b];
-  int32_t rc = (d_row_counts != nullptr) ? d_row_counts[b] : 0;
-  if (rc < 0) rc = 0;
-  if (rc > NEUTR_GM_MAX_PROPOSED_TOKS) rc = NEUTR_GM_MAX_PROPOSED_TOKS;
-  const int32_t roff = (d_row_offsets != nullptr) ? d_row_offsets[b] : (b * rc);
+  int32_t roff = 0;
+  int32_t rc   = 0;
+  resolve_batch_lane_rows(b, d_row_offsets, d_row_counts, roff, rc);
 
   const bool is_tree = (d_lane_is_tree != nullptr && d_lane_is_tree[b] != 0u);
   int32_t ec = (d_slot_emitted_count != nullptr && slot_id >= 0) ? d_slot_emitted_count[slot_id] : 0;
@@ -1280,7 +1305,9 @@ void k_neutr_grammar_wait_ready(
 
 // 5. Apply compact bitmasks in-place to FP32 logits (grid dim3((V+255)/256, sub_M)).
 //    Supports chunked LM-head passes via `row_base` (`global_row = row_base + blockIdx.y`).
-//    Uses warp-lane-0 broadcast for 32x reduction in MappedHost mask reads.
+//    Thread 0 reads uncached MappedHost header metadata once per CTA into shared
+//    memory, and lanes 0..7 coalesce the 8 mask words for the 256-vocab tile
+//    into shared memory (one 32-byte PCIe transaction per CTA).
 //    Per-lane fail-closed (`-2` or out-of-range mask/row) atomically latches
 //    `d_fail_closed[0]`, `hdr->gpu_last_fail_closed`, and optional `*d_force_stop`.
 __global__ __launch_bounds__(256, 1)
@@ -1297,30 +1324,55 @@ void k_neutr_grammar_apply_compact_masks_f32(
   if (logits == nullptr || d_arena == nullptr || d_cur_epoch == nullptr || vocab_size <= 0) {
     return;
   }
-  const int32_t v = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
-  // Warp-uniform exit so all 32 lanes in surviving warps participate in warp shuffle.
-  if ((v & ~31) >= vocab_size) return;
+  const int32_t cta_v0 = static_cast<int32_t>(blockIdx.x) * 256;
+  if (cta_v0 >= vocab_size) return;
 
-  NeutrGmHeader* hdr        = reinterpret_cast<NeutrGmHeader*>(d_arena);
-  const uint32_t frame      = static_cast<uint32_t>(d_cur_epoch[0] & 1ULL);
-  const uint32_t fc         = (d_fail_closed != nullptr) ? d_fail_closed[0] : 0u;
-  const int32_t  max_rows   = hdr->max_packed_rows;
-  const int32_t  global_row = row_base + static_cast<int32_t>(blockIdx.y);
+  __shared__ uint32_t s_frame;
+  __shared__ uint32_t s_fc;
+  __shared__ int32_t  s_mask_idx;
+  __shared__ int32_t  s_max_compact_rows;
+  __shared__ int32_t  s_mask_words;
+  __shared__ uint32_t s_masks_offset;
+  __shared__ uint32_t s_mask_tile[8];
 
-  int32_t mask_idx = NEUTR_GM_MASK_FAIL_CLOSED;
-  if (global_row >= 0 && global_row < max_rows) {
-    const int32_t* row_index_base = reinterpret_cast<const int32_t*>(
-        static_cast<const uint8_t*>(d_arena) + hdr->row_index_offset);
-    mask_idx = row_index_base[static_cast<size_t>(frame) * static_cast<size_t>(max_rows) +
-                              static_cast<size_t>(global_row)];
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  NeutrGmHeader* hdr = reinterpret_cast<NeutrGmHeader*>(d_arena);
+
+  if (tid == 0u) {
+    const uint32_t frame      = static_cast<uint32_t>(d_cur_epoch[0] & 1ULL);
+    const uint32_t fc         = (d_fail_closed != nullptr) ? d_fail_closed[0] : 0u;
+    const int32_t  max_rows   = hdr->max_packed_rows;
+    const int32_t  global_row = row_base + static_cast<int32_t>(blockIdx.y);
+
+    int32_t mask_idx = NEUTR_GM_MASK_FAIL_CLOSED;
+    if (global_row >= 0 && global_row < max_rows) {
+      const int32_t* row_index_base = reinterpret_cast<const int32_t*>(
+          static_cast<const uint8_t*>(d_arena) + hdr->row_index_offset);
+      mask_idx = row_index_base[static_cast<size_t>(frame) * static_cast<size_t>(max_rows) +
+                                static_cast<size_t>(global_row)];
+    }
+
+    s_frame    = frame;
+    s_fc       = fc;
+    s_mask_idx = mask_idx;
+    if (!(fc == 0u && mask_idx == NEUTR_GM_MASK_UNCONSTRAINED)) {
+      s_max_compact_rows = hdr->max_compact_rows;
+      s_mask_words       = hdr->mask_words;
+      s_masks_offset     = hdr->masks_offset;
+    }
   }
+  __syncthreads();
 
-  // Unconstrained fast path: zero logits memory traffic.
+  const uint32_t fc       = s_fc;
+  const int32_t  mask_idx = s_mask_idx;
+
+  // Unconstrained fast path: CTA-uniform early exit with zero logits traffic.
   if (fc == 0u && mask_idx == NEUTR_GM_MASK_UNCONSTRAINED) return;
 
-  const int32_t max_compact_rows = hdr->max_compact_rows;
+  const int32_t v = cta_v0 + static_cast<int32_t>(tid);
+  const int32_t max_compact_rows = s_max_compact_rows;
   if (fc != 0u || mask_idx < -1 || mask_idx >= max_compact_rows) {
-    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+    if (blockIdx.x == 0u && tid == 0u) {
       if (d_fail_closed != nullptr) {
 #if NEUTR_GM_IS_HIP
 #  if defined(__HIP_DEVICE_COMPILE__)
@@ -1349,31 +1401,34 @@ void k_neutr_grammar_apply_compact_masks_f32(
     return;
   }
 
-  const int32_t  word_idx   = v >> 5;
-  const int32_t  mask_words = hdr->mask_words;
-  const uint32_t lane       = static_cast<uint32_t>(threadIdx.x) & 31u;
-
-  uint32_t w = 0u;
-  if (lane == 0u && word_idx < mask_words) {
-    const uint32_t* masks_base = reinterpret_cast<const uint32_t*>(
-        static_cast<const uint8_t*>(d_arena) + hdr->masks_offset);
-    const size_t mask_row =
-        static_cast<size_t>(frame) * static_cast<size_t>(max_compact_rows) +
-        static_cast<size_t>(mask_idx);
-    w = masks_base[mask_row * static_cast<size_t>(mask_words) + static_cast<size_t>(word_idx)];
+  if (tid < 8u) {
+    const int32_t word_idx   = (cta_v0 >> 5) + static_cast<int32_t>(tid);
+    const int32_t mask_words = s_mask_words;
+    uint32_t w = 0u;
+    if (word_idx < mask_words) {
+      const uint32_t* masks_base = reinterpret_cast<const uint32_t*>(
+          static_cast<const uint8_t*>(d_arena) + s_masks_offset);
+      const size_t mask_row =
+          static_cast<size_t>(s_frame) * static_cast<size_t>(max_compact_rows) +
+          static_cast<size_t>(mask_idx);
+      w = masks_base[mask_row * static_cast<size_t>(mask_words) + static_cast<size_t>(word_idx)];
+    }
+    s_mask_tile[tid] = w;
   }
-#if NEUTR_GM_IS_HIP
-  w = __shfl(w, 0, 32);
-#else
-  w = __shfl_sync(0xffffffffu, w, 0);
-#endif
-  if (v < vocab_size && (((w >> lane) & 1u) == 0u)) {
-    logits[static_cast<size_t>(blockIdx.y) * static_cast<size_t>(vocab_stride) +
-           static_cast<size_t>(v)] = neg_inf;
+  __syncthreads();
+
+  if (v < vocab_size) {
+    const uint32_t w    = s_mask_tile[tid >> 5];
+    const uint32_t lane = tid & 31u;
+    if (((w >> lane) & 1u) == 0u) {
+      logits[static_cast<size_t>(blockIdx.y) * static_cast<size_t>(vocab_stride) +
+             static_cast<size_t>(v)] = neg_inf;
+    }
   }
 }
 
 // 6. Record committed tokens for a single slot into device carryover (1 block x 64).
+//    Supports optional `d_slot_id_opt` for slot-independent graphs.
 __global__ __launch_bounds__(64, 1)
 void k_neutr_grammar_record_commit_single(
     const uint64_t* __restrict__ d_cur_epoch,
@@ -1384,9 +1439,11 @@ void k_neutr_grammar_record_commit_single(
     int32_t* __restrict__        d_slot_emitted_count,
     int32_t* __restrict__        d_slot_emitted_toks,
     int32_t                      static_n_emitted = 0,
-    const uint32_t* __restrict__ d_fail_closed = nullptr) {
+    const uint32_t* __restrict__ d_fail_closed = nullptr,
+    const int32_t* __restrict__  d_slot_id_opt = nullptr) {
   if (d_fail_closed != nullptr && d_fail_closed[0] != 0u) return;
-  if (slot_id < 0 || d_cur_epoch == nullptr ||
+  const int32_t eff_slot = resolve_effective_slot(slot_id, d_slot_id_opt);
+  if (eff_slot < 0 || d_cur_epoch == nullptr ||
       d_slot_commit_seq == nullptr || d_slot_emitted_count == nullptr ||
       d_slot_emitted_toks == nullptr) {
     return;
@@ -1399,14 +1456,14 @@ void k_neutr_grammar_record_commit_single(
 
   if (tid < NEUTR_GM_MAX_COMMIT_TOKS) {
     const size_t dst =
-        static_cast<size_t>(slot_id) * static_cast<size_t>(NEUTR_GM_MAX_COMMIT_TOKS) +
+        static_cast<size_t>(eff_slot) * static_cast<size_t>(NEUTR_GM_MAX_COMMIT_TOKS) +
         static_cast<size_t>(tid);
     d_slot_emitted_toks[dst] =
         (tid < n && d_emitted_toks != nullptr) ? d_emitted_toks[tid] : 0;
   }
   if (tid == 0) {
-    d_slot_commit_seq[slot_id]    = d_cur_epoch[0];
-    d_slot_emitted_count[slot_id] = n;
+    d_slot_commit_seq[eff_slot]    = d_cur_epoch[0];
+    d_slot_emitted_count[eff_slot] = n;
   }
 }
 

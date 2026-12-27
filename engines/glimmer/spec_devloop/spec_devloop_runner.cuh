@@ -285,47 +285,24 @@ struct GlimmerSpecDevLoopRunner {
   }
 
   // Optional additive GPU penalty/bias + exact top_logprobs hooks for B=1 speculative decoding.
-  // Invalidates cached Conditional WHILE graphs whenever any hook field changes.
+  // All hook fields are encoded in GraphKey inside graph_lru[8], so switching
+  // between neutral, penalty, and logprobs requests reuses cached graphs.
   void set_penalty_logprob_hooks(const GlimmerSpecPenLogprobHooks& hooks) noexcept {
-    const bool changed =
-        pen_lp_hooks.d_pen_cfgs             != hooks.d_pen_cfgs ||
-        pen_lp_hooks.d_pen_hist_tokens      != hooks.d_pen_hist_tokens ||
-        pen_lp_hooks.d_pen_hist_counts      != hooks.d_pen_hist_counts ||
-        pen_lp_hooks.d_pen_bias_tokens      != hooks.d_pen_bias_tokens ||
-        pen_lp_hooks.d_pen_bias_vals        != hooks.d_pen_bias_vals ||
-        pen_lp_hooks.pen_num_slots          != hooks.pen_num_slots ||
-        pen_lp_hooks.pen_slot_id            != hooks.pen_slot_id ||
-        pen_lp_hooks.pen_active             != hooks.pen_active ||
-        pen_lp_hooks.include_root_in_prefix != hooks.include_root_in_prefix ||
-        pen_lp_hooks.d_pen_overflow_cnt     != hooks.d_pen_overflow_cnt ||
-        pen_lp_hooks.d_logprobs_out         != hooks.d_logprobs_out ||
-        pen_lp_hooks.d_logprobs_count       != hooks.d_logprobs_count ||
-        pen_lp_hooks.logprobs_cap           != hooks.logprobs_cap ||
-        pen_lp_hooks.logprobs_top_k         != hooks.logprobs_top_k ||
-        pen_lp_hooks.logprobs_active        != hooks.logprobs_active;
-    if (changed) {
-      pen_lp_hooks = hooks;
-      invalidate_graph();
-    }
+    pen_lp_hooks = hooks;
   }
 
   void clear_penalty_logprob_hooks() noexcept {
-    set_penalty_logprob_hooks(GlimmerSpecPenLogprobHooks{});
+    pen_lp_hooks = GlimmerSpecPenLogprobHooks{};
   }
 
+  // All async grammar hook fields are encoded in GraphKey inside graph_lru[8],
+  // so toggling constrained vs unconstrained requests hits the LRU cache.
   void set_async_grammar_hooks(const GlimmerSpecAsyncGrammarHooks& hooks) noexcept {
-    const bool changed =
-        async_gram_hooks.gm_rt            != hooks.gm_rt ||
-        async_gram_hooks.slot_id          != hooks.slot_id ||
-        async_gram_hooks.d_tree_parent_i8 != hooks.d_tree_parent_i8;
     async_gram_hooks = hooks;
-    if (changed) {
-      invalidate_graph();
-    }
   }
 
   void clear_async_grammar_hooks() noexcept {
-    set_async_grammar_hooks(GlimmerSpecAsyncGrammarHooks{});
+    async_gram_hooks = GlimmerSpecAsyncGrammarHooks{};
   }
 
   void enqueue_async_grammar_publish(
@@ -1786,7 +1763,7 @@ struct GlimmerSpecDevLoopRunner {
       ce = cudaGraphCreate(&while_loop.root_g, 0);
       if (ce != cudaSuccess) { has_cached_graph = false; return ce; }
 
-      const bool has_w64 = (d_grace_mailbox != nullptr) && !async_gram_hooks.enabled();
+      const bool has_w64 = (d_grace_mailbox != nullptr);
       GlimmerCondHandle_t h_hop2 = 0, h_build_t32 = 0, h_ver16 = 0, h_ver32 = 0, h_ver64 = 0;
       if ((ce = cudaGraphConditionalHandleCreate(&while_loop.h_while,  while_loop.root_g, 0u, 0u)) != cudaSuccess ||
           (ce = cudaGraphConditionalHandleCreate(&while_loop.h_dflash, while_loop.root_g, 1u, 0u)) != cudaSuccess ||
@@ -3118,7 +3095,7 @@ struct GlimmerSpecDevLoopRunner {
     if (!sam_hit) {
       enqueue_cascade_hop1_dflash(slot_id, cfg, s);
     }
-    const bool has_w64 = (d_grace_mailbox != nullptr) && !async_gram_hooks.enabled();
+    const bool has_w64 = (d_grace_mailbox != nullptr);
     const bool has_sam = (sam_pool != nullptr && cfg.enable_sam_bypass &&
                           slot_id >= 0 && slot_id < sam_pool->num_slots);
     k_glimmer_cascade_dispatch_and_bypass<<<1u, 32u, 0, s>>>(

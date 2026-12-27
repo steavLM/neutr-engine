@@ -868,6 +868,7 @@ Total: **40** variable(s).
 | `STRATA_MOE_PDL` | `1` (`sm_120a+`, `0` if `STRATA_NO_PDL=1`) | `lossless` | 1 | `engines/common/quant/quant_ptx_helpers.cuh:1382` | Scoped Blackwell PDL overlap between B32 MoE Gate+Up and Down |
 | `STRATA_FUSED_LM_SM8X` | `0` (opt-in `=1` on `sm_86`/`sm_89`) | `perf-tuning` | 1 | `engines/common/quant/quant_ptx_helpers.cuh:1116` | Opt-in A/B enable for pure-`sm_80+` fused `lm_head` kernels on `sm_86`/`sm_89` (overridden by `STRATA_NO_FUSED_LM` / `STRATA_FORCE_FUSED_LM`) |
 | `STRATA_NO_MOE_MIXED_P6` | `0` (enabled) | `lossless` | 2 | `engines/qwen/qwen_loader.cu:1693` | Disables mixed Planar-P6 + raw outlier expert packing (`1` forces uniform raw) |
+| `STRATA_NO_MOE_INPUT_SCALE` | `0` (enabled) | `lossless` | 1 | `engines/qwen/qwen_runtime_impl.cuh:1697` | Disables auto-loading calibrated ModelOpt per-expert MoE `input_scale` tensors (`1` falls back to dynamic per-token `s2`) |
 | `STRATA_GDN_K4_1W` | `1` (`sm_80+`) | `lossless` | 1 | `engines/qwen/qwen_attn_gdn.cu:3934` | 1-wave 8-warp 256-thread `k_gdn_conv_silu_l2_batch_seqs_k4_v17_1w` conv+SiLU+L2 kernel |
 | `STRATA_PLE_ANON` | `auto` (`auto\|0\|1`) | `lossless` | 1 | `engines/qwen/qwen_loader.cu:2656` | Controls discrete PCIe anonymous RAM (`MADV_HUGEPAGE`) PLE shard backing |
 | `STRATA_PLE_NO_PREFAULT` | `0` | `perf-tuning` | 2 | `engines/qwen/strata_ondevice_loop.cuh:579` | Opt-out of one-shot 4 KiB `k_sdl_ple_gpu_prefault` on HMM/UMA (`pageable != 0`) host PLE paths (pinned `pageable == 0` skips prefault automatically) |

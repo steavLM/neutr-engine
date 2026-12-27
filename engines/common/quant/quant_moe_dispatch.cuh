@@ -96,7 +96,8 @@ static inline void dispatch_moe_gate_up_swiglu_grouped_cuda(
     bool* b32_out_shexp_fused = nullptr,
     const uint8_t* b32_all_raw_bo = nullptr,
     const int64_t* gate_exp_off = nullptr,
-    const int64_t* up_exp_off = nullptr) {
+    const int64_t* up_exp_off = nullptr,
+    const float* down_in_s2 = nullptr) {
   if (b32_out_shexp_fused != nullptr) *b32_out_shexp_fused = false;
   if (max_groups <= 0) return;
 #ifndef STRATA_HIP_AMD
@@ -105,7 +106,7 @@ static inline void dispatch_moe_gate_up_swiglu_grouped_cuda(
 #else
   (void)allow_b32_tc; (void)b32_gu_done; (void)b32_gu_done_stride;
   (void)b32_shexp; (void)b32_act_h; (void)b32_all_raw_bo;
-  (void)gate_exp_off; (void)up_exp_off;
+  (void)gate_exp_off; (void)up_exp_off; (void)down_in_s2;
 #endif
 #ifdef STRATA_HIP_AMD
   if ((gate.qtype == GGML_I4_H || gate.qtype == GGML_Q3_H || gate.qtype == GGML_Q2_H) && up.qtype == gate.qtype && x_f32 != nullptr &&
@@ -485,13 +486,15 @@ static inline void dispatch_moe_gate_up_swiglu_grouped_cuda(
       __half* act_h = use_act_f16 ? reinterpret_cast<__half*>(act_f32) : nullptr;
       const bool use_contig = (contig_act && use_act_f16 && !quant_indexed && (gate.rows & 15) == 0);
       const uint8_t moe_ef_mma = strata_moe_ef_flag();
+      const bool allow_static_direct_nv = (down_in_s2 != nullptr) || strata_v125_moe_nv_s2_explicit();
+      const float* const eff_down_in_s2 = strata_v125_moe_nv_s2_explicit() ? nullptr : down_in_s2;
       auto launch_gu_mma = [&](auto p6_tag) {
         constexpr bool P6 = decltype(p6_tag)::value;
-        if (use_contig && direct_nv_out && (gate.rows & 63) == 0) {
+        if (use_contig && direct_nv_out && allow_static_direct_nv && (gate.rows & 63) == 0) {
           k_moe_gate_up_swiglu_nvfp4_mma<2, P6><<<g_mma, 256, 0, stream>>>(
               gate.ptr, gate.row_bytes, gate_eb, up.ptr, up.row_bytes, up_eb,
               grp_g, grp_u, d_n_unique, grp_eid, grp_off, grp_cnt, sorted_entry,
-              K_exp, gate.rows, gate.cols, x_nv, nullptr, is_neutr, tbl, d_ex, d_tl, 0, nullptr,
+              K_exp, gate.rows, gate.cols, x_nv, const_cast<float*>(eff_down_in_s2), is_neutr, tbl, d_ex, d_tl, 0, nullptr,
               act_nv, strata_v125_moe_nv_s2(),
               gate.p6_exp_s2, gate.p6_exp_base_off, up.p6_exp_s2, up.p6_exp_base_off, moe_ef_mma);
         } else if (use_contig) {
@@ -532,7 +535,7 @@ static inline void dispatch_moe_gate_up_swiglu_grouped_cuda(
       return;
     }
 #else
-    (void)x_nv; (void)act_nv; (void)direct_nv_out;
+    (void)x_nv; (void)act_nv; (void)direct_nv_out; (void)down_in_s2;
 #endif
     if (x_f32 != nullptr) {
 #ifdef STRATA_HIP_AMD

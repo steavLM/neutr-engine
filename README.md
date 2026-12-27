@@ -80,8 +80,11 @@ separately licensed commercial edition: contact `nicholas@steav.io`.
 ## Server Profiles & Loadout Flags (`:8085` vs. `:8086`)
 
 NeuTR enforces a hard dual-port firewall separating strict `0.000000 KL`
-lossless endpoints (`:8085`, `--hyperdrive lossless`) from experimental
-high-speed or compressed-KV endpoints (`:8086`, `--hyperdrive superluminal`).
+lossless endpoints (`:8085`, `--hyperdrive lossless` — exact speculative
+verification, bit-exact weight repacking, and bit-exact KV/GDN compression with
+respect to the checkpoint's quantized distribution, using calibrated ModelOpt
+`input_scale` on Blackwell NVFP4 MoE prefill) from experimental high-speed or
+compressed-KV endpoints (`:8086`, `--hyperdrive superluminal`).
 Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 
 ### `:8085` Lossless (`--hyperdrive lossless`, `0.000000 KL`, fail-closed)
@@ -188,9 +191,12 @@ STRATA_GLIMMER_NVME_DIR=/path/to/nvme_spill STRATA_GLIMMER_NVME_MAX_GB=64 \
 - **Multi-Arch Desktop Kernels:** Native Blackwell `m16n8k64` NVFP4 Tensor
   Cores (`sm_121a`, `sm_120a`), Ada/Ampere W4A16 peak kernels (`sm_89`,
   `sm_86`), plus wave32 WMMA and hipBLASLt on AMD Strix Halo (`gfx1151`).
-- **Exact `0.0 KL` Speculation & Constrained Decoding:** DFlash-2, tree-based
-  verification (`OmniTrie64`), and fused on-GPU `WarpPDA` tool/JSON grammar
-  enforcement inside the speculative verify loop.
+- **Exact `0.0 KL` Speculation, Compression & Constrained Decoding:** DFlash-2,
+  Shadow Suffix, tree-based verification (`OmniTrie64`), exact `T > 0`
+  Exponential-Race sampling, bit-exact `Planar-P6`/`NTLK` compression, and
+  fused on-GPU `WarpPDA` + async arbitrary CFG/regex grammar enforcement inside
+  the speculative verify loop (exact with respect to the checkpoint's quantized
+  target distribution).
 - **Memory & Prefix Efficiency:** Tier-isolated `RadixCoW` GPU + NVMe prefix
   caching, hybrid SWA/NoPE VMM KV paging, and sink-protected eviction for long
   conversations and multi-agent workloads.
@@ -385,6 +391,10 @@ specific components:
   investigations.
 - **`shardiolabs/recipes`** (`muse-glimmer-1.5-30b-tool-calling-rtx5090`) —
   surfacing Muse Glimmer tool-calling and tokenizer sanitizer edge cases.
+- **Yueyang (Landy) Zhong** (University of Washington) — raising the fused vs.
+  unfused shared-expert parity question in `qwen_moe.cu` that led to calibrated
+  ModelOpt `input_scale` auto-loading and the `M >= 160` mixed-P6 activation
+  parity fix.
 
 ### KV Cache Compression & Long-Context Memory
 - **KIVI** (Liu et al., ICML 2024) — asymmetric per-channel K / per-token V

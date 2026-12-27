@@ -248,6 +248,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     free_vmm_weight_slab(vmm_experts_slab, d_experts);
     dfree(d_experts_p6_meta);
     dfree(d_experts_p6_off);
+    dfree(d_moe_down_input_scales);
     dfree(d_bypass_pool);
     free_vmm_weight_slab(vmm_mtp_weights_slab, d_mtp_weights);
     dfree(d_single_last_res_hc);
@@ -514,6 +515,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     if (ev_df2_ovl_done) { cudaEventDestroy(ev_df2_ovl_done); ev_df2_ovl_done = nullptr; }
     if (ev_df2_preproj_done) { cudaEventDestroy(ev_df2_preproj_done); ev_df2_preproj_done = nullptr; }
     if (ev_df2_tap_ready) { cudaEventDestroy(ev_df2_tap_ready); ev_df2_tap_ready = nullptr; }
+    dfree(d_ckpt_zero64);
     // Destroy lossless KV codec workspace (and any Green Context codec stream) BEFORE primary stream teardown.
     kv_codec.destroy();
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_GREEN_CTX_ENABLED

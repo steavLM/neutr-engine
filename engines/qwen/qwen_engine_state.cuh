@@ -190,6 +190,8 @@ struct ResolvedLayer {
   const int64_t* gate_exp_off_dev = nullptr;
   const int64_t* up_exp_off_dev = nullptr;
   const int64_t* down_exp_off_dev = nullptr;
+  const float* moe_down_input_scale_dev = nullptr;
+  float moe_gu_input_scale = 0.0f;
 
   const float* ffn_gate_inp_shexp = nullptr;
   RawMatrixDesc ffn_gate_shexp{};
@@ -430,6 +432,7 @@ struct Qwen38Engine {
   uint8_t* d_hc_up_mma = nullptr;
   uint8_t* d_router_bf16_pool = nullptr;
   int64_t* d_experts_p6_off = nullptr;
+  float* d_moe_down_input_scales = nullptr;
 #ifdef STRATA_HIP_AMD
   uint8_t* d_hip_hc_i4h = nullptr;
   size_t d_hip_hc_i4h_bytes = 0;
@@ -2594,6 +2597,9 @@ struct Qwen38Engine {
 
   // Lossless KV + GDN codec workspace (0 B VRAM when mode == OFF)
   neutr_kv_codec::GpuCodecWorkspace kv_codec{};
+#ifdef STRATA_GPU
+  uint8_t* d_ckpt_zero64 = nullptr;  // Lazy 64-byte zero pad for GPU-gathered checkpoint export
+#endif
 
   // Async mid-graph MappedHost grammar mailbox (0 B idle memory until lazily initialized)
   std::mutex gm_mu;

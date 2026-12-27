@@ -3045,3 +3045,151 @@ test "grammar_json_schema: narrow float bounds, large integer bounds, pattern es
         try std.testing.expectError(error.SchemaDepthExceeded, compileJsonSchema(alloc, sb.items));
     }
 }
+
+test "grammar_json_schema: differential fast-path mask matches brute-force Earley bit-for-bit" {
+    const alloc = std.testing.allocator;
+
+    const schema_json =
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "name": { "type": "string" },
+        \\    "code": { "type": "string", "pattern": "^[A-Z]{2}-[0-9]+$" },
+        \\    "count": { "type": "integer", "minimum": 0, "maximum": 999 },
+        \\    "score": { "type": "number" },
+        \\    "active": { "type": "boolean" },
+        \\    "tags": { "type": "array", "items": { "type": "string" } }
+        \\  },
+        \\  "required": ["name", "code", "count", "active", "tags"],
+        \\  "additionalProperties": false
+        \\}
+    ;
+
+    var g = try compileJsonSchema(alloc, schema_json);
+    defer g.deinit();
+
+    const tokens = [_][]const u8{
+        "<eos>",      "{",            "}",         "[",
+        "]",          ":",            ",",         "\"",
+        " ",          "  ",           "\n",        "\t",
+        "\"name\"",   "\"code\"",     "\"count\"", "\"score\"",
+        "\"active\"", "\"tags\"",     "\":\"",     "\": \"",
+        "\", ",       "\"}",          "\"]",       "hello",
+        " world",     "\\n",          "\\u0041",   "\\q",
+        "bad\n",      "\xE4\xB8\xAD", "AB-",       "123",
+        "0",          "01",           "42",        "999",
+        "1000",       "-1",           "3.14",      "true",
+        "false",      "null",         "true,",     "\"t1\",",
+        "\"t2\"]",    "42,",          "\"hello",   "world\"",
+        "\"AB-42\"",  " \t\r\n",      "a",         "Z",
+    };
+    var specials = [_]bool{false} ** tokens.len;
+    specials[0] = true;
+
+    var vocab = try rx_mod.TokenVocabView.initFromSlices(alloc, tokens.len + 3, &tokens, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    var eval = try cfg_mod.EarleyEvaluator.initBorrowed(alloc, &g);
+    defer eval.deinit();
+
+    const bw = vocab.bitmap_words;
+    const fast_mask = try alloc.alloc(u32, bw);
+    defer alloc.free(fast_mask);
+    const ref_mask = try alloc.alloc(u32, bw);
+    defer alloc.free(ref_mask);
+
+    // Valid token sequence exercising object keys, plain string body, UTF-8, escape,
+    // pattern string, bounded integer, boolean, and array with boundary-crossing tokens.
+    const seq = [_]i32{
+        1, // "{"
+        12, // "\"name\""
+        5, // ":"
+        8, // " "
+        46, // "\"hello"
+        24, // " world"
+        25, // "\\n"
+        29, // "中"
+        47, // "world\""
+        6, // ","
+        13, // "\"code\""
+        5, // ":"
+        48, // "\"AB-42\""
+        6, // ","
+        14, // "\"count\""
+        5, // ":"
+        45, // "42,"
+        16, // "\"active\""
+        5, // ":"
+        42, // "true,"
+        17, // "\"tags\""
+        5, // ":"
+        3, // "["
+        43, // "\"t1\","
+        44, // "\"t2\"]"
+        2, // "}"
+    };
+
+    for (seq) |tid| {
+        const c = eval.cloneCursor();
+        const fast_res = try eval.fillMaskForCursorHashed(c, &vocab, fast_mask);
+
+        // Brute-force reference evaluation
+        @memset(ref_mask, 0);
+        var ref_cnt: usize = 0;
+        for (0..vocab.tok_count) |vtid| {
+            if (!vocab.isTextToken(vtid)) continue;
+            const bytes = vocab.tokenBytes(vtid);
+            const end_s = try eval.stepSlice(c.state, bytes);
+            eval.rewindSpeculative();
+            if (end_s != null) {
+                rx_mod.setMaskBit(ref_mask, vtid);
+                ref_cnt += 1;
+            }
+        }
+        if (eval.isAccepting(c.state)) {
+            for (vocab.eos_ids) |eid| {
+                if (eid < vocab.vocab_size and !rx_mod.getMaskBit(ref_mask, eid)) {
+                    rx_mod.setMaskBit(ref_mask, eid);
+                    ref_cnt += 1;
+                }
+            }
+        }
+        rx_mod.clearPaddingBits(vocab.vocab_size, ref_mask);
+
+        try std.testing.expectEqual(ref_cnt, fast_res.allowed_count);
+        try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+
+        const st = try eval.advanceToken(&vocab, tid);
+        try std.testing.expect(st == .advanced);
+    }
+
+    // Final accepting state must allow EOS + trailing JSON whitespace and match reference bit-for-bit
+    {
+        const c_end = eval.cloneCursor();
+        const res_end = try eval.fillMaskForCursorHashed(c_end, &vocab, fast_mask);
+        @memset(ref_mask, 0);
+        var ref_cnt: usize = 0;
+        for (0..vocab.tok_count) |vtid| {
+            if (!vocab.isTextToken(vtid)) continue;
+            const bytes = vocab.tokenBytes(vtid);
+            const end_s = try eval.stepSlice(c_end.state, bytes);
+            eval.rewindSpeculative();
+            if (end_s != null) {
+                rx_mod.setMaskBit(ref_mask, vtid);
+                ref_cnt += 1;
+            }
+        }
+        if (eval.isAccepting(c_end.state)) {
+            for (vocab.eos_ids) |eid| {
+                if (eid < vocab.vocab_size and !rx_mod.getMaskBit(ref_mask, eid)) {
+                    rx_mod.setMaskBit(ref_mask, eid);
+                    ref_cnt += 1;
+                }
+            }
+        }
+        rx_mod.clearPaddingBits(vocab.vocab_size, ref_mask);
+        try std.testing.expectEqual(ref_cnt, res_end.allowed_count);
+        try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+        try std.testing.expect(rx_mod.getMaskBit(fast_mask, 0));
+    }
+}

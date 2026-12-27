@@ -89,6 +89,7 @@ struct GlimmerHandle {
   int32_t*                                  d_gm_row_offsets    = nullptr;
   int32_t*                                  d_gm_row_counts     = nullptr;
   int8_t*                                   d_gm_tree_parent_i8 = nullptr;
+  uint32_t*                                 h_gm_fc_pinned      = nullptr;
 
   // Wave 4 `:8086` Superluminal-ONLY Accelerators (NEVER allocated or invoked on `:8085`!)
   bool                                      superluminal_init_attempted = false;
@@ -489,6 +490,7 @@ struct GlimmerHandle {
     if (d_gm_row_offsets)    { cudaFree(d_gm_row_offsets);    d_gm_row_offsets    = nullptr; }
     if (d_gm_row_counts)     { cudaFree(d_gm_row_counts);     d_gm_row_counts     = nullptr; }
     if (d_gm_tree_parent_i8) { cudaFree(d_gm_tree_parent_i8); d_gm_tree_parent_i8 = nullptr; }
+    if (h_gm_fc_pinned)      { cudaFreeHost(h_gm_fc_pinned);  h_gm_fc_pinned      = nullptr; }
     gm_rt.destroy();
     for (int32_t s = 0; s < glimmer_engine::kMaxSlots; ++s) {
       slot_async_gram_active[s] = false;
@@ -1588,14 +1590,12 @@ struct GlimmerHandle {
     wave8_pda[slot_id].desynced = false;
     wave8_pda[slot_id].h_cursor = glimmer_warp_pda::WarpPdaCursor{};
     {
-      const bool was_ag = slot_async_gram_active[slot_id];
       slot_async_gram_active[slot_id] = false;
       slot_async_gram_gen[slot_id]    = 0ULL;
       if (gm_rt.initialized) {
         (void)gm_rt.set_slot_state(slot_id, 0ULL, false, stream);
         (void)gm_rt.clear_slot_carryover(slot_id, stream);
       }
-      if (slot_id == 0 && was_ag) invalidate_graphs(/*keep_warppda_graph=*/true);
     }
     slot_pen_hist_toks[slot_id].clear();
     slot_pen_hist_cnts[slot_id].clear();
@@ -1709,13 +1709,16 @@ struct GlimmerHandle {
     }
     if (cudaMalloc(&d_gm_row_offsets, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&d_gm_row_counts, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_LANES) * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_gm_tree_parent_i8, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS) * sizeof(int8_t)) != cudaSuccess) {
+        cudaMalloc(&d_gm_tree_parent_i8, static_cast<size_t>(neutr_grammar::NEUTR_GM_MAX_PROPOSED_TOKS) * sizeof(int8_t)) != cudaSuccess ||
+        cudaHostAlloc(&h_gm_fc_pinned, sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess) {
       if (d_gm_row_offsets)    { cudaFree(d_gm_row_offsets);    d_gm_row_offsets    = nullptr; }
       if (d_gm_row_counts)     { cudaFree(d_gm_row_counts);     d_gm_row_counts     = nullptr; }
       if (d_gm_tree_parent_i8) { cudaFree(d_gm_tree_parent_i8); d_gm_tree_parent_i8 = nullptr; }
+      if (h_gm_fc_pinned)      { cudaFreeHost(h_gm_fc_pinned);  h_gm_fc_pinned      = nullptr; }
       gm_rt.destroy();
       return false;
     }
+    *h_gm_fc_pinned = 0u;
     return true;
   }
 

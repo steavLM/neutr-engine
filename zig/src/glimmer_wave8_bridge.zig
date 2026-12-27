@@ -342,6 +342,11 @@ pub const Wave8Runtime = struct {
     schema_cache: grammar_pda.CompiledSchemaCache,
     response_store: api_v2.ResponseChainStore,
 
+    // Bounded per-schema CPU WarpPDA bitmask caches shared across concurrent slots & requests
+    pda_mask_cache_mu: std.Thread.Mutex = .{},
+    pda_mask_caches: std.AutoHashMapUnmanaged([32]u8, *WarpPdaMaskCache) = .{},
+    pda_mask_cache_tick: u64 = 0,
+
     // Synchronized bounded LRU history for `POST /v1/responses` multi-turn `previous_response_id`
     // Evicts atomically alongside `response_store` under `history_mu` with per-entry & total RAM caps!
     history_mu: std.Thread.Mutex = .{},
@@ -381,6 +386,15 @@ pub const Wave8Runtime = struct {
             }
             self.history_map.deinit(alloc);
             self.history_total_bytes = 0;
+        }
+        {
+            self.pda_mask_cache_mu.lock();
+            defer self.pda_mask_cache_mu.unlock();
+            var mit = self.pda_mask_caches.valueIterator();
+            while (mit.next()) |mc_ptr| {
+                mc_ptr.*.release();
+            }
+            self.pda_mask_caches.deinit(alloc);
         }
         self.response_store.deinit();
         self.schema_cache.deinit();
@@ -620,6 +634,59 @@ pub const Wave8Runtime = struct {
             .lookups = self.response_store.lookups,
             .hits = self.response_store.hits,
         };
+    }
+
+    pub fn getOrCreateWarpPdaMaskCache(
+        self: *Wave8Runtime,
+        schema_sha256: [32]u8,
+    ) !*WarpPdaMaskCache {
+        var all_zero = true;
+        for (schema_sha256) |b| {
+            if (b != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
+            return WarpPdaMaskCache.create(self.allocator);
+        }
+
+        self.pda_mask_cache_mu.lock();
+        defer self.pda_mask_cache_mu.unlock();
+
+        if (self.pda_mask_caches.get(schema_sha256)) |existing| {
+            self.pda_mask_cache_tick +%= 1;
+            existing.last_used_in_rt = self.pda_mask_cache_tick;
+            existing.acquire();
+            return existing;
+        }
+
+        const max_schemas: usize = 64;
+        if (self.pda_mask_caches.count() >= max_schemas) {
+            var victim_key: ?[32]u8 = null;
+            var oldest_tick: u64 = std.math.maxInt(u64);
+            var it = self.pda_mask_caches.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.*.last_used_in_rt < oldest_tick) {
+                    oldest_tick = kv.value_ptr.*.last_used_in_rt;
+                    victim_key = kv.key_ptr.*;
+                }
+            }
+            if (victim_key) |vk| {
+                if (self.pda_mask_caches.fetchRemove(vk)) |rem| {
+                    rem.value.release();
+                }
+            }
+        }
+
+        const created = try WarpPdaMaskCache.create(self.allocator);
+        errdefer created.release();
+        self.pda_mask_cache_tick +%= 1;
+        created.last_used_in_rt = self.pda_mask_cache_tick;
+        // Map owns 1 ref and caller receives 1 ref.
+        created.acquire();
+        try self.pda_mask_caches.put(self.allocator, schema_sha256, created);
+        return created;
     }
 };
 
@@ -933,8 +1000,156 @@ pub fn getGrammarMailboxStats(
     return stats_fn(eng, out);
 }
 
+/// Ref-counted, mutex-protected 64-entry bitmask cache for CPU WarpPDA evaluation.
+/// Keys each cached vocabulary bitmask by `ev.valid_cls_mask` (`[CLASS_MASK_WORDS]u32`)
+/// and effective vocabulary limit so repeated states copy the cached bitmask instead of
+/// rescanning all 202,048 tokens on every speculative row.
+pub const WarpPdaMaskCache = struct {
+    pub const CAPACITY: usize = 64;
+
+    const Slot = struct {
+        valid: bool = false,
+        cls_mask: [grammar_pda.CLASS_MASK_WORDS]u32 = .{0} ** grammar_pda.CLASS_MASK_WORDS,
+        lim: usize = 0,
+        words: []u32 = &.{},
+        count: usize = 0,
+        last_used: u64 = 0,
+    };
+
+    pub const Stats = struct {
+        hits: u64 = 0,
+        misses: u64 = 0,
+        entries: usize = 0,
+    };
+
+    allocator: std.mem.Allocator,
+    refs: std.atomic.Value(u32),
+    mu: std.Thread.Mutex = .{},
+    slots: [CAPACITY]Slot = [_]Slot{.{}} ** CAPACITY,
+    clock: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    last_used_in_rt: u64 = 0,
+
+    pub fn create(allocator: std.mem.Allocator) !*WarpPdaMaskCache {
+        const self = try allocator.create(WarpPdaMaskCache);
+        self.* = .{
+            .allocator = allocator,
+            .refs = std.atomic.Value(u32).init(1),
+        };
+        return self;
+    }
+
+    pub fn acquire(self: *WarpPdaMaskCache) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *WarpPdaMaskCache) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            for (&self.slots) |*s| {
+                if (s.words.len > 0) alloc.free(s.words);
+            }
+            alloc.destroy(self);
+        }
+    }
+
+    pub fn stats(self: *WarpPdaMaskCache) Stats {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var n: usize = 0;
+        for (self.slots) |s| {
+            if (s.valid) n += 1;
+        }
+        return .{
+            .hits = self.hits,
+            .misses = self.misses,
+            .entries = n,
+        };
+    }
+
+    pub fn lookupInto(
+        self: *WarpPdaMaskCache,
+        cls_mask: [grammar_pda.CLASS_MASK_WORDS]u32,
+        lim: usize,
+        out_words: []u32,
+    ) ?usize {
+        const n_words = (lim + 31) / 32;
+        if (out_words.len < n_words) return null;
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (&self.slots) |*s| {
+            if (s.valid and s.lim == lim and std.mem.eql(u32, &s.cls_mask, &cls_mask)) {
+                self.clock +%= 1;
+                s.last_used = self.clock;
+                self.hits += 1;
+                if (n_words > 0) {
+                    @memcpy(out_words[0..n_words], s.words[0..n_words]);
+                }
+                return s.count;
+            }
+        }
+        return null;
+    }
+
+    pub fn insertFrom(
+        self: *WarpPdaMaskCache,
+        cls_mask: [grammar_pda.CLASS_MASK_WORDS]u32,
+        lim: usize,
+        src_words: []const u32,
+        count: usize,
+    ) void {
+        const n_words = (lim + 31) / 32;
+        if (src_words.len < n_words) return;
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        for (&self.slots) |*s| {
+            if (s.valid and s.lim == lim and std.mem.eql(u32, &s.cls_mask, &cls_mask)) {
+                self.clock +%= 1;
+                s.last_used = self.clock;
+                return;
+            }
+        }
+
+        var victim_idx: usize = 0;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        for (&self.slots, 0..) |*s, idx| {
+            if (!s.valid) {
+                victim_idx = idx;
+                break;
+            }
+            if (s.last_used < oldest_tick) {
+                oldest_tick = s.last_used;
+                victim_idx = idx;
+            }
+        }
+
+        var dst = &self.slots[victim_idx];
+        if (dst.words.len != n_words) {
+            const new_buf = if (n_words > 0)
+                (self.allocator.alloc(u32, n_words) catch return)
+            else
+                @as([]u32, &.{});
+            if (dst.words.len > 0) self.allocator.free(dst.words);
+            dst.words = new_buf;
+        }
+        if (n_words > 0) {
+            @memcpy(dst.words[0..n_words], src_words[0..n_words]);
+        }
+        self.clock +%= 1;
+        dst.valid = true;
+        dst.cls_mask = cls_mask;
+        dst.lim = lim;
+        dst.count = count;
+        dst.last_used = self.clock;
+        self.misses += 1;
+    }
+};
+
 const WarpPdaCpuCtx = struct {
     handle: grammar_pda.CompiledSchemaHandle,
+    mask_cache: *WarpPdaMaskCache,
     cursor: grammar_pda.WarpPdaCursor,
     finished: bool = false,
 
@@ -942,8 +1157,10 @@ const WarpPdaCpuCtx = struct {
         const src: *const WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
         const copy = try allocator.create(WarpPdaCpuCtx);
         _ = src.handle.entry.refs.fetchAdd(1, .monotonic);
+        src.mask_cache.acquire();
         copy.* = .{
             .handle = src.handle,
+            .mask_cache = src.mask_cache,
             .cursor = src.cursor,
             .finished = src.finished,
         };
@@ -991,12 +1208,19 @@ const WarpPdaCpuCtx = struct {
                 count = 1;
             }
         } else if (ev.valid_tok_count > 0) {
-            for (0..lim) |tid| {
-                const cls = pda.token_trans_cls[tid];
-                if (((ev.valid_cls_mask[cls >> 5] >> @as(u5, @intCast(cls & 31))) & 1) != 0) {
-                    grammar_regex.setMaskBit(out_words, tid);
-                    count += 1;
+            if (self.mask_cache.lookupInto(ev.valid_cls_mask, lim, out_words)) |cached_count| {
+                count = cached_count;
+            } else {
+                const n_words = @min(out_words.len, (lim + 31) / 32);
+                if (n_words > 0) @memset(out_words[0..n_words], 0);
+                for (0..lim) |tid| {
+                    const cls = pda.token_trans_cls[tid];
+                    if (((ev.valid_cls_mask[cls >> 5] >> @as(u5, @intCast(cls & 31))) & 1) != 0) {
+                        grammar_regex.setMaskBit(out_words, tid);
+                        count += 1;
+                    }
                 }
+                self.mask_cache.insertFrom(ev.valid_cls_mask, lim, out_words, count);
             }
         }
 
@@ -1012,12 +1236,29 @@ const WarpPdaCpuCtx = struct {
         return count;
     }
 
+    fn stateKeyFn(raw: *const anyopaque) u64 {
+        const self: *const WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
+        const pda = self.handle.ptr();
+        var h = std.hash.Wyhash.init(0x517C_C1B7_2722_0A95);
+        const entry_id: usize = @intFromPtr(self.handle.entry);
+        h.update(std.mem.asBytes(&entry_id));
+        h.update(pda.schema_sha256[0..8]);
+        var state_buf: [10]u8 = undefined;
+        std.mem.writeInt(u64, state_buf[0..8], self.cursor.stack, .little);
+        state_buf[8] = self.cursor.state;
+        state_buf[9] = @intFromBool(self.finished);
+        h.update(&state_buf);
+        const k = h.final();
+        return if (k == 0) 1 else k;
+    }
+
     fn isAllOnesFn(_: *const anyopaque, _: *const grammar_regex.TokenVocabView) bool {
         return false;
     }
 
     fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *WarpPdaCpuCtx = @ptrCast(@alignCast(raw));
+        self.mask_cache.release();
         self.handle.release();
         allocator.destroy(self);
     }
@@ -1028,19 +1269,29 @@ const WarpPdaCpuCtx = struct {
         .fill_mask_fn = fillMaskFn,
         .is_all_ones_fn = isAllOnesFn,
         .deinit_fn = deinitFn,
+        .state_key_fn = stateKeyFn,
     };
 };
 
 /// Wraps a compiled `CompiledSchemaHandle` in an `AnyGrammarEvaluator.custom` adapter
-/// for `AsyncGrammarWorker`. Takes a retained reference to `handle` (caller retains its own ref).
-pub fn createWarpPdaCpuEvaluator(
+/// for `AsyncGrammarWorker`. Shares a per-schema 64-entry bitmask cache through `runtime`
+/// when provided, or allocates a ref-counted cache shared across clones of this evaluator.
+pub fn createWarpPdaCpuEvaluatorCached(
+    runtime: ?*Wave8Runtime,
     allocator: std.mem.Allocator,
     handle: grammar_pda.CompiledSchemaHandle,
 ) !grammar_worker.AnyGrammarEvaluator {
+    const mask_cache = if (runtime) |rt|
+        try rt.getOrCreateWarpPdaMaskCache(handle.ptr().schema_sha256)
+    else
+        try WarpPdaMaskCache.create(allocator);
+    errdefer mask_cache.release();
+
     const ctx = try allocator.create(WarpPdaCpuCtx);
     _ = handle.entry.refs.fetchAdd(1, .monotonic);
     ctx.* = .{
         .handle = handle,
+        .mask_cache = mask_cache,
         .cursor = handle.ptr().initCursor(),
         .finished = false,
     };
@@ -1048,6 +1299,28 @@ pub fn createWarpPdaCpuEvaluator(
         .ctx = ctx,
         .vtable = &WarpPdaCpuCtx.VTABLE,
     } };
+}
+
+/// Wraps a compiled `CompiledSchemaHandle` in an `AnyGrammarEvaluator.custom` adapter
+/// for `AsyncGrammarWorker`. Takes a retained reference to `handle` (caller retains its own ref).
+pub fn createWarpPdaCpuEvaluator(
+    allocator: std.mem.Allocator,
+    handle: grammar_pda.CompiledSchemaHandle,
+) !grammar_worker.AnyGrammarEvaluator {
+    return createWarpPdaCpuEvaluatorCached(null, allocator, handle);
+}
+
+/// Returns mask cache stats for a `WarpPdaCpuCtx`-backed evaluator, or `null` for other evaluators.
+pub fn warpPdaCpuMaskCacheStats(ev: *const grammar_worker.AnyGrammarEvaluator) ?WarpPdaMaskCache.Stats {
+    if (ev.* != .custom or ev.custom.vtable != &WarpPdaCpuCtx.VTABLE) return null;
+    const ctx: *const WarpPdaCpuCtx = @ptrCast(@alignCast(ev.custom.ctx));
+    return ctx.mask_cache.stats();
+}
+
+/// Computes the deterministic WarpPDA state key for a `WarpPdaCpuCtx`-backed evaluator.
+pub fn warpPdaCpuStateKey(ev: *const grammar_worker.AnyGrammarEvaluator) ?u64 {
+    if (ev.* != .custom or ev.custom.vtable != &WarpPdaCpuCtx.VTABLE) return null;
+    return WarpPdaCpuCtx.stateKeyFn(ev.custom.ctx);
 }
 
 /// RAII guard pinning a compiled `WarpPdaTable` on `slot_id` and releasing both
@@ -2606,4 +2879,110 @@ test "glimmer_wave8_bridge: 9. GLIMMER_W8_FLAG_ASYNC_GRAMMAR lossless firewall, 
     @memset(mask_words, 0);
     const n_allowed = try ev.custom.vtable.fill_mask_fn(ev.custom.ctx, &vocab, mask_words);
     try std.testing.expect(n_allowed >= 1);
+}
+
+test "glimmer_wave8_bridge: 10. WarpPdaCpuCtx 64-entry mask cache parity, clone/runtime sharing, and stateKeyFn" {
+    const alloc = std.testing.allocator;
+    var tok = try buildSyntheticAsciiTokenizer(alloc);
+    defer tok.deinit();
+
+    var eng = MockWave8Engine{};
+    const lib = MockWave8Engine.makeMockCabi(true);
+    const rt = try initWave8ForEngineWithTokenizer(alloc, &lib, @ptrCast(&eng), .{ .async_grammar = true }, &tok, null);
+    defer rt.deinit();
+
+    // Schema with multi-token string value class so fillMaskFn exercises the mask cache
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"msg\",\"n\"]}";
+    const handle = try rt.compileWarpPda(.{ .json_schema = schema_json });
+    defer handle.release();
+
+    const pre = &rt.vocab_pre.?;
+    const eos_ids = [_]u32{136};
+    var vocab = try grammar_regex.TokenVocabView.initFromFlatTable(
+        alloc,
+        pre.vocab_size,
+        &eos_ids,
+        pre.decoded_blob,
+        pre.decoded_offsets,
+        pre.decoded_lengths,
+        pre.is_special,
+    );
+    defer vocab.deinit(alloc);
+
+    var ev1 = try createWarpPdaCpuEvaluatorCached(rt, alloc, handle);
+    defer ev1.deinit(alloc);
+    var ev2 = try createWarpPdaCpuEvaluatorCached(rt, alloc, handle);
+    defer ev2.deinit(alloc);
+
+    const mask_a = try alloc.alloc(u32, vocab.bitmap_words);
+    defer alloc.free(mask_a);
+    const mask_b = try alloc.alloc(u32, vocab.bitmap_words);
+    defer alloc.free(mask_b);
+    const mask_ref = try alloc.alloc(u32, vocab.bitmap_words);
+    defer alloc.free(mask_ref);
+
+    // Advance both evaluators through any forced prefix tokens until a multi-token state is reached
+    // (the first fill_mask_fn with >1 valid token populates the shared runtime mask cache).
+    var step_cnt: usize = 0;
+    var multi_cnt: usize = 0;
+    var sample_allowed_tok: i32 = -1;
+    while (step_cnt < 16) : (step_cnt += 1) {
+        @memset(mask_a, 0);
+        const cnt = try ev1.custom.vtable.fill_mask_fn(ev1.custom.ctx, &vocab, mask_a);
+        try std.testing.expect(cnt >= 1);
+        var picked: i32 = -1;
+        for (0..vocab.vocab_size) |tid| {
+            if (grammar_regex.getMaskBit(mask_a, tid) and !vocab.isEosToken(@intCast(tid))) {
+                picked = @intCast(tid);
+                break;
+            }
+        }
+        try std.testing.expect(picked >= 0);
+        if (cnt > 1) {
+            multi_cnt = cnt;
+            sample_allowed_tok = picked;
+            break;
+        }
+        try std.testing.expectEqual(grammar_worker.StepOutcome.advanced, try ev1.advanceCommitted(&vocab, picked));
+        try std.testing.expectEqual(grammar_worker.StepOutcome.advanced, try ev2.advanceCommitted(&vocab, picked));
+    }
+    try std.testing.expect(multi_cnt > 1);
+
+    // Identical states produce identical non-zero state keys via both helper and VTABLE.state_key_fn
+    try std.testing.expect(ev1.custom.vtable.state_key_fn != null);
+    const k1 = ev1.custom.vtable.state_key_fn.?(ev1.custom.ctx);
+    const k2 = warpPdaCpuStateKey(&ev2).?;
+    try std.testing.expect(k1 != 0);
+    try std.testing.expectEqual(k1, k2);
+
+    // The multi-token fill above missed once and populated the shared runtime mask cache
+    const st1 = warpPdaCpuMaskCacheStats(&ev1).?;
+    try std.testing.expectEqual(@as(u64, 1), st1.misses);
+    try std.testing.expectEqual(@as(u64, 0), st1.hits);
+
+    // Second request sharing `rt` hits the exact same cached mask in O(1) memcpy
+    @memset(mask_b, 0);
+    const cnt_b = try ev2.custom.vtable.fill_mask_fn(ev2.custom.ctx, &vocab, mask_b);
+    try std.testing.expectEqual(multi_cnt, cnt_b);
+    try std.testing.expectEqualSlices(u32, mask_a, mask_b);
+    const st2 = warpPdaCpuMaskCacheStats(&ev2).?;
+    try std.testing.expectEqual(@as(u64, 1), st2.misses);
+    try std.testing.expectEqual(@as(u64, 1), st2.hits);
+
+    // Cloned evaluator also shares the cache and hits on fillMaskFn
+    const cloned_raw = try ev1.custom.vtable.clone_fn(ev1.custom.ctx, alloc);
+    defer ev1.custom.vtable.deinit_fn(cloned_raw, alloc);
+    @memset(mask_ref, 0);
+    const cnt_clone = try ev1.custom.vtable.fill_mask_fn(cloned_raw, &vocab, mask_ref);
+    try std.testing.expectEqual(multi_cnt, cnt_clone);
+    try std.testing.expectEqualSlices(u32, mask_a, mask_ref);
+    try std.testing.expectEqual(@as(u64, 2), warpPdaCpuMaskCacheStats(&ev1).?.hits);
+
+    // Advancing ev2 to a different token (or closing quote if allowed) updates cursor and state key
+    const close_tok: i32 = if (grammar_regex.getMaskBit(mask_a, '"')) @as(i32, '"') else sample_allowed_tok;
+    try std.testing.expectEqual(grammar_worker.StepOutcome.advanced, try ev2.advanceCommitted(&vocab, close_tok));
+    const k2_after = warpPdaCpuStateKey(&ev2).?;
+    if (close_tok == '"') {
+        try std.testing.expect(k2_after != k1);
+    }
 }

@@ -26,6 +26,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -1504,6 +1505,8 @@ def pack_from_hf_safetensors(
 
         ple_meta: dict[str, Any] = {}
         layers_man: list[dict[str, Any]] = []
+        moe_gu_in_s2: list[float] = [0.0] * n_layers
+        moe_down_in_s2: list[float] = [0.0] * (n_layers * n_experts)
         lin_idx = 0
         full_idx = 0
         nvfp4_id = GGML_NAME_TO_ID["NVFP4"]
@@ -1580,6 +1583,21 @@ def pack_from_hf_safetensors(
             lm["ffn_gate_exps"] = bw.write(g_buf, nvfp4_id, moe_inter, H, rb_gu, n_exp=n_experts)
             lm["ffn_up_exps"] = bw.write(u_buf, nvfp4_id, moe_inter, H, rb_gu, n_exp=n_experts)
             lm["ffn_down_exps"] = bw.write(d_buf, nvfp4_id, H, moe_inter, rb_dn, n_exp=n_experts)
+            # Capture calibrated ModelOpt per-expert input_scale (amax / 2688.0) when present
+            gu_layer_max = 0.0
+            for e in range(n_experts):
+                ep = f"{p}mlp.experts.{e}."
+                for gkey in (ep + "gate_proj.input_scale", ep + "up_proj.input_scale"):
+                    if gkey in wm:
+                        gu_scale_v = float(read_f32(gkey).reshape(-1)[0])
+                        if math.isfinite(gu_scale_v) and 0.0 < gu_scale_v <= 64.0 and gu_scale_v > gu_layer_max:
+                            gu_layer_max = gu_scale_v
+                dkey = ep + "down_proj.input_scale"
+                if dkey in wm:
+                    dn_scale_v = float(read_f32(dkey).reshape(-1)[0])
+                    if math.isfinite(dn_scale_v) and 0.0 < dn_scale_v <= 64.0:
+                        moe_down_in_s2[il * n_experts + e] = dn_scale_v
+            moe_gu_in_s2[il] = gu_layer_max
             lm["ffn_gate_inp_shexp"] = bw.write_f32_arr(read_f32(p + "mlp.shared_expert_gate.weight").reshape(H))
             lm["ffn_gate_shexp"] = write_linear(p + "mlp.shared_expert.gate_proj", allow_quant_dense=True)
             lm["ffn_up_shexp"] = write_linear(p + "mlp.shared_expert.up_proj", allow_quant_dense=True)
@@ -1791,6 +1809,14 @@ def pack_from_hf_safetensors(
             "layers": layers_man,
             "mtp": mtp_man,
         }
+        if write_moe_input_scales_bin(cdir / "moe_input_scales.bin", n_layers, n_experts, moe_gu_in_s2, moe_down_in_s2):
+            pos_dn = [v for v in moe_down_in_s2 if v > 0.0]
+            pos_gu = [v for v in moe_gu_in_s2 if v > 0.0]
+            print(
+                f"[NVFP4-PACK] Wrote calibrated moe_input_scales.bin "
+                f"(down={len(pos_dn)}/{n_layers * n_experts}, gu={len(pos_gu)}/{n_layers})",
+                flush=True,
+            )
         _write_manifest_atomic(cdir, manifest)
         print(f"[NVFP4-PACK] Complete in {time.perf_counter() - t_start:.1f}s -> {cdir}", flush=True)
         return cdir
@@ -1802,6 +1828,66 @@ def pack_from_hf_safetensors(
             body_tmp.unlink(missing_ok=True)
         if ple_tmp.exists():
             ple_tmp.unlink(missing_ok=True)
+
+
+_MOE_INPUT_SCALES_MAGIC = 0x53494D4E  # "NMIS"
+_MOE_INPUT_SCALES_VERSION = 1
+
+
+def write_moe_input_scales_bin(
+    path: Path,
+    n_layers: int,
+    n_experts: int,
+    gu_s2: list[float],
+    down_s2: list[float],
+) -> bool:
+    """Atomically write calibrated per-expert MoE input_scale sidecar (<cache_dir>/moe_input_scales.bin)."""
+    if n_layers <= 0 or n_experts <= 0:
+        raise ValueError("n_layers and n_experts must be positive")
+    if len(gu_s2) != n_layers or len(down_s2) != n_layers * n_experts:
+        raise ValueError("input_scale array length mismatch")
+    for v in gu_s2:
+        if not math.isfinite(v) or v < 0.0 or v > 64.0:
+            raise ValueError(f"invalid gu input_scale: {v}")
+    for v in down_s2:
+        if not math.isfinite(v) or v < 0.0 or v > 64.0:
+            raise ValueError(f"invalid down input_scale: {v}")
+    if not any(v > 0.0 for v in gu_s2) and not any(v > 0.0 for v in down_s2):
+        return False
+    tmp_path = path.with_name(path.name + ".tmp")
+    hdr = struct.pack("<4I", _MOE_INPUT_SCALES_MAGIC, _MOE_INPUT_SCALES_VERSION, n_layers, n_experts)
+    gu_arr = np.asarray(gu_s2, dtype="<f4")
+    dn_arr = np.asarray(down_s2, dtype="<f4")
+    try:
+        with open(tmp_path, "wb") as fp:
+            fp.write(hdr)
+            fp.write(gu_arr.tobytes())
+            fp.write(dn_arr.tobytes())
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return True
+
+
+def read_moe_input_scales_bin(path: Path) -> tuple[int, int, list[float], list[float]]:
+    """Read and validate a calibrated MoE input_scale sidecar written by write_moe_input_scales_bin."""
+    raw = path.read_bytes()
+    if len(raw) < 16:
+        raise ValueError("moe_input_scales.bin truncated header")
+    magic, version, n_layers, n_experts = struct.unpack("<4I", raw[:16])
+    if magic != _MOE_INPUT_SCALES_MAGIC or version != _MOE_INPUT_SCALES_VERSION:
+        raise ValueError(f"unsupported moe_input_scales.bin header: magic=0x{magic:08x} version={version}")
+    expect_len = 16 + (n_layers + n_layers * n_experts) * 4
+    if len(raw) != expect_len:
+        raise ValueError(f"moe_input_scales.bin size mismatch: got {len(raw)}, expected {expect_len}")
+    gu_off = 16
+    dn_off = gu_off + n_layers * 4
+    gu_s2 = np.frombuffer(raw[gu_off:dn_off], dtype="<f4").astype(float).tolist()
+    down_s2 = np.frombuffer(raw[dn_off:], dtype="<f4").astype(float).tolist()
+    return int(n_layers), int(n_experts), gu_s2, down_s2
 
 
 def main() -> int:

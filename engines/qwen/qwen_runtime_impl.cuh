@@ -1818,6 +1818,323 @@ static void slmc_auto_init_lm_cert_sketch(strata::Qwen38Engine* eng, int32_t n_s
 
 static inline void invalidate_engine_graphs(strata::Qwen38Engine* eng);
 
+#if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
+// Auto-load calibrated ModelOpt per-expert MoE input_scale tensors (s2 = amax / 2688.0) for
+// Blackwell NVFP4 W4A4 prefill. Reads <cache_dir>/moe_input_scales.bin when present; otherwise
+// auto-discovers model.safetensors.index.json (or model.safetensors) in the parent model directory
+// via pread (0 B bulk payload reads) and caches the ~41 KiB sidecar for subsequent boots.
+static void auto_load_moe_input_scales(strata::Qwen38Engine* eng, int32_t n_shards,
+                                       const char* const* shard_paths) {
+  if (!eng || !eng->cfg.use_cuda || !eng->has_blackwell_fp4_tc) return;
+  if (const char* no_sc = getenv("STRATA_NO_MOE_INPUT_SCALE"); no_sc && atoi(no_sc) != 0) return;
+  const int32_t n_layers = eng->cfg.n_layers;
+  const int32_t n_experts = eng->cfg.n_experts;
+  if (n_layers <= 0 || n_experts <= 0 || !shard_paths || n_shards <= 0) return;
+  if (static_cast<size_t>(n_layers) > eng->layers.size()) return;
+
+  std::string cache_dir;
+  for (int32_t i = 0; i < n_shards; ++i) {
+    if (shard_paths[i] && shard_paths[i][0]) {
+      const std::string sp(shard_paths[i]);
+      const size_t sl = sp.rfind('/');
+      cache_dir = (sl != std::string::npos) ? sp.substr(0, sl + 1) : std::string();
+      break;
+    }
+  }
+  if (cache_dir.empty()) return;
+
+  constexpr uint32_t kMisMagic = 0x53494D4Eu;  // "NMIS"
+  constexpr uint32_t kMisVersion = 1u;
+  const uint64_t total_down = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(n_experts);
+  if (total_down == 0u || total_down > (16ull << 20)) return;
+
+  std::vector<float> gu_s2(static_cast<size_t>(n_layers), 0.0f);
+  std::vector<float> down_s2(static_cast<size_t>(total_down), 0.0f);
+  std::string loaded_src;
+
+  auto valid_scale = [](float v) -> bool {
+    return std::isfinite(v) && v > 0.0f && v <= 64.0f;
+  };
+
+  // 1. Fast path: load pre-packed <cache_dir>/moe_input_scales.bin (~41 KiB)
+  const std::string sidecar_path = cache_dir + "moe_input_scales.bin";
+  {
+    std::string raw;
+    const uint64_t expect_bytes = 16ull + (static_cast<uint64_t>(n_layers) + total_down) * 4ull;
+    if (strata::safetensors_json::read_file_all(sidecar_path, raw, static_cast<size_t>(expect_bytes + 64ull)) &&
+        raw.size() == static_cast<size_t>(expect_bytes)) {
+      uint32_t hdr[4] = {};
+      std::memcpy(hdr, raw.data(), 16);
+      if (hdr[0] == kMisMagic && hdr[1] == kMisVersion &&
+          hdr[2] == static_cast<uint32_t>(n_layers) && hdr[3] == static_cast<uint32_t>(n_experts)) {
+        const size_t gu_off = 16u;
+        const size_t dn_off = gu_off + static_cast<size_t>(n_layers) * 4u;
+        std::memcpy(gu_s2.data(), raw.data() + gu_off, static_cast<size_t>(n_layers) * 4u);
+        std::memcpy(down_s2.data(), raw.data() + dn_off, static_cast<size_t>(total_down) * 4u);
+        bool ok = true;
+        for (float v : gu_s2) {
+          if (v != 0.0f && !valid_scale(v)) { ok = false; break; }
+        }
+        if (ok) {
+          for (float v : down_s2) {
+            if (v != 0.0f && !valid_scale(v)) { ok = false; break; }
+          }
+        }
+        if (ok) {
+          loaded_src = sidecar_path;
+        } else {
+          std::fill(gu_s2.begin(), gu_s2.end(), 0.0f);
+          std::fill(down_s2.begin(), down_s2.end(), 0.0f);
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: auto-discover from HF ModelOpt safetensors in parent model_dir (zero repack needed)
+  if (loaded_src.empty()) {
+    std::vector<std::string> search_dirs;
+    {
+      std::string trimmed = cache_dir;
+      while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+      const size_t psl = trimmed.rfind('/');
+      if (psl != std::string::npos) {
+        search_dirs.push_back(trimmed.substr(0, psl + 1));
+      }
+      if (search_dirs.empty() || search_dirs.back() != cache_dir) {
+        search_dirs.push_back(cache_dir);
+      }
+    }
+
+    auto parse_exp_input_scale_key = [&](const std::string& key, int32_t& out_il,
+                                         int32_t& out_e, int& out_kind) -> bool {
+      // Matches "...layers.<il>.mlp.experts.<e>.<gate_proj|up_proj|down_proj>.input_scale"
+      static const char kSuffix[] = ".input_scale";
+      constexpr size_t kSufLen = sizeof(kSuffix) - 1u;
+      if (key.size() <= kSufLen || key.compare(key.size() - kSufLen, kSufLen, kSuffix) != 0) return false;
+      const size_t lp = key.find("layers.");
+      if (lp == std::string::npos) return false;
+      if (lp > 0 && key[lp - 1] != '.') return false;
+      size_t p = lp + 7u;
+      if (p >= key.size() || key[p] < '0' || key[p] > '9') return false;
+      int32_t il = 0;
+      while (p < key.size() && key[p] >= '0' && key[p] <= '9') {
+        il = il * 10 + (key[p] - '0');
+        if (il >= n_layers) return false;
+        ++p;
+      }
+      static const char kMid[] = ".mlp.experts.";
+      constexpr size_t kMidLen = sizeof(kMid) - 1u;
+      if (p + kMidLen >= key.size() || key.compare(p, kMidLen, kMid) != 0) return false;
+      p += kMidLen;
+      if (p >= key.size() || key[p] < '0' || key[p] > '9') return false;
+      int32_t e = 0;
+      while (p < key.size() && key[p] >= '0' && key[p] <= '9') {
+        e = e * 10 + (key[p] - '0');
+        if (e >= n_experts) return false;
+        ++p;
+      }
+      const std::string tail = key.substr(p);
+      if (tail == ".down_proj.input_scale") {
+        out_kind = 2;
+      } else if (tail == ".gate_proj.input_scale" || tail == ".up_proj.input_scale") {
+        out_kind = 1;
+      } else {
+        return false;
+      }
+      out_il = il;
+      out_e = e;
+      return true;
+    };
+
+    auto read_scalar_scale = [&](int fd, const strata::safetensors_json::SafeTensorMeta& meta, float& out_v) -> bool {
+      if (meta.dtype == "F32" && meta.byte_length == 4u) {
+        uint8_t b[4] = {};
+        if (!strata::safetensors_json::pread_all(fd, b, 4u, meta.file_offset)) return false;
+        float v = 0.0f;
+        std::memcpy(&v, b, 4u);
+        if (!valid_scale(v)) return false;
+        out_v = v;
+        return true;
+      }
+      if (meta.dtype == "BF16" && meta.byte_length == 2u) {
+        uint8_t b[2] = {};
+        if (!strata::safetensors_json::pread_all(fd, b, 2u, meta.file_offset)) return false;
+        const uint32_t u = (static_cast<uint32_t>(b[0]) << 16) | (static_cast<uint32_t>(b[1]) << 24);
+        float v = 0.0f;
+        std::memcpy(&v, &u, 4u);
+        if (!valid_scale(v)) return false;
+        out_v = v;
+        return true;
+      }
+      return false;
+    };
+
+    auto is_safe_rel_shard = [](const std::string& name) -> bool {
+      if (name.empty() || name[0] == '/' || name[0] == '\\') return false;
+      if (name.find("..") != std::string::npos) return false;
+      return true;
+    };
+
+    for (const std::string& mdir : search_dirs) {
+      std::vector<std::string> shard_files;
+      const std::string idx_path = mdir + "model.safetensors.index.json";
+      std::string idx_txt;
+      if (strata::safetensors_json::read_file_all(idx_path, idx_txt)) {
+        size_t wm_beg = 0u, wm_end = 0u;
+        std::unordered_map<std::string, std::string> wm;
+        if (strata::safetensors_json::extract_json_object(idx_txt, 0u, idx_txt.size(), "weight_map", wm_beg, wm_end) &&
+            strata::safetensors_json::parse_json_string_map(idx_txt, wm_beg, wm_end, wm)) {
+          std::unordered_map<std::string, bool> seen_sh;
+          for (const auto& kv : wm) {
+            int32_t il = 0, e = 0;
+            int kind = 0;
+            if (!parse_exp_input_scale_key(kv.first, il, e, kind)) continue;
+            if (!is_safe_rel_shard(kv.second)) continue;
+            if (seen_sh.emplace(kv.second, true).second) {
+              shard_files.push_back(mdir + kv.second);
+            }
+          }
+        }
+      } else {
+        const std::string single_path = mdir + "model.safetensors";
+        if (access(single_path.c_str(), R_OK) == 0) {
+          shard_files.push_back(single_path);
+        }
+      }
+      if (shard_files.empty()) continue;
+
+      int64_t found_count = 0;
+      auto filter_fn = [&](const std::string& k) -> bool {
+        int32_t il = 0, e = 0;
+        int kind = 0;
+        return parse_exp_input_scale_key(k, il, e, kind);
+      };
+      for (const std::string& spath : shard_files) {
+        const int fd = ::open(spath.c_str(), O_RDONLY);
+        if (fd < 0) continue;
+        auto fd_guard = strata::safetensors_json::make_scope_exit([fd]() { ::close(fd); });
+        std::unordered_map<std::string, strata::safetensors_json::SafeTensorMeta> metas;
+        if (!strata::safetensors_json::parse_safetensors_header_from_fd(fd, metas, filter_fn)) continue;
+        for (const auto& kv : metas) {
+          int32_t il = 0, e = 0;
+          int kind = 0;
+          if (!parse_exp_input_scale_key(kv.first, il, e, kind)) continue;
+          float v = 0.0f;
+          if (!read_scalar_scale(fd, kv.second, v)) continue;
+          if (kind == 2) {
+            down_s2[static_cast<size_t>(il) * static_cast<size_t>(n_experts) + static_cast<size_t>(e)] = v;
+            ++found_count;
+          } else if (kind == 1) {
+            if (v > gu_s2[static_cast<size_t>(il)]) gu_s2[static_cast<size_t>(il)] = v;
+            ++found_count;
+          }
+        }
+      }
+      if (found_count > 0) {
+        loaded_src = mdir + "safetensors";
+        // Best-effort cache write so subsequent boots load in <0.1 ms (ignored on read-only mounts)
+        const std::string tmp_path = sidecar_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+        FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+        if (fp) {
+          const uint32_t hdr[4] = {kMisMagic, kMisVersion, static_cast<uint32_t>(n_layers), static_cast<uint32_t>(n_experts)};
+          const bool w_ok =
+              (std::fwrite(hdr, 4u, 4u, fp) == 4u) &&
+              (std::fwrite(gu_s2.data(), 4u, static_cast<size_t>(n_layers), fp) == static_cast<size_t>(n_layers)) &&
+              (std::fwrite(down_s2.data(), 4u, static_cast<size_t>(total_down), fp) == static_cast<size_t>(total_down)) &&
+              (std::fflush(fp) == 0);
+          const bool c_ok = (std::fclose(fp) == 0);
+          if (w_ok && c_ok) {
+            if (std::rename(tmp_path.c_str(), sidecar_path.c_str()) != 0) {
+              (void)std::remove(tmp_path.c_str());
+            }
+          } else {
+            (void)std::remove(tmp_path.c_str());
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  if (loaded_src.empty()) return;
+
+  // 3. Slice for EP rank (if EP>1), upload to GPU, and bind per-layer pointers
+  const int32_t e_beg = (eng->ep_size > 1) ? eng->ep_e_beg : 0;
+  const int32_t n_exp_loc = (eng->ep_size > 1 && eng->ep_e_local > 0) ? eng->ep_e_local : n_experts;
+  if (e_beg < 0 || n_exp_loc <= 0 || e_beg + n_exp_loc > n_experts) return;
+
+  std::vector<float> h_down_loc(static_cast<size_t>(n_layers) * static_cast<size_t>(n_exp_loc), 0.0f);
+  std::vector<uint8_t> layer_down_ok(static_cast<size_t>(n_layers), 0u);
+  int32_t n_dn_layers = 0;
+  int32_t n_gu_layers = 0;
+  float dn_min = std::numeric_limits<float>::infinity();
+  float dn_max = 0.0f;
+  float gu_min = std::numeric_limits<float>::infinity();
+  float gu_max = 0.0f;
+
+  for (int32_t il = 0; il < n_layers; ++il) {
+    bool all_pos = true;
+    for (int32_t j = 0; j < n_exp_loc; ++j) {
+      const float v = down_s2[static_cast<size_t>(il) * static_cast<size_t>(n_experts) + static_cast<size_t>(e_beg + j)];
+      h_down_loc[static_cast<size_t>(il) * static_cast<size_t>(n_exp_loc) + static_cast<size_t>(j)] = v;
+      if (v > 0.0f) {
+        if (v < dn_min) dn_min = v;
+        if (v > dn_max) dn_max = v;
+      } else {
+        all_pos = false;
+      }
+    }
+    if (all_pos) {
+      layer_down_ok[static_cast<size_t>(il)] = 1u;
+      ++n_dn_layers;
+    }
+    const float gv = gu_s2[static_cast<size_t>(il)];
+    if (gv > 0.0f) {
+      eng->layers[static_cast<size_t>(il)].moe_gu_input_scale = gv;
+      if (gv < gu_min) gu_min = gv;
+      if (gv > gu_max) gu_max = gv;
+      ++n_gu_layers;
+    }
+  }
+
+  if (n_dn_layers > 0) {
+    if (eng->dist_device_id >= 0) {
+      (void)cudaSetDevice(eng->dist_device_id);
+    }
+    if (eng->d_moe_down_input_scales) {
+      cudaFree(eng->d_moe_down_input_scales);
+      eng->d_moe_down_input_scales = nullptr;
+    }
+    const size_t nbytes = h_down_loc.size() * sizeof(float);
+    if (cudaMalloc(&eng->d_moe_down_input_scales, nbytes) == cudaSuccess &&
+        cudaMemcpy(eng->d_moe_down_input_scales, h_down_loc.data(), nbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+      for (int32_t il = 0; il < n_layers; ++il) {
+        if (layer_down_ok[static_cast<size_t>(il)]) {
+          eng->layers[static_cast<size_t>(il)].moe_down_input_scale_dev =
+              eng->d_moe_down_input_scales + static_cast<size_t>(il) * static_cast<size_t>(n_exp_loc);
+        }
+      }
+    } else {
+      if (eng->d_moe_down_input_scales) {
+        cudaFree(eng->d_moe_down_input_scales);
+        eng->d_moe_down_input_scales = nullptr;
+      }
+      n_dn_layers = 0;
+    }
+  }
+
+  if (n_dn_layers > 0 || n_gu_layers > 0) {
+    fprintf(stderr,
+            "[qwen:nvfp4] Loaded calibrated ModelOpt MoE input_scale (down=%d/%d layers [%.6g, %.6g], gu=%d/%d layers [%.6g, %.6g]) from %s\n",
+            n_dn_layers, n_layers,
+            (n_dn_layers > 0) ? dn_min : 0.0f, (n_dn_layers > 0) ? dn_max : 0.0f,
+            n_gu_layers, n_layers,
+            (n_gu_layers > 0) ? gu_min : 0.0f, (n_gu_layers > 0) ? gu_max : 0.0f,
+            loaded_src.c_str());
+  }
+}
+#endif
+
 void* strata_create(const strata::Qwen38Config* cfg,
                     const strata::LayerSpec* layers,
                     const strata::SplinePack* splines,
@@ -1855,6 +2172,7 @@ void* strata_create(const strata::Qwen38Config* cfg,
     }
   }
   w8b_auto_load_l20_probe(eng, n_shards, shard_paths);  // [W8-B]
+  auto_load_moe_input_scales(eng, n_shards, shard_paths);
 #endif
 #ifdef STRATA_GPU
   slmc_auto_init_lm_cert_sketch(eng, n_shards, shard_paths);  // [Galaxy G1.2 / v17]
@@ -1885,6 +2203,7 @@ void* strata_create_distributed(const strata::Qwen38Config* cfg,
 #endif
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
   w8b_auto_load_l20_probe(eng, n_shards, shard_paths);  // [W8-B]
+  auto_load_moe_input_scales(eng, n_shards, shard_paths);
 #endif
 #ifdef STRATA_GPU
   slmc_auto_init_lm_cert_sketch(eng, n_shards, shard_paths);  // [Galaxy G1.2 / v17]
@@ -5609,7 +5928,13 @@ int32_t strata_qwen_orbital_disable(void* handle) {
 // =============================================================================
 
 int32_t strata_sleep(void* handle, int32_t level) {
-  if (!handle || (level != 1 && level != 2)) return -1;
+  if (!handle || level != 1) {
+    if (handle && level == 2) {
+      fprintf(stderr,
+              "[neutr] Qwen sleep level=2 (weight discard without host backup) is not supported until disk reload on wake is implemented; use level=1\n");
+    }
+    return -1;
+  }
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
   if (eng->sleep_level != 0) return 0;
 #ifdef STRATA_GPU

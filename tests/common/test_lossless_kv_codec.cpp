@@ -871,6 +871,75 @@ static void test_workspace_api_and_stats() {
   TEST_CHECK(std::strcmp(mode_name(CodecMode::GPU), "gpu") == 0);
 }
 
+static void test_encode_gpu_gathered_host_contract() {
+  using namespace neutr_kv_codec;
+
+  GpuCodecWorkspace ws;
+  TEST_CHECK(ws.configure(CodecMode::CPU, false, 8, 0) == kOk);
+
+  uint8_t hdr64[64];
+  for (size_t i = 0u; i < sizeof(hdr64); ++i) hdr64[i] = static_cast<uint8_t>(i * 3u + 1u);
+
+  std::vector<uint8_t> out(4096u, 0u);
+  size_t out_len = 0u;
+
+  // 1. Pure CPU build must reject non-empty DeviceCopyOp with kErrInvalidArg.
+  uint8_t dummy_buf[256] = {};
+  const DeviceCopyOp dev_op{dummy_buf, 64u, 256u};
+  TEST_CHECK(ws.encode_gpu_gathered(hdr64, sizeof(hdr64), &dev_op, 1u, 320u,
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kErrInvalidArg);
+  TEST_CHECK(out_len == 0u);
+
+  // 2. Argument & bounds validation.
+  TEST_CHECK(ws.encode_gpu_gathered(hdr64, sizeof(hdr64), nullptr, 1u, 320u,
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kErrInvalidArg);
+  TEST_CHECK(ws.encode_gpu_gathered(nullptr, sizeof(hdr64), nullptr, 0u, 64u,
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kErrInvalidArg);
+  TEST_CHECK(ws.encode_gpu_gathered(hdr64, 128u, nullptr, 0u, 64u,
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kErrInvalidArg);
+  TEST_CHECK(ws.encode_gpu_gathered(hdr64, sizeof(hdr64), nullptr, 0u, 64u,
+                                    nullptr, 0u, nullptr, out.size(), &out_len) == kErrInvalidArg);
+  const DeviceCopyOp overlap_op{dummy_buf, 32u, 64u};
+  TEST_CHECK(ws.encode_gpu_gathered(hdr64, sizeof(hdr64), &overlap_op, 1u, 320u,
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kErrInvalidArg);
+  const DeviceCopyOp oob_op{dummy_buf, 200u, 200u};
+  TEST_CHECK(ws.encode_gpu_gathered(hdr64, sizeof(hdr64), &oob_op, 1u, 320u,
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kErrInvalidArg);
+
+  // 3. Zero-device-op host header gather succeeds and round-trips bit-exact.
+  const DeviceCopyOp empty_op{nullptr, 64u, 0u};
+  std::vector<uint8_t> big_hdr(2048u, 0x22u);
+  for (size_t i = 0u; i < big_hdr.size(); i += 19u) big_hdr[i] = static_cast<uint8_t>(i & 0xFFu);
+  TEST_CHECK(ws.encode_gpu_gathered(big_hdr.data(), big_hdr.size(), &empty_op, 1u, big_hdr.size(),
+                                    nullptr, 0u, out.data(), out.size(), &out_len) == kOk);
+  TEST_CHECK(is_ntlk_packet(out.data(), out_len));
+  std::vector<uint8_t> dec(big_hdr.size(), 0u);
+  size_t dec_len = 0u;
+  TEST_CHECK(decode_host(out.data(), out_len, dec.data(), dec.size(), &dec_len) == kOk);
+  TEST_CHECK(dec_len == big_hdr.size() && std::memcmp(dec.data(), big_hdr.data(), big_hdr.size()) == 0);
+
+  // 4. Multi-segment GF(2) CRC32 combine equivalence matching GPU stored_crc32 assembly.
+  SplitMix64 rng(0x53544F5245444352ull);
+  std::vector<uint8_t> seg_a(512u), seg_b(131072u + 73u), seg_c(128u), seg_d(98304u + 12u);
+  for (auto& x : seg_a) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+  for (auto& x : seg_b) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+  for (auto& x : seg_c) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+  for (auto& x : seg_d) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+  std::vector<uint8_t> joined;
+  joined.insert(joined.end(), seg_a.begin(), seg_a.end());
+  joined.insert(joined.end(), seg_b.begin(), seg_b.end());
+  joined.insert(joined.end(), seg_c.begin(), seg_c.end());
+  joined.insert(joined.end(), seg_d.begin(), seg_d.end());
+  const uint32_t full_crc = crc32_ieee(joined.data(), joined.size());
+  uint32_t comb = crc32_ieee(seg_a.data(), seg_a.size());
+  comb = crc32_combine(comb, crc32_ieee(seg_b.data(), seg_b.size()), seg_b.size());
+  comb = crc32_combine(comb, crc32_ieee(seg_c.data(), seg_c.size()), seg_c.size());
+  comb = crc32_combine(comb, crc32_ieee(seg_d.data(), seg_d.size()), seg_d.size());
+  TEST_CHECK(comb == full_crc);
+
+  ws.destroy();
+}
+
 static void test_validate_ntlk_envelope() {
   using namespace neutr_kv_codec;
 
@@ -1057,6 +1126,7 @@ int main() {
   test_rans32_modes_and_hamilton();
   test_fail_closed_tamper_suite();
   test_workspace_api_and_stats();
+  test_encode_gpu_gathered_host_contract();
   test_validate_ntlk_envelope();
 
   if (g_failures != 0) {

@@ -711,15 +711,10 @@ static inline int64_t strata_slot_prefix_state_bytes_impl(
 // -----------------------------------------------------------------------------
 // Tier 5B API #2: Export bit-exact slot/single-seq prefix state into host buffer
 // -----------------------------------------------------------------------------
-static inline int64_t strata_slot_export_raw_ntst_impl(
-    Qwen38Engine* eng,
+static inline StrataCkptPayloadHeader init_ckpt_payload_header(
+    const Qwen38Engine* eng,
     int32_t slot_id,
-    const ckpt_detail::Plan& p,
-    uint8_t* out_buf,
-    int64_t buf_cap) {
-  if (!eng || !out_buf || buf_cap <= 0 || !p.valid) return -1;
-  if (static_cast<uint64_t>(buf_cap) < p.total_bytes) return -3;
-
+    const ckpt_detail::Plan& p) {
   StrataCkptPayloadHeader hdr{};
   memcpy(hdr.magic, kCkptPayloadMagic, sizeof(kCkptPayloadMagic));
   hdr.version          = kCkptPayloadVersion;
@@ -766,6 +761,19 @@ static inline int64_t strata_slot_export_raw_ntst_impl(
   hdr.loop_n_core_lin  = p.loop_n_core_lin;
   hdr.loop_n_core_full = p.loop_n_core_full;
   hdr.total_payload_bytes = p.total_bytes;
+  return hdr;
+}
+
+static inline int64_t strata_slot_export_raw_ntst_impl(
+    Qwen38Engine* eng,
+    int32_t slot_id,
+    const ckpt_detail::Plan& p,
+    uint8_t* out_buf,
+    int64_t buf_cap) {
+  if (!eng || !out_buf || buf_cap <= 0 || !p.valid) return -1;
+  if (static_cast<uint64_t>(buf_cap) < p.total_bytes) return -3;
+
+  StrataCkptPayloadHeader hdr = init_ckpt_payload_header(eng, slot_id, p);
 
   // Reserve header slot (written at the end once df2_rows / dyn_ctx meta are populated)
   uint64_t off = ckpt_align64(sizeof(StrataCkptPayloadHeader));
@@ -1351,6 +1359,575 @@ static inline int64_t strata_slot_export_raw_ntst_impl(
   return static_cast<int64_t>(off);
 }
 
+#if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
+// Direct GPU-gathered NTLK exporter: keeps all device-resident GDN/KV/QSA/DF2
+// sections in VRAM via D2D gather and compresses directly into out_buf without
+// allocating or bouncing the full raw NTST0001 buffer through host RAM.
+// Returns >= 0 (bytes written), -3 (buf small), -4/-5 (error), or kGatherFallback.
+static constexpr int64_t kCkptGatherFallback = -1000;
+
+static inline int64_t strata_slot_export_gpu_gathered_impl(
+    Qwen38Engine* eng,
+    int32_t slot_id,
+    const ckpt_detail::Plan& p,
+    uint8_t* out_buf,
+    int64_t buf_cap) {
+  if (!eng || !out_buf || buf_cap <= 0 || !p.valid || !p.use_cuda) {
+    return kCkptGatherFallback;
+  }
+  // QSA FP8 blk_k requires per-tile FP8->FP16 kernel conversion; fall back cleanly.
+  if ((p.flags & kCkptFlagHasQsa) != 0u && p.qsa_blks > 0 && p.is_batch && eng->qsa_fp8_blkk) {
+    return kCkptGatherFallback;
+  }
+
+  StrataCkptPayloadHeader hdr = init_ckpt_payload_header(eng, slot_id, p);
+
+  // Build contiguous host prefix: [StrataCkptPayloadHeader | tok_hist | mtp_tok_hist]
+  // with exact 64-byte zero padding matching strata_slot_export_raw_ntst_impl.
+  uint64_t prefix_bytes = ckpt_align64(sizeof(StrataCkptPayloadHeader));
+  if (p.tok_hist_len > 0u) {
+    prefix_bytes = ckpt_align64(prefix_bytes + static_cast<uint64_t>(p.tok_hist_len) * sizeof(int32_t));
+  }
+  if (p.mtp_tok_hist_len > 0u) {
+    prefix_bytes = ckpt_align64(prefix_bytes + static_cast<uint64_t>(p.mtp_tok_hist_len) * sizeof(int32_t));
+  }
+
+  std::vector<uint8_t> h_prefix(static_cast<size_t>(prefix_bytes), 0u);
+  uint64_t off = ckpt_align64(sizeof(StrataCkptPayloadHeader));
+  if (p.tok_hist_len > 0u) {
+    const int32_t* src = p.is_batch
+        ? eng->slot_tok_hists[static_cast<size_t>(slot_id)].data()
+        : eng->tok_hist.data();
+    const size_t nbytes = static_cast<size_t>(p.tok_hist_len) * sizeof(int32_t);
+    memcpy(h_prefix.data() + off, src, nbytes);
+    off = ckpt_align64(off + nbytes);
+  }
+  if (p.mtp_tok_hist_len > 0u) {
+    const int32_t* src = p.is_batch
+        ? eng->slot_suffix_caches[static_cast<size_t>(slot_id)].cur_toks.data()
+        : eng->mtp_tok_hist.data();
+    const size_t nbytes = static_cast<size_t>(p.mtp_tok_hist_len) * sizeof(int32_t);
+    memcpy(h_prefix.data() + off, src, nbytes);
+    off = ckpt_align64(off + nbytes);
+  }
+
+  if (eng->batch_async_tail_pending) {
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    eng->batch_async_tail_pending = false;
+  }
+
+  // Flush deferred GDN updates and fetch tiny scalar metadata (<= 12 bytes total)
+  // needed to finalize header fields and select the active GDN ping-pong bank.
+  int32_t cur_gdn_buf = 0;
+  bool need_scalar_sync = false;
+  if (p.is_batch) {
+    eng->flush_pending_gdn_slot(slot_id);
+    if (eng->d_b_gdn_S_buf_idx && eng->d_b_gdn_S_bak) {
+      CUDA_CHECK(cudaMemcpyAsync(&cur_gdn_buf, eng->d_b_gdn_S_buf_idx + slot_id,
+                                 sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+      need_scalar_sync = true;
+    }
+  }
+  if (p.flags & kCkptFlagHasDf2DynCtx) {
+    const int32_t dyn_sid = p.is_batch ? slot_id : Qwen38Engine::kDf2SingleDynSlot;
+    CUDA_CHECK(cudaMemcpyAsync(&hdr.df2_dyn_ctx_cnt, eng->d_df2_dyn_ctx_cnt + dyn_sid,
+                               sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+    CUDA_CHECK(cudaMemcpyAsync(&hdr.df2_dyn_ctx_cursor, eng->d_df2_dyn_ctx_cursor + dyn_sid,
+                               sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+    need_scalar_sync = true;
+  }
+  if (need_scalar_sync) {
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+  }
+
+  std::vector<neutr_kv_codec::DeviceCopyOp> ops;
+  ops.reserve(256u);
+
+  auto ensure_zero64 = [&]() -> bool {
+    if (eng->d_ckpt_zero64 != nullptr) return true;
+    if (cudaMalloc(&eng->d_ckpt_zero64, kCkptSectionAlign) != cudaSuccess ||
+        eng->d_ckpt_zero64 == nullptr) {
+      eng->d_ckpt_zero64 = nullptr;
+      return false;
+    }
+    if (cudaMemsetAsync(eng->d_ckpt_zero64, 0, kCkptSectionAlign, eng->stream) != cudaSuccess) {
+      (void)cudaFree(eng->d_ckpt_zero64);
+      eng->d_ckpt_zero64 = nullptr;
+      return false;
+    }
+    return true;
+  };
+
+  auto push_op = [&](const void* d_ptr, uint64_t bytes) -> bool {
+    if (bytes == 0u) return true;
+    if (d_ptr == nullptr) return false;
+    ops.push_back(neutr_kv_codec::DeviceCopyOp{d_ptr, off, bytes});
+    off += bytes;
+    return true;
+  };
+
+  auto push_pad64 = [&]() -> bool {
+    const uint64_t aligned = ckpt_align64(off);
+    if (aligned > off) {
+      if (!ensure_zero64()) return false;
+      ops.push_back(neutr_kv_codec::DeviceCopyOp{eng->d_ckpt_zero64, off, aligned - off});
+      off = aligned;
+    }
+    return true;
+  };
+
+  const size_t kv_layer     = static_cast<size_t>(eng->cfg.max_context) * static_cast<size_t>(eng->cfg.n_kv_heads) * p.kv_hd_data;
+  const size_t kv_seq       = static_cast<size_t>(eng->cfg.n_full) * kv_layer;
+  const size_t kv_bsc_layer = static_cast<size_t>(eng->cfg.max_context) * static_cast<size_t>(eng->cfg.n_kv_heads) * static_cast<size_t>(eng->cfg.head_dim >> 4);
+  const size_t kv_bsc_seq   = static_cast<size_t>(eng->cfg.n_full) * kv_bsc_layer;
+  const size_t kv_sc_layer  = static_cast<size_t>(eng->cfg.max_context) * static_cast<size_t>(eng->cfg.n_kv_heads);
+  const size_t kv_sc_seq    = static_cast<size_t>(eng->cfg.n_full) * kv_sc_layer;
+
+  // 2. PLE conv state
+  if ((p.flags & kCkptFlagHasPle) && p.ple_elems > 0u) {
+    const size_t ple_b = p.ple_elems * sizeof(float);
+    const void* ple_ptr = p.is_batch
+        ? (eng->d_b_ple_conv ? static_cast<const void*>(eng->d_b_ple_conv + static_cast<size_t>(slot_id) * p.ple_elems) : nullptr)
+        : static_cast<const void*>(eng->d_ple_conv_state);
+    if (!push_op(ple_ptr, ple_b) || !push_pad64()) return kCkptGatherFallback;
+  }
+
+  // 3. GDN conv + S
+  if (p.is_batch) {
+    const __nv_bfloat16* src_gdn_S_pool = ((cur_gdn_buf & 1) && eng->d_b_gdn_S_bak) ? eng->d_b_gdn_S_bak : eng->d_b_gdn_S;
+    if (p.gdn_c_seq > 0u) {
+      const size_t b = p.gdn_c_seq * sizeof(float);
+      const void* ptr = eng->d_b_gdn_conv ? static_cast<const void*>(eng->d_b_gdn_conv + static_cast<size_t>(slot_id) * p.gdn_c_seq) : nullptr;
+      if (!push_op(ptr, b) || !push_pad64()) return kCkptGatherFallback;
+    }
+    if (p.gdn_s_seq > 0u) {
+      const size_t b = p.gdn_s_seq * sizeof(__nv_bfloat16);
+      const void* ptr = src_gdn_S_pool ? static_cast<const void*>(src_gdn_S_pool + static_cast<size_t>(slot_id) * p.gdn_s_seq) : nullptr;
+      if (!push_op(ptr, b) || !push_pad64()) return kCkptGatherFallback;
+    }
+  } else {
+    if (p.gdn_c_seq > 0u) {
+      const size_t lb = p.gdn_c_layer * sizeof(float);
+      for (int i = 0; i < eng->cfg.n_linear; ++i) {
+        if (!push_op(eng->d_gdn_conv[static_cast<size_t>(i)], lb)) return kCkptGatherFallback;
+      }
+      if (!push_pad64()) return kCkptGatherFallback;
+    }
+    if (p.gdn_s_seq > 0u) {
+      const size_t lb = p.gdn_s_layer * sizeof(__nv_bfloat16);
+      for (int i = 0; i < eng->cfg.n_linear; ++i) {
+        if (!push_op(eng->d_gdn_S[static_cast<size_t>(i)], lb)) return kCkptGatherFallback;
+      }
+      if (!push_pad64()) return kCkptGatherFallback;
+    }
+  }
+
+  // Helper emitting a contiguous layer group [K | V | (ksc_f4 | vsc_f4) | (ks_f8 | vs_f8)] in strict raw_off order.
+  auto push_kv_layers = [&](size_t n_layers, auto&& get_k, auto&& get_v,
+                            auto&& get_ksc, auto&& get_vsc, auto&& get_ks, auto&& get_vs) -> bool {
+    if (n_layers == 0u || p.kv_copy == 0u) return true;
+    const size_t layer_data_b = p.kv_copy * p.kv_elem_bytes;
+    const size_t layer_bsc_b  = p.kv_bsc_copy;
+    const size_t layer_sc_b   = p.kv_sc_copy * sizeof(float);
+    for (size_t i = 0; i < n_layers; ++i) {
+      if (!push_op(get_k(i), layer_data_b)) return false;
+    }
+    if (!push_pad64()) return false;
+    for (size_t i = 0; i < n_layers; ++i) {
+      if (!push_op(get_v(i), layer_data_b)) return false;
+    }
+    if (!push_pad64()) return false;
+    if (p.kv_dtype == kCkptKvDtypeNvfp4) {
+      for (size_t i = 0; i < n_layers; ++i) {
+        if (!push_op(get_ksc(i), layer_bsc_b)) return false;
+      }
+      if (!push_pad64()) return false;
+      for (size_t i = 0; i < n_layers; ++i) {
+        if (!push_op(get_vsc(i), layer_bsc_b)) return false;
+      }
+      if (!push_pad64()) return false;
+      for (size_t i = 0; i < n_layers; ++i) {
+        if (!push_op(get_ks(i), layer_sc_b)) return false;
+      }
+      if (!push_pad64()) return false;
+      for (size_t i = 0; i < n_layers; ++i) {
+        if (!push_op(get_vs(i), layer_sc_b)) return false;
+      }
+      if (!push_pad64()) return false;
+    } else if (p.kv_dtype == kCkptKvDtypeFp8) {
+      for (size_t i = 0; i < n_layers; ++i) {
+        if (!push_op(get_ks(i), layer_sc_b)) return false;
+      }
+      if (!push_pad64()) return false;
+      for (size_t i = 0; i < n_layers; ++i) {
+        if (!push_op(get_vs(i), layer_sc_b)) return false;
+      }
+      if (!push_pad64()) return false;
+    }
+    return true;
+  };
+
+  // 4. Full-attention KV pages
+  const size_t n_full = static_cast<size_t>(std::max<int32_t>(0, eng->cfg.n_full));
+  if (n_full > 0u && p.kv_copy > 0u) {
+    auto get_k = [&](size_t i) -> const void* {
+      const size_t src_off = static_cast<size_t>(slot_id) * kv_seq + i * kv_layer;
+      if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+        return p.is_batch ? (eng->d_b_kv_k_f8 ? eng->d_b_kv_k_f8 + src_off : nullptr) : eng->d_kv_k_f8[i];
+      }
+      if (p.kv_dtype == kCkptKvDtypeFp16) {
+        return p.is_batch ? (eng->d_b_kv_k_h ? eng->d_b_kv_k_h + src_off : nullptr) : eng->d_kv_k_h[i];
+      }
+      return p.is_batch ? (eng->d_b_kv_k ? eng->d_b_kv_k + src_off : nullptr) : eng->d_kv_k[i];
+    };
+    auto get_v = [&](size_t i) -> const void* {
+      const size_t src_off = static_cast<size_t>(slot_id) * kv_seq + i * kv_layer;
+      if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+        return p.is_batch ? (eng->d_b_kv_v_f8 ? eng->d_b_kv_v_f8 + src_off : nullptr) : eng->d_kv_v_f8[i];
+      }
+      if (p.kv_dtype == kCkptKvDtypeFp16) {
+        return p.is_batch ? (eng->d_b_kv_v_h ? eng->d_b_kv_v_h + src_off : nullptr) : eng->d_kv_v_h[i];
+      }
+      return p.is_batch ? (eng->d_b_kv_v ? eng->d_b_kv_v + src_off : nullptr) : eng->d_kv_v[i];
+    };
+    auto get_ksc = [&](size_t i) -> const void* {
+      const size_t src_bsc_off = static_cast<size_t>(slot_id) * kv_bsc_seq + i * kv_bsc_layer;
+      return p.is_batch ? (eng->d_b_kv_ksc_f4 ? eng->d_b_kv_ksc_f4 + src_bsc_off : nullptr) : eng->d_kv_ksc_f4[i];
+    };
+    auto get_vsc = [&](size_t i) -> const void* {
+      const size_t src_bsc_off = static_cast<size_t>(slot_id) * kv_bsc_seq + i * kv_bsc_layer;
+      return p.is_batch ? (eng->d_b_kv_vsc_f4 ? eng->d_b_kv_vsc_f4 + src_bsc_off : nullptr) : eng->d_kv_vsc_f4[i];
+    };
+    auto get_ks = [&](size_t i) -> const void* {
+      const size_t src_sc_off = static_cast<size_t>(slot_id) * kv_sc_seq + i * kv_sc_layer;
+      return p.is_batch ? (eng->d_b_kv_ks_f8 ? eng->d_b_kv_ks_f8 + src_sc_off : nullptr) : eng->d_kv_ks_f8[i];
+    };
+    auto get_vs = [&](size_t i) -> const void* {
+      const size_t src_sc_off = static_cast<size_t>(slot_id) * kv_sc_seq + i * kv_sc_layer;
+      return p.is_batch ? (eng->d_b_kv_vs_f8 ? eng->d_b_kv_vs_f8 + src_sc_off : nullptr) : eng->d_kv_vs_f8[i];
+    };
+    if (!push_kv_layers(n_full, get_k, get_v, get_ksc, get_vsc, get_ks, get_vs)) {
+      return kCkptGatherFallback;
+    }
+  }
+
+  // 5. MTP KV + rin_tail
+  if (p.flags & kCkptFlagHasMtp) {
+    const size_t src_off     = static_cast<size_t>(slot_id) * kv_layer;
+    const size_t src_bsc_off = static_cast<size_t>(slot_id) * kv_bsc_layer;
+    const size_t src_sc_off  = static_cast<size_t>(slot_id) * kv_sc_layer;
+    auto mtp_k = [&](size_t) -> const void* {
+      if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+        return p.is_batch ? (eng->d_b_mtp_kv_k_f8 ? eng->d_b_mtp_kv_k_f8 + src_off : nullptr) : eng->d_mtp_kv_k_f8;
+      }
+      if (p.kv_dtype == kCkptKvDtypeFp16) {
+        return p.is_batch ? (eng->d_b_mtp_kv_k_h ? eng->d_b_mtp_kv_k_h + src_off : nullptr) : eng->d_mtp_kv_k_h;
+      }
+      return p.is_batch ? (eng->d_b_mtp_kv_k ? eng->d_b_mtp_kv_k + src_off : nullptr) : eng->d_mtp_kv_k;
+    };
+    auto mtp_v = [&](size_t) -> const void* {
+      if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+        return p.is_batch ? (eng->d_b_mtp_kv_v_f8 ? eng->d_b_mtp_kv_v_f8 + src_off : nullptr) : eng->d_mtp_kv_v_f8;
+      }
+      if (p.kv_dtype == kCkptKvDtypeFp16) {
+        return p.is_batch ? (eng->d_b_mtp_kv_v_h ? eng->d_b_mtp_kv_v_h + src_off : nullptr) : eng->d_mtp_kv_v_h;
+      }
+      return p.is_batch ? (eng->d_b_mtp_kv_v ? eng->d_b_mtp_kv_v + src_off : nullptr) : eng->d_mtp_kv_v;
+    };
+    auto mtp_ksc = [&](size_t) -> const void* {
+      return p.is_batch ? (eng->d_b_mtp_kv_ksc_f4 ? eng->d_b_mtp_kv_ksc_f4 + src_bsc_off : nullptr) : eng->d_mtp_kv_ksc_f4;
+    };
+    auto mtp_vsc = [&](size_t) -> const void* {
+      return p.is_batch ? (eng->d_b_mtp_kv_vsc_f4 ? eng->d_b_mtp_kv_vsc_f4 + src_bsc_off : nullptr) : eng->d_mtp_kv_vsc_f4;
+    };
+    auto mtp_ks = [&](size_t) -> const void* {
+      return p.is_batch ? (eng->d_b_mtp_kv_ks_f8 ? eng->d_b_mtp_kv_ks_f8 + src_sc_off : nullptr) : eng->d_mtp_kv_ks_f8;
+    };
+    auto mtp_vs = [&](size_t) -> const void* {
+      return p.is_batch ? (eng->d_b_mtp_kv_vs_f8 ? eng->d_b_mtp_kv_vs_f8 + src_sc_off : nullptr) : eng->d_mtp_kv_vs_f8;
+    };
+    if (!push_kv_layers(1u, mtp_k, mtp_v, mtp_ksc, mtp_vsc, mtp_ks, mtp_vs)) {
+      return kCkptGatherFallback;
+    }
+    if (p.tail_rows > 0 && p.hc_dim > 0) {
+      const size_t tail_b = static_cast<size_t>(p.tail_rows) * static_cast<size_t>(p.hc_dim) * sizeof(float);
+      if (p.is_batch) {
+        const void* ptr = eng->d_b_mtp_rin_last
+            ? static_cast<const void*>(eng->d_b_mtp_rin_last + static_cast<size_t>(slot_id) * static_cast<size_t>(p.hc_dim))
+            : nullptr;
+        if (!push_op(ptr, tail_b) || !push_pad64()) return kCkptGatherFallback;
+      } else {
+        if (!eng->d_mtp_rin_hist || p.mtp_rin_start < 0 || p.tail_rows > Qwen38Engine::kMtpRinRing) {
+          return kCkptGatherFallback;
+        }
+        const int32_t idx0  = p.mtp_rin_start % Qwen38Engine::kMtpRinRing;
+        const int32_t first = std::min<int32_t>(p.tail_rows, Qwen38Engine::kMtpRinRing - idx0);
+        const size_t  b1    = static_cast<size_t>(first) * static_cast<size_t>(p.hc_dim) * sizeof(float);
+        if (!push_op(eng->d_mtp_rin_hist + static_cast<size_t>(idx0) * static_cast<size_t>(p.hc_dim), b1)) {
+          return kCkptGatherFallback;
+        }
+        if (p.tail_rows > first) {
+          const size_t b2 = static_cast<size_t>(p.tail_rows - first) * static_cast<size_t>(p.hc_dim) * sizeof(float);
+          if (!push_op(eng->d_mtp_rin_hist, b2)) return kCkptGatherFallback;
+        }
+        if (!push_pad64()) return kCkptGatherFallback;
+      }
+    }
+  }
+
+  // 6. QSA blk_k + blk_k_L2 + raw_k tail
+  if ((p.flags & kCkptFlagHasQsa) && p.qsa_n_full > 0) {
+    const size_t max_blks   = std::max<size_t>(1u, static_cast<size_t>(eng->cfg.max_context >> 2));
+    const size_t tail_start = static_cast<size_t>(p.qsa_blks) << 2;
+    const size_t ring_off   = p.is_batch
+        ? ((tail_start & static_cast<size_t>(kBatchQsaRawRing - 1)) * 128u)
+        : ((tail_start & static_cast<size_t>(kQsaRawRing - 1)) * 128u);
+
+    if (p.qsa_blks > 0) {
+      const size_t per_layer_blk_b = static_cast<size_t>(p.qsa_blks) * 128u * sizeof(uint16_t);
+      for (int32_t fi = 0; fi < p.qsa_n_full; ++fi) {
+        const void* src_blk = nullptr;
+        if (p.is_batch) {
+          const size_t sl_idx = static_cast<size_t>(slot_id) * static_cast<size_t>(p.qsa_n_full) + static_cast<size_t>(fi);
+          src_blk = eng->d_b_qsa_blk_k ? static_cast<const void*>(eng->d_b_qsa_blk_k + sl_idx * max_blks * 128u) : nullptr;
+        } else {
+          src_blk = eng->d_qsa_blk_k ? static_cast<const void*>(eng->d_qsa_blk_k + static_cast<size_t>(fi) * max_blks * 128u) : nullptr;
+        }
+        if (!push_op(src_blk, per_layer_blk_b)) return kCkptGatherFallback;
+      }
+      if (!push_pad64()) return kCkptGatherFallback;
+
+      if ((p.flags & kCkptFlagHasQsaL2) && p.qsa_l2_sbs > 0 && p.qsa_l2_sb_bytes > 0) {
+        const size_t per_layer_l2_b = static_cast<size_t>(p.qsa_l2_sbs) * static_cast<size_t>(p.qsa_l2_sb_bytes);
+        for (int32_t fi = 0; fi < p.qsa_n_full; ++fi) {
+          const void* src_l2 = p.is_batch
+              ? (eng->d_b_qsa_blk_k_l2 ? static_cast<const void*>(eng->d_b_qsa_blk_k_l2 + (static_cast<size_t>(slot_id) * static_cast<size_t>(p.qsa_n_full) + static_cast<size_t>(fi)) * eng->qsa_l2_layer_bytes) : nullptr)
+              : (eng->d_qsa_blk_k_l2 ? static_cast<const void*>(eng->d_qsa_blk_k_l2 + static_cast<size_t>(fi) * eng->qsa_l2_layer_bytes) : nullptr);
+          if (!push_op(src_l2, per_layer_l2_b)) return kCkptGatherFallback;
+        }
+        if (!push_pad64()) return kCkptGatherFallback;
+      }
+    }
+
+    const size_t per_layer_raw_b = 4u * 128u * sizeof(uint16_t);
+    for (int32_t fi = 0; fi < p.qsa_n_full; ++fi) {
+      const void* src_raw = p.is_batch
+          ? (eng->d_b_qsa_raw_k ? static_cast<const void*>(eng->d_b_qsa_raw_k + (static_cast<size_t>(slot_id) * static_cast<size_t>(p.qsa_n_full) + static_cast<size_t>(fi)) * kBatchQsaRawRing * 128u + ring_off) : nullptr)
+          : (eng->d_qsa_raw_k ? static_cast<const void*>(eng->d_qsa_raw_k + static_cast<size_t>(fi) * kQsaRawRing * 128u + ring_off) : nullptr);
+      if (!push_op(src_raw, per_layer_raw_b)) return kCkptGatherFallback;
+    }
+    if (!push_pad64()) return kCkptGatherFallback;
+  }
+
+  // 7. DFlash2 KV + DynCtx
+  if ((p.flags & kCkptFlagHasDf2) && p.df2_elems > 0u) {
+    if (!eng->df2.loaded) return kCkptGatherFallback;
+    const size_t kv_tot = static_cast<size_t>(eng->df2.cfg.n_layers) * eng->df2.cfg.kv_heads *
+                          eng->df2.cfg.sliding_window * eng->df2.cfg.head_dim;
+    const __half* src_kc = nullptr;
+    const __half* src_vc = nullptr;
+    int32_t sl_len = 0;
+    if (p.is_batch) {
+      if (slot_id < 0 || slot_id >= eng->df2.batch_cap || !eng->df2.d_b_kc || !eng->df2.d_b_vc) {
+        return kCkptGatherFallback;
+      }
+      sl_len = (static_cast<size_t>(slot_id) < eng->df2.slot_kv_len.size())
+          ? eng->df2.slot_kv_len[static_cast<size_t>(slot_id)]
+          : 0;
+      src_kc = eng->df2.d_b_kc + static_cast<size_t>(slot_id) * kv_tot;
+      src_vc = eng->df2.d_b_vc + static_cast<size_t>(slot_id) * kv_tot;
+    } else {
+      sl_len = eng->df2.kv_len;
+      src_kc = eng->df2.d_kc;
+      src_vc = eng->df2.d_vc;
+    }
+    if (!src_kc || !src_vc || sl_len <= 0) return kCkptGatherFallback;
+    const int32_t rows    = std::min<int32_t>(sl_len, eng->df2.cfg.sliding_window);
+    const size_t width_b  = static_cast<size_t>(rows) * eng->df2.cfg.head_dim * sizeof(__half);
+    const size_t spitch_b = static_cast<size_t>(eng->df2.cfg.sliding_window) * eng->df2.cfg.head_dim * sizeof(__half);
+    const size_t height   = static_cast<size_t>(eng->df2.cfg.n_layers) * eng->df2.cfg.kv_heads;
+    const uint64_t df2_b  = p.df2_elems * sizeof(uint16_t);
+    if (static_cast<uint64_t>(height) * static_cast<uint64_t>(width_b) != df2_b) {
+      return kCkptGatherFallback;
+    }
+    hdr.df2_kv_len = sl_len;
+    hdr.df2_rows   = rows;
+
+    const uint8_t* kc_u8 = reinterpret_cast<const uint8_t*>(src_kc);
+    const uint8_t* vc_u8 = reinterpret_cast<const uint8_t*>(src_vc);
+    if (rows == eng->df2.cfg.sliding_window) {
+      if (!push_op(kc_u8, df2_b) || !push_pad64()) return kCkptGatherFallback;
+      if (!push_op(vc_u8, df2_b) || !push_pad64()) return kCkptGatherFallback;
+    } else {
+      for (size_t h_idx = 0; h_idx < height; ++h_idx) {
+        if (!push_op(kc_u8 + h_idx * spitch_b, width_b)) return kCkptGatherFallback;
+      }
+      if (!push_pad64()) return kCkptGatherFallback;
+      for (size_t h_idx = 0; h_idx < height; ++h_idx) {
+        if (!push_op(vc_u8 + h_idx * spitch_b, width_b)) return kCkptGatherFallback;
+      }
+      if (!push_pad64()) return kCkptGatherFallback;
+    }
+  }
+  if (p.flags & kCkptFlagHasDf2DynCtx) {
+    const int32_t dyn_sid = p.is_batch ? slot_id : Qwen38Engine::kDf2SingleDynSlot;
+    const size_t dyn_b = static_cast<size_t>(kDf2DynCtxMax) * sizeof(int32_t);
+    const void* dyn_ptr = eng->d_df2_dyn_ctx_ids
+        ? static_cast<const void*>(eng->d_df2_dyn_ctx_ids + static_cast<size_t>(dyn_sid) * kDf2DynCtxMax)
+        : nullptr;
+    if (!push_op(dyn_ptr, dyn_b) || !push_pad64()) return kCkptGatherFallback;
+  }
+
+  // 8. Looped-core extra passes
+  if ((p.flags & kCkptFlagHasLoopExtra) && p.loop_n_extra > 0) {
+    const size_t lc_seq     = static_cast<size_t>(p.loop_n_core_lin)  * p.gdn_c_layer;
+    const size_t ls_seq     = static_cast<size_t>(p.loop_n_core_lin)  * p.gdn_s_layer;
+    const size_t lkv_seq    = static_cast<size_t>(p.loop_n_core_full) * kv_layer;
+    const size_t lbsc_seq   = static_cast<size_t>(p.loop_n_core_full) * kv_bsc_layer;
+    const size_t lsc_seq    = static_cast<size_t>(p.loop_n_core_full) * kv_sc_layer;
+    const size_t max_blks   = std::max<size_t>(1u, static_cast<size_t>(eng->cfg.max_context >> 2));
+    const size_t tail_start = static_cast<size_t>(p.qsa_blks) << 2;
+    const size_t ring_off   = p.is_batch
+        ? ((tail_start & static_cast<size_t>(kBatchQsaRawRing - 1)) * 128u)
+        : ((tail_start & static_cast<size_t>(kQsaRawRing - 1)) * 128u);
+
+    for (int32_t ep = 0; ep < p.loop_n_extra; ++ep) {
+      if (p.loop_n_core_lin > 0) {
+        const size_t cb = lc_seq * sizeof(float);
+        const size_t sb = ls_seq * sizeof(__nv_bfloat16);
+        if (p.is_batch) {
+          const auto& lb = eng->loop_batch_state[ep];
+          const void* cp = lb.d_b_gdn_conv ? static_cast<const void*>(lb.d_b_gdn_conv + static_cast<size_t>(slot_id) * lc_seq) : nullptr;
+          const void* sp = lb.d_b_gdn_S ? static_cast<const void*>(lb.d_b_gdn_S + static_cast<size_t>(slot_id) * ls_seq) : nullptr;
+          if (!push_op(cp, cb) || !push_pad64()) return kCkptGatherFallback;
+          if (!push_op(sp, sb) || !push_pad64()) return kCkptGatherFallback;
+        } else {
+          const auto& ls = eng->loop_single_state[ep];
+          if (!push_op(ls.d_gdn_conv_raw, cb) || !push_pad64()) return kCkptGatherFallback;
+          if (!push_op(ls.d_gdn_S_raw, sb) || !push_pad64()) return kCkptGatherFallback;
+        }
+      }
+      if (p.loop_n_core_full > 0) {
+        const size_t nf_ep = static_cast<size_t>(p.loop_n_core_full);
+        auto ep_k = [&](size_t j) -> const void* {
+          const size_t fi      = static_cast<size_t>(eng->loop_core_full_first) + j;
+          const size_t src_off = static_cast<size_t>(slot_id) * lkv_seq + j * kv_layer;
+          if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+            return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_k_f8 ? eng->loop_batch_state[ep].d_b_kv_k_f8 + src_off : nullptr)
+                              : eng->loop_single_state[ep].d_kv_k_f8[fi];
+          }
+          if (p.kv_dtype == kCkptKvDtypeFp16) {
+            return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_k_h ? eng->loop_batch_state[ep].d_b_kv_k_h + src_off : nullptr)
+                              : eng->loop_single_state[ep].d_kv_k_h[fi];
+          }
+          return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_k ? eng->loop_batch_state[ep].d_b_kv_k + src_off : nullptr)
+                            : eng->loop_single_state[ep].d_kv_k[fi];
+        };
+        auto ep_v = [&](size_t j) -> const void* {
+          const size_t fi      = static_cast<size_t>(eng->loop_core_full_first) + j;
+          const size_t src_off = static_cast<size_t>(slot_id) * lkv_seq + j * kv_layer;
+          if (p.kv_dtype == kCkptKvDtypeNvfp4 || p.kv_dtype == kCkptKvDtypeFp8) {
+            return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_v_f8 ? eng->loop_batch_state[ep].d_b_kv_v_f8 + src_off : nullptr)
+                              : eng->loop_single_state[ep].d_kv_v_f8[fi];
+          }
+          if (p.kv_dtype == kCkptKvDtypeFp16) {
+            return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_v_h ? eng->loop_batch_state[ep].d_b_kv_v_h + src_off : nullptr)
+                              : eng->loop_single_state[ep].d_kv_v_h[fi];
+          }
+          return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_v ? eng->loop_batch_state[ep].d_b_kv_v + src_off : nullptr)
+                            : eng->loop_single_state[ep].d_kv_v[fi];
+        };
+        auto ep_ksc = [&](size_t j) -> const void* {
+          const size_t fi          = static_cast<size_t>(eng->loop_core_full_first) + j;
+          const size_t src_bsc_off = static_cast<size_t>(slot_id) * lbsc_seq + j * kv_bsc_layer;
+          return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_ksc_f4 ? eng->loop_batch_state[ep].d_b_kv_ksc_f4 + src_bsc_off : nullptr)
+                            : eng->loop_single_state[ep].d_kv_ksc_f4[fi];
+        };
+        auto ep_vsc = [&](size_t j) -> const void* {
+          const size_t fi          = static_cast<size_t>(eng->loop_core_full_first) + j;
+          const size_t src_bsc_off = static_cast<size_t>(slot_id) * lbsc_seq + j * kv_bsc_layer;
+          return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_vsc_f4 ? eng->loop_batch_state[ep].d_b_kv_vsc_f4 + src_bsc_off : nullptr)
+                            : eng->loop_single_state[ep].d_kv_vsc_f4[fi];
+        };
+        auto ep_ks = [&](size_t j) -> const void* {
+          const size_t fi         = static_cast<size_t>(eng->loop_core_full_first) + j;
+          const size_t src_sc_off = static_cast<size_t>(slot_id) * lsc_seq + j * kv_sc_layer;
+          return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_ks_f8 ? eng->loop_batch_state[ep].d_b_kv_ks_f8 + src_sc_off : nullptr)
+                            : eng->loop_single_state[ep].d_kv_ks_f8[fi];
+        };
+        auto ep_vs = [&](size_t j) -> const void* {
+          const size_t fi         = static_cast<size_t>(eng->loop_core_full_first) + j;
+          const size_t src_sc_off = static_cast<size_t>(slot_id) * lsc_seq + j * kv_sc_layer;
+          return p.is_batch ? (eng->loop_batch_state[ep].d_b_kv_vs_f8 ? eng->loop_batch_state[ep].d_b_kv_vs_f8 + src_sc_off : nullptr)
+                            : eng->loop_single_state[ep].d_kv_vs_f8[fi];
+        };
+        if (!push_kv_layers(nf_ep, ep_k, ep_v, ep_ksc, ep_vsc, ep_ks, ep_vs)) {
+          return kCkptGatherFallback;
+        }
+        if (p.flags & kCkptFlagHasQsa) {
+          if (p.qsa_blks > 0) {
+            const size_t per_layer_blk_b = static_cast<size_t>(p.qsa_blks) * 128u * sizeof(uint16_t);
+            for (size_t j = 0; j < nf_ep; ++j) {
+              const void* src_blk = nullptr;
+              if (p.is_batch) {
+                const auto& lb = eng->loop_batch_state[ep];
+                const size_t sl_idx = static_cast<size_t>(slot_id) * nf_ep + j;
+                src_blk = lb.d_b_qsa_blk_k ? static_cast<const void*>(lb.d_b_qsa_blk_k + sl_idx * max_blks * 128u) : nullptr;
+              } else {
+                const auto& ls = eng->loop_single_state[ep];
+                src_blk = ls.d_qsa_blk_k ? static_cast<const void*>(ls.d_qsa_blk_k + j * max_blks * 128u) : nullptr;
+              }
+              if (!push_op(src_blk, per_layer_blk_b)) return kCkptGatherFallback;
+            }
+            if (!push_pad64()) return kCkptGatherFallback;
+
+            if ((p.flags & kCkptFlagHasQsaL2) && p.qsa_l2_sbs > 0 && p.qsa_l2_sb_bytes > 0) {
+              const size_t per_layer_l2_b = static_cast<size_t>(p.qsa_l2_sbs) * static_cast<size_t>(p.qsa_l2_sb_bytes);
+              for (size_t j = 0; j < nf_ep; ++j) {
+                const void* src_l2 = p.is_batch
+                    ? (eng->loop_batch_state[ep].d_b_qsa_blk_k_l2 ? static_cast<const void*>(eng->loop_batch_state[ep].d_b_qsa_blk_k_l2 + (static_cast<size_t>(slot_id) * nf_ep + j) * eng->qsa_l2_layer_bytes) : nullptr)
+                    : (eng->loop_single_state[ep].d_qsa_blk_k_l2 ? static_cast<const void*>(eng->loop_single_state[ep].d_qsa_blk_k_l2 + j * eng->qsa_l2_layer_bytes) : nullptr);
+                if (!push_op(src_l2, per_layer_l2_b)) return kCkptGatherFallback;
+              }
+              if (!push_pad64()) return kCkptGatherFallback;
+            }
+          }
+          const size_t per_layer_raw_b = 4u * 128u * sizeof(uint16_t);
+          for (size_t j = 0; j < nf_ep; ++j) {
+            const void* src_raw = p.is_batch
+                ? (eng->loop_batch_state[ep].d_b_qsa_raw_k ? static_cast<const void*>(eng->loop_batch_state[ep].d_b_qsa_raw_k + (static_cast<size_t>(slot_id) * nf_ep + j) * kBatchQsaRawRing * 128u + ring_off) : nullptr)
+                : (eng->loop_single_state[ep].d_qsa_raw_k ? static_cast<const void*>(eng->loop_single_state[ep].d_qsa_raw_k + j * kQsaRawRing * 128u + ring_off) : nullptr);
+            if (!push_op(src_raw, per_layer_raw_b)) return kCkptGatherFallback;
+          }
+          if (!push_pad64()) return kCkptGatherFallback;
+        }
+      }
+    }
+  }
+
+  if (off != p.total_bytes) {
+    fprintf(stderr, "[qwen] checkpoint gathered export byte mismatch (written=%llu, planned=%llu)\n",
+            static_cast<unsigned long long>(off), static_cast<unsigned long long>(p.total_bytes));
+    return -4;
+  }
+
+  memcpy(h_prefix.data(), &hdr, sizeof(hdr));
+  const auto descs = ckpt_detail::build_ntlk_span_descs(eng, p);
+  size_t out_written = 0u;
+  const int32_t rc = eng->kv_codec.encode_gpu_gathered(
+      h_prefix.data(), h_prefix.size(),
+      ops.data(), static_cast<uint32_t>(ops.size()),
+      static_cast<size_t>(p.total_bytes),
+      descs.data(), static_cast<uint32_t>(descs.size()),
+      out_buf, static_cast<size_t>(buf_cap), &out_written,
+      static_cast<void*>(eng->stream));
+  if (rc == neutr_kv_codec::kOk) return static_cast<int64_t>(out_written);
+  if (rc == neutr_kv_codec::kErrUnsupported) return kCkptGatherFallback;
+  if (rc == neutr_kv_codec::kErrBufSmall) return -3;
+  return -5;
+}
+#endif
+
 static inline int64_t strata_slot_export_prefix_state_impl(
     Qwen38Engine* eng,
     int32_t slot_id,
@@ -1361,11 +1938,21 @@ static inline int64_t strata_slot_export_prefix_state_impl(
   const auto p = ckpt_detail::build_export_plan(eng, slot_id, kv_len);
   if (!p.valid) return -2;
 
-  if (eng->kv_codec.mode() == neutr_kv_codec::CodecMode::OFF) {
+  const neutr_kv_codec::CodecMode cmode = eng->kv_codec.mode();
+  if (cmode == neutr_kv_codec::CodecMode::OFF) {
     return strata_slot_export_raw_ntst_impl(eng, slot_id, p, out_buf, buf_cap);
   }
 
   try {
+#if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
+    if (cmode == neutr_kv_codec::CodecMode::GPU && p.use_cuda) {
+      const int64_t gathered_rc = strata_slot_export_gpu_gathered_impl(
+          eng, slot_id, p, out_buf, buf_cap);
+      if (gathered_rc != kCkptGatherFallback) {
+        return gathered_rc;
+      }
+    }
+#endif
     std::vector<uint8_t> raw(static_cast<size_t>(p.total_bytes));
     const int64_t raw_written = strata_slot_export_raw_ntst_impl(
         eng, slot_id, p, raw.data(), static_cast<int64_t>(raw.size()));

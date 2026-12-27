@@ -78,6 +78,12 @@ static_assert(offsetof(CodecStats, encode_ms_total) == 64, "CodecStats.encode_ms
 static_assert(offsetof(CodecStats, decode_ms_total) == 72, "CodecStats.decode_ms_total offset mismatch");
 static_assert(std::is_trivially_copyable<CodecStats>::value, "CodecStats must be POD");
 
+struct DeviceCopyOp {
+  const void* d_ptr;
+  uint64_t    raw_off;
+  uint64_t    bytes;
+};
+
 struct GpuCodecWorkspace {
   mutable std::mutex mu_;
   CodecMode          mode_             = CodecMode::OFF;
@@ -113,6 +119,13 @@ struct GpuCodecWorkspace {
                             const NeutrSpanDesc* descs, uint32_t ndescs,
                             uint8_t* out_host_buf, size_t out_cap, size_t* out_written,
                             void* primary_cuda_stream = nullptr);
+
+  int32_t    encode_gpu_gathered(
+      const uint8_t* h_hdr, size_t hdr_bytes,
+      const DeviceCopyOp* ops, uint32_t nops, size_t raw_bytes,
+      const NeutrSpanDesc* descs, uint32_t ndescs,
+      uint8_t* out_host_buf, size_t out_cap, size_t* out_written,
+      void* primary_cuda_stream = nullptr);
 
   int32_t    decode_bytes(const uint8_t* in_buf, size_t in_bytes,
                           uint8_t* out_raw, size_t out_cap, size_t* out_written,
@@ -264,6 +277,77 @@ inline int32_t GpuCodecWorkspace::encode_gpu_raw(const uint8_t* d_raw, size_t ra
   (void)primary_cuda_stream;
   if (out_written) *out_written = 0u;
   return kErrUnsupported;
+#endif
+}
+
+inline int32_t GpuCodecWorkspace::encode_gpu_gathered(
+    const uint8_t* h_hdr, size_t hdr_bytes,
+    const DeviceCopyOp* ops, uint32_t nops, size_t raw_bytes,
+    const NeutrSpanDesc* descs, uint32_t ndescs,
+    uint8_t* out_host_buf, size_t out_cap, size_t* out_written,
+    void* primary_cuda_stream) {
+  if (out_written) *out_written = 0u;
+  if (!out_host_buf) return kErrInvalidArg;
+  if (hdr_bytes > raw_bytes) return kErrInvalidArg;
+  if (hdr_bytes > 0u && !h_hdr) return kErrInvalidArg;
+  if (nops > 0u && !ops) return kErrInvalidArg;
+
+  bool has_device_bytes = false;
+  for (uint32_t i = 0u; i < nops; ++i) {
+    if (ops[i].bytes == 0u) continue;
+    if (!ops[i].d_ptr) return kErrInvalidArg;
+    if (ops[i].raw_off < static_cast<uint64_t>(hdr_bytes) ||
+        ops[i].raw_off > static_cast<uint64_t>(raw_bytes) ||
+        ops[i].bytes > static_cast<uint64_t>(raw_bytes) - ops[i].raw_off) {
+      return kErrInvalidArg;
+    }
+    has_device_bytes = true;
+  }
+
+#if STRATA_IS_HIP_AMD_ENABLED
+  std::vector<uint8_t> host_raw;
+  try {
+    host_raw.assign(raw_bytes, 0u);
+  } catch (const std::bad_alloc&) {
+    return kErrGpuRuntime;
+  }
+  if (hdr_bytes > 0u) {
+    std::memcpy(host_raw.data(), h_hdr, hdr_bytes);
+  }
+  if (has_device_bytes) {
+    hipStream_t s = static_cast<hipStream_t>(primary_cuda_stream);
+    for (uint32_t i = 0u; i < nops; ++i) {
+      if (ops[i].bytes == 0u) continue;
+      if (hipMemcpyAsync(host_raw.data() + static_cast<size_t>(ops[i].raw_off),
+                         ops[i].d_ptr, static_cast<size_t>(ops[i].bytes),
+                         hipMemcpyDeviceToHost, s) != hipSuccess) {
+        return kErrGpuRuntime;
+      }
+    }
+    if (hipStreamSynchronize(s) != hipSuccess) {
+      return kErrGpuRuntime;
+    }
+  }
+  return encode_bytes(host_raw.data(), raw_bytes, descs, ndescs,
+                      out_host_buf, out_cap, out_written, nullptr);
+#else
+  (void)primary_cuda_stream;
+  if (has_device_bytes) return kErrInvalidArg;
+  if (hdr_bytes == raw_bytes) {
+    return encode_bytes(h_hdr, raw_bytes, descs, ndescs,
+                        out_host_buf, out_cap, out_written, nullptr);
+  }
+  std::vector<uint8_t> host_raw;
+  try {
+    host_raw.assign(raw_bytes, 0u);
+  } catch (const std::bad_alloc&) {
+    return kErrGpuRuntime;
+  }
+  if (hdr_bytes > 0u) {
+    std::memcpy(host_raw.data(), h_hdr, hdr_bytes);
+  }
+  return encode_bytes(host_raw.data(), raw_bytes, descs, ndescs,
+                      out_host_buf, out_cap, out_written, nullptr);
 #endif
 }
 

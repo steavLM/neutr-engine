@@ -19,9 +19,18 @@ pub const MAX_PARSE_DEPTH: usize = 64;
 pub const MAX_REPEAT_BOUND: u32 = 1024;
 pub const MAX_PATTERN_BYTES: usize = 64 * 1024;
 pub const MASK_CACHE_CAPACITY: usize = 256;
+pub const SHARED_MASK_CACHE_CAPACITY: usize = 512;
+pub const MASK_WYHASH_SEED: u64 = 0x517C_C1B7_2722_0A95;
+
+pub const PURE_CLASS_JSON_PLAIN: u8 = 1 << 0;
+pub const PURE_CLASS_DIGITS: u8 = 1 << 1;
+pub const PURE_CLASS_IDENT: u8 = 1 << 2;
+pub const PURE_CLASS_WS: u8 = 1 << 3;
+const PURE_CLASS_ALL: u8 = PURE_CLASS_JSON_PLAIN | PURE_CLASS_DIGITS | PURE_CLASS_IDENT | PURE_CLASS_WS;
 
 pub const DEAD_STATE: u32 = std.math.maxInt(u32);
 const UNCOMPUTED_STATE: u32 = std.math.maxInt(u32) - 1;
+const SELF_LOOP_UNCOMPUTED: u8 = 0xFF;
 
 pub const RegexError = error{
     InvalidRegex,
@@ -94,11 +103,20 @@ pub const TokenVocabView = struct {
     fb_offsets: [257]u32,
     fb_tokens: []const u32,
 
+    // Precomputed pure-ASCII class bitmasks for self-loop fast-accept projection
+    json_plain_ascii_mask: []const u32 = &.{},
+    ascii_digits_mask: []const u32 = &.{},
+    ascii_ident_mask: []const u32 = &.{},
+    ascii_ws_mask: []const u32 = &.{},
+    tok_pure_class: []const u8 = &.{},
+    has_pure_masks: bool = false,
+
     // Ownership flags for safe teardown regardless of construction path
     owns_bytes_table: bool = false,
     owns_is_text: bool = false,
     owns_csr: bool = false,
     owns_eos: bool = false,
+    owns_pure_masks: bool = false,
 
     /// Zero-copy borrow from an already-built CSR vocab index (e.g. `VocabGrammarIndex`).
     pub fn fromBorrowedCsr(
@@ -142,10 +160,11 @@ pub const TokenVocabView = struct {
         const eff_vocab = @max(vocab_size, tok_count);
 
         const eos_copy = try allocator.dupe(u32, eos_ids);
-        errdefer allocator.free(eos_copy);
+        var transferred = false;
+        errdefer if (!transferred) allocator.free(eos_copy);
 
         const tok_is_text = try allocator.alloc(bool, tok_count);
-        errdefer allocator.free(tok_is_text);
+        errdefer if (!transferred) allocator.free(tok_is_text);
 
         var fb_counts: [256]u32 = [_]u32{0} ** 256;
         for (0..tok_count) |tid| {
@@ -175,7 +194,7 @@ pub const TokenVocabView = struct {
         fb_offsets[256] = sum;
 
         const fb_tokens = try allocator.alloc(u32, sum);
-        errdefer allocator.free(fb_tokens);
+        errdefer if (!transferred) allocator.free(fb_tokens);
 
         var cursor = fb_offsets;
         for (0..tok_count) |tid| {
@@ -186,7 +205,7 @@ pub const TokenVocabView = struct {
             cursor[b0] = dst + 1;
         }
 
-        return .{
+        var view = TokenVocabView{
             .vocab_size = eff_vocab,
             .tok_count = tok_count,
             .bitmap_words = (eff_vocab + 31) / 32,
@@ -202,6 +221,10 @@ pub const TokenVocabView = struct {
             .owns_csr = true,
             .owns_eos = true,
         };
+        transferred = true;
+        errdefer view.deinit(allocator);
+        try view.initPrecomputedMasks(allocator);
+        return view;
     }
 
     /// Builds a self-owning `TokenVocabView` directly from decoded token byte slices.
@@ -215,18 +238,19 @@ pub const TokenVocabView = struct {
         const tok_count = token_slices.len;
         const eff_vocab = @max(vocab_size, tok_count);
 
+        var transferred = false;
         const eos_copy = try allocator.dupe(u32, eos_ids);
-        errdefer allocator.free(eos_copy);
+        errdefer if (!transferred) allocator.free(eos_copy);
 
         const tok_off = try allocator.alloc(u32, tok_count);
-        errdefer allocator.free(tok_off);
+        errdefer if (!transferred) allocator.free(tok_off);
         const tok_len = try allocator.alloc(u16, tok_count);
-        errdefer allocator.free(tok_len);
+        errdefer if (!transferred) allocator.free(tok_len);
         const tok_is_text = try allocator.alloc(bool, tok_count);
-        errdefer allocator.free(tok_is_text);
+        errdefer if (!transferred) allocator.free(tok_is_text);
 
         var arena = std.ArrayListUnmanaged(u8){};
-        errdefer arena.deinit(allocator);
+        errdefer if (!transferred) arena.deinit(allocator);
 
         var fb_counts: [256]u32 = [_]u32{0} ** 256;
         for (token_slices, 0..) |s, tid| {
@@ -252,7 +276,7 @@ pub const TokenVocabView = struct {
         }
 
         const owned_arena = try arena.toOwnedSlice(allocator);
-        errdefer allocator.free(owned_arena);
+        errdefer if (!transferred) allocator.free(owned_arena);
 
         var fb_offsets: [257]u32 = undefined;
         var sum: u32 = 0;
@@ -263,7 +287,7 @@ pub const TokenVocabView = struct {
         fb_offsets[256] = sum;
 
         const fb_tokens = try allocator.alloc(u32, sum);
-        errdefer allocator.free(fb_tokens);
+        errdefer if (!transferred) allocator.free(fb_tokens);
 
         var cursor = fb_offsets;
         for (0..tok_count) |tid| {
@@ -274,7 +298,7 @@ pub const TokenVocabView = struct {
             cursor[b0] = dst + 1;
         }
 
-        return .{
+        var view = TokenVocabView{
             .vocab_size = eff_vocab,
             .tok_count = tok_count,
             .bitmap_words = (eff_vocab + 31) / 32,
@@ -290,9 +314,83 @@ pub const TokenVocabView = struct {
             .owns_csr = true,
             .owns_eos = true,
         };
+        transferred = true;
+        errdefer view.deinit(allocator);
+        try view.initPrecomputedMasks(allocator);
+        return view;
+    }
+
+    /// Precomputes compact pure-ASCII class bitmasks (`json_plain_ascii`,
+    /// `ascii_digits`, `ascii_ident`, `ascii_ws`) and per-token class flags.
+    /// Automatically called by `initFromSlices` and `initFromFlatTable`; safe
+    /// to call optionally on views created via `fromBorrowedCsr`. Idempotent.
+    pub fn initPrecomputedMasks(self: *TokenVocabView, allocator: std.mem.Allocator) !void {
+        if (self.has_pure_masks) return;
+        const bw = self.bitmap_words;
+        const jp = try allocator.alloc(u32, bw);
+        errdefer allocator.free(jp);
+        const dg = try allocator.alloc(u32, bw);
+        errdefer allocator.free(dg);
+        const id = try allocator.alloc(u32, bw);
+        errdefer allocator.free(id);
+        const ws = try allocator.alloc(u32, bw);
+        errdefer allocator.free(ws);
+        const cls = try allocator.alloc(u8, self.tok_count);
+        errdefer allocator.free(cls);
+
+        @memset(jp, 0);
+        @memset(dg, 0);
+        @memset(id, 0);
+        @memset(ws, 0);
+        @memset(cls, 0);
+
+        for (0..self.tok_count) |tid| {
+            if (!self.tok_is_text[tid]) continue;
+            const bytes = self.tokenBytes(tid);
+            if (bytes.len == 0) continue;
+            var acc: u8 = PURE_CLASS_ALL;
+            for (bytes) |b| {
+                acc &= bytePureClassBits(b);
+                if (acc == 0) break;
+            }
+            cls[tid] = acc;
+            if (acc != 0) {
+                if ((acc & PURE_CLASS_JSON_PLAIN) != 0) setMaskBit(jp, tid);
+                if ((acc & PURE_CLASS_DIGITS) != 0) setMaskBit(dg, tid);
+                if ((acc & PURE_CLASS_IDENT) != 0) setMaskBit(id, tid);
+                if ((acc & PURE_CLASS_WS) != 0) setMaskBit(ws, tid);
+            }
+        }
+
+        clearPaddingBits(self.vocab_size, jp);
+        clearPaddingBits(self.vocab_size, dg);
+        clearPaddingBits(self.vocab_size, id);
+        clearPaddingBits(self.vocab_size, ws);
+
+        self.json_plain_ascii_mask = jp;
+        self.ascii_digits_mask = dg;
+        self.ascii_ident_mask = id;
+        self.ascii_ws_mask = ws;
+        self.tok_pure_class = cls;
+        self.has_pure_masks = true;
+        self.owns_pure_masks = true;
     }
 
     pub fn deinit(self: *TokenVocabView, allocator: std.mem.Allocator) void {
+        if (self.owns_pure_masks) {
+            allocator.free(self.json_plain_ascii_mask);
+            allocator.free(self.ascii_digits_mask);
+            allocator.free(self.ascii_ident_mask);
+            allocator.free(self.ascii_ws_mask);
+            allocator.free(self.tok_pure_class);
+            self.json_plain_ascii_mask = &.{};
+            self.ascii_digits_mask = &.{};
+            self.ascii_ident_mask = &.{};
+            self.ascii_ws_mask = &.{};
+            self.tok_pure_class = &.{};
+            self.has_pure_masks = false;
+            self.owns_pure_masks = false;
+        }
         if (self.owns_bytes_table) {
             allocator.free(self.bytes_arena);
             allocator.free(self.tok_off);
@@ -332,6 +430,59 @@ pub const TokenVocabView = struct {
     }
 };
 
+pub inline fn bytePureClassBits(b: u8) u8 {
+    var bits: u8 = 0;
+    if (b >= 0x20 and b <= 0x7E and b != '"' and b != '\\') bits |= PURE_CLASS_JSON_PLAIN;
+    if (b >= '0' and b <= '9') bits |= PURE_CLASS_DIGITS | PURE_CLASS_IDENT;
+    if ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_') bits |= PURE_CLASS_IDENT;
+    if (b == ' ' or b == '\t' or b == '\r' or b == '\n') bits |= PURE_CLASS_WS;
+    return bits;
+}
+
+/// Initializes `out_words[0..vocab.bitmap_words]` with the union of precomputed
+/// pure-ASCII class masks selected by `class_bits`, returning the exact bit count.
+pub fn applyPureClassMasks(
+    vocab: *const TokenVocabView,
+    class_bits: u8,
+    out_words: []u32,
+) usize {
+    const bw = vocab.bitmap_words;
+    if (class_bits == 0 or !vocab.has_pure_masks) {
+        @memset(out_words[0..bw], 0);
+        return 0;
+    }
+
+    var initialized = false;
+    if ((class_bits & PURE_CLASS_JSON_PLAIN) != 0) {
+        @memcpy(out_words[0..bw], vocab.json_plain_ascii_mask[0..bw]);
+        initialized = true;
+    } else if ((class_bits & PURE_CLASS_IDENT) != 0) {
+        @memcpy(out_words[0..bw], vocab.ascii_ident_mask[0..bw]);
+        initialized = true;
+    } else if ((class_bits & PURE_CLASS_DIGITS) != 0) {
+        @memcpy(out_words[0..bw], vocab.ascii_digits_mask[0..bw]);
+        initialized = true;
+    }
+
+    if ((class_bits & PURE_CLASS_WS) != 0) {
+        if (!initialized) {
+            @memcpy(out_words[0..bw], vocab.ascii_ws_mask[0..bw]);
+            initialized = true;
+        } else {
+            const ws = vocab.ascii_ws_mask[0..bw];
+            for (0..bw) |w| {
+                out_words[w] |= ws[w];
+            }
+        }
+    }
+
+    if (!initialized) {
+        @memset(out_words[0..bw], 0);
+        return 0;
+    }
+    return countMaskBits(out_words[0..bw]);
+}
+
 // =============================================================================
 // 2. Byte Set & Unicode Codepoint Interval Helpers
 // =============================================================================
@@ -363,6 +514,13 @@ pub const ByteSet = struct {
         self.words[1] |= other.words[1];
         self.words[2] |= other.words[2];
         self.words[3] |= other.words[3];
+    }
+
+    pub inline fn containsAll(self: ByteSet, subset: ByteSet) bool {
+        return ((self.words[0] & subset.words[0]) == subset.words[0]) and
+            ((self.words[1] & subset.words[1]) == subset.words[1]) and
+            ((self.words[2] & subset.words[2]) == subset.words[2]) and
+            ((self.words[3] & subset.words[3]) == subset.words[3]);
     }
 
     pub fn fillBools(self: ByteSet, out: *[256]bool) void {
@@ -1499,84 +1657,384 @@ fn pruneDeadNfaStates(allocator: std.mem.Allocator, states: []NfaState, accept_i
 // 5. Lazy DFA + Per-State LRU Token Bitmask Cache
 // =============================================================================
 
+const JSON_PLAIN_BYTES: [93]u8 = blk: {
+    var arr: [93]u8 = undefined;
+    var n: usize = 0;
+    var c: u16 = 0x20;
+    while (c <= 0x7E) : (c += 1) {
+        const b: u8 = @intCast(c);
+        if (b == '"' or b == '\\') continue;
+        arr[n] = b;
+        n += 1;
+    }
+    break :blk arr;
+};
+
+const IDENT_BYTES: [63]u8 = blk: {
+    var arr: [63]u8 = undefined;
+    var n: usize = 0;
+    for ('0'..'9' + 1) |c| {
+        arr[n] = @intCast(c);
+        n += 1;
+    }
+    for ('A'..'Z' + 1) |c| {
+        arr[n] = @intCast(c);
+        n += 1;
+    }
+    arr[n] = '_';
+    n += 1;
+    for ('a'..'z' + 1) |c| {
+        arr[n] = @intCast(c);
+        n += 1;
+    }
+    break :blk arr;
+};
+
+const DIGITS_BYTES: [10]u8 = "0123456789".*;
+const WS_BYTES: [4]u8 = .{ ' ', '\t', '\r', '\n' };
+
+fn byteSetFromSlice(bytes: []const u8) ByteSet {
+    var bs = ByteSet{};
+    for (bytes) |b| bs.set(b);
+    return bs;
+}
+
+const JSON_PLAIN_BYTE_SET: ByteSet = byteSetFromSlice(&JSON_PLAIN_BYTES);
+const IDENT_BYTE_SET: ByteSet = byteSetFromSlice(&IDENT_BYTES);
+const DIGITS_BYTE_SET: ByteSet = byteSetFromSlice(&DIGITS_BYTES);
+const WS_BYTE_SET: ByteSet = byteSetFromSlice(&WS_BYTES);
+
 const DfaState = struct {
     nfa_off: u32,
     nfa_len: u32,
     is_accepting: bool,
+    self_loop_classes: u8 = SELF_LOOP_UNCOMPUTED,
+    enter_self_loop_classes: u8 = SELF_LOOP_UNCOMPUTED,
     allowed_bytes: ByteSet,
     trans: [256]u32,
 };
 
-const MaskCacheEntry = struct {
+pub const MaskFillResult = struct {
+    allowed_count: usize,
+    mask_wyhash: u64,
+    all_ones: bool,
+};
+
+pub const MaskCacheEntry = struct {
     valid: bool = false,
     dfa_state: u32 = DEAD_STATE,
     vocab_ptr: usize = 0,
     bitmap_words: usize = 0,
-    allowed_count: usize = 0,
+    allowed_count: u32 = 0,
     all_ones: bool = false,
-    last_use: u64 = 0,
+    mask_wyhash: u64 = 0,
     bits: []u32 = &.{},
+    hash_next: i16 = -1,
+    hash_bucket: u16 = 0,
+    lru_prev: i16 = -1,
+    lru_next: i16 = -1,
 };
 
-const MaskCache = struct {
-    entries: [MASK_CACHE_CAPACITY]MaskCacheEntry = [_]MaskCacheEntry{.{}} ** MASK_CACHE_CAPACITY,
-    tick: u64 = 0,
+fn RegexMaskCache(comptime CAP: usize) type {
+    comptime {
+        std.debug.assert(CAP > 0 and CAP <= 4096);
+        std.debug.assert((CAP & (CAP - 1)) == 0);
+    }
+    const BUCKET_COUNT: usize = CAP * 2;
+    return struct {
+        const Self = @This();
 
-    fn deinit(self: *MaskCache, allocator: std.mem.Allocator) void {
-        for (&self.entries) |*e| {
-            if (e.bits.len > 0) allocator.free(e.bits);
-            e.* = .{};
+        entries: [CAP]MaskCacheEntry = [_]MaskCacheEntry{.{}} ** CAP,
+        buckets: [BUCKET_COUNT]i16 = [_]i16{-1} ** BUCKET_COUNT,
+        lru_head: i16 = -1,
+        lru_tail: i16 = -1,
+        free_head: i16 = -1,
+        next_fresh: u16 = 0,
+        used_count: u16 = 0,
+
+        fn hashBucket(dfa_state: u32, vocab_ptr: usize, bitmap_words: usize) u16 {
+            var x: u64 = @as(u64, dfa_state) *% 0x9E37_79B9_7F4A_7C15;
+            x ^= @as(u64, vocab_ptr) *% 0xBF58_476D_1CE4_E5B9;
+            x ^= @as(u64, bitmap_words) *% 0x94D0_49BB_1331_11EB;
+            x ^= x >> 30;
+            x *%= 0xBF58_476D_1CE4_E5B9;
+            x ^= x >> 27;
+            return @intCast(x & (BUCKET_COUNT - 1));
         }
+
+        fn unlinkLru(self: *Self, idx: i16) void {
+            const e = &self.entries[@intCast(idx)];
+            if (e.lru_prev != -1) {
+                self.entries[@intCast(e.lru_prev)].lru_next = e.lru_next;
+            } else {
+                self.lru_head = e.lru_next;
+            }
+            if (e.lru_next != -1) {
+                self.entries[@intCast(e.lru_next)].lru_prev = e.lru_prev;
+            } else {
+                self.lru_tail = e.lru_prev;
+            }
+            e.lru_prev = -1;
+            e.lru_next = -1;
+        }
+
+        fn pushLruFront(self: *Self, idx: i16) void {
+            const e = &self.entries[@intCast(idx)];
+            e.lru_prev = -1;
+            e.lru_next = self.lru_head;
+            if (self.lru_head != -1) {
+                self.entries[@intCast(self.lru_head)].lru_prev = idx;
+            } else {
+                self.lru_tail = idx;
+            }
+            self.lru_head = idx;
+        }
+
+        fn touchLru(self: *Self, idx: i16) void {
+            if (self.lru_head == idx) return;
+            self.unlinkLru(idx);
+            self.pushLruFront(idx);
+        }
+
+        fn unlinkHash(self: *Self, idx: i16) void {
+            const b = self.entries[@intCast(idx)].hash_bucket;
+            var cur = self.buckets[b];
+            var prev: i16 = -1;
+            while (cur != -1) {
+                const next = self.entries[@intCast(cur)].hash_next;
+                if (cur == idx) {
+                    if (prev == -1) {
+                        self.buckets[b] = next;
+                    } else {
+                        self.entries[@intCast(prev)].hash_next = next;
+                    }
+                    self.entries[@intCast(idx)].hash_next = -1;
+                    return;
+                }
+                prev = cur;
+                cur = next;
+            }
+        }
+
+        fn pushHash(self: *Self, idx: i16, b: u16) void {
+            const e = &self.entries[@intCast(idx)];
+            e.hash_bucket = b;
+            e.hash_next = self.buckets[b];
+            self.buckets[b] = idx;
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            for (&self.entries) |*e| {
+                if (e.bits.len > 0) allocator.free(e.bits);
+                e.* = .{};
+            }
+            self.buckets = [_]i16{-1} ** BUCKET_COUNT;
+            self.lru_head = -1;
+            self.lru_tail = -1;
+            self.free_head = -1;
+            self.next_fresh = 0;
+            self.used_count = 0;
+        }
+
+        pub fn lookup(self: *Self, dfa_state: u32, vocab_ptr: usize, bitmap_words: usize) ?*MaskCacheEntry {
+            const b = hashBucket(dfa_state, vocab_ptr, bitmap_words);
+            var cur = self.buckets[b];
+            while (cur != -1) {
+                const e = &self.entries[@intCast(cur)];
+                if (e.valid and e.dfa_state == dfa_state and e.vocab_ptr == vocab_ptr and e.bitmap_words == bitmap_words) {
+                    self.touchLru(cur);
+                    return e;
+                }
+                cur = e.hash_next;
+            }
+            return null;
+        }
+
+        pub fn insertWithHash(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            dfa_state: u32,
+            vocab_ptr: usize,
+            bits: []const u32,
+            allowed_count: usize,
+            all_ones: bool,
+            mask_wyhash: u64,
+        ) !void {
+            const b = hashBucket(dfa_state, vocab_ptr, bits.len);
+            var cur = self.buckets[b];
+            while (cur != -1) {
+                const e = &self.entries[@intCast(cur)];
+                if (e.valid and e.dfa_state == dfa_state and e.vocab_ptr == vocab_ptr and e.bitmap_words == bits.len) {
+                    @memcpy(e.bits, bits);
+                    e.allowed_count = @intCast(allowed_count);
+                    e.all_ones = all_ones;
+                    e.mask_wyhash = mask_wyhash;
+                    self.touchLru(cur);
+                    return;
+                }
+                cur = e.hash_next;
+            }
+
+            const slot_idx: i16 = blk: {
+                if (self.free_head != -1) {
+                    const idx = self.free_head;
+                    self.free_head = self.entries[@intCast(idx)].lru_next;
+                    self.entries[@intCast(idx)].lru_next = -1;
+                    break :blk idx;
+                }
+                if (self.next_fresh < CAP) {
+                    const idx: i16 = @intCast(self.next_fresh);
+                    self.next_fresh += 1;
+                    break :blk idx;
+                }
+                break :blk self.lru_tail;
+            };
+
+            const slot = &self.entries[@intCast(slot_idx)];
+            if (slot.valid) {
+                self.unlinkHash(slot_idx);
+                self.unlinkLru(slot_idx);
+                slot.valid = false;
+                self.used_count -= 1;
+            }
+
+            if (slot.bits.len != bits.len) {
+                if (slot.bits.len > 0) allocator.free(slot.bits);
+                slot.bits = &.{};
+                slot.bits = allocator.alloc(u32, bits.len) catch |err| {
+                    slot.lru_next = self.free_head;
+                    self.free_head = slot_idx;
+                    return err;
+                };
+            }
+
+            @memcpy(slot.bits, bits);
+            slot.valid = true;
+            slot.dfa_state = dfa_state;
+            slot.vocab_ptr = vocab_ptr;
+            slot.bitmap_words = bits.len;
+            slot.allowed_count = @intCast(allowed_count);
+            slot.all_ones = all_ones;
+            slot.mask_wyhash = mask_wyhash;
+            self.pushHash(slot_idx, b);
+            self.pushLruFront(slot_idx);
+            self.used_count += 1;
+        }
+
+        pub fn insert(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            dfa_state: u32,
+            vocab_ptr: usize,
+            bits: []const u32,
+            allowed_count: usize,
+            all_ones: bool,
+        ) !void {
+            const wy = std.hash.Wyhash.hash(MASK_WYHASH_SEED, std.mem.sliceAsBytes(bits));
+            try self.insertWithHash(allocator, dfa_state, vocab_ptr, bits, allowed_count, all_ones, wy);
+        }
+    };
+}
+
+pub const MaskCache = RegexMaskCache(MASK_CACHE_CAPACITY);
+
+pub const SharedRegexMaskCache = struct {
+    mu: std.Thread.Mutex = .{},
+    allocator: std.mem.Allocator,
+    cache: RegexMaskCache(SHARED_MASK_CACHE_CAPACITY) = .{},
+
+    pub fn init(allocator: std.mem.Allocator) SharedRegexMaskCache {
+        return .{ .allocator = allocator };
     }
 
-    fn lookup(self: *MaskCache, dfa_state: u32, vocab_ptr: usize, bitmap_words: usize) ?*MaskCacheEntry {
-        for (&self.entries) |*e| {
-            if (e.valid and e.dfa_state == dfa_state and e.vocab_ptr == vocab_ptr and e.bitmap_words == bitmap_words) {
-                self.tick += 1;
-                e.last_use = self.tick;
-                return e;
-            }
+    pub fn deinit(self: *SharedRegexMaskCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.cache.deinit(self.allocator);
+    }
+
+    pub fn lookupCopy(
+        self: *SharedRegexMaskCache,
+        dfa_state: u32,
+        vocab_ptr: usize,
+        out_words: []u32,
+    ) ?MaskFillResult {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.cache.lookup(dfa_state, vocab_ptr, out_words.len)) |hit| {
+            @memcpy(out_words, hit.bits);
+            return .{
+                .allowed_count = hit.allowed_count,
+                .mask_wyhash = hit.mask_wyhash,
+                .all_ones = hit.all_ones,
+            };
         }
         return null;
     }
 
-    fn insert(
-        self: *MaskCache,
-        allocator: std.mem.Allocator,
+    pub fn isAllOnes(self: *SharedRegexMaskCache, dfa_state: u32, vocab_ptr: usize, bitmap_words: usize) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.cache.lookup(dfa_state, vocab_ptr, bitmap_words)) |hit| {
+            return hit.all_ones;
+        }
+        return false;
+    }
+
+    pub fn insert(
+        self: *SharedRegexMaskCache,
         dfa_state: u32,
         vocab_ptr: usize,
         bits: []const u32,
-        allowed_count: usize,
-        all_ones: bool,
+        res: MaskFillResult,
     ) !void {
-        var victim_idx: usize = 0;
-        var oldest: u64 = std.math.maxInt(u64);
-        for (&self.entries, 0..) |*e, i| {
-            if (!e.valid) {
-                victim_idx = i;
-                break;
-            }
-            if (e.last_use < oldest) {
-                oldest = e.last_use;
-                victim_idx = i;
-            }
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.cache.insertWithHash(
+            self.allocator,
+            dfa_state,
+            vocab_ptr,
+            bits,
+            res.allowed_count,
+            res.all_ones,
+            res.mask_wyhash,
+        );
+    }
+};
+
+/// Reference-counted immutable-NFA compiled regex + thread-safe lazy DFA mutex
+/// and warmed cross-request mask cache.
+pub const SharedCompiledRegex = struct {
+    allocator: std.mem.Allocator,
+    refs: std.atomic.Value(u32),
+    dfa_mu: std.Thread.Mutex = .{},
+    compiled: CompiledRegex,
+    shared_cache: SharedRegexMaskCache,
+
+    /// Transfers ownership of `compiled` into a ref-counted handle (refs = 1).
+    /// On allocation failure, caller retains ownership of `compiled`.
+    pub fn create(allocator: std.mem.Allocator, compiled: CompiledRegex) !*SharedCompiledRegex {
+        const ptr = try allocator.create(SharedCompiledRegex);
+        ptr.* = .{
+            .allocator = allocator,
+            .refs = std.atomic.Value(u32).init(1),
+            .compiled = compiled,
+            .shared_cache = SharedRegexMaskCache.init(allocator),
+        };
+        return ptr;
+    }
+
+    pub fn acquire(self: *SharedCompiledRegex) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *SharedCompiledRegex) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            self.shared_cache.deinit();
+            self.compiled.deinit();
+            alloc.destroy(self);
         }
-        const slot = &self.entries[victim_idx];
-        if (slot.bits.len != bits.len) {
-            if (slot.bits.len > 0) allocator.free(slot.bits);
-            slot.bits = &.{};
-            slot.valid = false;
-            slot.bits = try allocator.alloc(u32, bits.len);
-        }
-        @memcpy(slot.bits, bits);
-        self.tick += 1;
-        slot.valid = true;
-        slot.dfa_state = dfa_state;
-        slot.vocab_ptr = vocab_ptr;
-        slot.bitmap_words = bits.len;
-        slot.allowed_count = allowed_count;
-        slot.all_ones = all_ones;
-        slot.last_use = self.tick;
     }
 };
 
@@ -2032,6 +2490,110 @@ pub const CompiledRegex = struct {
         self.dfa_states.items[state].allowed_bytes.fillBools(out);
     }
 
+    /// Marks every byte that appears on any NFA byte-set transition of this regex.
+    pub fn collectAllBytes(self: *const CompiledRegex, out: *[256]bool) void {
+        for (self.nfa) |st| {
+            if (st.op == .byte_set) {
+                st.bytes.fillBools(out);
+            }
+        }
+    }
+
+    fn isSelfLoopOnBytes(self: *CompiledRegex, state: u32, bytes: []const u8) RegexError!bool {
+        for (bytes) |b| {
+            const nxt = (try self.advanceByte(state, b)) orelse return false;
+            if (nxt != state) return false;
+        }
+        return true;
+    }
+
+    /// Returns a bitmask of `PURE_CLASS_*` classes on which `state` strictly
+    /// self-loops (`advanceByte(state, b) == state` for every byte in the class).
+    /// Memoized per DFA state.
+    pub fn detectSelfLoopClasses(self: *CompiledRegex, state: u32) RegexError!u8 {
+        if (state == DEAD_STATE or state >= self.dfa_states.items.len) return 0;
+        const cached = self.dfa_states.items[state].self_loop_classes;
+        if (cached != SELF_LOOP_UNCOMPUTED) return cached;
+
+        const allowed = self.dfa_states.items[state].allowed_bytes;
+        var mask: u8 = 0;
+
+        if (allowed.containsAll(JSON_PLAIN_BYTE_SET)) {
+            if (try self.isSelfLoopOnBytes(state, &JSON_PLAIN_BYTES)) {
+                mask |= PURE_CLASS_JSON_PLAIN | PURE_CLASS_IDENT | PURE_CLASS_DIGITS;
+            }
+        }
+        if ((mask & PURE_CLASS_IDENT) == 0 and allowed.containsAll(IDENT_BYTE_SET)) {
+            if (try self.isSelfLoopOnBytes(state, &IDENT_BYTES)) {
+                mask |= PURE_CLASS_IDENT | PURE_CLASS_DIGITS;
+            }
+        }
+        if ((mask & PURE_CLASS_DIGITS) == 0 and allowed.containsAll(DIGITS_BYTE_SET)) {
+            if (try self.isSelfLoopOnBytes(state, &DIGITS_BYTES)) {
+                mask |= PURE_CLASS_DIGITS;
+            }
+        }
+        if (allowed.containsAll(WS_BYTE_SET)) {
+            if (try self.isSelfLoopOnBytes(state, &WS_BYTES)) {
+                mask |= PURE_CLASS_WS;
+            }
+        }
+
+        self.dfa_states.items[state].self_loop_classes = mask;
+        return mask;
+    }
+
+    fn entersSelfLoopOnClass(
+        self: *CompiledRegex,
+        state: u32,
+        bytes: []const u8,
+        class_bit: u8,
+    ) RegexError!bool {
+        for (bytes) |b| {
+            const nxt = (try self.advanceByte(state, b)) orelse return false;
+            const sl = try self.detectSelfLoopClasses(nxt);
+            if ((sl & class_bit) == 0) return false;
+        }
+        return true;
+    }
+
+    /// Returns a bitmask of `PURE_CLASS_*` classes such that every byte `b` in
+    /// the class transitions `state` into a state that self-loops on that class.
+    /// Covers both immediate self-loops (`q -> q`) and one-step entry (`[0-9]+`,
+    /// `[ \t\r\n]+`). Memoized per DFA state.
+    pub fn detectEnterSelfLoopClasses(self: *CompiledRegex, state: u32) RegexError!u8 {
+        if (state == DEAD_STATE or state >= self.dfa_states.items.len) return 0;
+        const cached = self.dfa_states.items[state].enter_self_loop_classes;
+        if (cached != SELF_LOOP_UNCOMPUTED) return cached;
+
+        var mask = try self.detectSelfLoopClasses(state);
+        const allowed = self.dfa_states.items[state].allowed_bytes;
+
+        if ((mask & PURE_CLASS_JSON_PLAIN) == 0 and allowed.containsAll(JSON_PLAIN_BYTE_SET)) {
+            if (try self.entersSelfLoopOnClass(state, &JSON_PLAIN_BYTES, PURE_CLASS_JSON_PLAIN)) {
+                mask |= PURE_CLASS_JSON_PLAIN | PURE_CLASS_IDENT | PURE_CLASS_DIGITS;
+            }
+        }
+        if ((mask & PURE_CLASS_IDENT) == 0 and allowed.containsAll(IDENT_BYTE_SET)) {
+            if (try self.entersSelfLoopOnClass(state, &IDENT_BYTES, PURE_CLASS_IDENT)) {
+                mask |= PURE_CLASS_IDENT | PURE_CLASS_DIGITS;
+            }
+        }
+        if ((mask & PURE_CLASS_DIGITS) == 0 and allowed.containsAll(DIGITS_BYTE_SET)) {
+            if (try self.entersSelfLoopOnClass(state, &DIGITS_BYTES, PURE_CLASS_DIGITS)) {
+                mask |= PURE_CLASS_DIGITS;
+            }
+        }
+        if ((mask & PURE_CLASS_WS) == 0 and allowed.containsAll(WS_BYTE_SET)) {
+            if (try self.entersSelfLoopOnClass(state, &WS_BYTES, PURE_CLASS_WS)) {
+                mask |= PURE_CLASS_WS;
+            }
+        }
+
+        self.dfa_states.items[state].enter_self_loop_classes = mask;
+        return mask;
+    }
+
     pub fn fullMatch(self: *CompiledRegex, input: []const u8) RegexError!bool {
         const s0 = self.startState();
         if (s0 == DEAD_STATE) return false;
@@ -2045,28 +2607,41 @@ pub const CompiledRegex = struct {
         return (try self.advanceSlice(s0, input)) != null;
     }
 
-    /// Projects active lazy-DFA state onto a packed u32 token bitmask using
-    /// `vocab`'s first-byte CSR and a bounded 256-entry LRU cache.
-    pub fn fillTokenMask(
+    pub fn lookupCachedMask(
+        self: *CompiledRegex,
+        state: u32,
+        vocab: *const TokenVocabView,
+    ) ?*const MaskCacheEntry {
+        if (state == DEAD_STATE or state >= self.dfa_states.items.len) return null;
+        return self.mask_cache.lookup(state, @intFromPtr(vocab), vocab.bitmap_words);
+    }
+
+    /// Computes a token bitmask directly without consulting or updating `mask_cache`.
+    /// Uses precomputed pure-ASCII class fast-accept masks when available on `vocab`.
+    pub fn computeTokenMaskNoCache(
         self: *CompiledRegex,
         state: u32,
         vocab: *const TokenVocabView,
         out_words: []u32,
-    ) RegexError!usize {
-        std.debug.assert(out_words.len >= vocab.bitmap_words);
+    ) RegexError!MaskFillResult {
+        const bw = vocab.bitmap_words;
+        std.debug.assert(out_words.len >= bw);
         if (state == DEAD_STATE or state >= self.dfa_states.items.len) {
-            @memset(out_words[0..vocab.bitmap_words], 0);
-            return 0;
+            @memset(out_words[0..bw], 0);
+            return .{
+                .allowed_count = 0,
+                .mask_wyhash = std.hash.Wyhash.hash(MASK_WYHASH_SEED, std.mem.sliceAsBytes(out_words[0..bw])),
+                .all_ones = (vocab.vocab_size == 0),
+            };
         }
 
-        const vocab_ptr = @intFromPtr(vocab);
-        if (self.mask_cache.lookup(state, vocab_ptr, vocab.bitmap_words)) |hit| {
-            @memcpy(out_words[0..vocab.bitmap_words], hit.bits);
-            return hit.allowed_count;
-        }
+        const skip_class_bits: u8 = if (vocab.has_pure_masks)
+            try self.detectEnterSelfLoopClasses(state)
+        else
+            0;
 
-        @memset(out_words[0..vocab.bitmap_words], 0);
-        var allowed: usize = 0;
+        var allowed = applyPureClassMasks(vocab, skip_class_bits, out_words[0..bw]);
+        const pure_cls = vocab.tok_pure_class;
 
         var first_bytes: [256]bool = [_]bool{false} ** 256;
         self.fillAllowedFirstBytes(state, &first_bytes);
@@ -2074,18 +2649,37 @@ pub const CompiledRegex = struct {
         for (0..256) |bi| {
             if (!first_bytes[bi]) continue;
             const b0: u8 = @intCast(bi);
-            const s1 = (try self.advanceByte(state, b0)) orelse continue;
             const bucket = vocab.firstByteBucket(b0);
-            for (bucket) |tid| {
-                const bytes = vocab.tokenBytes(tid);
-                if (bytes.len == 1) {
-                    setMaskBit(out_words, tid);
-                    allowed += 1;
-                    continue;
+            if (bucket.len == 0) continue;
+            const s1 = (try self.advanceByte(state, b0)) orelse continue;
+            const bucket_may_skip = skip_class_bits != 0 and (bytePureClassBits(b0) & skip_class_bits) != 0;
+
+            if (bucket_may_skip) {
+                for (bucket) |tid| {
+                    if ((pure_cls[tid] & skip_class_bits) != 0) continue;
+                    const bytes = vocab.tokenBytes(tid);
+                    if (bytes.len == 1) {
+                        setMaskBit(out_words, tid);
+                        allowed += 1;
+                        continue;
+                    }
+                    if ((try self.advanceSlice(s1, bytes[1..])) != null) {
+                        setMaskBit(out_words, tid);
+                        allowed += 1;
+                    }
                 }
-                if ((try self.advanceSlice(s1, bytes[1..])) != null) {
-                    setMaskBit(out_words, tid);
-                    allowed += 1;
+            } else {
+                for (bucket) |tid| {
+                    const bytes = vocab.tokenBytes(tid);
+                    if (bytes.len == 1) {
+                        setMaskBit(out_words, tid);
+                        allowed += 1;
+                        continue;
+                    }
+                    if ((try self.advanceSlice(s1, bytes[1..])) != null) {
+                        setMaskBit(out_words, tid);
+                        allowed += 1;
+                    }
                 }
             }
         }
@@ -2099,17 +2693,68 @@ pub const CompiledRegex = struct {
             }
         }
 
-        clearPaddingBits(vocab.vocab_size, out_words[0..vocab.bitmap_words]);
-        const all_ones = isAllOnesMask(vocab.vocab_size, out_words[0..vocab.bitmap_words]);
-        try self.mask_cache.insert(
+        clearPaddingBits(vocab.vocab_size, out_words[0..bw]);
+        const all_ones = isAllOnesMask(vocab.vocab_size, out_words[0..bw]);
+        const wy = std.hash.Wyhash.hash(MASK_WYHASH_SEED, std.mem.sliceAsBytes(out_words[0..bw]));
+        return .{
+            .allowed_count = allowed,
+            .mask_wyhash = wy,
+            .all_ones = all_ones,
+        };
+    }
+
+    /// Projects active lazy-DFA state onto a packed u32 token bitmask and
+    /// returns the allowed count, precomputed Wyhash, and all-ones flag.
+    pub fn fillTokenMaskHashed(
+        self: *CompiledRegex,
+        state: u32,
+        vocab: *const TokenVocabView,
+        out_words: []u32,
+    ) RegexError!MaskFillResult {
+        const bw = vocab.bitmap_words;
+        std.debug.assert(out_words.len >= bw);
+        if (state == DEAD_STATE or state >= self.dfa_states.items.len) {
+            @memset(out_words[0..bw], 0);
+            return .{
+                .allowed_count = 0,
+                .mask_wyhash = std.hash.Wyhash.hash(MASK_WYHASH_SEED, std.mem.sliceAsBytes(out_words[0..bw])),
+                .all_ones = (vocab.vocab_size == 0),
+            };
+        }
+
+        const vocab_ptr = @intFromPtr(vocab);
+        if (self.mask_cache.lookup(state, vocab_ptr, bw)) |hit| {
+            @memcpy(out_words[0..bw], hit.bits);
+            return .{
+                .allowed_count = hit.allowed_count,
+                .mask_wyhash = hit.mask_wyhash,
+                .all_ones = hit.all_ones,
+            };
+        }
+
+        const res = try self.computeTokenMaskNoCache(state, vocab, out_words);
+        try self.mask_cache.insertWithHash(
             self.allocator,
             state,
             vocab_ptr,
-            out_words[0..vocab.bitmap_words],
-            allowed,
-            all_ones,
+            out_words[0..bw],
+            res.allowed_count,
+            res.all_ones,
+            res.mask_wyhash,
         );
-        return allowed;
+        return res;
+    }
+
+    /// Projects active lazy-DFA state onto a packed u32 token bitmask using
+    /// `vocab`'s first-byte CSR and an O(1) hash-indexed 256-entry LRU cache.
+    pub fn fillTokenMask(
+        self: *CompiledRegex,
+        state: u32,
+        vocab: *const TokenVocabView,
+        out_words: []u32,
+    ) RegexError!usize {
+        const res = try self.fillTokenMaskHashed(state, vocab, out_words);
+        return res.allowed_count;
     }
 };
 
@@ -2132,6 +2777,7 @@ pub const RegexEvaluator = struct {
     allocator: std.mem.Allocator,
     compiled: *CompiledRegex,
     owns_compiled: bool,
+    shared: ?*SharedCompiledRegex = null,
     cursor: RegexCursor,
 
     pub fn init(allocator: std.mem.Allocator, pattern: []const u8) RegexError!RegexEvaluator {
@@ -2142,6 +2788,7 @@ pub const RegexEvaluator = struct {
             .allocator = allocator,
             .compiled = ptr,
             .owns_compiled = true,
+            .shared = null,
             .cursor = .{ .state = ptr.startState(), .finished = false },
         };
     }
@@ -2151,12 +2798,29 @@ pub const RegexEvaluator = struct {
             .allocator = allocator,
             .compiled = compiled,
             .owns_compiled = false,
+            .shared = null,
             .cursor = .{ .state = compiled.startState(), .finished = false },
         };
     }
 
+    /// Creates an evaluator backed by a ref-counted `SharedCompiledRegex` with
+    /// thread-safe lazy DFA synchronization and cross-request warmed mask cache.
+    pub fn initShared(allocator: std.mem.Allocator, shared: *SharedCompiledRegex) RegexEvaluator {
+        shared.acquire();
+        return .{
+            .allocator = allocator,
+            .compiled = &shared.compiled,
+            .owns_compiled = false,
+            .shared = shared,
+            .cursor = .{ .state = shared.compiled.startState(), .finished = false },
+        };
+    }
+
     pub fn deinit(self: *RegexEvaluator) void {
-        if (self.owns_compiled) {
+        if (self.shared) |sh| {
+            sh.release();
+            self.shared = null;
+        } else if (self.owns_compiled) {
             self.compiled.deinit();
             self.allocator.destroy(self.compiled);
         }
@@ -2179,6 +2843,20 @@ pub const RegexEvaluator = struct {
     ) RegexError!RegexStepResult {
         if (c.finished or tok_id < 0) return .invalid;
         const utok: u32 = @intCast(tok_id);
+        if (self.shared) |sh| {
+            sh.dfa_mu.lock();
+            defer sh.dfa_mu.unlock();
+            return self.stepTokenUnlocked(c, vocab, utok);
+        }
+        return self.stepTokenUnlocked(c, vocab, utok);
+    }
+
+    fn stepTokenUnlocked(
+        self: *RegexEvaluator,
+        c: RegexCursor,
+        vocab: *const TokenVocabView,
+        utok: u32,
+    ) RegexError!RegexStepResult {
         if (vocab.isEosToken(utok)) {
             if (self.compiled.isAccepting(c.state)) return .finished;
             return .invalid;
@@ -2203,21 +2881,53 @@ pub const RegexEvaluator = struct {
         return res;
     }
 
+    pub fn fillMaskForCursorHashed(
+        self: *RegexEvaluator,
+        c: RegexCursor,
+        vocab: *const TokenVocabView,
+        out_words: []u32,
+    ) RegexError!MaskFillResult {
+        const bw = vocab.bitmap_words;
+        std.debug.assert(out_words.len >= bw);
+        if (c.finished) {
+            @memset(out_words[0..bw], 0);
+            return .{
+                .allowed_count = 0,
+                .mask_wyhash = std.hash.Wyhash.hash(MASK_WYHASH_SEED, std.mem.sliceAsBytes(out_words[0..bw])),
+                .all_ones = (vocab.vocab_size == 0),
+            };
+        }
+        if (self.shared) |sh| {
+            const vocab_ptr = @intFromPtr(vocab);
+            if (sh.shared_cache.lookupCopy(c.state, vocab_ptr, out_words[0..bw])) |hit| {
+                return hit;
+            }
+            const res = blk: {
+                sh.dfa_mu.lock();
+                defer sh.dfa_mu.unlock();
+                break :blk try self.compiled.computeTokenMaskNoCache(c.state, vocab, out_words);
+            };
+            try sh.shared_cache.insert(c.state, vocab_ptr, out_words[0..bw], res);
+            return res;
+        }
+        return self.compiled.fillTokenMaskHashed(c.state, vocab, out_words);
+    }
+
     pub fn fillMaskForCursor(
         self: *RegexEvaluator,
         c: RegexCursor,
         vocab: *const TokenVocabView,
         out_words: []u32,
     ) RegexError!usize {
-        if (c.finished) {
-            @memset(out_words[0..vocab.bitmap_words], 0);
-            return 0;
-        }
-        return self.compiled.fillTokenMask(c.state, vocab, out_words);
+        const res = try self.fillMaskForCursorHashed(c, vocab, out_words);
+        return res.allowed_count;
     }
 
     pub fn isAllOnesForCursor(self: *RegexEvaluator, c: RegexCursor, vocab: *const TokenVocabView) bool {
         if (c.finished) return false;
+        if (self.shared) |sh| {
+            return sh.shared_cache.isAllOnes(c.state, @intFromPtr(vocab), vocab.bitmap_words);
+        }
         if (self.compiled.mask_cache.lookup(c.state, @intFromPtr(vocab), vocab.bitmap_words)) |hit| {
             return hit.all_ones;
         }
@@ -2560,4 +3270,349 @@ test "grammar_regex: parseClassItem rejects non-ASCII escaped bytes" {
     try std.testing.expect(try rx.fullMatch("A"));
     try std.testing.expect(try rx.fullMatch("\xC3\xA9"));
     try std.testing.expect(!try rx.fullMatch("B"));
+}
+
+fn refFillRegexTokenMask(
+    rx: *CompiledRegex,
+    state: u32,
+    vocab: *const TokenVocabView,
+    out_words: []u32,
+) RegexError!usize {
+    const bw = vocab.bitmap_words;
+    @memset(out_words[0..bw], 0);
+    if (state == DEAD_STATE or state >= rx.dfa_states.items.len) return 0;
+
+    var allowed: usize = 0;
+    for (0..vocab.tok_count) |tid| {
+        if (!vocab.isTextToken(tid)) continue;
+        const bytes = vocab.tokenBytes(tid);
+        if (bytes.len == 0) continue;
+        if ((try rx.advanceSlice(state, bytes)) != null) {
+            setMaskBit(out_words, tid);
+            allowed += 1;
+        }
+    }
+    if (rx.isAccepting(state)) {
+        for (vocab.eos_ids) |eid| {
+            if (eid < vocab.vocab_size and !getMaskBit(out_words, eid)) {
+                setMaskBit(out_words, eid);
+                allowed += 1;
+            }
+        }
+    }
+    clearPaddingBits(vocab.vocab_size, out_words[0..bw]);
+    return allowed;
+}
+
+test "grammar_regex: differential self-loop fast-path matches slow reference bit-for-bit" {
+    const alloc = std.testing.allocator;
+
+    var token_list = std.ArrayListUnmanaged([]const u8){};
+    defer token_list.deinit(alloc);
+    var specials = std.ArrayListUnmanaged(bool){};
+    defer specials.deinit(alloc);
+
+    // Special / EOS / empty tokens
+    try token_list.appendSlice(alloc, &.{ "<eos>", "<bos>", "", "<pad>" });
+    try specials.appendSlice(alloc, &.{ true, true, false, true });
+
+    // Single-byte tokens spanning ASCII control, printable, DEL, and UTF-8 bytes
+    var single_bytes_storage: [256][1]u8 = undefined;
+    for (0..256) |bi| {
+        single_bytes_storage[bi] = .{@intCast(bi)};
+        try token_list.append(alloc, single_bytes_storage[bi][0..]);
+        try specials.append(alloc, false);
+    }
+
+    // Realistic multi-byte BPE tokens spanning all 4 pure classes, boundaries, escapes, and UTF-8
+    const extra_tokens = [_][]const u8{
+        // Pure json_plain_ascii
+        "hello",       " world",           "hello world!",       "foo-bar.baz",
+        "key: value",  "a+b=c",            "(",                  ")",
+        "...",         "   ",              "JSON_PLAIN_1",       "~`!@#$%^&*()_+",
+        // Pure digits
+        "0",           "00",               "01",                 "123",
+        "9876543210",  "42",               "007",
+        // Pure ident
+                       "foo",
+        "bar_123",     "_init_",           "SELECT",             "CamelCase9",
+        "x_y_z",
+        // Pure ws
+              "  ",               "\t\t",               "\r\n",
+        " \t\r\n",     "\n  ",             "\r",                 "\n\n",
+        // Boundary / mixed / escape / control / DEL
+        "\"hello",     "hello\"",          "\"hello\"",          "\"\"",
+        "a\"b",        "a\\nb",            "\\n",                "\\t",
+        "\\\"",        "\\\\",             "\\u0041",            "\\u00",
+        "\\uZZZZ",     "\\q",              "bad\nline",          "bad\x00nul",
+        "bad\x1fctrl", "DEL\x7f",          "123abc",             " 123",
+        "-42",         "3.14e-2",          "0.5",                "\"a\":",
+        "\",",         "\"}",              "12,34]",             "true,",
+        // Multi-byte UTF-8 and split BPE UTF-8 fragments
+        "\xC3\xA9",    "\xE4\xB8\xAD",     "hello \xE4\xB8\xAD", "\"\xE4\xB8\xAD\"",
+        "\xE4\xB8",    "\xAD",             "\xC3",               "\xA9",
+        "\x80\x81",    "\xF0\x9F\x9A\x80", "a\xC3\xA9b",         "\xC3\xA9\"",
+        "\\\xC3\xA9",
+    };
+    try token_list.appendSlice(alloc, &extra_tokens);
+    for (0..extra_tokens.len) |_| try specials.append(alloc, false);
+
+    // Extra padding beyond tok_count to validate padding-bit clearing
+    const vocab_size = token_list.items.len + 7;
+    var vocab = try TokenVocabView.initFromSlices(alloc, vocab_size, token_list.items, specials.items, &[_]u32{0});
+    defer vocab.deinit(alloc);
+    try std.testing.expect(vocab.has_pure_masks);
+
+    // Also validate fromBorrowedCsr + initPrecomputedMasks produces identical masks
+    var borrowed_vocab = TokenVocabView.fromBorrowedCsr(
+        vocab.vocab_size,
+        vocab.eos_ids,
+        vocab.bytes_arena,
+        vocab.tok_off,
+        vocab.tok_len,
+        vocab.tok_is_text,
+        vocab.fb_offsets,
+        vocab.fb_tokens,
+    );
+    defer borrowed_vocab.deinit(alloc);
+    try borrowed_vocab.initPrecomputedMasks(alloc);
+    try std.testing.expect(borrowed_vocab.has_pure_masks);
+    try std.testing.expectEqualSlices(u32, vocab.json_plain_ascii_mask, borrowed_vocab.json_plain_ascii_mask);
+    try std.testing.expectEqualSlices(u32, vocab.ascii_digits_mask, borrowed_vocab.ascii_digits_mask);
+    try std.testing.expectEqualSlices(u32, vocab.ascii_ident_mask, borrowed_vocab.ascii_ident_mask);
+    try std.testing.expectEqualSlices(u32, vocab.ascii_ws_mask, borrowed_vocab.ascii_ws_mask);
+    try std.testing.expectEqualSlices(u8, vocab.tok_pure_class, borrowed_vocab.tok_pure_class);
+
+    const bw = vocab.bitmap_words;
+    const fast_mask = try alloc.alloc(u32, bw);
+    defer alloc.free(fast_mask);
+    const ref_mask = try alloc.alloc(u32, bw);
+    defer alloc.free(ref_mask);
+
+    const Case = struct {
+        pat: []const u8,
+        prefixes: []const []const u8,
+        expect_fast_bits_on_idx: ?usize = null,
+        expect_min_bits: u8 = 0,
+    };
+    const cases = [_]Case{
+        .{
+            .pat = "\"(?:[^\"\\\\\\x00-\\x1f]|\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4}))*\"",
+            .prefixes = &.{ "", "\"", "\"hello", "\"\\", "\"\\u00", "\"ok\"" },
+            .expect_fast_bits_on_idx = 1,
+            .expect_min_bits = PURE_CLASS_JSON_PLAIN,
+        },
+        .{
+            .pat = "^[0-9]+$",
+            .prefixes = &.{ "", "0", "123" },
+            .expect_fast_bits_on_idx = 0,
+            .expect_min_bits = PURE_CLASS_DIGITS,
+        },
+        .{
+            .pat = "^-?(?:0|[1-9][0-9]*)$",
+            .prefixes = &.{ "", "-", "0", "1", "-42" },
+            .expect_fast_bits_on_idx = 3,
+            .expect_min_bits = PURE_CLASS_DIGITS,
+        },
+        .{
+            .pat = "^[a-zA-Z_][a-zA-Z0-9_]*$",
+            .prefixes = &.{ "", "a", "_foo9" },
+            .expect_fast_bits_on_idx = 1,
+            .expect_min_bits = PURE_CLASS_IDENT,
+        },
+        .{
+            .pat = "^[ \\t\\r\\n]+$",
+            .prefixes = &.{ "", " ", "\r\n" },
+            .expect_fast_bits_on_idx = 0,
+            .expect_min_bits = PURE_CLASS_WS,
+        },
+        .{
+            .pat = "^(?s).*$",
+            .prefixes = &.{ "", "hello", "\n" },
+            .expect_fast_bits_on_idx = 0,
+            .expect_min_bits = PURE_CLASS_JSON_PLAIN | PURE_CLASS_WS,
+        },
+        .{
+            .pat = "^.*$",
+            .prefixes = &.{ "", "abc" },
+            .expect_fast_bits_on_idx = 0,
+            .expect_min_bits = PURE_CLASS_JSON_PLAIN,
+        },
+        .{
+            .pat = "[ -~]*^x",
+            .prefixes = &.{ "", "a" },
+        },
+        .{
+            .pat = "a$b",
+            .prefixes = &.{""},
+        },
+    };
+
+    for (cases) |tc| {
+        var rx = try CompiledRegex.compile(alloc, tc.pat);
+        defer rx.deinit();
+
+        for (tc.prefixes, 0..) |pref, pi| {
+            const st_opt = try rx.advanceSlice(rx.startState(), pref);
+            const st = st_opt orelse DEAD_STATE;
+
+            if (tc.expect_fast_bits_on_idx) |eidx| {
+                if (pi == eidx) {
+                    const bits = try rx.detectEnterSelfLoopClasses(st);
+                    try std.testing.expect((bits & tc.expect_min_bits) == tc.expect_min_bits);
+                }
+            }
+
+            const fast_res = try rx.fillTokenMaskHashed(st, &vocab, fast_mask);
+            const ref_cnt = try refFillRegexTokenMask(&rx, st, &vocab, ref_mask);
+
+            try std.testing.expectEqual(ref_cnt, fast_res.allowed_count);
+            try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+            const expected_hash = std.hash.Wyhash.hash(MASK_WYHASH_SEED, std.mem.sliceAsBytes(ref_mask));
+            try std.testing.expectEqual(expected_hash, fast_res.mask_wyhash);
+            try std.testing.expectEqual(isAllOnesMask(vocab.vocab_size, ref_mask), fast_res.all_ones);
+
+            // Second call must hit the O(1) hash cache with identical metadata and bits
+            const cached_res = try rx.fillTokenMaskHashed(st, &vocab, fast_mask);
+            try std.testing.expectEqual(fast_res.allowed_count, cached_res.allowed_count);
+            try std.testing.expectEqual(fast_res.mask_wyhash, cached_res.mask_wyhash);
+            try std.testing.expectEqual(fast_res.all_ones, cached_res.all_ones);
+            try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+        }
+    }
+
+    // Intersection regex differential check
+    {
+        var inter = try CompiledRegex.compileIntersection(alloc, "^[a-z0-9_]+$", "^.{2,5}$");
+        defer inter.deinit();
+        for ([_][]const u8{ "", "a", "ab", "abcde" }) |pref| {
+            const st = (try inter.advanceSlice(inter.startState(), pref)) orelse DEAD_STATE;
+            const fast_res = try inter.fillTokenMaskHashed(st, &vocab, fast_mask);
+            const ref_cnt = try refFillRegexTokenMask(&inter, st, &vocab, ref_mask);
+            try std.testing.expectEqual(ref_cnt, fast_res.allowed_count);
+            try std.testing.expectEqualSlices(u32, ref_mask, fast_mask);
+        }
+    }
+}
+
+test "grammar_regex: O(1) MaskCache LRU ordering, SharedCompiledRegex concurrency, and vocab OOM safety" {
+    const alloc = std.testing.allocator;
+
+    // 1. Exact LRU touch/eviction order and in-place update on MaskCache
+    {
+        var cache = MaskCache{};
+        defer cache.deinit(alloc);
+        const bits_a = [_]u32{ 0x1111_1111, 0x2222_2222 };
+        const bits_b = [_]u32{ 0x3333_3333, 0x4444_4444 };
+        for (0..MASK_CACHE_CAPACITY) |i| {
+            try cache.insert(alloc, @intCast(i), 7, &bits_a, 10, false);
+        }
+        try std.testing.expectEqual(@as(u16, MASK_CACHE_CAPACITY), cache.used_count);
+
+        // Touch entry 0 so entry 1 becomes LRU victim
+        try std.testing.expect(cache.lookup(0, 7, 2) != null);
+        // Update entry 0 in place
+        try cache.insert(alloc, 0, 7, &bits_b, 20, true);
+        try std.testing.expectEqual(@as(u16, MASK_CACHE_CAPACITY), cache.used_count);
+        const hit0 = cache.lookup(0, 7, 2).?;
+        try std.testing.expectEqual(@as(u32, 20), hit0.allowed_count);
+        try std.testing.expect(hit0.all_ones);
+        try std.testing.expectEqualSlices(u32, &bits_b, hit0.bits);
+
+        // Inserting one new entry evicts entry 1, keeping entry 0 intact
+        try cache.insert(alloc, 9999, 7, &bits_a, 5, false);
+        try std.testing.expect(cache.lookup(1, 7, 2) == null);
+        try std.testing.expect(cache.lookup(0, 7, 2) != null);
+        try std.testing.expect(cache.lookup(9999, 7, 2) != null);
+    }
+
+    // 2. TokenVocabView OOM safety across initFromSlices, initFromFlatTable, and initPrecomputedMasks
+    const slices = [_][]const u8{ "<eos>", "hello", "123", "foo_1", " \t", "\"quoted\"" };
+    const specials = [_]bool{ true, false, false, false, false, false };
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var v = try TokenVocabView.initFromSlices(a, slices.len + 3, &slices, &specials, &[_]u32{0});
+            v.deinit(a);
+        }
+    }.run, .{});
+
+    {
+        var base = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+        defer base.deinit(alloc);
+        try std.testing.checkAllAllocationFailures(alloc, struct {
+            fn run(a: std.mem.Allocator, b: *const TokenVocabView) !void {
+                var v = try TokenVocabView.initFromFlatTable(
+                    a,
+                    b.vocab_size,
+                    b.eos_ids,
+                    b.bytes_arena,
+                    b.tok_off,
+                    b.tok_len,
+                    &specials,
+                );
+                v.deinit(a);
+            }
+        }.run, .{&base});
+    }
+
+    // 3. SharedCompiledRegex thread-safety + refcount lifetime
+    {
+        var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+        defer vocab.deinit(alloc);
+
+        var rx = try CompiledRegex.compile(alloc, "^[a-z0-9_ \t]+$");
+        errdefer rx.deinit();
+        const shared = try SharedCompiledRegex.create(alloc, rx);
+        defer shared.release();
+
+        const ThreadCtx = struct {
+            shared: *SharedCompiledRegex,
+            vocab: *const TokenVocabView,
+            alloc: std.mem.Allocator,
+            ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+
+            fn run(ctx: *@This()) void {
+                var ev = RegexEvaluator.initShared(ctx.alloc, ctx.shared);
+                defer ev.deinit();
+                var mask = [_]u32{0} ** 2;
+                for (0..64) |_| {
+                    const c0 = ev.cloneCursor();
+                    const r0 = ev.fillMaskForCursorHashed(c0, ctx.vocab, &mask) catch {
+                        ctx.ok.store(false, .release);
+                        return;
+                    };
+                    if (r0.allowed_count != 4) {
+                        ctx.ok.store(false, .release);
+                        return;
+                    }
+                    const s1 = ev.stepToken(c0, ctx.vocab, 1) catch {
+                        ctx.ok.store(false, .release);
+                        return;
+                    };
+                    switch (s1) {
+                        .advanced => |c1| {
+                            const r1 = ev.fillMaskForCursorHashed(c1, ctx.vocab, &mask) catch {
+                                ctx.ok.store(false, .release);
+                                return;
+                            };
+                            if (r1.allowed_count != 5) {
+                                ctx.ok.store(false, .release);
+                                return;
+                            }
+                        },
+                        else => {
+                            ctx.ok.store(false, .release);
+                            return;
+                        },
+                    }
+                }
+            }
+        };
+
+        var tctx = ThreadCtx{ .shared = shared, .vocab = &vocab, .alloc = alloc };
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*th| th.* = try std.Thread.spawn(.{}, ThreadCtx.run, .{&tctx});
+        for (&threads) |*th| th.join();
+        try std.testing.expect(tctx.ok.load(.acquire));
+    }
 }

@@ -12,9 +12,12 @@
 //        - Multi-span Qwen + Glimmer hybrid payloads
 //        - rANS32 modes 1 (RLE), 2 (sparse odd/even), 3 (dense), and RAW
 //   3. Cross-decode parity: GPU-encode -> CPU-decode AND CPU-encode -> GPU-decode.
-//   4. Device-resident paths: `encode_gpu_raw` and `decode_to_gpu_raw` with
-//      CUDA event sync across primary and codec streams.
-//   5. Fail-closed tamper rejection on GPU decode (`crc_errors` incremented).
+//   4. Device-resident paths: `encode_gpu_raw`, `encode_gpu_gathered`, and
+//      `decode_to_gpu_raw` with CUDA event sync across primary and codec streams.
+//   5. Multi-wave >64 MiB GPU encode <-> CPU/GPU decode bit-exact parity on a
+//      realistic 80 MiB hybrid Glimmer BF16 SWA + NVFP4 Global + Qwen BF16 GDN
+//      payload with encode/decode latency reporting.
+//   6. Fail-closed tamper rejection on GPU decode (`crc_errors` incremented).
 //
 // Build example (do NOT pass --use_fast_math):
 //   nvcc -O3 -std=c++17 -DNEUTR_KV_CODEC_HAS_CUDA_TU=1 -Iengines/common \
@@ -32,6 +35,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -339,6 +343,285 @@ static void test_gpu_parity_suite() {
   gpu_ws.destroy();
 }
 
+static void test_encode_gpu_gathered_zero_bounce() {
+  using namespace neutr_kv_codec;
+
+  GpuCodecWorkspace gpu_ws;
+  TEST_CHECK(gpu_ws.configure(CodecMode::GPU, true, 8, 0) == kOk);
+  TEST_CHECK(gpu_ws.mode() == CodecMode::GPU);
+
+  SplitMix64 rng(0x4741544845524544ull);
+
+  // Assemble a 64-byte host header + 4 separate device buffers matching a hybrid
+  // Glimmer + Qwen prefix export: SWA BF16, NVFP4 Global, DF2 KV, BF16 GDN matrices.
+  const size_t hdr_bytes  = 64u;
+  const size_t buf0_bytes = 4u * 65536u;       // 256 KiB BF16 SWA KV (ByteShuffle2)
+  const size_t buf1_bytes = 64u * 2304u;       // 144 KiB NVFP4 Global (PageSplit 2304/2048)
+  const size_t buf2_bytes = 2u * 65536u;       // 128 KiB DF2 FP16/BF16 KV (ByteShuffle2)
+  const size_t buf3_bytes = 4u * kMatBf16RawBytes;  // 128 KiB (4 x 128x128 BF16 GDN mats)
+  const size_t raw_total  = hdr_bytes + buf0_bytes + buf1_bytes + buf2_bytes + buf3_bytes;
+
+  std::vector<uint8_t> ref_raw(raw_total, 0u);
+  for (size_t i = 0u; i < hdr_bytes; ++i) {
+    ref_raw[i] = static_cast<uint8_t>((i * 5u + 7u) & 0xFFu);
+  }
+  const size_t off0 = hdr_bytes;
+  const size_t off1 = off0 + buf0_bytes;
+  const size_t off2 = off1 + buf1_bytes;
+  const size_t off3 = off2 + buf2_bytes;
+
+  for (size_t i = 0u; i < buf0_bytes; i += 2u) {
+    detail::write_u16_le(ref_raw.data() + off0 + i, f32_to_bf16_rn_bits(rng.next_unit_f32() * 0.25f));
+  }
+  for (size_t b = 0u; b < 64u; ++b) {
+    uint8_t* bp = ref_raw.data() + off1 + b * 2304u;
+    for (size_t i = 0u; i < 2048u; ++i) bp[i] = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+    for (size_t i = 2048u; i < 2304u; ++i) bp[i] = static_cast<uint8_t>(0x3Cu + (rng.next_u32() & 0x03u));
+  }
+  for (size_t i = 0u; i < buf2_bytes; i += 2u) {
+    detail::write_u16_le(ref_raw.data() + off2 + i, f32_to_bf16_rn_bits(rng.next_unit_f32() * 0.125f));
+  }
+  for (size_t m = 0u; m < 4u; ++m) {
+    std::vector<float> acc(kMatElems, 0.0f);
+    for (int rank = 0; rank < 16; ++rank) {
+      const float alpha = std::pow(0.90f, static_cast<float>(rank));
+      float u[kMatDim], v[kMatDim];
+      for (uint32_t i = 0u; i < kMatDim; ++i) { u[i] = rng.next_unit_f32() * alpha; v[i] = rng.next_unit_f32(); }
+      for (uint32_t r = 0u; r < kMatDim; ++r)
+        for (uint32_t c = 0u; c < kMatDim; ++c)
+          acc[r * kMatDim + c] += u[r] * v[c];
+    }
+    uint8_t* mp = ref_raw.data() + off3 + m * kMatBf16RawBytes;
+    for (uint32_t i = 0u; i < kMatElems; ++i) {
+      detail::write_u16_le(mp + i * 2u, f32_to_bf16_rn_bits(acc[i]));
+    }
+  }
+
+  const std::vector<NeutrSpanDesc> descs = {
+      {0u,   hdr_bytes,  static_cast<uint8_t>(SpanKind::Bytes),          0u, 0u,    0u,    0u},
+      {off0, buf0_bytes, static_cast<uint8_t>(SpanKind::ByteShuffle2),   0u, 0u,    0u,    0u},
+      {off1, buf1_bytes, static_cast<uint8_t>(SpanKind::PageSplit),      1u, 2048u, 2304u, 2304u},
+      {off2, buf2_bytes, static_cast<uint8_t>(SpanKind::ByteShuffle2),   0u, 0u,    0u,    0u},
+      {off3, buf3_bytes, static_cast<uint8_t>(SpanKind::MatrixBF16_128), 0u, 0u,    0u,    0u},
+  };
+
+  cudaStream_t pri_stream = nullptr;
+  TEST_CHECK(cudaStreamCreateWithFlags(&pri_stream, cudaStreamNonBlocking) == cudaSuccess);
+
+  uint8_t* d_b0 = nullptr;
+  uint8_t* d_b1 = nullptr;
+  uint8_t* d_b2 = nullptr;
+  uint8_t* d_b3 = nullptr;
+  TEST_CHECK(cudaMalloc(&d_b0, buf0_bytes) == cudaSuccess);
+  TEST_CHECK(cudaMalloc(&d_b1, buf1_bytes) == cudaSuccess);
+  TEST_CHECK(cudaMalloc(&d_b2, buf2_bytes) == cudaSuccess);
+  TEST_CHECK(cudaMalloc(&d_b3, buf3_bytes) == cudaSuccess);
+
+  TEST_CHECK(cudaMemcpyAsync(d_b0, ref_raw.data() + off0, buf0_bytes, cudaMemcpyHostToDevice, pri_stream) == cudaSuccess);
+  TEST_CHECK(cudaMemcpyAsync(d_b1, ref_raw.data() + off1, buf1_bytes, cudaMemcpyHostToDevice, pri_stream) == cudaSuccess);
+  TEST_CHECK(cudaMemcpyAsync(d_b2, ref_raw.data() + off2, buf2_bytes, cudaMemcpyHostToDevice, pri_stream) == cudaSuccess);
+  TEST_CHECK(cudaMemcpyAsync(d_b3, ref_raw.data() + off3, buf3_bytes, cudaMemcpyHostToDevice, pri_stream) == cudaSuccess);
+
+  const DeviceCopyOp ops[4] = {
+      {d_b0, off0, buf0_bytes},
+      {d_b1, off1, buf1_bytes},
+      {d_b2, off2, buf2_bytes},
+      {d_b3, off3, buf3_bytes},
+  };
+
+  const size_t cap = raw_total + max_packet_overhead_bytes(static_cast<uint32_t>(descs.size()) + 4u);
+  std::vector<uint8_t> gpu_pkt(cap, 0u);
+  size_t gpu_pkt_len = 0u;
+  TEST_CHECK(gpu_ws.encode_gpu_gathered(
+      ref_raw.data(), hdr_bytes, ops, 4u, raw_total,
+      descs.data(), static_cast<uint32_t>(descs.size()),
+      gpu_pkt.data(), gpu_pkt.size(), &gpu_pkt_len, pri_stream) == kOk);
+
+  // Verify exact wire parity with CPU reference encoder.
+  std::vector<uint8_t> cpu_pkt(cap, 0u);
+  size_t cpu_pkt_len = 0u;
+  TEST_CHECK(encode_host(ref_raw.data(), raw_total, descs.data(),
+                         static_cast<uint32_t>(descs.size()),
+                         cpu_pkt.data(), cpu_pkt.size(), &cpu_pkt_len) == kOk);
+  TEST_CHECK(gpu_pkt_len == cpu_pkt_len);
+  if (gpu_pkt_len == cpu_pkt_len) {
+    TEST_CHECK(std::memcmp(gpu_pkt.data(), cpu_pkt.data(), cpu_pkt_len) == 0);
+  }
+
+  // Verify CPU decode recovers ref_raw bit-for-bit.
+  std::vector<uint8_t> dec(raw_total, 0xA5u);
+  size_t dec_len = 0u;
+  TEST_CHECK(decode_host(gpu_pkt.data(), gpu_pkt_len, dec.data(), dec.size(), &dec_len) == kOk);
+  TEST_CHECK(dec_len == raw_total);
+  TEST_CHECK(std::memcmp(dec.data(), ref_raw.data(), raw_total) == 0);
+
+  // Verify invalid argument rejection (out-of-bounds op).
+  const DeviceCopyOp bad_op{d_b0, raw_total - 8u, 64u};
+  size_t dummy_written = 99u;
+  TEST_CHECK(gpu_ws.encode_gpu_gathered(
+      ref_raw.data(), hdr_bytes, &bad_op, 1u, raw_total,
+      descs.data(), static_cast<uint32_t>(descs.size()),
+      gpu_pkt.data(), gpu_pkt.size(), &dummy_written, pri_stream) == kErrInvalidArg);
+  TEST_CHECK(dummy_written == 0u);
+
+  // Verify OFF-mode passthrough gather matches ref_raw verbatim.
+  TEST_CHECK(gpu_ws.configure(CodecMode::OFF, false, 8, 0) == kOk);
+  std::vector<uint8_t> off_buf(raw_total, 0u);
+  size_t off_written = 0u;
+  TEST_CHECK(gpu_ws.encode_gpu_gathered(
+      ref_raw.data(), hdr_bytes, ops, 4u, raw_total,
+      descs.data(), static_cast<uint32_t>(descs.size()),
+      off_buf.data(), off_buf.size(), &off_written, pri_stream) == kOk);
+  TEST_CHECK(off_written == raw_total);
+  TEST_CHECK(std::memcmp(off_buf.data(), ref_raw.data(), raw_total) == 0);
+
+  TEST_CHECK(cudaFree(d_b0) == cudaSuccess);
+  TEST_CHECK(cudaFree(d_b1) == cudaSuccess);
+  TEST_CHECK(cudaFree(d_b2) == cudaSuccess);
+  TEST_CHECK(cudaFree(d_b3) == cudaSuccess);
+  TEST_CHECK(cudaStreamDestroy(pri_stream) == cudaSuccess);
+  gpu_ws.destroy();
+
+  std::fprintf(stderr,
+               "[test_lossless_kv_codec_gpu] encode_gpu_gathered PASS: %zu -> %zu B (%.2fx)\n",
+               raw_total, gpu_pkt_len,
+               gpu_pkt_len > 0u ? (static_cast<double>(raw_total) / static_cast<double>(gpu_pkt_len)) : 0.0);
+}
+
+static void test_multiwave_over_64mib_parity() {
+  using namespace neutr_kv_codec;
+
+  GpuCodecWorkspace gpu_ws;
+  TEST_CHECK(gpu_ws.configure(CodecMode::GPU, true, 8, 0) == kOk);
+  TEST_CHECK(gpu_ws.mode() == CodecMode::GPU);
+
+  // Realistic ~80 MiB hybrid payload (> 64 MiB previous cap):
+  //   - 64 B header (Bytes)
+  //   - 32 MiB Glimmer BF16 SWA KV (ByteShuffle2)
+  //   - ~24 MiB Glimmer NVFP4 Global KV (PageSplit 2304/2048, 10922 tiles = 25,164,288 B)
+  //   - 24 MiB Qwen BF16 128x128 GDN matrices (768 matrices = 3 full matrix waves)
+  // Exercises >1000 rANS32 chunks (>= 4 chunk waves) and 3 matrix waves on GPU.
+  const size_t hdr_bytes   = 64u;
+  const size_t swa_bytes   = 32ULL << 20;
+  const size_t nvfp4_tiles = 10922u;
+  const size_t glob_bytes  = nvfp4_tiles * 2304u;
+  const size_t n_gdn_mats  = 768u;
+  const size_t gdn_bytes   = n_gdn_mats * kMatBf16RawBytes;
+  const size_t raw_total   = hdr_bytes + swa_bytes + glob_bytes + gdn_bytes;
+  TEST_CHECK(raw_total > (64ULL << 20));
+
+  std::vector<uint8_t> raw(raw_total, 0u);
+  SplitMix64 rng(0x38304D6942574156ull);
+
+  for (size_t i = 0u; i < hdr_bytes; ++i) {
+    raw[i] = static_cast<uint8_t>((i * 11u + 3u) & 0xFFu);
+  }
+
+  // Generate compact repeatable templates so 80 MiB fixture synthesis stays fast on CPU,
+  // with per-block variation so chunks and matrices are non-trivial.
+  const size_t off_swa  = hdr_bytes;
+  const size_t off_glob = off_swa + swa_bytes;
+  const size_t off_gdn  = off_glob + glob_bytes;
+
+  // BF16 SWA KV: realistic clustered exponent distribution.
+  std::vector<uint8_t> swa_tile(65536u);
+  for (size_t i = 0u; i < swa_tile.size(); i += 2u) {
+    detail::write_u16_le(swa_tile.data() + i, f32_to_bf16_rn_bits(rng.next_unit_f32() * 0.25f));
+  }
+  for (size_t pos = 0u; pos < swa_bytes; pos += swa_tile.size()) {
+    std::memcpy(raw.data() + off_swa + pos, swa_tile.data(), swa_tile.size());
+    raw[off_swa + pos] ^= static_cast<uint8_t>((pos >> 16) & 0xFFu);
+  }
+
+  // NVFP4 Global KV: 2048 B nibbles + 256 B clustered E4M3FN scales per 2304 B tile.
+  std::vector<uint8_t> nvfp4_proto(2304u);
+  for (size_t i = 0u; i < 2048u; ++i) nvfp4_proto[i] = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+  for (size_t i = 2048u; i < 2304u; ++i) nvfp4_proto[i] = static_cast<uint8_t>(0x3Au + (rng.next_u32() & 0x07u));
+  for (size_t t = 0u; t < nvfp4_tiles; ++t) {
+    uint8_t* dst = raw.data() + off_glob + t * 2304u;
+    std::memcpy(dst, nvfp4_proto.data(), 2304u);
+    dst[0] ^= static_cast<uint8_t>(t & 0xFFu);
+    dst[2048] = static_cast<uint8_t>(0x38u + (t & 0x07u));
+  }
+
+  // Qwen BF16 128x128 GDN matrices: low-rank decay prototypes varied across 768 matrices.
+  std::vector<uint16_t> mat_proto(4u * kMatElems, 0u);
+  for (size_t p = 0u; p < 4u; ++p) {
+    std::vector<float> acc(kMatElems, 0.0f);
+    for (int rank = 0; rank < 20; ++rank) {
+      const float alpha = std::pow(0.90f, static_cast<float>(rank));
+      float u[kMatDim], v[kMatDim];
+      for (uint32_t i = 0u; i < kMatDim; ++i) { u[i] = rng.next_unit_f32() * alpha; v[i] = rng.next_unit_f32(); }
+      for (uint32_t r = 0u; r < kMatDim; ++r)
+        for (uint32_t c = 0u; c < kMatDim; ++c)
+          acc[r * kMatDim + c] += u[r] * v[c];
+    }
+    for (uint32_t i = 0u; i < kMatElems; ++i) {
+      mat_proto[p * kMatElems + i] = f32_to_bf16_rn_bits(acc[i]);
+    }
+  }
+  for (size_t m = 0u; m < n_gdn_mats; ++m) {
+    uint8_t* dst = raw.data() + off_gdn + m * kMatBf16RawBytes;
+    std::memcpy(dst, &mat_proto[(m & 3u) * kMatElems], kMatBf16RawBytes);
+    dst[0] ^= static_cast<uint8_t>(m & 0x0Fu);
+  }
+
+  const std::vector<NeutrSpanDesc> descs = {
+      {0u,       hdr_bytes,  static_cast<uint8_t>(SpanKind::Bytes),          0u, 0u,    0u,    0u},
+      {off_swa,  swa_bytes,  static_cast<uint8_t>(SpanKind::ByteShuffle2),   0u, 0u,    0u,    0u},
+      {off_glob, glob_bytes, static_cast<uint8_t>(SpanKind::PageSplit),      1u, 2048u, 2304u, 2304u},
+      {off_gdn,  gdn_bytes,  static_cast<uint8_t>(SpanKind::MatrixBF16_128), 0u, 0u,    0u,    0u},
+  };
+
+  // Upload once to device to measure steady-state GPU encode via encode_gpu_raw.
+  uint8_t* d_raw = nullptr;
+  TEST_CHECK(cudaMalloc(&d_raw, raw_total) == cudaSuccess);
+  TEST_CHECK(cudaMemcpy(d_raw, raw.data(), raw_total, cudaMemcpyHostToDevice) == cudaSuccess);
+
+  const size_t cap = raw_total + max_packet_overhead_bytes(static_cast<uint32_t>(descs.size()) + 4u);
+  std::vector<uint8_t> pkt(cap, 0u);
+  size_t pkt_len = 0u;
+
+  const auto t_enc0 = std::chrono::steady_clock::now();
+  TEST_CHECK(gpu_ws.encode_gpu_raw(
+      d_raw, raw_total, descs.data(), static_cast<uint32_t>(descs.size()),
+      pkt.data(), pkt.size(), &pkt_len, nullptr) == kOk);
+  const auto t_enc1 = std::chrono::steady_clock::now();
+  const double enc_ms = std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
+
+  TEST_CHECK(gpu_ws.mode() == CodecMode::GPU);
+  TEST_CHECK(pkt_len > 0u && pkt_len < raw_total);
+
+  // 1. GPU-encode -> GPU-decode parity + latency measurement.
+  std::vector<uint8_t> dec_gpu(raw_total, 0u);
+  size_t dec_gpu_len = 0u;
+  const auto t_dec0 = std::chrono::steady_clock::now();
+  TEST_CHECK(gpu_ws.decode_bytes(pkt.data(), pkt_len, dec_gpu.data(), dec_gpu.size(), &dec_gpu_len) == kOk);
+  const auto t_dec1 = std::chrono::steady_clock::now();
+  const double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+
+  TEST_CHECK(dec_gpu_len == raw_total);
+  TEST_CHECK(std::memcmp(dec_gpu.data(), raw.data(), raw_total) == 0);
+
+  // 2. GPU-encode -> CPU-decode bit-exact parity.
+  std::vector<uint8_t> dec_cpu(raw_total, 0x5Au);
+  size_t dec_cpu_len = 0u;
+  TEST_CHECK(decode_host(pkt.data(), pkt_len, dec_cpu.data(), dec_cpu.size(), &dec_cpu_len) == kOk);
+  TEST_CHECK(dec_cpu_len == raw_total);
+  TEST_CHECK(std::memcmp(dec_cpu.data(), raw.data(), raw_total) == 0);
+
+  const CodecStats st = gpu_ws.stats();
+  std::fprintf(stderr,
+               "[test_lossless_kv_codec_gpu] >64MiB multi-wave PASS: raw=%zu B -> pkt=%zu B (%.2fx) "
+               "mode=%s green_ctx_active=%d codec_sms=%d encode_ms=%.2f decode_ms=%.2f\n",
+               raw_total, pkt_len,
+               static_cast<double>(raw_total) / static_cast<double>(pkt_len),
+               mode_name(gpu_ws.mode()), st.green_ctx_active, st.codec_sms, enc_ms, dec_ms);
+
+  TEST_CHECK(cudaFree(d_raw) == cudaSuccess);
+  gpu_ws.destroy();
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +633,8 @@ int main() {
 
   test_green_ctx_lifecycle();
   test_gpu_parity_suite();
+  test_encode_gpu_gathered_zero_bounce();
+  test_multiwave_over_64mib_parity();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "[test_lossless_kv_codec_gpu] FAILED (%d check(s) failed)\n", g_failures);
