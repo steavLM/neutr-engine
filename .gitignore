@@ -13,6 +13,7 @@ tests/glimmer/test_glimmer_*
 tests/qwen/test_*
 !tests/qwen/test_*.cu
 !tests/qwen/test_*.cpp
+!tests/qwen/test_*.py
 engines/glimmer/test_*
 engines/qwen/test_*
 

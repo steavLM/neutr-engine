@@ -13366,7 +13366,8 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                             ffn_fp8_ready, &ffn_mixed_nv_s2, &ffn_mixed_e4m3_ready, ffn_e4m3_xn_ready,
                             true, &ffn_mixed_w3_e4m3_ready,
                             false, false, false, nullptr, L.hc_ffn_up_soa_ptr,
-                            (ffn_fuse_comb.mode == 1) ? &ffn_fuse_comb : nullptr);
+                            (ffn_fuse_comb.mode == 1) ? &ffn_fuse_comb : nullptr,
+                            L.moe_gu_input_scale);
         ffn_fuse_comb.mode = 0;
       }
       prof_mark(p_hc);

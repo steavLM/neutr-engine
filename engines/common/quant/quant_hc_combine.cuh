@@ -4691,6 +4691,17 @@ static inline int32_t strata_hc_up_chunk() {
   return cached;
 }
 
+static inline bool strata_v125_moe_nv_s2_explicit() {
+  static const bool set = []() {
+    if (const char* ev = getenv("STRATA_V125_MOE_NV_S2")) {
+      const float p = static_cast<float>(atof(ev));
+      return (p > 1e-4f && p <= 16.0f);
+    }
+    return false;
+  }();
+  return set;
+}
+
 static inline float strata_v125_moe_nv_s2() {
   static float cached = -1.0f;
   if (cached < 0.0f) {
@@ -4702,6 +4713,17 @@ static inline float strata_v125_moe_nv_s2() {
     cached = v;
   }
   return cached;
+}
+
+static inline bool strata_v125_mixed_nv_s2_explicit() {
+  static const bool set = []() {
+    if (const char* ev = getenv("STRATA_V125_MIXED_NV_S2")) {
+      const float p = static_cast<float>(atof(ev));
+      return (p > 1e-4f && p <= 16.0f);
+    }
+    return false;
+  }();
+  return set;
 }
 
 static inline float strata_v125_mixed_nv_s2() {

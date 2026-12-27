@@ -1595,7 +1595,8 @@ void k_moe_gate_up_swiglu_nvfp4_mma(
     NVFP4Mat act_nv = NVFP4Mat{}, float direct_nv_s2 = 0.125f,
     const float* __restrict__ gate_p6_s2 = nullptr, const uint8_t* __restrict__ gate_p6_bo = nullptr,
     const float* __restrict__ up_p6_s2 = nullptr,   const uint8_t* __restrict__ up_p6_bo = nullptr,
-    uint8_t moe_ef = 0u) {
+    uint8_t moe_ef = 0u,
+    const float* __restrict__ down_in_s2 = nullptr) {
   const int g = blockIdx.y;
   if (g >= *d_n_unique) return;
   const int r_cta = blockIdx.x * 64;
@@ -1830,7 +1831,9 @@ void k_moe_gate_up_swiglu_nvfp4_mma(
         bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
         bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(v8), fabsf(v9)), fmaxf(fabsf(v10), fabsf(v11))));
         bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(v12), fabsf(v13)), fmaxf(fabsf(v14), fabsf(v15))));
-        const float inv_s2 = 1.0f / direct_nv_s2;
+        const float s2_cal = (down_in_s2 != nullptr) ? __ldg(down_in_s2 + eid) : 0.0f;
+        const float eff_s2 = (s2_cal > 0.0f) ? s2_cal : direct_nv_s2;
+        const float inv_s2 = 1.0f / eff_s2;
         const uint8_t sc8 = float_to_fp8_e4m3_dev(bmax * (1.0f / 6.0f) * inv_s2);
         const float sc_q = fp8_e4m3_to_fp32(sc8);
         const float ib = (sc_q > 0.0f) ? (inv_s2 / sc_q) : 0.0f;
@@ -1849,7 +1852,7 @@ void k_moe_gate_up_swiglu_nvfp4_mma(
         reinterpret_cast<uint64_t*>(act_nv.q + sidx * (inter >> 1))[gr_b16] =
             static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
         act_nv.sc[sidx * (inter >> 4) + gr_b16] = sc8;
-        if (r_cta == 0 && blk4 == 0) act_nv.s2[sidx] = direct_nv_s2;
+        if (r_cta == 0 && blk4 == 0) act_nv.s2[sidx] = eff_s2;
       }
     } else if (OUT_MODE == 1 && act_f16 != nullptr && (inter & 7) == 0) {
       const int c8 = tid & 7;

@@ -248,6 +248,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     free_vmm_weight_slab(vmm_experts_slab, d_experts);
     dfree(d_experts_p6_meta);
     dfree(d_experts_p6_off);
+    dfree(d_moe_down_input_scales);
     dfree(d_bypass_pool);
     free_vmm_weight_slab(vmm_mtp_weights_slab, d_mtp_weights);
     dfree(d_single_last_res_hc);

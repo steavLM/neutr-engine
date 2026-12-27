@@ -1055,11 +1055,13 @@ void k_ple_conv_state_save(
                                   bool xn_q8_ready = false, bool xn_q8_b32_ready = false,
                                   bool want_mixed_q8b16 = false, bool* out_mixed_q8b16_done = nullptr,
                                   const uint8_t* hc_up_soa_ptr = nullptr,
-                                  const StrataHcFuseCombArgs* fuse_comb = nullptr) {
+                                  const StrataHcFuseCombArgs* fuse_comb = nullptr,
+                                  float mixed_nv_s2_override = 0.0f) {
     (void)xn_q8_b32_ready;
     (void)want_mixed_q8b16;
     (void)hc_up_soa_ptr;
     (void)fuse_comb;
+    (void)mixed_nv_s2_override;
     if (out_mixed_q8b16_done) *out_mixed_q8b16_done = false;
     if (out_mixed_bf16_done) *out_mixed_bf16_done = false;
     if (out_shexp_gate_done) *out_shexp_gate_done = false;
@@ -1772,7 +1774,9 @@ void k_ple_conv_state_save(
           const int n_mt = (M + 63) >> 6;
           const int gx_mt = std::min(n_mt, (M >= 1024) ? 16 : ((M >= 512) ? 8 : 4));
           const dim3 g_up(gx_mt, H >> 6);
-          const float mix_s2 = strata_v125_mixed_nv_s2();
+          const float mix_s2 = (!strata_v125_mixed_nv_s2_explicit() && mixed_nv_s2_override > 0.0f)
+              ? mixed_nv_s2_override
+              : strata_v125_mixed_nv_s2();
           const bool want_hc_e4m3 = (also_fill_w3_xq && d_w3_xq != nullptr && d_w3_xs != nullptr && !has_trunk_nvfp4);
           const bool want_hc_both = (want_hc_e4m3 && w3_fp4_prefill_enabled() && nv_chunk_out.q != nullptr);
           if (want_hc_both) {
@@ -1902,7 +1906,9 @@ void k_ple_conv_state_save(
             const int n_mt = (M + 63) >> 6;
             const int gx_mt = std::min(n_mt, (M >= 1024) ? 16 : ((M >= 512) ? 8 : 4));
             const dim3 g_up(gx_mt, H >> 6);
-            const float mix_s2 = strata_v125_mixed_nv_s2();
+            const float mix_s2 = (!strata_v125_mixed_nv_s2_explicit() && mixed_nv_s2_override > 0.0f)
+                ? mixed_nv_s2_override
+                : strata_v125_mixed_nv_s2();
             if (mixed_bf16_dst != nullptr) {
               if (fuse_sg_s8) {
                 k_hc_up_gate_collapse_q8p_s8_prefill<2, true><<<g_up, 256, 0, stream>>>(

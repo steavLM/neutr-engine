@@ -2617,9 +2617,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                dispatch_shexp_gu_swiglu_nvfp4_f16_cuda(
                    L.ffn_gate_shexp, L.ffn_up_shexp, nv_mixed, M, reinterpret_cast<__half*>(d_shexp_g),
                    cfg.is_neutr, d_tbl, d_excess, d_tail, s,
-                   (v125_fused_moe_nv && (cfg.shexp_inter & 63) == 0) ? nv_shexp_act : NVFP4Mat{})) {
+                   (v125_fused_moe_nv && strata_v125_moe_nv_s2_explicit() && (cfg.shexp_inter & 63) == 0) ? nv_shexp_act : NVFP4Mat{})) {
 #if (defined(STRATA_HAS_BLACKWELL_FP4) && (STRATA_HAS_BLACKWELL_FP4 != 0))
-      if (!(v125_fused_moe_nv && (cfg.shexp_inter & 63) == 0)) {
+      if (!(v125_fused_moe_nv && strata_v125_moe_nv_s2_explicit() && (cfg.shexp_inter & 63) == 0)) {
         k_quant_nvfp4_entries_f16_v3<<<(M + 7) / 8, 256, 0, s>>>(
             reinterpret_cast<const __half*>(d_shexp_g), nv_shexp_act, nullptr, cfg.shexp_inter, M);
       }
@@ -4255,6 +4255,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           (L.ffn_down_exps.p6_exp_s2 != nullptr && L.ffn_down_exps.p6_exp_base_off != nullptr);
       const bool has_mixed_p6_gu_l = (L.gate_exp_off_dev != nullptr || L.up_exp_off_dev != nullptr);
       const bool has_mixed_p6_dn_l = (L.down_exp_off_dev != nullptr);
+      const bool has_mixed_p6_any_l = (has_mixed_p6_gu_l || has_mixed_p6_dn_l);
       const bool w8_m1_fused_moe_shexp =
           (!hd_skip_routed_moe && !use_mix1_moe && !use_sbm_moe && !strata_no_w8_moe() && cfg.exec_mode == 0 && ep_size <= 1 && M == 1 &&
            !has_mixed_p6_gu_l && !has_mixed_p6_dn_l &&
@@ -4290,7 +4291,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
            L.ffn_gate_shexp.cols <= 2560 && L.ffn_down_shexp.cols <= 768);
       const bool b32_plan_allow = (batch_seqs && !is_batch_prefill);
       const int32_t b32_plan_mode =
-          (has_blackwell_fp4_tc && M >= nvfp4_mma_min_m)
+          (!has_mixed_p6_any_l && has_blackwell_fp4_tc && M >= nvfp4_mma_min_m)
               ? 2
               : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0);
       const int32_t b32_plan_grp_tile = (b32_plan_mode >= 2) ? v125_moe_grp_tile : ((b32_plan_mode == 1) ? 32 : 8);
@@ -4481,7 +4482,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                   : (rt_is_s4_moe
                       ? 0
                       : (rt_is_nv_moe
-                          ? ((has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 4) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
+                          ? ((!has_mixed_p6_any_l && has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 4) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
                           : ((M >= 192) ? 2 : ((M >= 16) ? 1 : 0))));
               rt_grp_tile = rt_is_q3_nv_tc
                   ? ((!moe_grp_tile_explicit && M >= 1024) ? 128 : v125_moe_grp_tile)
@@ -4750,7 +4751,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             const int32_t m_pre = is_q3_pre ? 2
                 : (is_s4_pre ? 0
                    : (is_nv_pre
-                      ? ((has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
+                      ? ((!has_mixed_p6_any_l && has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
                       : ((M >= 192) ? 2 : ((M >= 16) ? 1 : 0))));
 #ifdef STRATA_HIP_AMD
             constexpr bool hd_use_mix1_moe = false;
@@ -4831,7 +4832,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                 : (rt_is_s4_moe
                     ? 0
                     : (rt_is_nv_moe
-                        ? ((has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
+                        ? ((!has_mixed_p6_any_l && has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
                         : ((M >= 192) ? 2 : ((M >= 16) ? 1 : 0))));
             fuse_grp_tile = rt_is_q3_nv_tc
                 ? ((!moe_grp_tile_explicit && M >= 1024) ? 128 : v125_moe_grp_tile)
@@ -5359,7 +5360,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           // weighted-reduce partial output -> d_block_out, and deterministic rank-ordered AllReduce across ranks!
           const bool is_nv_moe = (L.ffn_gate_exps.qtype == GGML_NVFP4);
           const int32_t moe_prefill_mode = is_nv_moe
-              ? ((has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 4) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
+              ? ((!has_mixed_p6_any_l && has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 4) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
               : ((M >= 192) ? 2 : ((M >= 16) ? 1 : 0));
           const int32_t grp_tile = is_nv_moe
               ? ((moe_prefill_mode >= 2) ? 64 : ((moe_prefill_mode == 1) ? 32 : 8))
@@ -5411,7 +5412,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               false, false, ep_moe_x_h,
               false, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr,
               nullptr, 0, nullptr, nullptr, nullptr, nullptr,
-              L.gate_exp_off_dev, L.up_exp_off_dev);
+              L.gate_exp_off_dev, L.up_exp_off_dev, L.moe_down_input_scale_dev);
           dispatch_moe_down_grouped_cuda(
               L.ffn_down_exps, L.down_exp_bytes, nullptr, d_n_unique[0], max_tiles,
               d_grp_eid[0], d_grp_off[0], d_grp_cnt[0], d_sorted_entry[0], moe_q_ac, d_moe_down_tmp, stream,
@@ -5500,7 +5501,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               : (is_sub4_moe
                   ? 0
                   : (is_nv_moe
-                      ? ((has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
+                      ? ((!has_mixed_p6_any_l && has_blackwell_fp4_tc && M >= nvfp4_mma_min_m) ? 2 : ((M >= 12 || (batch_seqs && M >= 2) || (v124_verify_m8_mode1 && M >= 8)) ? 1 : 0))
                       : ((M >= 192) ? 2 : ((M >= 16) ? 1 : 0))));
           const int32_t grp_tile = is_q3_nv_tc
               ? ((!moe_grp_tile_explicit && M >= 1024) ? 128 : v125_moe_grp_tile)
@@ -5688,7 +5689,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               b32_routed_act_h,
               &b32_shexp_fused_gu,
               (!w8_m1_gu_p6 && b32_pair_rt_ok && cfg.n_experts <= 512) ? d_b32_all_raw_bo : nullptr,
-              L.gate_exp_off_dev, L.up_exp_off_dev
+              L.gate_exp_off_dev, L.up_exp_off_dev,
+              L.moe_down_input_scale_dev
 #endif
               );
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)

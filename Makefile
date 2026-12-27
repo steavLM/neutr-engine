@@ -55,7 +55,8 @@ test-host:
 	@if python3 -c "import numpy" >/dev/null 2>&1; then \
 	  python3 tools/factorize_shared_basis_moe.py --self-test && \
 	  python3 tools/build_glimmer_photon_ghf1.py --self-test && \
-	  python3 tests/qwen/test_pack_qwen38_nvfp4.py; \
+	  python3 tests/qwen/test_pack_qwen38_nvfp4.py && \
+	  python3 -m unittest tests/qwen/test_moe_input_scales.py -v; \
 	else \
 	  echo "[test-host] numpy not installed; skipping numpy-dependent Python tests (enforced in CI)"; \
 	fi
