@@ -163,6 +163,14 @@ __host__ __device__ __forceinline__ float exp_accurate_neg_f32(float delta) noex
 // Pin an arbitrary device buffer into L2 persisting cache window (safe no-op if unsupported).
 inline cudaError_t pin_l2_persisting_window(
     cudaStream_t stream, void* base_ptr, size_t num_bytes, float hit_ratio = 1.0f) noexcept {
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+  if (cap_q != cudaSuccess) {
+    (void)cudaGetLastError();
+    return cudaSuccess;
+  }
+  if (cs != cudaStreamCaptureStatusNone) return cudaSuccess;
+
   if (base_ptr == nullptr || num_bytes == 0) return cudaSuccess;
   const auto& prof = glimmer_hw::glimmer_device_profile();
   if (!prof.l2_persist_enabled || prof.access_policy_max_window == 0) {

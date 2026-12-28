@@ -258,16 +258,16 @@ static inline void tp_prewarm_optin_smem_for_current_device() {
   }
 
   // 4. Prefill 128x128 TC kernels (BOTH OBF=true and OBF=false!)
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128<true,  true>,  sizeof(glimmer_tc::detail::PrefillW4A4Smem<true>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128<true,  false>, sizeof(glimmer_tc::detail::PrefillW4A4Smem<true>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128<false, true>,  sizeof(glimmer_tc::detail::PrefillW4A4Smem<false>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128<false, false>, sizeof(glimmer_tc::detail::PrefillW4A4Smem<false>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128<true,  true>,  sizeof(glimmer_tc::detail::PrefillW4A16Smem<true>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128<true,  false>, sizeof(glimmer_tc::detail::PrefillW4A16Smem<true>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128<false, true>,  sizeof(glimmer_tc::detail::PrefillW4A16Smem<false>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128<false, false>, sizeof(glimmer_tc::detail::PrefillW4A16Smem<false>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_gate_up_swiglu_prefill<true>,  sizeof(glimmer_tc::detail::PrefillGateUpSmem<true>));
-  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_gate_up_swiglu_prefill<false>, sizeof(glimmer_tc::detail::PrefillGateUpSmem<false>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128_cutlass<true,  true>,  sizeof(glimmer_tc::detail::PrefillW4A4Smem<true>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128_cutlass<true,  false>, sizeof(glimmer_tc::detail::PrefillW4A4Smem<true>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128_cutlass<false, true>,  sizeof(glimmer_tc::detail::PrefillW4A4Smem<false>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_prefill_128x128_cutlass<false, false>, sizeof(glimmer_tc::detail::PrefillW4A4Smem<false>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128_cutlass<true,  true>,  sizeof(glimmer_tc::detail::PrefillW4A16Smem<true>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128_cutlass<true,  false>, sizeof(glimmer_tc::detail::PrefillW4A16Smem<true>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128_cutlass<false, true>,  sizeof(glimmer_tc::detail::PrefillW4A16Smem<false>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a16_prefill_128x128_cutlass<false, false>, sizeof(glimmer_tc::detail::PrefillW4A16Smem<false>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass<true>,  sizeof(glimmer_tc::detail::PrefillGateUpSmem<true>));
+  tp_set_optin_smem(glimmer_tc::detail::k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass<false>, sizeof(glimmer_tc::detail::PrefillGateUpSmem<false>));
 
   // 5. Wave 8/10 Stream-K M=1 + PDL Stage-3 O-Proj opt-in SMEM (zero cudaFuncSetAttribute during capture!)
   auto warm_sk = [&](auto p6_tag, auto l2n_tag) {

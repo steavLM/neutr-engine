@@ -1577,6 +1577,9 @@ struct HybridBucketedGraphPool {
       return cudaErrorInvalidValue;  // Reject cross-bucket Xeon-L3 CTA skew!
     }
 
+    cudaError_t err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return err;
+
     if (execs[bidx] != nullptr) {
       cudaGraphExecDestroy(execs[bidx]);
       execs[bidx] = nullptr;
@@ -1587,7 +1590,7 @@ struct HybridBucketedGraphPool {
     }
     captured[bidx] = false;
 
-    cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
     if (err != cudaSuccess) return err;
 
     k_hybrid_advance_epoch<<<1, 32, 0, stream>>>(

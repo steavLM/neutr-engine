@@ -1,0 +1,104 @@
+{
+  "cards": [
+    {
+      "content": "Strategic equilibrium toolkit: (1) Always eliminate strictly dominated strategies first. (2) Nash Equilibrium: no player gains by unilateral deviation; in mixed-strategy NE, each player chooses mixing probabilities that make the OPPONENT indifferent across all played pure actions (Indifference Principle!). (3) Dynamic Games: solve finite extensive-form games by Backward Induction for Subgame Perfect Equilibrium (eliminates non-credible threats); in infinitely repeated games with discount factor delta -> 1, the Folk Theorem sustains cooperative outcomes via Grim Trigger or Tit-for-Tat. (4) Imperfect-Information Games (e.g., Poker): two-player zero-sum games have a unique minimax value; Counterfactual Regret Minimization (CFR / CFR+) converges to Nash equilibrium at O(1/sqrt(T)) by minimizing per-information-set regret while avoiding exploitable deterministic patterns.",
+      "id": "game_theory_equilibria",
+      "immutable": true,
+      "tags": [
+        "game-theory",
+        "nash",
+        "subgame-perfect",
+        "cfr",
+        "poker",
+        "minimax"
+      ],
+      "topic": "Game Theory, Imperfect Information & Counterfactual Regret",
+      "zone": 0
+    },
+    {
+      "content": "Engineering rules so self-interested agents behave truthfully: (1) Revelation Principle: any equilibrium outcome of any mechanism can be replicated by a Direct Incentive-Compatible (IC) mechanism where truth-telling is equilibrium. (2) Auctions: Second-Price Sealed-Bid (Vickrey) makes truthful bidding a weakly dominant strategy; Revenue Equivalence Theorem states all standard auctions with symmetric independent private values yield identical expected revenue; VCG generalizes Vickrey to multi-item/social-welfare allocation by charging each winner the externality imposed on others; Myerson's Optimal Auction allocates to highest positive virtual valuation phi(v) = v - (1 - F(v))/f(v) (sets an optimal reserve price!). (3) Matching: Gale-Shapley Deferred Acceptance always produces a stable matching in O(N^2), optimal for the proposing side and strategy-proof for proposers.",
+      "id": "mechanism_design_auctions",
+      "immutable": true,
+      "tags": [
+        "mechanism-design",
+        "auctions",
+        "vcg",
+        "myerson",
+        "gale-shapley",
+        "incentive-compatibility"
+      ],
+      "topic": "Mechanism Design, Auctions & Matching Markets",
+      "zone": 0
+    },
+    {
+      "content": "Decision theory & causality under uncertainty: (1) Pearl's Causal Hierarchy (Association -> Intervention do(X) -> Counterfactual): ALWAYS adjust for confounders (Backdoor Criterion: block all backdoor paths X <- Z -> Y), NEVER condition on a collider (X -> C <- Y opens spurious correlation — Berkson's bias!) or a post-treatment mediator when estimating total effect. Use Instrumental Variables (Z -> X -> Y, no direct Z -> Y) or Difference-in-Differences when unmeasured confounding exists. (2) Martingales & Optional Stopping: fair-game expectation stays constant E[X_{t+1}|F_t]=X_t; stopping times cannot manufacture positive EV without violating boundedness/integrability. (3) Kelly Criterion (log-wealth optimal sizing): f* = (p*b - q)/b = edge / odds (in continuous returns, f* = mu / sigma^2). In practice use Fractional Kelly (0.25x-0.5x f*) because over-betting > 2*f* guarantees negative geometric growth rate even with positive EV!",
+      "id": "causality_bayes_kelly",
+      "immutable": true,
+      "tags": [
+        "causality",
+        "do-calculus",
+        "bayes",
+        "kelly",
+        "martingale",
+        "confounding"
+      ],
+      "topic": "Causal Inference (Pearl do-Calculus), Bayesian Updating & Kelly Sizing",
+      "zone": 0
+    },
+    {
+      "content": "Quantitative finance invariants: (1) Fundamental Theorem of Asset Pricing: no arbitrage <=> existence of an equivalent martingale (risk-neutral) measure Q where discounted asset prices are martingales. Put-Call Parity (European, no dividends): C - P = S - K * exp(-rT) (model-independent!). (2) Black-Scholes & Greeks: Delta = dV/dS (hedge ratio), Gamma = d^2V/dS^2 (convexity; long options are positive Gamma, short options face explosive tail risk), Theta = dV/dt (time decay), Vega = dV/dsigma. (3) Risk & Microstructure: Sharpe = (R_p - R_f)/sigma; account for fat tails (kurtosis), regime correlation spikes -> 1 in crises, transaction costs/slippage, and adverse selection (informed order flow widens bid-ask spreads per Glosten-Milgrom).",
+      "id": "quant_finance_no_arbitrage",
+      "immutable": true,
+      "tags": [
+        "finance",
+        "black-scholes",
+        "arbitrage",
+        "greeks",
+        "sharpe",
+        "microstructure"
+      ],
+      "topic": "No-Arbitrage Pricing, Black-Scholes Greeks & Portfolio Risk",
+      "zone": 0
+    },
+    {
+      "content": "(1) Online Regret & Equilibria: Multiplicative Weights Update / Hedge achieves worst-case external regret R_T <= sqrt(2 * T * ln N) (e.g., T=1000, N=16 -> R_T <= 74.47); when all players run no-regret learners, empirical play converges to a Coarse Correlated Equilibrium (CCE) in polynomial time, whereas exact general-sum Nash Equilibrium is PPAD-complete! (2) AGT/VCG <-> SMT DPLL(T) Bridge: Incentive Compatibility (IC: u_i(v_i, v_{-i}) >= u_i(v_i', v_{-i})), Individual Rationality (IR), and dominant-strategy truthfulness of VCG / combinatorial auctions reduce directly to quantifier-free linear real arithmetic (QF_LRA) SMT verification — `unsat` on a profitable unilateral deviation is a formal proof of strategy-proofness! (3) Bridge to Reed-Solomon / Channel Coding: adversarial zero-sum games (sender vs noisy channel, Blackwell approachability) dualize minimax coding rate and online regret. (4) Separator vs Causal Models: Pearl do-calculus fixes structural equations under intervention, whereas mechanism design induces endogenous strategic re-optimization of agent policies.",
+      "id": "agt_smt_vcg_regret_coding_bridge",
+      "immutable": true,
+      "tags": [
+        "algorithmic-game-theory",
+        "regret",
+        "mwu",
+        "smt",
+        "vcg",
+        "coding-theory",
+        "ppad",
+        "causal-separator"
+      ],
+      "topic": "Algorithmic Game Theory, Regret Bounds, SMT Mechanism Verification & Coding Duality",
+      "zone": 0
+    }
+  ],
+  "description": "Strategic equilibria, imperfect-information games, auction & mechanism design, Bayesian/causal inference (do-calculus), Kelly sizing, and no-arbitrage quantitative finance.",
+  "id": "agi-game-theory-econ",
+  "keywords": [
+    "game-theory",
+    "nash",
+    "equilibrium",
+    "mechanism-design",
+    "vcg",
+    "auction",
+    "poker",
+    "cfr",
+    "causality",
+    "do-calculus",
+    "bayes",
+    "kelly",
+    "finance",
+    "black-scholes",
+    "martingale",
+    "economics"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 6 — Game Theory, Mechanism Design, Causality & Quantitative Finance",
+  "version": "1.0.0"
+}

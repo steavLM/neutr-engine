@@ -1,0 +1,121 @@
+{
+  "cards": [
+    {
+      "content": "Core principles of Joint-Embedding Predictive Architectures (JEPA): (1) Predict in abstract latent space rather than pixel/token space so unpredictable stochastic detail is discarded and representations capture invariant dynamics. (2) Prevent Representation Collapse via non-contrastive regularizers (VICReg variance+invariance+covariance, SIGReg isotropic Gaussian matching via characteristic functions, or asymmetric EMA target encoder + stop-gradient). (3) Platonic Representation Hypothesis: strong encoders trained across text, audio, and video converge to linearly/orthogonally isomorphic manifolds up to an orthogonal rotation Q in O(d) (Cayley parameterization Q = (I-A)(I+A)^{-1} with skew-symmetric A^T=-A preserves norms & inner products exactly, yielding dramatic R@1 and CKA gains over unconstrained MLPs).",
+      "id": "jepa_and_platonic_geometry",
+      "immutable": true,
+      "tags": [
+        "jepa",
+        "world-model",
+        "vicreg",
+        "sigreg",
+        "procrustes",
+        "cka"
+      ],
+      "topic": "JEPA Latent World Models & Platonic Cross-Modal Alignment",
+      "zone": 0
+    },
+    {
+      "content": "Preventing collapse & forgetting during post-training: (1) Forward-KL E_p[log(p/q)] is mass-covering (spreads probability thinly across modes, causing blurry/off-policy drift); Reverse-KL E_q[log(q/p)] is mode-seeking (locks tightly onto high-reward verified modes without corrupting base fluency). (2) NEVER SFT a native reasoning model on off-policy text lacking its native <think> delimiters — it lobotomizes reasoning depth; always harvest authentic on-policy verified traces + Reverse-KL anchor. (3) Curvature & Null-Space Protection: project updates into the orthogonal complement of canary/anchor activations (orthogonal null-space projection) and allocate LoRA capacity via live multi-pass diagonal Fisher information rather than naive 1-pass Hessians.",
+      "id": "optimization_kl_fisher",
+      "immutable": true,
+      "tags": [
+        "optimization",
+        "kl",
+        "fisher",
+        "lora",
+        "catastrophic-forgetting"
+      ],
+      "topic": "Optimization Geometry, Reverse-KL Anchoring & Curvature Diagnostics",
+      "zone": 0
+    },
+    {
+      "content": "Why Test-Time Search multiplies intelligence: (1) Generator-Verifier Gap: for math, code, formal logic, and systems engineering, verifying a candidate solution (compiler, pytest, C11 assert, Z3 SMT, SymPy) is orders of magnitude easier than generating it. Parallel diverse search + deterministic execution verification + orthogonal second-family cross-examination turns a 30B model into a frontier solver. (2) Group-Relative Policy Optimization (GRPO / Dr.GRPO): remove per-question std division bias and length bias so long correct proofs aren't penalized relative to short guesses. (3) Calibration: low-capacity linear/logistic gates on 6 normalized uncertainty+verifier features dramatically beat deep MLPs OOD (lower ECE and Brier score) when deciding whether to exit early or escalate compute.",
+      "id": "rl_search_test_time_compute",
+      "immutable": true,
+      "tags": [
+        "rl",
+        "grpo",
+        "mcts",
+        "test-time-compute",
+        "verifier",
+        "calibration"
+      ],
+      "topic": "Verification-Asymmetric Search, GRPO & Test-Time Compute Scaling",
+      "zone": 0
+    },
+    {
+      "content": "Mathematical cybernetics for closed-loop agents: (1) Lyapunov Stability: a nonlinear system x_dot = f(x) is asymptotically stable at x* if there exists V(x)>0 (V(x*)=0) with V_dot(x) < 0 everywhere nearby. (2) LQR / Kalman Duality: optimal linear-quadratic feedback gain K solves the algebraic Riccati equation; Kalman filter is its dual optimal MMSE state estimator under Gaussian noise (use UKF/Particle Filters for strong nonlinearities). (3) Pontryagin Maximum Principle generalizes Euler-Lagrange to bounded control actions u in U. (4) Ashby's Law of Requisite Variety & Conant-Ashby Good Regulator Theorem: every good regulator of a system MUST contain a model of that system whose control variety matches the disturbance variety.",
+      "id": "cybernetics_and_control",
+      "immutable": true,
+      "tags": [
+        "control",
+        "lqr",
+        "kalman",
+        "lyapunov",
+        "cybernetics",
+        "ashby",
+        "pontryagin"
+      ],
+      "topic": "Optimal Control Theory, Kalman Filtering & Cybernetic Stability",
+      "zone": 0
+    },
+    {
+      "content": "First-principles hardware physics for single-node 128 GB unified-memory AI systems: (1) Memory-Bandwidth Decode Roofline: single-stream autoregressive decode is memory-bandwidth bound with ceiling tok/s <= BW_eff / (W_active_bytes + KV_read_bytes). Sparse MoEs (e.g. 3B active out of 30-35B total) quantized to NVFP4 (~0.56 bytes/param incl. scales) read only ~1.7-2.2 GB/token vs 60+ GB for dense FP16, unlocking >50 tok/s on unified LPDDR5X/Grace memory. (2) Deterministic Canonical Prefix Caching: sorting knowledge cartridge cards by immutable card_id with zero query-dependent scores makes system prefixes byte-identical across requests, maximizing GPU L1 KV-cache hits (0 ms prefill on mounted domain knowledge). (3) ARM64 NEON Register-Blocked GEMV/Cosine: processing 4 rows simultaneously with independent float32x4_t FMA accumulators (vfmaq_f32) reuses the query vector in registers 4x, hides 4-cycle FMA latency, and typically yields 3-5x real speedup over -O3 scalar loops on 384-d embeddings.",
+      "id": "unified_memory_moe_roofline_physics",
+      "immutable": true,
+      "tags": [
+        "roofline",
+        "unified-memory",
+        "moe",
+        "neon",
+        "simd",
+        "kv-cache",
+        "prefix-cache"
+      ],
+      "topic": "Unified-Memory MoE Roofline Physics & ARM64 NEON Kernel Design",
+      "zone": 0
+    },
+    {
+      "content": "Geometric inductive biases for long-horizon reasoning and world modeling: (1) Liouville Volume Preservation: explicit Euler integration on Hamiltonian dynamics H(q,p) drifts energy quadratically O(dt) per step, exploding over long horizons; symplectic Störmer-Verlet / leapfrog integration preserves the canonical 2-form dq ^ dp exactly (det(J) = 1), keeping energy oscillation bounded indefinitely within O(dt^2). (2) Orthogonal Transport via Cayley Transform: parameterizing cross-modal or cross-layer alignment maps as Q = (I - A)(I + A)^{-1} with skew-symmetric A = -A^T guarantees Q^T Q = I exactly without iterative SVD re-orthogonalization, preserving cosine geometry and preventing latent collapse. (3) Contractive Fixed-Point Reasoning: iterated recurrent refinement z_{t+1} = F(z_t, x) converges to a unique equilibrium z* independent of initialization whenever the Jacobian spectral norm satisfies ||dF/dz||_2 <= L < 1 (Banach fixed-point theorem), bounding worst-case error by L^T / (1 - L) * ||z_1 - z_0||.",
+      "id": "symplectic_latent_world_models",
+      "immutable": true,
+      "tags": [
+        "symplectic",
+        "hamiltonian",
+        "verlet",
+        "liouville",
+        "ebm",
+        "attractor",
+        "cayley"
+      ],
+      "topic": "Symplectic Phase-Space Integrators & Energy-Based Latent Attractors",
+      "zone": 0
+    }
+  ],
+  "description": "Deep learning geometry, JEPA latent world models, Platonic cross-modal alignment, optimization/KL theory, RL/test-time search scaling, and cybernetic control theory.",
+  "id": "agi-ml-jepa-cybernetics",
+  "keywords": [
+    "jepa",
+    "world-model",
+    "vicreg",
+    "sigreg",
+    "procrustes",
+    "cka",
+    "rl",
+    "grpo",
+    "mcts",
+    "scaling",
+    "kl",
+    "fisher",
+    "control",
+    "lqr",
+    "kalman",
+    "lyapunov",
+    "cybernetics",
+    "interpretability"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 4 — Frontier AI, JEPA World Models, RL Search & Cybernetic Control",
+  "version": "1.0.0"
+}

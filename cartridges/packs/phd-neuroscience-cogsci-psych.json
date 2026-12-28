@@ -1,0 +1,84 @@
+{
+  "cards": [
+    {
+      "content": "Cellular neurophysiology: (1) Ion Equilibrium & Resting Potential: Nernst E_ion = (RT / zF) ln([ion]_out / [ion]_in) (~ +60 mV Na+, -90 mV K+, -70 mV Cl-); Goldman-Hodgkin-Katz (GHK) weights resting V_m (~ -70 mV) by relative permeabilities P_K >> P_Na. (2) Hodgkin-Huxley Model: C_m dV/dt = I_ext - g_Na m^3 h (V-E_Na) - g_K n^4 (V-E_K) - g_L (V-E_L). Fast Na+ activation (m) drives depolarizing upstroke; slower Na+ inactivation (h) + delayed K+ activation (n) drive repolarization, hyperpolarizing undershoot, and absolute/relative refractory periods (enforcing unidirectional saltatory propagation along myelinated Nodes of Ranvier).",
+      "id": "biophysics_hodgkin_huxley",
+      "immutable": true,
+      "tags": [
+        "hodgkin-huxley",
+        "nernst",
+        "goldman",
+        "action-potential",
+        "ion-channels"
+      ],
+      "topic": "Membrane Biophysics, Nernst/Goldman & Hodgkin-Huxley Action Potentials",
+      "zone": 0
+    },
+    {
+      "content": "Biological learning rules: (1) Coincidence Detection: NMDA glutamate receptors require BOTH presynaptic glutamate binding AND postsynaptic depolarization (to expel the Mg2+ pore block), admitting Ca2+ that triggers CaMKII-dependent AMPA insertion (LTP) for high rapid Ca2+ vs phosphatase-driven AMPA endocytosis (LTD) for moderate prolonged Ca2+. (2) Spike-Timing-Dependent Plasticity (STDP): pre-before-post (Delta t > 0, ~10-20 ms) induces LTP; post-before-pre (Delta t < 0) induces LTD. (3) Reward Prediction Error (Schultz): phasic midbrain VTA/SNc dopamine firing encodes temporal-difference RPE delta_t = r_t + gamma V(s_{t+1}) - V(s_t) — bursting on unexpected reward, flat on fully predicted reward, dipping below baseline on omitted expected reward.",
+      "id": "synaptic_plasticity_learning",
+      "immutable": true,
+      "tags": [
+        "stdp",
+        "ltp",
+        "ltd",
+        "nmda",
+        "dopamine",
+        "hebbian",
+        "plasticity"
+      ],
+      "topic": "Synaptic Plasticity (LTP/LTD, STDP, NMDA) & Dopamine TD-Error",
+      "zone": 0
+    },
+    {
+      "content": "Functional division of vertebrate brain architecture: (1) 6-Layer Neocortex: Layer 4 receives thalamic sensory feedforward input; L2/3 performs horizontal/feedforward intracortical integration; L5 projects subcortically (motor/brainstem/striatum); L6 sends feedback back to thalamus. (2) Hippocampus & Entorhinal Cortex: fast episodic indexing & spatial navigation via Place Cells (CA1/CA3), Grid Cells (medial entorhinal cortex, hexagonal firing lattice), and Sharp-Wave Ripples driving sleep systems consolidation into neocortex; bilateral hippocampal damage (H.M.) causes anterograde amnesia for declarative memory while sparing procedural/motor skill learning. (3) Basal Ganglia: action selection / gating via Direct (Go, D1) vs Indirect (NoGo, D2) striatal pathways disinhibiting thalamus. (4) Cerebellum: supervised motor timing & forward-model error correction via climbing-fiber error signals onto Purkinje cells.",
+      "id": "systems_neuroanatomy_circuits",
+      "immutable": true,
+      "tags": [
+        "cortex",
+        "hippocampus",
+        "basal-ganglia",
+        "cerebellum",
+        "grid-cells",
+        "memory"
+      ],
+      "topic": "Canonical Brain Circuits (Neocortex, Hippocampus, Basal Ganglia, Cerebellum)",
+      "zone": 0
+    },
+    {
+      "content": "Quantitative cognitive laws: (1) Psychophysics: Weber's Law Delta I / I = k; Fechner's logarithmic S = k ln(I/I_0); Stevens' Power Law S = c * I^a (brightness a~0.33 compressive, electric shock a~3.5 expansive). (2) Signal Detection Theory (SDT): separates perceptual sensitivity d' = Z(Hit) - Z(FalseAlarm) from decision bias criterion c = -0.5*(Z(Hit)+Z(FA)) via ROC curves. (3) Cognitive Limits & Predictive Processing: working memory capacity ~4 +/- 1 chunks (Cowan); Hick-Hyman reaction time scales logarithmically with choice entropy H = sum p log_2(1/p); Fitts' Law movement time MT = a + b log_2(2D/W); Predictive Coding posits top-down cortical layers predict lower sensory states while feedforward connections transmit ONLY precision-weighted prediction errors.",
+      "id": "psychophysics_cogsci_laws",
+      "immutable": true,
+      "tags": [
+        "weber-fechner",
+        "signal-detection",
+        "d-prime",
+        "working-memory",
+        "bayesian-brain"
+      ],
+      "topic": "Psychophysics, Signal Detection Theory & Cognitive Architecture",
+      "zone": 0
+    }
+  ],
+  "description": "Biophysical neuron models (Hodgkin-Huxley), synaptic plasticity (STDP/LTP), systems neuroanatomy, predictive coding, and psychophysics/cognitive laws.",
+  "id": "phd-neuroscience-cogsci-psych",
+  "keywords": [
+    "neuroscience",
+    "hodgkin-huxley",
+    "action-potential",
+    "stdp",
+    "ltp",
+    "hippocampus",
+    "basal-ganglia",
+    "cerebellum",
+    "cortex",
+    "predictive-coding",
+    "weber-fechner",
+    "psychophysics",
+    "dopamine",
+    "cognitive"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Computational Neuroscience, Neuroanatomy, Cognitive Science & Psychophysics",
+  "version": "1.0.0"
+}

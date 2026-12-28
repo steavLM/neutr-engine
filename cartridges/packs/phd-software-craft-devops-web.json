@@ -1,0 +1,95 @@
+{
+  "cards": [
+    {
+      "content": "Network protocol physics: (1) TCP Congestion & Latency: Bandwidth-Delay Product BDP = BW * RTT sets required in-flight window; CUBIC (loss-based) vs BBR (bottleneck-BW & min-RTT pacing -> avoids bufferbloat); Head-of-Line (HoL) blocking stalls ALL multiplexed HTTP/2 streams on 1 dropped TCP packet! (2) QUIC / HTTP/3 (UDP + integrated TLS 1.3): 1-RTT initial handshake (0-RTT resumption), independent per-stream recovery (kills transport HoL blocking!), connection migration across Wi-Fi/cellular via Connection IDs. (3) TLS 1.3: mandates forward-secret ECDHE + AEAD, drops RSA key exchange & SHA-1/CBC completely. (4) BGP & DNS: BGP is a policy-driven path-vector protocol between Autonomous Systems (longest-prefix match; RPKI ROAs defend against route hijacks); DNS recursive resolution caches via TTL (beware negative NXDOMAIN TTL caching).",
+      "id": "networking_tcp_quic_bgp",
+      "immutable": true,
+      "tags": [
+        "networking",
+        "tcp",
+        "quic",
+        "tls13",
+        "bgp",
+        "dns",
+        "congestion"
+      ],
+      "topic": "Internet Networking Internals (TCP/QUIC, TLS 1.3, BGP & DNS)",
+      "zone": 0
+    },
+    {
+      "content": "Systems & container mechanics: (1) Linux Containers are NOT VMs — they are ordinary processes isolated by kernel Namespaces (pid, net, mnt, uts, ipc, user) + resource-capped by cgroups v2 (CPU, memory, I/O) + syscall-filtered by seccomp-BPF & LSMs (AppArmor/SELinux); for untrusted multi-tenant code, add hardware virtualization (Firecracker microVM / KVM). (2) High-Concurrency I/O: select/poll scan O(N) fds every call; epoll uses O(1) readiness notifications (edge-triggered EPOLLET requires draining EAGAIN loops); io_uring eliminates syscall overhead completely via lock-free shared submission/completion ring buffers (SQ/CQ) supporting async disk O_DIRECT + network I/O. (3) Virtual Memory: 4-level page tables + TLB (use 2 MB HugePages for multi-GB model/KV allocations to slash TLB misses!); copy-on-write fork(); eBPF runs verified sandboxed bytecode inside kernel tracepoints/XDP for zero-overhead profiling & packet filtering.",
+      "id": "linux_kernel_ebpf_containers",
+      "immutable": true,
+      "tags": [
+        "linux",
+        "kernel",
+        "epoll",
+        "io_uring",
+        "ebpf",
+        "cgroups",
+        "namespaces",
+        "vmm"
+      ],
+      "topic": "Linux Kernel Internals, Virtual Memory, epoll/io_uring, eBPF & Containers",
+      "zone": 0
+    },
+    {
+      "content": "Modern GPU rendering physics: (1) Rendering Equation (Kajiya): L_o = L_e + int_Omega f_r(w_i, w_o) L_i(w_i) (n dot w_i) dw_i. Physically Based Rendering (Cook-Torrance Microfacet BRDF): specular = (D * F * G) / (4 (n·l)(n·v)), using GGX/Trowbridge-Reitz normal distribution D, Schlick Fresnel F = F_0 + (1-F_0)(1 - h·v)^5 (dielectrics F_0 ~ 0.04, metals tint F_0 by albedo with zero diffuse!), and Smith height-correlated geometry shadowing G — always compute lighting in linear HDR space then apply ACES/AgX tone mapping + sRGB encode! (2) Acceleration & Visibility: BVH (Bounding Volume Hierarchy built via Surface Area Heuristic SAH) accelerates ray-triangle intersection from O(N) to O(log N); Reverse-Z floating-point depth buffer (near=1.0, far=0.0) distributes FP32 exponent precision evenly to eliminate distant Z-fighting! (3) GPU Sync: batch draw calls (GPU-driven indirect draw / meshlets), minimize pipeline barriers & descriptor rebinds, avoid dynamic branch divergence inside 32-lane warps.",
+      "id": "realtime_graphics_pbr_raytracing",
+      "immutable": true,
+      "tags": [
+        "graphics",
+        "pbr",
+        "raytracing",
+        "bvh",
+        "vulkan",
+        "shaders",
+        "ggx"
+      ],
+      "topic": "Real-Time 3D Graphics, PBR Shading, BVH Raytracing & Vulkan/GPU Pipelines",
+      "zone": 0
+    },
+    {
+      "content": "AAA action/fighter engine engineering: (1) Data-Oriented ECS (Entity-Component-System): store components in dense SoA archetype chunks so tick loops stream linearly through L1/L2 cache with zero vtable pointer chasing. (2) Deterministic Fixed-Timestep Loop: step simulation/hitboxes/physics at strict fixed delta_t (e.g. 60 Hz = 16.666 ms/frame) using accumulator; interpolate ONLY visual render transforms between prev/curr states. (3) Fighting-Game Rollback Netcode (GGPO): run local inputs with zero delay, predict remote inputs as unchanged, and on late packet mismatch snapshot-restore to frame F-k and deterministically resimulate k frames inside 1 render budget! Requires bit-exact simulation state separation (fixed-point or strictly deterministic FP math, seeded PRNG, zero unserialized simulation state inside VFX/UI). (4) Combat Feel ('Juice'): frame-exact startup/active/recovery windows, hitstop freeze-frames (3-8 frames on heavy hits), input buffering (4-6 frames), cancel windows, hurtbox/hitbox cylinder/capsule sweeps preventing tunneling.",
+      "id": "game_engine_ecs_rollback_physics",
+      "immutable": true,
+      "tags": [
+        "game-engine",
+        "ecs",
+        "rollback-netcode",
+        "physics",
+        "fighting-games",
+        "deterministic"
+      ],
+      "topic": "Game Engine Architecture (ECS, Fixed-Timestep Physics & Rollback Netcode)",
+      "zone": 0
+    }
+  ],
+  "description": "Networking internals (TCP/QUIC/TLS/BGP/DNS), Linux kernel/eBPF/containers, PBR/raytracing/Vulkan graphics, and real-time game engine architecture (ECS/rollback netcode).",
+  "id": "phd-software-craft-devops-web",
+  "keywords": [
+    "networking",
+    "tcp",
+    "quic",
+    "tls",
+    "bgp",
+    "dns",
+    "linux",
+    "kernel",
+    "epoll",
+    "ebpf",
+    "kubernetes",
+    "vulkan",
+    "pbr",
+    "raytracing",
+    "bvh",
+    "ecs",
+    "rollback-netcode",
+    "game-engine",
+    "ue5",
+    "shaders"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Software Architecture, Linux Kernel, Networking, Graphics/Shaders & Game Engines",
+  "version": "1.0.0"
+}

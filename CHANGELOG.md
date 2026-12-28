@@ -3,6 +3,59 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-27
+
+### Added
+
+- **Standalone C++20 Knowledge Cartridge Engine (`NCRT0002`), Multi-Source Smart Router Proxy (`neutr-cartridge serve`), & 25 Starter Packs (`:8085` Lossless & `:8086` Superluminal):**
+  - Added zero-dependency C++20 Knowledge Cartridge runtime and CLI (`cartridges/include/neutr_cartridge.hpp`, `neutr_knowledge_router.hpp`, `neutr_cartridge_json.hpp`, `neutr_cartridge_http.hpp`, `cartridges/src/neutr_cartridge_cli.cpp`) with CRC32-verified binary `.ncrt` packs (`NCRT0002`), two-zone governance (**Zone A** immutable canon staging `.proposal.json` on automated edits unless `--allow-zone-a-write` is explicitly passed; **Zone B** TTL & lift-prunable operational cards), hybrid lexical + dense (`BAAI/bge-small-en-v1.5` 384-d) recall, and deterministic score-free `[NEUTR_KV_CARTRIDGE ...]` system-block rendering for cross-turn and cross-tenant GPU/RAM/NVMe `RadixCoW` prefix reuse (`prewarm-kv` via `POST /v1/prefill` + `require_exact_prefix`).
+  - Added multi-source `KnowledgeRouter` and drop-in OpenAI-compatible proxy (`neutr-cartridge serve`) fusing `.ncrt` cartridges, a built-in CODATA 2022 science oracle, local docs BM25, and optional web lookup with live SSE streaming and transparent `ORB1` session-field pass-through.
+  - Shipped 25 curated starter packs (`cartridges/packs/*.json`) spanning STEM, systems, math, and founder operations, plus comprehensive composition docs showing how shared Knowledge Cartridges (`PROV_VERIFIED_TOOL`) layer above per-tenant `:8086` `ORB1` Orbital Memory (`cartridges/README.md`, `docs/CARTRIDGES.md`, `README.md`).
+  - Hardened parser, locking, and safety boundaries: dense embedding preservation on `--no-embed` repacks, exact `prewarm-kv`/`serve` `RadixCoW` prefix match, path traversal guards, POSIX `flock` (`ScopedDirLocks`) concurrency protection, UTF-8/closing-tag-safe truncation, strict RFC 8259 JSON & IPv6 URL parsing, `238` host C++20 unit checks (`tests/common/test_neutr_cartridge.cpp`), and end-to-end `make -C cartridges test` CI verification.
+- **Cross-Arch `ptxas` `"cutlass"` Prefill & `sm_8x` MMA Scheduling (`sm_86`, `sm_89`, `sm_120a`, `sm_121a`, `0 B` Spills, Bit-Exact):**
+  - *Thanks to **Henry Zhu (`maknee`)** for reverse-engineering NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling heuristic.*
+  - Ran interleaved baseline vs. `_cutlass` A/B benchmarks across all four supported NVIDIA desktop GPUs (`RTX 5090 sm_120a`, `DGX Spark GB10 sm_121a`, `RTX 4090 sm_89`, `RTX 3090 sm_86`, CUDA 13.0) with strict `0 B` register-spill verification and enabled `_cutlass` strictly on verified net winners (`engines/glimmer/nvfp4_tc/`, `engines/glimmer/streamk_gemm/`, `engines/glimmer/tp/`):
+    - `k_nvfp4_w4a16_prefill_128x128_cutlass`: **`+0.7%..+1.5%`** (RTX 5090), **`+3.5%..+4.8%`** (GB10), **`+0.9%..+6.5%`** (RTX 4090), **`+6.1%..+16.9%`** (RTX 3090).
+    - `k_nvfp4_w4a4_prefill_128x128_cutlass`: **`+1.1%..+2.7%`** (`+24 TF`, RTX 5090), **`+1.6%..+4.0%`** (GB10).
+    - `k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass`: **`+1.3%..+2.5%`** (`+23 TF`, RTX 5090), **`+0.9%..+3.5%`** (GB10).
+    - `k_nvfp4_w4a16_bf16_mma_mb_cutlass` (`M=5..16`, runtime-dispatched to `sm_8x` only): **`+4.0%..+5.6%`** (RTX 4090), **`+5.5%..+6.2%`** (RTX 3090); Blackwell (`sm_12x`) remains on the plain kernel to avoid a `-1.4%..-2.0%` GB10 regression.
+    - Roofline probes: `k_probe_fp4_mma_tflops_cutlass` (**`+7.9%`**, `+137 TF` on RTX 5090) and `k_probe_bf16_mma_tflops_cutlass` (**`+5.1%`** RTX 4090, **`+4.8%`** RTX 3090).
+  - Bandwidth-bound decode and 128-register-capped kernels remain untouched where A/B measurements were flat or negative.
+- **Native Exact BF16 Fused Greedy `lm_head` & Zero-Sync On-GPU `WHILE` CUDA Graph Loop (`lm_qt=30`, `0.000000 KL`, `0 B` Spills):**
+  - Added lossless exact BF16 fused greedy `lm_head` kernels (`k_lm_head_bf16_vec_m13` for `M=1..3` streaming `ld_global_evict_first_u4`, `k_lm_head_bf16_fused_greedy` for `M>=4` using 2-stage `cp.async` XOR-swizzled SMEM + BF16 Tensor Core `mma_m16n8k16_bf16 -> FP32`, and `dispatch_lm_head_bf16_fused_greedy` feeding `k_lm_head_fused_greedy_stage2`) in `engines/qwen/strata_lossless_kernels.cuh` and `engines/qwen/qwen_lmhead.cu` — keeping target `eng->lm_head` 100% unquantized BF16 (zero `d_logits` DRAM traffic and zero cuBLAS inside `WHILE`).
+  - Enabled `GGML_BF16` (`qtype=30`) `lm_head` checkpoints (such as `nvidia/Qwen4-35B-A3B-NVFP4`) natively inside `StrataSpecDevLoop::run_burst()`, `run_burst_batch()`, and `enqueue_sparse_verify()` (`engines/qwen/strata_spec_devloop.cuh`), quantized only the draft-side 98,304-row shortlist (`lm_head_mtp_short`, `384 MiB -> 109.5 MiB` NVFP4) in `engines/qwen/qwen_loader.cu` to unlock overlapped drafting, and added `CUDA_R_16BF` cuBLAS warmup.
+  - Verified `0` spill regressions across all 4 CUDA architectures (`sm_120a` `6` improved, `sm_121a` `6` improved, `sm_89` `16` improved, `sm_86` `12` improved; all `14/14` `k_lm_head_bf16*` instantiations `STACK:0 LOCAL:0`), `4/4` bit-exact fused vs. unfused parity (`M=1` and `WHILE`), and **`+16.1%` Code (`537.3 tok/s`) / `+20.9%` Math (`448.7 tok/s`) / `+34.2%` Needle (`561.8 tok/s`)** on RTX 5090 plus **`+23.1%` Math (`123.3 tok/s`)** on DGX Spark GB10.
+- **Runtime Looped-Transformer Halting Admin API (`GET`/`POST /v1/admin/loop_halt_eps`) & `/health` Telemetry:**
+  - Added admin-authenticated `GET`/`POST /v1/admin/loop_halt_eps` in `zig/src/admin_routes.zig` and `zig/src/engine.zig` (`strata_set_loop_halt_eps_schedule` C-ABI hook) allowing runtime updates and inspection of per-pass Weitzman halting thresholds (`halt_eps[0..7]`) with startup state synchronization and `/health` `loop_pack.halt_eps_enabled` / `halt_eps_by_pass` reporting.
+
+### Fixed
+
+- **Permanent Qwen4 & Muse Glimmer 1.5 CUDA Graph Capture Hardening (`engines/qwen/`, `engines/glimmer/`, `zig/`):**
+  - Eliminated concurrent `/health` stream-capture invalidation (`cudaErrorStreamCaptureInvalidated`) by caching HyperDrive, Orbital C2C, and Glimmer telemetry snapshots on the owning GPU scheduler thread outside capture so HTTP `/health` worker threads never call `cudaMemcpyAsync` or `cudaStreamSynchronize` on an actively capturing compute stream.
+  - Switched engine compute streams to `cudaStreamNonBlocking`, pre-warmed `cublas_s2` before graph capture, isolated `copy_stream` shared-expert scratch (`disp_cublas` / `disp_fp16_w` / `disp_fp16_x`), deduplicated `ev_sh_cur` fork/join guards, guarded Stream-K L2 attributes and `cudaFuncSetAttribute` carveouts against active capture, fixed `lmhead_0kl_turbo` capture-abort double-free, and added graceful eager fallback on any capture/instantiation failure.
+  - Verified live on RTX 5090 (`sm_120a`) under a `20 req/s` × `10 s` concurrent `/health` capture hammer (`200/200` HTTP 200, `max=1.35 ms`, `0` crashes, `unsafe_excess=0.0`).
+- **Qwen4 `>= 80`-SM GDN `v4_s4` Silent Early-Return for `sb > 16` (`engines/qwen/qwen_attn_gdn.cu`):**
+  - Removed the stray `sb > kMaxVerifyM` early return in `k_gdn_recurrence_batch_seqs_v4_s4` (matching `v4_s2`, as all `kMaxVerifyM`-sized shared arrays in `v4_s4` are already guarded by `pre_splines`, `do_defer_now`, and `sb <= kMaxVerifyM`). Fixes silent skipping of all 30 GDN layers during `WIDE_VERIFY_32/64` suffix bursts (`sb = 18..64`) and ragged batch prefills (`16 < len < 64`) on RTX 5090 / 4090 / 3090, restoring 100% bit-exact parity (`needle 3/3 PASS`, `unsafe_excess = 0.0`) and reducing `sm_120a` spilling kernels (`0` regressions, `6` improved).
+- **ROCm/HIP 7.1.1 (`gfx1151`) Capture Compatibility (`engines/common/strata_gpu_compat.cuh`):**
+  - Added `using cudaStreamCaptureMode = hipStreamCaptureMode;` so capture-hardened Qwen dense/HC kernels compile cleanly under ROCm/HIP 7.1.1 (`gfx1151`).
+
+### Verified (`v1.6.0` Max-Watt Multi-GPU Benchmarks, `unsafe_excess = 0.0`, `needle = PASS` Everywhere)
+
+- **Muse Glimmer 1.5 30B NVFP4 (`:8085` Lossless + DFlash-2, `0 B` spills across all 4 archs, `5/5` valid tool calls):**
+  - RTX 5090 (`sm_120a`, 600W): Prose **270.1** · Code **321.5** · Math **531.8** · Tool **762.9** · JSON **1,143.2** · Raw **97.5 tok/s** · Prefill 8K **9.60K tok/s**
+  - RTX 4090 (`sm_89`, 600W): Prose **129.6** · Code **138.9** · Math **250.9** · Tool **323.6** · JSON **491.4** · Raw **58.2 tok/s** · Prefill 8K **2.65K tok/s**
+  - RTX 3090 (`sm_86`, 420W): Prose **133.8** · Code **147.4** · Math **235.2** · Tool **317.0** · JSON **481.7** · Raw **51.5 tok/s** · Prefill 8K **1.88K tok/s**
+  - DGX Spark GB10 (`sm_121a`, UMA): Prose **53.9** · Code **53.4** · Math **97.2** · Tool **119.8** · JSON **175.9** · Raw **16.4 tok/s** · Prefill 8K **2.78K tok/s**
+- **Qwen4-35B-A3B-NVFP4 (`:8085` Lossless + DFlash-2 + native exact BF16 `lm_head` on-GPU `WHILE`, `0` spill regressions across all 4 archs, `needle PASS` 4/4):**
+  - RTX 5090 (`sm_120a`, 600W, `all_in_vram`, `WHILE lm_qt=30`): Raw **177.3** · Prose **294.6** · Code **537.3** · Math **448.7** · Needle **561.8 tok/s** · Prefill 2K **14.87K tok/s** · TTFT **28.4 ms**
+  - DGX Spark GB10 (`sm_121a`, `all_in_vram`, `WHILE lm_qt=30`): Raw **41.6** · Prose **68.0** · Code **109.3** · Math **123.3** · Needle **125.9 tok/s** · Prefill 2K **4.62K tok/s** · TTFT **96.5 ms**
+  - RTX 3090 (`sm_86`, 420W, `strata_tiered_cache`): Raw **87.6** · Prose **115.2** · Code **130.1** · Math **179.4** · Needle **152.8 tok/s** · Prefill 2K **732 tok/s** · TTFT **150.6 ms**
+  - RTX 4090 (`sm_89`, 600W, `strata_tiered_cache`): Raw **94.1** · Prose **62.3** · Code **63.5** · Math **90.5** · Needle **45.2 tok/s** · Prefill 2K **2.31K tok/s** · TTFT **58.8 ms**
+
+### Documentation
+
+- Added high-level `What's New (v1.3 -> v1.6)` table and max-watt 4-GPU `v1.6.0` benchmark tables to `README.md`, plus **[chenglou/handwired](https://github.com/chenglou/handwired)** (Cheng Lou — affine and ReGLU neural arithmetic circuit foundations) and **Henry Zhu (`maknee`)** to Acknowledgments, the 4-GPU `ptxas` A/B benchmark table, and the Knowledge Cartridges + `ORB1` integration guide.
+
 ## [1.5.1] - 2026-12-27
 
 ### Added

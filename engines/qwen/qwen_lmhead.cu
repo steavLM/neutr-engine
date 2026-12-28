@@ -804,6 +804,31 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
         }
         lm_fused_greedy_done = true;
       }
+      // Native BF16 fused greedy lm_head (ZERO d_logits write, ZERO cuBLAS -> 100% WHILE graph capture-safe!)
+      if (!lm_fused_greedy_done && !no_fused_lm_inner && (lm_mode == 5 || lm_mode == 6) &&
+          (lm_mode == 5 || M >= 4 || fused_lm_m1_on) &&
+          lm_head.qtype == GGML_BF16 && lm_head.p5_bf16_active == 0u &&
+          lm_head.cols == H && lm_head.row_bytes == lm_head.cols * 2 && (lm_head.cols & 63) == 0 &&
+          (reinterpret_cast<uintptr_t>(lm_head.ptr) & 15) == 0 &&
+          d_mixed != nullptr && d_hc_gate != nullptr && d_flm_val != nullptr &&
+          M >= 1 && M <= kMaxBatchVerM && (lm_mode == 6 || d_slot_spec_params != nullptr)) {
+        const bool is_spec_ex_m = (lm_mode == 5);
+        __nv_bfloat16* head_mixed_bf16 = reinterpret_cast<__nv_bfloat16*>(d_hc_gate);
+        const int64_t n_mx = static_cast<int64_t>(M) * static_cast<int64_t>(H);
+        k_f32_to_bf16<<<static_cast<uint32_t>(((n_mx >> 2) + 255) / 256), 256, 0, stream>>>(
+            d_mixed, head_mixed_bf16, n_mx);
+        dispatch_lm_head_bf16_fused_greedy(
+            lm_head, head_mixed_bf16, M, M, std::max<int32_t>(1, seqs_S),
+            r_tok_bi, r_tok_s, is_spec_ex_m ? d_slot_spec_params : nullptr,
+            is_spec_ex_m ? d_grammar_bitmaps : nullptr, grammar_bitmap_words, grammar_bitmap_cap,
+            d_flm_val, d_flm_idx, d_flm_ne_val, d_flm_ne_idx,
+            is_spec_ex_m ? d_ver_row_draft_tok : nullptr,
+            is_spec_ex_m ? d_ver_accepted : nullptr,
+            is_spec_ex_m ? d_ver_corr_tok : nullptr,
+            is_spec_ex_m ? d_ver_noeos_tok : nullptr,
+            d_next_toks, stream, d_flm_margin, d_flm_val2);
+        lm_fused_greedy_done = true;
+      }
       // [v16] Target Sampled (`lm_mode == 8` K_CTA=32, `lm_mode == 9` K_CTA=64) Fused Exact Top-K Epilogue!
       // Bypasses full [M, 248320] FP32 d_logits DRAM write + pass1_splitv + pass2_splitv + logits_batch (0.000000 KL!).
       if (!lm_fused_greedy_done && !no_fused_lm_inner && strata_lm_fused_sampled_topk_enabled() &&
@@ -1038,13 +1063,27 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
         dispatch_gemm_q8_1_cuda(lm_head, q_mix_u, d_mixed, M, d_logits, 1.0f, stream, cublas, nullptr, d_fp16_x, skip_lm_x, nv_mix_u, eff_dense_nv_min_m);
       }
       if (lm_mode == 5 && d_ver_accepted != nullptr && d_slot_spec_params != nullptr) {
+        const int32_t eff_S_u = std::max<int32_t>(1, seqs_S);
+        const bool use_sp1_u = (M <= 64 && d_flm_val != nullptr && d_ver_p1_max_l != nullptr);
+        if (use_sp1_u) {
+          k_spec_verify_pass1_splitv<<<dim3(kSpecSplitV, static_cast<unsigned>(M)), 256, 0, stream>>>(
+              d_logits, cfg.vocab, M, eff_S_u,
+              r_tok_bi, r_tok_s, d_slot_spec_params,
+              d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
+              d_flm_val, d_flm_idx, d_flm_ne_val, d_flm_ne_idx);
+          k_spec_verify_pass1_reduce<<<static_cast<unsigned>(M), 32, 0, stream>>>(
+              d_flm_val, d_flm_idx, d_flm_ne_val, d_flm_ne_idx, M,
+              d_ver_p1_max_l, d_ver_p1_argmax, d_ver_p1_noeos, nullptr);
+        }
         k_spec_verify_logits_batch<<<M, 256, 0, stream>>>(
-            d_logits, cfg.vocab, M, std::max<int32_t>(1, seqs_S),
+            d_logits, cfg.vocab, M, eff_S_u,
             r_tok_bi, r_tok_s, d_slot_spec_params, d_ver_row_draft_tok, nullptr,
             nullptr, nullptr, d_ver_accepted, d_ver_corr_tok,
             nullptr, nullptr, nullptr, d_ver_noeos_tok,
             d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
-            nullptr, nullptr, nullptr);
+            use_sp1_u ? d_ver_p1_max_l : nullptr,
+            use_sp1_u ? d_ver_p1_argmax : nullptr,
+            use_sp1_u ? d_ver_p1_noeos : nullptr);
       } else if ((lm_mode == 8 || lm_mode == 9) && d_ver_accepted != nullptr && d_slot_spec_params != nullptr) {
         // Safe exact unfused fallback if STRATA_NO_FUSED_LM=1 or STRATA_LM_FUSED_SAMPLED_TOPK=0
         k_spec_verify_logits_batch<<<M, 256, 0, stream>>>(
@@ -1162,11 +1201,20 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
     const bool no_fused_lm = strata_fused_lm_disabled();
     if (no_fused_lm || M < 1 || M > kDf2MaxBatchM) return false;
     if (M < 4 && !fused_lm_m1_enabled()) return false;
-    return (lm_head.qtype == GGML_NVFP4 && lm_head.cols == cfg.hidden &&
-            (lm_head.cols & 63) == 0 &&
-            (lm_head.p6_dense_active ? ((lm_head.cols & 255) == 0) : ((lm_head.row_bytes & 15) == 0)) &&
-            d_hc_gate != nullptr && d_flm_val != nullptr &&
-            !(has_blackwell_fp4_tc && M >= dense_nvfp4_mma_min_m));
+    if (d_hc_gate == nullptr || d_flm_val == nullptr) return false;
+    if (lm_head.qtype == GGML_NVFP4) {
+      return (lm_head.cols == cfg.hidden &&
+              (lm_head.cols & 63) == 0 &&
+              (lm_head.p6_dense_active ? ((lm_head.cols & 255) == 0) : ((lm_head.row_bytes & 15) == 0)) &&
+              !(has_blackwell_fp4_tc && M >= dense_nvfp4_mma_min_m));
+    }
+    if (lm_head.qtype == GGML_BF16 && lm_head.p5_bf16_active == 0u) {
+      return (lm_head.cols == cfg.hidden &&
+              lm_head.row_bytes == lm_head.cols * 2 &&
+              (lm_head.cols & 63) == 0 &&
+              (reinterpret_cast<uintptr_t>(lm_head.ptr) & 15) == 0);
+    }
+    return false;
 #else
     (void)M;
     return false;

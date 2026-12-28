@@ -1,0 +1,113 @@
+{
+  "cards": [
+    {
+      "content": "High-leverage algorithmic templates: (1) Graph & Flow: Dijkstra O((V+E) log V) non-negative weights; Bellman-Ford/SPFA for negative edges; Dinic Max-Flow O(E sqrt(V)) on unit networks; Min-Cut = Max-Flow (project selection / closure reductions); Tarjan SCC & 2-SAT in O(V+E). (2) Range & String Structures: Fenwick (BIT) & Lazy Segment Tree O(log N); Suffix Automaton / Suffix Array + Kasai LCP O(N); KMP & Z-algorithm O(N); Heavy-Light Decomposition + Centroid Decomposition on trees. (3) Algebraic Algorithms: Cooley-Tukey FFT & NTT (mod 998244353 = 119*2^23 + 1) for O(N log N) polynomial convolution; Matrix exponentiation O(k^3 log N) for linear recurrences; Convex Hull Trick & Divide-and-Conquer DP optimization.",
+      "id": "algorithms_complexity",
+      "immutable": true,
+      "tags": [
+        "algorithms",
+        "dp",
+        "graph",
+        "flow",
+        "fft",
+        "complexity"
+      ],
+      "topic": "Algorithms, Data Structures & Complexity Toolkit",
+      "zone": 0
+    },
+    {
+      "content": "First-principles performance engineering: (1) Always classify every hot kernel via the Roofline Model: Arithmetic Intensity I = FLOPs / Bytes vs machine ridge point (Peak FLOP/s / Peak DRAM BW). Memory-bound kernels improve ONLY by cutting bytes moved (quantization, fusion, tiling into L1/L2/SMEM, SoA layout); compute-bound kernels improve via Tensor Cores/SIMD/ILP. (2) Cache & Memory Discipline: avoid false sharing (pad per-thread atomics to 64B cache lines), prefer contiguous arrays over pointer-chasing linked lists/maps, use io_uring O_DIRECT for NVMe async prefetch and mmap for zero-copy read-only corpora. (3) C++20 Atomics: use relaxed for counters, acquire/release pairs for producer-consumer publication, and seq_cst only when a global total order across multiple atomic variables is strictly required.",
+      "id": "hardware_concurrency_perf",
+      "immutable": true,
+      "tags": [
+        "roofline",
+        "cache",
+        "simd",
+        "atomics",
+        "memory-order",
+        "io_uring",
+        "mmap"
+      ],
+      "topic": "Modern Hardware Roofline, Cache Hierarchy & Lock-Free Concurrency",
+      "zone": 0
+    },
+    {
+      "content": "Compiler & PL fundamentals: (1) Middle-End IR: Static Single Assignment (SSA) with phi nodes enables O(N) Sparse Conditional Constant Propagation (SCCP), Global Value Numbering (GVN), Loop-Invariant Code Motion (LICM), and Dead Code Elimination (DCE). (2) Back-End: Instruction selection (DAG/ISel), Linear-Scan or Graph-Coloring register allocation, software pipelining, and vectorization legality (alias analysis / restrict). (3) Type Theory: Curry-Howard correspondence (types = propositions, programs = proofs); Hindley-Milner principal type inference (Algorithm W); Affine/Linear types (Rust ownership/borrowing) prevent data races and use-after-free statically at zero runtime GC cost.",
+      "id": "compilers_pl_types",
+      "immutable": true,
+      "tags": [
+        "compiler",
+        "ssa",
+        "llvm",
+        "mlir",
+        "types",
+        "borrow-checker",
+        "register-allocation"
+      ],
+      "topic": "Compilers, SSA Optimization, Type Systems & Memory Safety",
+      "zone": 0
+    },
+    {
+      "content": "Distributed & storage invariants: (1) Impossibility & Trade-offs: FLP (no deterministic async consensus tolerates 1 crash without timeouts/randomization); CAP (under network partition P, choose linearizable C or availability A); PACELC adds latency vs consistency during normal operation. (2) Consensus: Raft/Multi-Paxos require quorum Q = floor(N/2)+1 intersecting majorities, monotonic term/ballot numbers, and fsync of WAL before replying to vote/append; Byzantine (PBFT/HotStuff) needs N >= 3f+1. (3) Databases: B+-trees excel at point reads & in-place updates; LSM-trees (RocksDB/LevelDB) convert random writes to sequential SSTable flushes + compaction (trading read/space amp for high write throughput); MVCC + Serializable Snapshot Isolation (SSI) detects dangerous rw-antidependency cycles without blocking readers.",
+      "id": "distributed_consensus_databases",
+      "immutable": true,
+      "tags": [
+        "distributed",
+        "raft",
+        "paxos",
+        "mvcc",
+        "lsm",
+        "btree",
+        "cap",
+        "crdt"
+      ],
+      "topic": "Distributed Systems, Consensus & Storage Engine Internals",
+      "zone": 0
+    },
+    {
+      "content": "(1) SSA <-> SMT DPLL(T) Bridge: Compiler translation validation (Alive2) encodes SSA IR directly as quantifier-free bitvector SMT formulas (`unsat` on `src != tgt` proves peephole/SIMD pass soundness!); Chaitin-Briggs graph-coloring register allocation (greedy bound k <= Delta + 1) and CDCL/DPLL(T) backtracking both prune exponential constraint spaces via conflict-driven clause learning. (2) SSA <-> Zero-Knowledge Circuits: Flattening a program into R1CS/PLONK arithmetic gates IS static single assignment over a finite field F_p (each wire assigned once; control-flow phi-nodes become conditional multiplexer constraints!). (3) SSA <-> Paraconsistent Static Analysis: Dataflow lattices with Belnap 4-valued states (Unreachable, True, False, Over-defined/Contradictory) analyze dead/contradictory CFG branches without global ex-falso explosion. (4) ARM64 NEON SIMD Rigor: 4-row register blocking (`vld1q_f32` + `vfmaq_f32` + `vaddvq_f32`) MUST include exact scalar tail loops for odd N (1,3,5,7,13) and pass randomized + subnormal differential fuzzing (max_abs_err <= 1e-5).",
+      "id": "ssa_smt_zk_compiler_bridge",
+      "immutable": true,
+      "tags": [
+        "ssa",
+        "register-allocation",
+        "simd",
+        "neon",
+        "smt",
+        "dpll",
+        "zk-circuits",
+        "r1cs",
+        "paraconsistent",
+        "alive2"
+      ],
+      "topic": "Compiler SSA, Register Allocation & SIMD Bridged to SMT, ZK Circuits & Paraconsistent Analysis",
+      "zone": 0
+    }
+  ],
+  "description": "Production-grade algorithms, hardware roofline/concurrency engineering, compilers & type systems, and distributed consensus/database internals.",
+  "id": "agi-systems-compilers-os",
+  "keywords": [
+    "algorithms",
+    "systems",
+    "compiler",
+    "distributed",
+    "raft",
+    "paxos",
+    "mvcc",
+    "lsm",
+    "simd",
+    "lock-free",
+    "memory-order",
+    "llvm",
+    "ssa",
+    "type-system",
+    "max-flow",
+    "fft",
+    "cache",
+    "io_uring",
+    "database"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 3 — Algorithms, Systems Architecture, Compilers & Distributed Consensus",
+  "version": "1.0.0"
+}

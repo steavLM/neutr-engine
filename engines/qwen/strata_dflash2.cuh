@@ -11254,49 +11254,52 @@ struct DFlash2State {
           k_df2_f32_to_fp16_clamped<<<static_cast<unsigned>(((n >> 2) + 255) / 256), 256, 0, stream>>>(
               x_f32, d_cuda_x_h, n);
         }
-        static const bool df2_lm_ef_carveout_ok = []() {
-          const int c = df2_lm_carveout_pref();
-          if (c >= 0) {
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<3, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<4, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<5, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<3, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<4, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<5, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<3, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<4, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<5, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<3, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<4, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<5, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
-            (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+        static bool df2_lm_ef_carveout_set = false;
+        if (!df2_lm_ef_carveout_set) {
+          cudaStreamCaptureStatus cs_df2 = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(stream, &cs_df2) == cudaSuccess && cs_df2 == cudaStreamCaptureStatusNone) {
+            const int c = df2_lm_carveout_pref();
+            if (c >= 0) {
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<3, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<4, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<5, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<3, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<4, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<5, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<1, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef<2, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<3, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<4, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<5, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<3, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<4, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<5, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<1, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16<2, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<1, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+              (void)cudaFuncSetAttribute(k_df2_lm_head_nvfp4_f16in_ef_topk16_s2<2, true,  4>, cudaFuncAttributePreferredSharedMemoryCarveout, c);
+            }
+            df2_lm_ef_carveout_set = true;
           }
-          return true;
-        }();
-        (void)df2_lm_ef_carveout_ok;
+        }
         const uint8_t df2_lm_moe_ef = df2_lm_moe_ef_flag();
         const bool lm_k4 = (df2_lm_kstep_pref() == 4);
         // [v15] Decoupled check: Stage-1 always emits kDf2Stage1TopK=16/CTA regardless of stage2_k (<= kDf2MaxTopK=64)!
@@ -12033,16 +12036,45 @@ struct DFlash2State {
           graph_draft_dyn_ptr[draft_k] != eff_dyn_ids) {
         if (exec_draft[draft_k]) { cudaGraphExecDestroy(exec_draft[draft_k]); exec_draft[draft_k] = nullptr; }
         if (graph_draft[draft_k]) { cudaGraphDestroy(graph_draft[draft_k]); graph_draft[draft_k] = nullptr; }
-        cudaStreamSynchronize(stream);
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-        enqueue_draft(cublas, draft_k, p_min, tok_embd, draft_lm_head, draft_vocab_map, is_neutr, tbl, d_ex, d_tl, stream, rescore_lm_head, 0, d_dyn_ctx_ids_in, d_dyn_ctx_cnt_in);
-        cudaStreamEndCapture(stream, &graph_draft[draft_k]);
-        cudaGraphInstantiate(&exec_draft[draft_k], graph_draft[draft_k], nullptr, nullptr, 0);
-        graph_draft_pmin[draft_k] = p_min;
-        graph_draft_lm_ptr[draft_k] = draft_lm_head.ptr;
-        graph_draft_dyn_ptr[draft_k] = eff_dyn_ids;
+        cudaError_t ce = cudaStreamSynchronize(stream);
+        if (ce == cudaSuccess) {
+          ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+          if (ce == cudaSuccess) {
+            enqueue_draft(cublas, draft_k, p_min, tok_embd, draft_lm_head, draft_vocab_map, is_neutr, tbl, d_ex, d_tl, stream, rescore_lm_head, 0, d_dyn_ctx_ids_in, d_dyn_ctx_cnt_in);
+            ce = cudaStreamEndCapture(stream, &graph_draft[draft_k]);
+          }
+        }
+        if (ce == cudaSuccess && graph_draft[draft_k] != nullptr) {
+          ce = cudaGraphInstantiate(&exec_draft[draft_k], graph_draft[draft_k], nullptr, nullptr, 0);
+        }
+        if (ce == cudaSuccess && exec_draft[draft_k] != nullptr) {
+          graph_draft_pmin[draft_k] = p_min;
+          graph_draft_lm_ptr[draft_k] = draft_lm_head.ptr;
+          graph_draft_dyn_ptr[draft_k] = eff_dyn_ids;
+        } else {
+          fprintf(stderr, "[DFLASH2] WARNING: draft graph capture/instantiate failed (K=%d): %s (falling back to eager)\n",
+                  draft_k, cudaGetErrorString(ce));
+          if (exec_draft[draft_k]) { cudaGraphExecDestroy(exec_draft[draft_k]); exec_draft[draft_k] = nullptr; }
+          if (graph_draft[draft_k]) { cudaGraphDestroy(graph_draft[draft_k]); graph_draft[draft_k] = nullptr; }
+          (void)cudaGetLastError();
+        }
       }
-      cudaGraphLaunch(exec_draft[draft_k], stream);
+      bool launched = false;
+      if (exec_draft[draft_k] != nullptr) {
+        const cudaError_t le = cudaGraphLaunch(exec_draft[draft_k], stream);
+        if (le == cudaSuccess) {
+          launched = true;
+        } else {
+          fprintf(stderr, "[DFLASH2] WARNING: draft graph launch failed (K=%d): %s (falling back to eager)\n",
+                  draft_k, cudaGetErrorString(le));
+          cudaGraphExecDestroy(exec_draft[draft_k]); exec_draft[draft_k] = nullptr;
+          if (graph_draft[draft_k]) { cudaGraphDestroy(graph_draft[draft_k]); graph_draft[draft_k] = nullptr; }
+          (void)cudaGetLastError();
+        }
+      }
+      if (!launched) {
+        enqueue_draft(cublas, draft_k, p_min, tok_embd, draft_lm_head, draft_vocab_map, is_neutr, tbl, d_ex, d_tl, stream, rescore_lm_head, 0, d_dyn_ctx_ids_in, d_dyn_ctx_cnt_in);
+      }
     } else {
       enqueue_draft(cublas, draft_k, p_min, tok_embd, draft_lm_head, draft_vocab_map, is_neutr, tbl, d_ex, d_tl, stream, rescore_lm_head, 0, d_dyn_ctx_ids_in, d_dyn_ctx_cnt_in);
     }
@@ -12068,13 +12100,42 @@ struct DFlash2State {
     k_df2_set_i32<<<1, 32, 0, stream>>>(d_inj_pos0, pos0);
     if (use_cuda_graph && m_acc >= 1 && m_acc <= kDf2MaxBlock) {
       if (!exec_inject[m_acc]) {
-        cudaStreamSynchronize(stream);
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-        enqueue_inject_chunk(cublas, d_feat_buf, m_acc, d_inj_pos0, 0, is_neutr, tbl, d_ex, d_tl, stream);
-        cudaStreamEndCapture(stream, &graph_inject[m_acc]);
-        cudaGraphInstantiate(&exec_inject[m_acc], graph_inject[m_acc], nullptr, nullptr, 0);
+        if (graph_inject[m_acc]) { cudaGraphDestroy(graph_inject[m_acc]); graph_inject[m_acc] = nullptr; }
+        cudaError_t ce = cudaStreamSynchronize(stream);
+        if (ce == cudaSuccess) {
+          ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+          if (ce == cudaSuccess) {
+            enqueue_inject_chunk(cublas, d_feat_buf, m_acc, d_inj_pos0, 0, is_neutr, tbl, d_ex, d_tl, stream);
+            ce = cudaStreamEndCapture(stream, &graph_inject[m_acc]);
+          }
+        }
+        if (ce == cudaSuccess && graph_inject[m_acc] != nullptr) {
+          ce = cudaGraphInstantiate(&exec_inject[m_acc], graph_inject[m_acc], nullptr, nullptr, 0);
+        }
+        if (ce != cudaSuccess || exec_inject[m_acc] == nullptr) {
+          fprintf(stderr, "[DFLASH2] WARNING: inject graph capture/instantiate failed (m_acc=%d): %s (falling back to eager)\n",
+                  m_acc, cudaGetErrorString(ce));
+          if (exec_inject[m_acc]) { cudaGraphExecDestroy(exec_inject[m_acc]); exec_inject[m_acc] = nullptr; }
+          if (graph_inject[m_acc]) { cudaGraphDestroy(graph_inject[m_acc]); graph_inject[m_acc] = nullptr; }
+          (void)cudaGetLastError();
+        }
       }
-      cudaGraphLaunch(exec_inject[m_acc], stream);
+      bool launched = false;
+      if (exec_inject[m_acc] != nullptr) {
+        const cudaError_t le = cudaGraphLaunch(exec_inject[m_acc], stream);
+        if (le == cudaSuccess) {
+          launched = true;
+        } else {
+          fprintf(stderr, "[DFLASH2] WARNING: inject graph launch failed (m_acc=%d): %s (falling back to eager)\n",
+                  m_acc, cudaGetErrorString(le));
+          cudaGraphExecDestroy(exec_inject[m_acc]); exec_inject[m_acc] = nullptr;
+          if (graph_inject[m_acc]) { cudaGraphDestroy(graph_inject[m_acc]); graph_inject[m_acc] = nullptr; }
+          (void)cudaGetLastError();
+        }
+      }
+      if (!launched) {
+        enqueue_inject_chunk(cublas, d_feat_buf, m_acc, d_inj_pos0, 0, is_neutr, tbl, d_ex, d_tl, stream);
+      }
     } else {
       enqueue_inject_chunk(cublas, d_feat_buf, m_acc, d_inj_pos0, 0, is_neutr, tbl, d_ex, d_tl, stream);
     }
@@ -12638,13 +12699,42 @@ struct DFlash2State {
 
       if (use_cuda_graph) {
         if (!exec_inject_batch[bi]) {
-          cudaStreamSynchronize(stream);
-          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-          enqueue_inject_batch_ragged(cublas, m_pad, is_neutr, tbl, d_ex, d_tl, stream);
-          cudaStreamEndCapture(stream, &graph_inject_batch[bi]);
-          cudaGraphInstantiate(&exec_inject_batch[bi], graph_inject_batch[bi], nullptr, nullptr, 0);
+          if (graph_inject_batch[bi]) { cudaGraphDestroy(graph_inject_batch[bi]); graph_inject_batch[bi] = nullptr; }
+          cudaError_t ce = cudaStreamSynchronize(stream);
+          if (ce == cudaSuccess) {
+            ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            if (ce == cudaSuccess) {
+              enqueue_inject_batch_ragged(cublas, m_pad, is_neutr, tbl, d_ex, d_tl, stream);
+              ce = cudaStreamEndCapture(stream, &graph_inject_batch[bi]);
+            }
+          }
+          if (ce == cudaSuccess && graph_inject_batch[bi] != nullptr) {
+            ce = cudaGraphInstantiate(&exec_inject_batch[bi], graph_inject_batch[bi], nullptr, nullptr, 0);
+          }
+          if (ce != cudaSuccess || exec_inject_batch[bi] == nullptr) {
+            fprintf(stderr, "[DFLASH2] WARNING: batch inject graph capture/instantiate failed (bi=%d, m_pad=%d): %s (falling back to eager)\n",
+                    bi, m_pad, cudaGetErrorString(ce));
+            if (exec_inject_batch[bi]) { cudaGraphExecDestroy(exec_inject_batch[bi]); exec_inject_batch[bi] = nullptr; }
+            if (graph_inject_batch[bi]) { cudaGraphDestroy(graph_inject_batch[bi]); graph_inject_batch[bi] = nullptr; }
+            (void)cudaGetLastError();
+          }
         }
-        cudaGraphLaunch(exec_inject_batch[bi], stream);
+        bool launched = false;
+        if (exec_inject_batch[bi] != nullptr) {
+          const cudaError_t le = cudaGraphLaunch(exec_inject_batch[bi], stream);
+          if (le == cudaSuccess) {
+            launched = true;
+          } else {
+            fprintf(stderr, "[DFLASH2] WARNING: batch inject graph launch failed (bi=%d, m_pad=%d): %s (falling back to eager)\n",
+                    bi, m_pad, cudaGetErrorString(le));
+            cudaGraphExecDestroy(exec_inject_batch[bi]); exec_inject_batch[bi] = nullptr;
+            if (graph_inject_batch[bi]) { cudaGraphDestroy(graph_inject_batch[bi]); graph_inject_batch[bi] = nullptr; }
+            (void)cudaGetLastError();
+          }
+        }
+        if (!launched) {
+          enqueue_inject_batch_ragged(cublas, m_pad, is_neutr, tbl, d_ex, d_tl, stream);
+        }
       } else {
         enqueue_inject_batch_ragged(cublas, m_pad, is_neutr, tbl, d_ex, d_tl, stream);
       }
@@ -13115,24 +13205,56 @@ struct DFlash2State {
       if (need_cap) {
         if (exec_draft_batch[B][draft_k]) { cudaGraphExecDestroy(exec_draft_batch[B][draft_k]); exec_draft_batch[B][draft_k] = nullptr; }
         if (graph_draft_batch[B][draft_k]) { cudaGraphDestroy(graph_draft_batch[B][draft_k]); graph_draft_batch[B][draft_k] = nullptr; }
-        df2_chk(cudaStreamSynchronize(stream), __LINE__, "sync before capture");
-        df2_chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), __LINE__, "begin capture");
+        cudaError_t ce = cudaStreamSynchronize(stream);
+        if (ce == cudaSuccess) {
+          ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+          if (ce == cudaSuccess) {
+            enqueue_draft_batch(cublas, B, draft_k, tok_embd, draft_lm_head, draft_vocab_map,
+                                d_slot_params, d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
+                                is_neutr, tbl, d_ex, d_tl, stream, rescore_lm_head, tree_spec_mode,
+                                false, d_dyn_ctx_ids_in, d_dyn_ctx_cnt_in, false, do_batch_sfx);
+            ce = cudaStreamEndCapture(stream, &graph_draft_batch[B][draft_k]);
+          }
+        }
+        if (ce == cudaSuccess && graph_draft_batch[B][draft_k] != nullptr) {
+          ce = cudaGraphInstantiate(&exec_draft_batch[B][draft_k], graph_draft_batch[B][draft_k], nullptr, nullptr, 0);
+        }
+        if (ce == cudaSuccess && exec_draft_batch[B][draft_k] != nullptr) {
+          graph_draft_batch_lm_ptr[B][draft_k]     = draft_lm_head.ptr;
+          graph_draft_batch_params_ptr[B][draft_k] = d_slot_params;
+          graph_draft_batch_bmp_ptr[B][draft_k]    = d_grammar_bitmaps;
+          graph_draft_batch_bmp_cap[B][draft_k]    = grammar_bitmap_cap;
+          graph_draft_batch_tree[B][draft_k]       = tree_spec_mode;
+          graph_draft_batch_l0sig_ptr[B][draft_k]  = d_l0_router_sig;
+          graph_draft_batch_dyn_ptr[B][draft_k]    = eff_dyn_ids;
+          graph_draft_batch_hist_ptr[B][draft_k]   = eff_hist_ptr;
+        } else {
+          fprintf(stderr, "[DFLASH2] WARNING: batch draft graph capture/instantiate failed (B=%d, K=%d): %s (falling back to eager)\n",
+                  B, draft_k, cudaGetErrorString(ce));
+          if (exec_draft_batch[B][draft_k]) { cudaGraphExecDestroy(exec_draft_batch[B][draft_k]); exec_draft_batch[B][draft_k] = nullptr; }
+          if (graph_draft_batch[B][draft_k]) { cudaGraphDestroy(graph_draft_batch[B][draft_k]); graph_draft_batch[B][draft_k] = nullptr; }
+          (void)cudaGetLastError();
+        }
+      }
+      bool launched = false;
+      if (exec_draft_batch[B][draft_k] != nullptr) {
+        const cudaError_t le = cudaGraphLaunch(exec_draft_batch[B][draft_k], stream);
+        if (le == cudaSuccess) {
+          launched = true;
+        } else {
+          fprintf(stderr, "[DFLASH2] WARNING: batch draft graph launch failed (B=%d, K=%d): %s (falling back to eager)\n",
+                  B, draft_k, cudaGetErrorString(le));
+          cudaGraphExecDestroy(exec_draft_batch[B][draft_k]); exec_draft_batch[B][draft_k] = nullptr;
+          if (graph_draft_batch[B][draft_k]) { cudaGraphDestroy(graph_draft_batch[B][draft_k]); graph_draft_batch[B][draft_k] = nullptr; }
+          (void)cudaGetLastError();
+        }
+      }
+      if (!launched) {
         enqueue_draft_batch(cublas, B, draft_k, tok_embd, draft_lm_head, draft_vocab_map,
                             d_slot_params, d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,
                             is_neutr, tbl, d_ex, d_tl, stream, rescore_lm_head, tree_spec_mode,
                             false, d_dyn_ctx_ids_in, d_dyn_ctx_cnt_in, false, do_batch_sfx);
-        df2_chk(cudaStreamEndCapture(stream, &graph_draft_batch[B][draft_k]), __LINE__, "end capture");
-        df2_chk(cudaGraphInstantiate(&exec_draft_batch[B][draft_k], graph_draft_batch[B][draft_k], nullptr, nullptr, 0), __LINE__, "graph instantiate");
-        graph_draft_batch_lm_ptr[B][draft_k]     = draft_lm_head.ptr;
-        graph_draft_batch_params_ptr[B][draft_k] = d_slot_params;
-        graph_draft_batch_bmp_ptr[B][draft_k]    = d_grammar_bitmaps;
-        graph_draft_batch_bmp_cap[B][draft_k]    = grammar_bitmap_cap;
-        graph_draft_batch_tree[B][draft_k]       = tree_spec_mode;
-        graph_draft_batch_l0sig_ptr[B][draft_k]  = d_l0_router_sig;
-        graph_draft_batch_dyn_ptr[B][draft_k]    = eff_dyn_ids;
-        graph_draft_batch_hist_ptr[B][draft_k]   = eff_hist_ptr;
       }
-      df2_chk(cudaGraphLaunch(exec_draft_batch[B][draft_k], stream), __LINE__, "graph launch");
     } else {
       enqueue_draft_batch(cublas, B, draft_k, tok_embd, draft_lm_head, draft_vocab_map,
                           d_slot_params, d_grammar_bitmaps, grammar_bitmap_words, grammar_bitmap_cap,

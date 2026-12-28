@@ -839,39 +839,48 @@
       if (eff_loop_T == 1) {
         if (use_b1_lm6) {
           if (!graph_b1_lm6_captured) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_forward_batch(1, 6, false, has_mtp);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &decode_graph_b1_lm6));
-            CUDA_CHECK(instantiate_and_release_graph(&decode_graph_b1_lm6_exec, &decode_graph_b1_lm6));
             graph_b1_lm6_captured = true;
-            stats.cuda_graph_captured = 1;
+            if (try_capture_and_instantiate_graph(stream, &decode_graph_b1_lm6, &decode_graph_b1_lm6_exec, "b1_decode_lm6", [&]() {
+                  enqueue_cuda_forward_batch(1, 6, false, has_mtp);
+                })) {
+              stats.cuda_graph_captured = 1;
+            }
           }
-          CUDA_CHECK(cudaGraphLaunch(decode_graph_b1_lm6_exec, stream));
+          if (decode_graph_b1_lm6_exec != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(decode_graph_b1_lm6_exec, stream));
+          } else {
+            enqueue_cuda_forward_batch(1, 6, false, has_mtp);
+          }
         } else {
           if (!graph_captured[1]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_forward_batch(1, 0, false, has_mtp);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &decode_graphs[1]));
-            CUDA_CHECK(instantiate_and_release_graph(&decode_graph_execs[1], &decode_graphs[1]));
             graph_captured[1] = true;
-            stats.cuda_graph_captured = 1;
+            if (try_capture_and_instantiate_graph(stream, &decode_graphs[1], &decode_graph_execs[1], "b1_decode", [&]() {
+                  enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+                })) {
+              stats.cuda_graph_captured = 1;
+            }
           }
-          CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[1], stream));
+          if (decode_graph_execs[1] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[1], stream));
+          } else {
+            enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+          }
         }
       } else {
         const int32_t ep = eff_loop_T - 2;
         if (!loop_graph_captured[ep][1]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_cuda_forward_batch(1, 0, false, has_mtp);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &loop_decode_graphs[ep][1]));
-          CUDA_CHECK(instantiate_and_release_graph(&loop_decode_graph_execs[ep][1], &loop_decode_graphs[ep][1]));
           loop_graph_captured[ep][1] = true;
-          stats.cuda_graph_captured = 1;
+          if (try_capture_and_instantiate_graph(stream, &loop_decode_graphs[ep][1], &loop_decode_graph_execs[ep][1], "b1_loop_decode", [&]() {
+                enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+              })) {
+            stats.cuda_graph_captured = 1;
+          }
         }
-        CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][1], stream));
+        if (loop_decode_graph_execs[ep][1] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][1], stream));
+        } else {
+          enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+        }
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
                try_launch_loop_cond_halt_graph(
@@ -1158,16 +1167,14 @@
                               (static_cast<uint64_t>(lm_mode) << 1) | (has_mtp ? 1ULL : 0ULL);
         auto it = prefill_graphs.find(gkey);
         if (it == prefill_graphs.end() && prefill_graphs.size() < 64) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
           cudaGraph_t pg = nullptr;
           cudaGraphExec_t pe = nullptr;
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &pg));
-          CUDA_CHECK(instantiate_and_release_graph(&pe, &pg));
+          (void)try_capture_and_instantiate_graph(stream, &pg, &pe, "single_prefill", [&]() {
+            enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
+          });
           it = prefill_graphs.emplace(gkey, std::make_pair(pg, pe)).first;
         }
-        if (it != prefill_graphs.end()) {
+        if (it != prefill_graphs.end() && it->second.second != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(it->second.second, stream));
         } else {
           enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
@@ -2276,6 +2283,8 @@ void strata_reset(void* handle) {
     eng->async_gram_active_count = 0;
   }
   eng->reset_state();
+  eng->refresh_hyperdrive_stats_on_gpu_thread();
+  eng->refresh_orbital_stats_on_gpu_thread();
 }
 
 void strata_reset_cache_stats(void* handle, int32_t flush_cache) {
@@ -2460,6 +2469,8 @@ void strata_slot_release(void* handle, int32_t slot_id) {
   if (eng->l2_pin_cache_slot == slot_id) eng->reset_l2_pin_cache();
   if (eng->cfg.use_cuda) {
     eng->release_batch_slot(slot_id);
+    eng->refresh_hyperdrive_stats_on_gpu_thread();
+    eng->refresh_orbital_stats_on_gpu_thread();
     return;
   }
 #endif
@@ -5670,35 +5681,23 @@ int32_t strata_get_hyperdrive_stats(void* handle, StrataHyperdriveCStats* out) {
   if (!handle || !out) return -1;
   std::memset(out, 0, sizeof(StrataHyperdriveCStats));
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
-  out->avg_k_eff = static_cast<double>(std::max<int32_t>(1, eng->cfg.n_experts_used));
-#ifdef STRATA_GPU
-  STRATA_SET_DEV(eng);
-  strata::hyperdrive::HyperdriveSpecTelemetry spec_tel{};
-  if (eng->hd_spec_rt.d_tel != nullptr) {
-    (void)eng->hd_spec_rt.fetch_telemetry(&spec_tel, eng->stream);
-  }
-  out->lenient_accepts  = spec_tel.lenient_accepts;
-  out->exact_accepts    = spec_tel.exact_accepts;
-  out->mean_lenient_nll = spec_tel.mean_lenient_nll();
-  out->lenient_eps      = eng->hd_spec_rt.cfg.is_lenient_active() ? eng->hd_spec_rt.cfg.lenient_eps : 0.0f;
-
-  if (eng->d_hd_sparsity_tel != nullptr) {
-    strata::hyperdrive::HyperdriveSparsityTelemetry sp_tel{};
-    if (cudaMemcpyAsync(&sp_tel, eng->d_hd_sparsity_tel, sizeof(sp_tel), cudaMemcpyDeviceToHost, eng->stream) == cudaSuccess &&
-        cudaStreamSynchronize(eng->stream) == cudaSuccess && sp_tel.total_tokens > 0ULL) {
-      out->avg_k_eff = sp_tel.avg_k_eff();
+  // [Q1] Defense-in-depth: NEVER call cudaMemcpyAsync/cudaStreamSynchronize(eng->stream) here
+  // (HTTP /health worker threads may call this concurrently with active CUDA Graph capture).
+  // Return the cached snapshot refreshed on the owning GPU scheduler thread outside capture.
+  {
+    std::lock_guard<std::mutex> lk(eng->hd_stats_mu);
+    if (eng->cached_hd_stats_valid) {
+      *out = eng->cached_hd_stats;
+      return 0;
     }
   }
-  out->skipped_moe_layers  = strata::hyperdrive::popcount_u64(eng->hd_sparsity.moe_skip_mask);
-  out->shortlist_vocab     = eng->target_lm_shortlist.active ? eng->target_lm_shortlist.v_short : 0;
-  if (eng->target_lm_shortlist.active) {
-    const auto sl_tel = eng->target_lm_shortlist.fetch_telemetry(eng->stream);
-    out->shortlist_fallbacks = sl_tel.full_fallback_rounds;
-  } else {
-    out->shortlist_fallbacks = 0ULL;
-  }
-  out->pad0                = 0u;
+  out->avg_k_eff = static_cast<double>(std::max<int32_t>(1, eng->cfg.n_experts_used));
+#ifdef STRATA_GPU
+  out->lenient_eps        = eng->hd_spec_rt.cfg.is_lenient_active() ? eng->hd_spec_rt.cfg.lenient_eps : 0.0f;
+  out->skipped_moe_layers = strata::hyperdrive::popcount_u64(eng->hd_sparsity.moe_skip_mask);
+  out->shortlist_vocab    = eng->target_lm_shortlist.active ? eng->target_lm_shortlist.v_short : 0;
 #endif
+  out->pad0 = 0u;
   return 0;
 }
 
@@ -5878,29 +5877,17 @@ int32_t strata_qwen_orbital_get_stats(void* handle, StrataQwenOrbitalStats* out_
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
   std::lock_guard<std::mutex> lk(eng->orbital_c2c.mu);
   if (!eng->orbital_c2c.armed.load(std::memory_order_acquire)) return 0;
-  out_stats->enabled          = 1;
-  out_stats->tier_commit_hash = eng->orbital_c2c.tier_commit_hash;
-  out_stats->tier_magic       = strata::orbital_c2c::kTierMagic;
-  out_stats->max_slots        = eng->orbital_c2c.n_slots;
-  out_stats->max_forced       = eng->orbital_c2c.max_forced;
-#if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
-  STRATA_SET_DEV(eng);
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (eng->orbital_c2c.d_tel != nullptr &&
-      cudaStreamIsCapturing(eng->stream, &cap) == cudaSuccess &&
-      cap == cudaStreamCaptureStatusNone) {
-    strata::orbital_c2c::QwenOrbitalDeviceTelemetry dt{};
-    if (cudaMemcpyAsync(&dt, eng->orbital_c2c.d_tel, sizeof(dt),
-                        cudaMemcpyDeviceToHost, eng->stream) == cudaSuccess &&
-        cudaStreamSynchronize(eng->stream) == cudaSuccess) {
-      out_stats->orbital_blocks_injected_total = dt.injected_total;
-      out_stats->orbital_calls_total           = dt.calls_total;
-      out_stats->orbital_evictions_total       = dt.evictions_total;
-      out_stats->orbital_rejects_total         = dt.rejects_total;
-      out_stats->last_status                   = dt.last_status;
-    }
-  }
-#endif
+  out_stats->enabled                       = 1;
+  out_stats->tier_commit_hash              = eng->orbital_c2c.tier_commit_hash;
+  out_stats->tier_magic                    = strata::orbital_c2c::kTierMagic;
+  out_stats->max_slots                     = eng->orbital_c2c.n_slots;
+  out_stats->max_forced                    = eng->orbital_c2c.max_forced;
+  // [Q2] Read cached snapshot refreshed on the GPU scheduler thread outside capture (zero TOCTOU / stream sync).
+  out_stats->orbital_blocks_injected_total = eng->orbital_c2c.cached_tel.injected_total;
+  out_stats->orbital_calls_total           = eng->orbital_c2c.cached_tel.calls_total;
+  out_stats->orbital_evictions_total       = eng->orbital_c2c.cached_tel.evictions_total;
+  out_stats->orbital_rejects_total         = eng->orbital_c2c.cached_tel.rejects_total;
+  out_stats->last_status                   = eng->orbital_c2c.cached_tel.last_status;
   return 0;
 }
 

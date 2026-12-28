@@ -131,7 +131,7 @@ inline cudaError_t gemm_streamk_w4a16(
           constexpr size_t smem_b = detail::streamk_w4a16_m1_smem_bytes<true, 6656, 2>();
           static_assert(smem_b * 2 <= kMaxOptInSmemBytes, "W4A16 M=1 STAGES=2 2-CTA SMEM exceeds 99 KiB!");
           auto kfn = detail::k_streamk_w4a16_m1<true, L2N, USE_PDL, 6656, 2>;
-          cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+          cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
           if (err != cudaSuccess) return err;
           return ptx::launch_maybe_pdl<USE_PDL>(
               kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -143,7 +143,7 @@ inline cudaError_t gemm_streamk_w4a16(
         constexpr size_t smem_b = detail::streamk_w4a16_m1_bn32_smem_bytes<P6, 6656, 3>();
         static_assert(smem_b * 2 <= kMaxOptInSmemBytes, "W4A16 M=1 BN32 2-CTA SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a16_m1_bn32<P6, L2N, USE_PDL, 6656, 3, true>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(128), smem_b, stream,
@@ -154,7 +154,7 @@ inline cudaError_t gemm_streamk_w4a16(
         constexpr size_t smem_b = detail::streamk_w4a16_m1_smem_bytes<P6, 8192>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A16 M=1 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a16_m1<P6, L2N, USE_PDL, 8192>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -164,7 +164,7 @@ inline cudaError_t gemm_streamk_w4a16(
         constexpr size_t smem_b = detail::streamk_w4a16_m1_smem_bytes<P6, 20480>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A16 M=1 K<=20480 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a16_m1<P6, L2N, USE_PDL, 20480>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -174,7 +174,7 @@ inline cudaError_t gemm_streamk_w4a16(
         constexpr size_t smem_b = detail::streamk_w4a16_mb_smem_bytes<2, 2, P6>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A16 M<=16 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a16_mb<2, 2, P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -184,7 +184,7 @@ inline cudaError_t gemm_streamk_w4a16(
         constexpr size_t smem_b = detail::streamk_w4a16_mb_smem_bytes<4, 2, P6>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A16 M<=32 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a16_mb<4, 2, P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -194,7 +194,7 @@ inline cudaError_t gemm_streamk_w4a16(
         constexpr size_t smem_b = detail::streamk_w4a16_mb_smem_bytes<8, 1, P6>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A16 M<=64 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a16_mb<8, 1, P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -380,7 +380,7 @@ inline cudaError_t gemm_streamk_w4a4(
           constexpr size_t smem_b = detail::streamk_w4a4_m1_bn32_smem_bytes<P6, 3, 20480>();
           static_assert(smem_b * 3 <= 196608, "W4A4 M=1 BN32 STAGES=3 3-CTA SMEM exceeds 192 KiB!");
           auto kfn = detail::k_streamk_w4a4_m1_bn32<P6, L2N, USE_PDL, 3, 20480>;
-          cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+          cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
           if (err != cudaSuccess) return err;
           return ptx::launch_maybe_pdl<USE_PDL>(
               kfn, dim3(n_ctas), dim3(128), smem_b, stream,
@@ -390,7 +390,7 @@ inline cudaError_t gemm_streamk_w4a4(
           constexpr size_t smem_b = detail::streamk_w4a4_m1_bn32_smem_bytes<P6, 2, 20480>();
           static_assert(smem_b * 3 <= 102400, "W4A4 M=1 BN32 STAGES=2 3-CTA SMEM exceeds 100 KiB!");
           auto kfn = detail::k_streamk_w4a4_m1_bn32<P6, L2N, USE_PDL, 2, 20480>;
-          cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+          cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
           if (err != cudaSuccess) return err;
           return ptx::launch_maybe_pdl<USE_PDL>(
               kfn, dim3(n_ctas), dim3(128), smem_b, stream,
@@ -407,7 +407,7 @@ inline cudaError_t gemm_streamk_w4a4(
         x_sub.s2 = const_cast<float*>(s2_cur);
         x_sub.M  = 1;
         auto kfn = detail::k_streamk_w4a4_m1<P6, L2N, USE_PDL, 2, 20480>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -423,7 +423,7 @@ inline cudaError_t gemm_streamk_w4a4(
         x_sub.s2 = const_cast<float*>(s2_cur);
         x_sub.M  = 1;
         auto kfn = detail::k_streamk_w4a4_m1<P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -433,7 +433,7 @@ inline cudaError_t gemm_streamk_w4a4(
         constexpr size_t smem_b = detail::streamk_w4a4_mb_smem_bytes<2, P6>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A4 M<=16 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a4_mb<2, P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -443,7 +443,7 @@ inline cudaError_t gemm_streamk_w4a4(
         constexpr size_t smem_b = detail::streamk_w4a4_mb_smem_bytes<4, P6>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A4 M<=32 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a4_mb<4, P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -453,7 +453,7 @@ inline cudaError_t gemm_streamk_w4a4(
         constexpr size_t smem_b = detail::streamk_w4a4_mb_smem_bytes<8, P6>();
         static_assert(smem_b <= kMaxOptInSmemBytes, "W4A4 M<=64 SMEM exceeds 99 KiB!");
         auto kfn = detail::k_streamk_w4a4_mb<8, P6, L2N, USE_PDL>;
-        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b));
+        cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem_b), stream);
         if (err != cudaSuccess) return err;
         return ptx::launch_maybe_pdl<USE_PDL>(
             kfn, dim3(n_ctas), dim3(kStreamKThreads), smem_b, stream,
@@ -783,10 +783,10 @@ inline cudaError_t calibrate_roofline_profile(
   const int32_t iters = 512;
 
   if (prop.major >= 12) {
-    detail::k_probe_fp4_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_fp4_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaStreamSynchronize(stream);
     cudaEventRecord(e0, stream);
-    detail::k_probe_fp4_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_fp4_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaEventRecord(e1, stream);
     cudaEventSynchronize(e1);
     float fp4_ms = 0.0f;
@@ -798,10 +798,10 @@ inline cudaError_t calibrate_roofline_profile(
   }
 
   {
-    detail::k_probe_bf16_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_bf16_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaStreamSynchronize(stream);
     cudaEventRecord(e0, stream);
-    detail::k_probe_bf16_mma_tflops<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
+    detail::k_probe_bf16_mma_tflops_cutlass<<<tc_grid, tc_blk, 0, stream>>>(iters, d_fsink);
     cudaEventRecord(e1, stream);
     cudaEventSynchronize(e1);
     float bf16_ms = 0.0f;

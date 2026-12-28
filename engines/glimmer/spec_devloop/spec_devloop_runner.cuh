@@ -436,15 +436,26 @@ struct GlimmerSpecDevLoopRunner {
   }
 
   // Wave 4 Overlapped Low-Priority Context KV Injection Hooks (`s_ctx` + `ev_tap49`/`ev_ctx_done`)
-  cudaError_t init_async_ctx_stream() {
+  cudaError_t init_async_ctx_stream(cudaStream_t check_stream = nullptr) {
     if (state == nullptr || !state->initialized()) return cudaErrorInvalidValue;
-    return state->init_async_ctx_stream();
+    return state->init_async_ctx_stream(check_stream);
   }
 
   cudaError_t record_tap49_event(cudaStream_t main_stream) {
     if (state == nullptr || !state->initialized()) return cudaErrorInvalidValue;
-    cudaError_t ce = state->init_async_ctx_stream();
-    if (ce != cudaSuccess) return ce;
+    if (state->s_ctx == nullptr || state->ev_tap49 == nullptr) {
+      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+      const cudaError_t cap_q = cudaStreamIsCapturing(main_stream, &cs);
+      if (cap_q != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cudaErrorStreamCaptureUnsupported;
+      }
+      if (cs != cudaStreamCaptureStatusNone) {
+        return cudaErrorStreamCaptureUnsupported;
+      }
+      cudaError_t ce = state->init_async_ctx_stream(main_stream);
+      if (ce != cudaSuccess) return ce;
+    }
     return cudaEventRecord(state->ev_tap49, main_stream);
   }
 
@@ -453,9 +464,11 @@ struct GlimmerSpecDevLoopRunner {
       const float*                d_target_hidden_5xH,
       int32_t                     M_max,
       int32_t                     is_neutr,
-      strata::FastSplineTables    tbl) {
+      strata::FastSplineTables    tbl,
+      cudaStream_t                main_stream = nullptr) {
     if (state == nullptr || !state->initialized()) return cudaErrorInvalidValue;
-    return enqueue_dflash_stage_ctx_kv_async(*state, dflash, d_target_hidden_5xH, M_max, is_neutr, tbl);
+    return enqueue_dflash_stage_ctx_kv_async(
+        *state, dflash, d_target_hidden_5xH, M_max, is_neutr, tbl, main_stream);
   }
 
   cudaError_t enqueue_join_and_inject_staged_ctx_kv(
@@ -1743,6 +1756,12 @@ struct GlimmerSpecDevLoopRunner {
     cudaError_t ce = while_loop.init_ctrl();
     if (ce != cudaSuccess) return ce;
 
+    // Drain any prior async SAM prefill ingest before capturing graph bodies so
+    // wait_async_ingest()'s capture-mode early return cannot race with sam_async_stream.
+    if (sam_pool != nullptr) {
+      sam_pool->sync_async_ingest_before_capture(cap_stream);
+    }
+
     // Detach non-owning active pointer before building so destroy_graph() NEVER frees an LRU-owned exec_g!
     while_loop.exec_g = nullptr;
 
@@ -2360,6 +2379,9 @@ struct GlimmerSpecDevLoopRunner {
     if (ce != cudaSuccess) return ce;
 
     if (GlimmerCondWhileSpecLoop::supported()) {
+      if (sam_pool != nullptr) {
+        sam_pool->sync_async_ingest_before_capture(s);
+      }
       cudaGraphExec_t active_exec = nullptr;
       ce = ensure_cond_while_graph(slot_id, cfg, ext_verify_logits, s, &active_exec);
       if (ce != cudaSuccess) return ce;
@@ -2427,6 +2449,9 @@ struct GlimmerSpecDevLoopRunner {
     if (ce != cudaSuccess) return ce;
 
     if (GlimmerCondWhileSpecLoop::supported()) {
+      if (sam_pool != nullptr) {
+        sam_pool->sync_async_ingest_before_capture(s);
+      }
       cudaGraphExec_t active_exec = nullptr;
       ce = ensure_cond_while_graph(slot_id, cfg, ext_verify_logits, s, &active_exec);
       if (ce != cudaSuccess) return ce;

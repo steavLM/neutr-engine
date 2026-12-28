@@ -1,0 +1,101 @@
+{
+  "cards": [
+    {
+      "content": "Five pillars of Functional Analysis: (1) Hahn-Banach (norm-preserving linear functional extension & convex hyperplane separation); (2) Baire Category -> Uniform Boundedness (Banach-Steinhaus), Open Mapping, and Closed Graph Theorems; (3) Riesz Representation: Hilbert dual H* = H via inner product; Radon measures = C_0(X)*; (4) Banach-Alaoglu: closed unit ball of X* is weak-* compact; (5) Spectral Theory: compact self-adjoint operator on Hilbert space has countable real eigenvalues accumulating only at 0 with orthonormal eigenbasis (Fredholm Alternative: (I-K)x=y solvable iff y perp ker(I-K*)). For unbounded self-adjoint operators, Stone's Theorem links strongly continuous unitary groups U(t)=exp(itA) bijectively to self-adjoint generators A.",
+      "id": "functional_analysis_operators",
+      "immutable": true,
+      "tags": [
+        "banach",
+        "hilbert",
+        "hahn-banach",
+        "open-mapping",
+        "fredholm",
+        "spectral"
+      ],
+      "topic": "Banach/Hilbert Space Cornerstones & Spectral Operator Theory",
+      "zone": 0
+    },
+    {
+      "content": "Modern PDE theory: (1) Lax-Milgram Theorem: coercive continuous bilinear form B(u,v) on Hilbert space H (e.g. H^1_0) guarantees unique weak solution to B(u,v) = <f,v>. (2) Sobolev Embeddings on R^n: if k*p < n, W^{k,p} embeds into L^{p*} with Sobolev conjugate 1/p* = 1/p - k/n; if k*p > n, W^{k,p} embeds into Holder continuous C^{0,alpha} (Morrey); Rellich-Kondrachov gives compact embedding on bounded domains. (3) Canonical Green's Functions & Properties: Elliptic (Laplace Delta u=0: mean-value property, strong maximum principle, analyticity, fundamental solution Phi_2 = -(1/2pi)ln|x|, Phi_n = c_n/|x|^{n-2}); Parabolic (Heat u_t = D Delta u: infinite propagation speed, smoothing kernel (4pi Dt)^{-n/2} exp(-|x|^2/4Dt)); Hyperbolic (Wave u_{tt} = c^2 Delta u: finite speed c, energy conservation, Huygens sharp front in odd dimensions n>=3).",
+      "id": "sobolev_distributions_pde",
+      "immutable": true,
+      "tags": [
+        "sobolev",
+        "lax-milgram",
+        "elliptic",
+        "heat",
+        "wave",
+        "green-function"
+      ],
+      "topic": "Distributions, Sobolev Spaces, Weak Solutions & PDE Classification",
+      "zone": 0
+    },
+    {
+      "content": "Exact stochastic calculus rules: (1) Quadratic Variation of Brownian motion: (dW_t)^2 = dt, dt*dW_t = 0, (dt)^2 = 0. (2) Ito's Lemma for dX_t = mu dt + sigma dW_t: df(t,X_t) = (f_t + mu f_x + (1/2) sigma^2 f_{xx}) dt + sigma f_x dW_t — NEVER forget the second-order (1/2) sigma^2 f_{xx} Ito correction (vs Stratonovich which obeys ordinary chain rule)! (3) Ito Isometry: E[(int_0^T H_t dW_t)^2] = E[int_0^T H_t^2 dt]. (4) Kolmogrov Backward / Feynman-Kac links expectations E[g(X_T) exp(-int V)] directly to linear parabolic PDEs; Kolmogorov Forward (Fokker-Planck) governs probability density: dp/dt = -d/dx(mu p) + (1/2) d^2/dx^2(sigma^2 p). (5) Girsanov Theorem changes drift of Brownian motion via exponential martingale Radon-Nikodym derivative dQ/dP = exp(-int theta dW - 1/2 int theta^2 dt) (Novikov condition).",
+      "id": "stochastic_calculus_sde",
+      "immutable": true,
+      "tags": [
+        "ito",
+        "sde",
+        "brownian",
+        "fokker-planck",
+        "girsanov",
+        "feynman-kac"
+      ],
+      "topic": "Ito Calculus, SDEs, Fokker-Planck, Girsanov & Feynman-Kac",
+      "zone": 0
+    },
+    {
+      "content": "Asymptotic & ergodic analysis: (1) Stationary Phase / Laplace's Method / Steepest Descent: int g(x) exp(lambda phi(x)) dx ~ sqrt(2*pi / (lambda |phi''(x_0)|)) g(x_0) exp(lambda phi(x_0)) around dominant critical/saddle points (Stirling's formula n! ~ sqrt(2*pi*n)(n/e)^n is a direct application!). (2) Fourier Inequalities: Hausdorff-Young ||f_hat||_q <= ||f||_p (1<=p<=2, 1/p+1/q=1), Hardy-Littlewood maximal theorem, Calderon-Zygmund singular integrals bounded on L^p (1<p<inf). (3) Birkhoff Pointwise Ergodic Theorem: for measure-preserving ergodic T, time average (1/N) sum f(T^k x) -> space average int f d(mu) almost everywhere.",
+      "id": "ergodic_harmonic_asymptotics",
+      "immutable": true,
+      "tags": [
+        "fourier",
+        "laplace-method",
+        "stationary-phase",
+        "ergodic",
+        "birkhoff"
+      ],
+      "topic": "Harmonic Analysis, Saddle-Point Asymptotics & Ergodic Theory",
+      "zone": 0
+    },
+    {
+      "content": "(1) Information Geometry (Amari / Chentsov): the Fisher Information Matrix g_ij(theta) = E[d_i log p * d_j log p] is the UNIQUE (up to scale) Riemannian metric on statistical manifolds invariant under sufficient-statistic embeddings; for 1D Gaussians N(mu, sigma^2), F = diag(1/sigma^2, 2/sigma^2) defines the hyperbolic Poincare upper half-plane (constant curvature K = -1/2!). Natural Gradient descent theta_{t+1} = theta_t - eta * F^{-1} grad L is reparameterization-invariant and minimizes loss subject to an exact local KL trust region. (2) SDE / Fokker-Planck <-> Optimal Transport Bridge (JKO Scheme): the Fokker-Planck PDE dp/dt = div(p grad V) + T Delta p IS the exact steepest-descent gradient flow of Free Energy F(p) = int V p + T int p log p in the 2-Wasserstein W_2 metric! (3) Renormalization Group (RG) & Universality: coarse-graining drives couplings along beta(g) = mu * dg/d(mu); fixed points beta(g*) = 0 classify universal critical exponents independent of microscopic detail, with relevant perturbations growing and irrelevant perturbations decaying exponentially toward the invariant critical manifold.",
+      "id": "info_geometry_sde_renormalization_group",
+      "immutable": true,
+      "tags": [
+        "information-geometry",
+        "fisher-metric",
+        "natural-gradient",
+        "wasserstein",
+        "renormalization-group",
+        "fixed-point"
+      ],
+      "topic": "Information Geometry (Fisher Metric), Fokker-Planck Wasserstein Flows & Renormalization Group",
+      "zone": 0
+    }
+  ],
+  "description": "Banach/Hilbert operator theory, distributions & Sobolev embeddings, elliptic/parabolic/hyperbolic PDEs, and Ito/Fokker-Planck/Girsanov stochastic calculus.",
+  "id": "phd-real-functional-pde-analysis",
+  "keywords": [
+    "banach",
+    "hilbert",
+    "hahn-banach",
+    "sobolev",
+    "pde",
+    "elliptic",
+    "green-function",
+    "distribution",
+    "ito",
+    "sde",
+    "fokker-planck",
+    "girsanov",
+    "feynman-kac",
+    "ergodic",
+    "fredholm",
+    "lax-milgram"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Functional Analysis, Sobolev Spaces, PDEs & Stochastic Calculus",
+  "version": "1.0.0"
+}

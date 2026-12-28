@@ -1,0 +1,120 @@
+{
+  "cards": [
+    {
+      "content": "Robotics kinematics & dynamics: (1) Avoid Euler-angle gimbal lock by representing 3D orientation on SO(3) via unit quaternions q (double-cover S^3 -> SO(3), q and -q are identical rotations; compose via Hamilton product, interpolate via SLERP) or Lie algebra exponential map R = exp([omega]_x theta) (Rodrigues' formula). (2) Velocity & Singularities: end-effector twist V = J(q) q_dot; kinematic singularity occurs when rank(J) drops (det(J J^T)=0 -> infinite joint velocity needed; resolve via Damped Least Squares J^T (J J^T + lambda^2 I)^{-1}). Static wrench duality: joint torques tau = J(q)^T F. (3) Rigid-Body Manipulator Equation: M(q) q_ddot + C(q, q_dot) q_dot + g(q) = tau, where M(q) is symmetric positive-definite and (M_dot - 2C) is skew-symmetric (passivity invariant!).",
+      "id": "se3_kinematics_dynamics",
+      "immutable": true,
+      "tags": [
+        "se3",
+        "so3",
+        "quaternion",
+        "jacobian",
+        "inverse-kinematics",
+        "euler-lagrange"
+      ],
+      "topic": "SO(3)/SE(3) Rigid-Body Kinematics, Quaternions & Manipulator Dynamics",
+      "zone": 0
+    },
+    {
+      "content": "Perception & control in autonomous robots: (1) Modern Visual-Inertial SLAM formulates state estimation as sparse Nonlinear Least Squares over a Factor Graph (odometry + IMU preintegration + visual reprojection + loop closures), solved by Gauss-Newton / Levenberg-Marquardt using Schur Complement marginalization (eliminates landmarks -> sparse pose-only system). Always optimize pose increments on the manifold (boxplus / Lie tangent space se(3)) rather than Euclidean coordinates! (2) Motion Planning: RRT* / BIT* for high-DOF sampling-based asymptotically optimal planning; A* / D* Lite on discrete grids. (3) Model Predictive Control (MPC): solves receding-horizon constrained QP/NLP at every timestep enforcing exact actuator/contact friction-cone limits (|f_t| <= mu f_n).",
+      "id": "slam_mpc_trajectory",
+      "immutable": true,
+      "tags": [
+        "slam",
+        "bundle-adjustment",
+        "ekf",
+        "mpc",
+        "lqr",
+        "kalman",
+        "planning"
+      ],
+      "topic": "SLAM, Factor Graphs, Bundle Adjustment & Model Predictive Control",
+      "zone": 0
+    },
+    {
+      "content": "Fluid & aerodynamic invariants: (1) Incompressible Navier-Stokes: rho (du/dt + u dot grad u) = -grad p + mu Delta u + f. Reynolds Number Re = rho U L / mu governs laminar vs turbulent transition (pipe Re_c ~ 2300; flat plate Re_x ~ 5e5); Bernoulli p + (1/2) rho u^2 + rho g z = const holds ONLY along streamlines in steady, inviscid, incompressible flow! (2) Aerodynamics: Kutta-Joukowski lift per span L' = rho U Gamma; Lift L = (1/2) rho U^2 S C_L; Induced drag C_{D,i} = C_L^2 / (pi * e * AR) (high Aspect Ratio wings cut induced drag!). (3) Compressible Flow (Mach Ma = u/a, a = sqrt(gamma R T)): isentropic stagnation T_0/T = 1 + ((gamma-1)/2) Ma^2; normal shock is irreversible (entropy increases, stagnation pressure drops, supersonic Ma_1 > 1 jumps to subsonic Ma_2 < 1); Prandtl-Meyer expansion fan is isentropic.",
+      "id": "fluid_mechanics_aerodynamics",
+      "immutable": true,
+      "tags": [
+        "navier-stokes",
+        "reynolds",
+        "bernoulli",
+        "mach",
+        "boundary-layer",
+        "lift"
+      ],
+      "topic": "Navier-Stokes, Boundary Layers, Lift/Drag & Compressible Shock Physics",
+      "zone": 0
+    },
+    {
+      "content": "Spaceflight exact formulas: (1) Vis-Viva Equation (exact for any Keplerian conic): v^2 = mu * (2/r - 1/a), where mu = G M (Earth mu = 3.986004418e14 m^3/s^2); circular speed v_c = sqrt(mu/r), escape speed v_e = sqrt(2) * v_c; period T = 2*pi * sqrt(a^3 / mu). (2) Hohmann Transfer (minimum 2-impulse coplanar delta-v for r_2/r_1 < 11.94; bi-elliptic beats Hohmann when r_2/r_1 > 15.58!): transfer semi-major axis a_t = (r_1 + r_2)/2; Oberth Effect maximizes kinetic energy gain by burning at periapsis (highest v). (3) Tsiolkovsky Rocket Equation: Delta_v = I_sp * g_0 * ln(m_0 / m_f) (exponential mass penalty -> multistage rockets drop dry tank mass; LEO requires ~9.3-9.5 km/s Delta_v including gravity + drag losses).",
+      "id": "orbital_astrodynamics_rockets",
+      "immutable": true,
+      "tags": [
+        "orbital",
+        "vis-viva",
+        "hohmann",
+        "tsiolkovsky",
+        "kepler",
+        "delta-v"
+      ],
+      "topic": "Astrodynamics, Vis-Viva, Hohmann Transfers & Tsiolkovsky Rocket Equation",
+      "zone": 0
+    },
+    {
+      "content": "(1) Forward Invariance Theorem (Nagumo / Ames): for safe set C = {x : h(x) >= 0} under control-affine dynamics x_dot = f(x) + g(x) u, h is a valid Control Barrier Function iff there exists an extended class-K function alpha(.) such that sup_{u in U} [L_f h(x) + L_g h(x) u + alpha(h(x))] >= 0 everywhere on C. Example: h(x) = R^2 - x^2 with x_dot = u requires -2*x*u + gamma*h(x) >= 0, forcing strictly inward u <= 0 at the boundary x = R. (2) Real-Time Safety Filter (CLF-CBF-QP): solve min_u ||u - u_nom||^2 subject to the linear-in-u CBF inequality; for relative degree r > 1 (e.g. position barrier with acceleration input), construct High-Order CBFs (HOCBF) recursively via psi_k = psi_{k-1}_dot + alpha_k(psi_{k-1}) >= 0. (3) Crucial Non-Equivalences: unlike global Topological Invariance (braid/homotopy classes preserved under continuous deformation), CBF invariance is a POINTWISE differential inequality where bounded discontinuous drift or actuator saturation destroys feasibility; strictly separate CBF continuous safety filters from Black-Scholes martingales, KZG commitments, and discrete game-theoretic equilibria.",
+      "id": "control_barrier_functions_safety_invariance",
+      "immutable": true,
+      "tags": [
+        "cbf",
+        "control-barrier-function",
+        "nagumo",
+        "safety",
+        "invariance",
+        "clf-cbf-qp",
+        "lyapunov"
+      ],
+      "topic": "Control Barrier Functions (CBF), Forward Safety Invariance & Domain Separators",
+      "zone": 0
+    },
+    {
+      "content": "(1) Kolmogorov K41 Inertial Subrange (3D homogeneous isotropic turbulence): energy transfers forward from integral scale L to dissipation scale eta = (nu^3 / eps)^{1/4} with universal power spectrum E(k) = C_K * eps^{2/3} * k^{-5/3}. Total spatial degrees of freedom scale as (L / eta)^3 ~ Re^{9/4} (at Re = 10^4, N_DOF ~ 10^9 — explaining why DNS is intractable at flight Re!). (2) Vorticity Equation: d(omega)/dt + (u . grad) omega = (omega . grad) u + nu Delta omega. The vortex-stretching term (omega . grad) u amplifies enstrophy in 3D (source of the open Clay Millennium regularity problem!), whereas in 2D flow (omega . grad) u === 0 identically — guaranteeing global smooth solutions, a forward enstrophy cascade E(k) ~ k^{-3}, and an INVERSE energy cascade to large scales (planetary jets/cyclones!). (3) Spectral Bridge: turbulent triad interactions k = p + q couple Fourier/modular modes nonlinearly, distinct from linear dispersion.",
+      "id": "navier_stokes_kolmogorov_turbulence",
+      "immutable": true,
+      "tags": [
+        "turbulence",
+        "kolmogorov",
+        "cascade",
+        "vorticity",
+        "enstrophy",
+        "navier-stokes",
+        "reynolds"
+      ],
+      "topic": "Navier-Stokes Turbulence, Kolmogorov K41 Cascade, Enstrophy & Vorticity Stretching",
+      "zone": 0
+    }
+  ],
+  "description": "Rigid-body SE(3)/SO(3) kinematics & dynamics, SLAM factor graphs, MPC trajectory optimization, viscous/compressible aerodynamics, and orbital astrodynamics.",
+  "id": "phd-robotics-mechatronics-aero",
+  "keywords": [
+    "robotics",
+    "kinematics",
+    "se3",
+    "so3",
+    "quaternion",
+    "jacobian",
+    "slam",
+    "mpc",
+    "aerodynamics",
+    "navier-stokes",
+    "reynolds",
+    "mach",
+    "orbital",
+    "hohmann",
+    "tsiolkovsky",
+    "vis-viva"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Robotics, SE(3) Kinematics, SLAM, Fluid Mechanics & Aerospace",
+  "version": "1.0.0"
+}

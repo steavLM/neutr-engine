@@ -1,0 +1,88 @@
+{
+  "cards": [
+    {
+      "content": "Transition-metal electronic structure: (1) Octahedral d-orbital splitting: t_{2g} (d_xy, d_xz, d_yz at -0.4 Delta_o) below e_g (d_{z^2}, d_{x^2-y^2} at +0.6 Delta_o); Tetrahedral flips & shrinks splitting (Delta_t = (4/9) Delta_o -> almost ALWAYS high-spin!). (2) Spectrochemical Series (weak-field pi-donor high-spin -> strong-field pi-acceptor low-spin): I- < Br- < Cl- < F- < OH- < H2O < NH3 < en < bpy < PPh3 < CN- < CO. 4d and 5d metals have large Delta_o -> almost always low-spin; d^8 4d/5d (Pd2+, Pt2+, Rh+, Ir+, Au3+) strongly favor square planar geometry! (3) Jahn-Teller Distortion: ANY nonlinear complex with electronically degenerate ground state distorts to break symmetry — strongest in octahedral d^9 (Cu2+), high-spin d^4 (Cr2+, Mn3+), and low-spin d^7 (unevenly occupied e_g).",
+      "id": "coordination_cft_lft",
+      "immutable": true,
+      "tags": [
+        "crystal-field",
+        "spectrochemical",
+        "jahn-teller",
+        "tanabe-sugano",
+        "spin"
+      ],
+      "topic": "Coordination Complexes, Crystal/Ligand Field Theory & Jahn-Teller",
+      "zone": 0
+    },
+    {
+      "content": "Organometallic mechanism steps: (1) 18-Electron Rule counts metal d-electrons + ligand electron donations (neutral or ionic method; Cp eta^5 = 5/6 e-, CO/PR3 = 2 e-, X- = 1/2 e-). Stable closed-shell complexes have 18 e-; d^8 square-planar catalysts shuttle cleanly between 16 e- and 18 e-. (2) Elementary Catalytic Steps: Oxidative Addition (increases oxidation state & coord # by +2, electron count +2; favored by electron-rich low-valent metals), Reductive Elimination (reverse -2/-2; favored by electron-poor/sterically crowded metals), Migratory Insertion (cis ligand inserts into M-R bond -> -2 e-, generates vacant site), Beta-Hydride Elimination (requires cis beta-H and open site; blocked by ligands lacking beta-H like methyl/neopentyl/benzyl). (3) Canonical Cycles: Pd(0)/Pd(II) Suzuki-Miyaura (R-X + R'-B(OH)2 + base -> R-R' via OA -> Transmetalation -> RE), Heck (alkene insertion + beta-H elim), Grubbs Ru-carbene Olefin Metathesis (Chauvin [2+2] metallacyclobutane).",
+      "id": "organometallic_catalysis",
+      "immutable": true,
+      "tags": [
+        "organometallic",
+        "18-electron",
+        "oxidative-addition",
+        "suzuki",
+        "heck",
+        "metathesis"
+      ],
+      "topic": "18-Electron Rule & Organometallic Catalytic Cycles (Cross-Coupling & Metathesis)",
+      "zone": 0
+    },
+    {
+      "content": "Symmetry & electronic structure methods: (1) Point Groups & Selection Rules: a vibrational mode is IR-active iff it transforms as x, y, or z; Raman-active iff it transforms as quadratic (x^2, xy, etc.). Rule of Mutual Exclusion: in ANY centrosymmetric molecule (possessing inversion center i), NO mode can be both IR- and Raman-active! Laporte Rule forbids g -> g / u -> u electric-dipole d-d transitions in centrosymmetric complexes (relaxed via vibronic coupling). (2) Quantum Chemistry Accuracy Ladder: Hartree-Fock (mean-field, exact exchange, misses dynamic electron correlation); MP2 (2nd-order perturbation, O(N^5)); DFT (Kohn-Sham functionals: LDA < GGA/PBE < meta-GGA/SCAN < hybrid B3LYP/wB97X-D with dispersion correction D3/D4, O(N^3-N^4)); CCSD(T) ('gold standard' for single-reference closed-shell thermochemistry, ~1 kcal/mol accuracy, O(N^7)); use CASSCF/CASPT2/MRCI for multireference bond-breaking/biradicals.",
+      "id": "symmetry_point_groups_qchem",
+      "immutable": true,
+      "tags": [
+        "point-group",
+        "symmetry",
+        "ir-raman",
+        "dft",
+        "hartree-fock",
+        "ccsd"
+      ],
+      "topic": "Molecular Symmetry (Point Groups), MO Theory & Quantum Chemistry Methods",
+      "zone": 0
+    },
+    {
+      "content": "Structural determination mastery: (1) 2D NMR Map: COSY correlates 1H-1H scalar J-couplings (2-3 bonds -> traces spin systems); HSQC/HMQC correlates DIRECT 1-bond 13C-1H pairs (identifies CH3/CH2/CH vs quaternary C which has no HSQC cross-peak!); HMBC correlates 2-3 bond 13C-1H couplings (bridges across quaternary carbons & heteroatoms!); NOESY/ROESY correlates through-SPACE dipole proximity (< 5 Angstrom, scales as r^{-6} -> determines 3D stereochemistry & E/Z geometry!). Karplus Equation links vicinal 3J_{HH} coupling directly to dihedral angle phi (trans 180 deg large ~10-14 Hz, gauche 60 deg small ~2-5 Hz). (2) X-Ray Crystallography: diffracted intensities I(hkl) proportional to |F(hkl)|^2; the Phase Problem (only amplitudes measured, phases lost) is solved via Molecular Replacement, Heavy-Atom/MAD anomalous dispersion, or Direct Methods.",
+      "id": "2d_nmr_and_crystallography",
+      "immutable": true,
+      "tags": [
+        "nmr",
+        "cosy",
+        "hsqc",
+        "hmbc",
+        "noesy",
+        "crystallography",
+        "karplus"
+      ],
+      "topic": "2D NMR Elucidation (COSY/HSQC/HMBC/NOESY) & X-Ray Crystallography",
+      "zone": 0
+    }
+  ],
+  "description": "Coordination & crystal/ligand field theory, 18-electron organometallic catalysis, molecular point groups/character tables, ab-initio quantum chemistry (HF/DFT/CCSD(T)), and 2D NMR/X-ray crystallography.",
+  "id": "phd-organic-inorganic-spectroscopy",
+  "keywords": [
+    "inorganic",
+    "organometallic",
+    "crystal-field",
+    "18-electron",
+    "suzuki",
+    "grubbs",
+    "point-group",
+    "character-table",
+    "dft",
+    "hartree-fock",
+    "ccsd",
+    "2d-nmr",
+    "cosy",
+    "hsqc",
+    "hmbc",
+    "noesy",
+    "xray-crystallography"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Inorganic/Organometallic Chemistry, Quantum Chemistry & 2D Spectroscopy",
+  "version": "1.0.0"
+}

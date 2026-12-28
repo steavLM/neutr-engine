@@ -422,13 +422,19 @@ struct WarpPdaSparseLmWorkspace {
     cudaError_t ce = cudaGraphCreate(&root_g, 0);
     if (ce != cudaSuccess) return ce;
 
+    cudaGraph_t owned_bodies[2] = {nullptr, nullptr};
+    int32_t     n_owned_bodies  = 0;
+
     auto abort_graph = [&](cudaError_t err) -> cudaError_t {
       cudaStreamCaptureStatus cs_st = cudaStreamCaptureStatusNone;
       if (cudaStreamIsCapturing(cond_cap_stream, &cs_st) == cudaSuccess &&
           cs_st != cudaStreamCaptureStatusNone) {
         cudaGraph_t drop_g = nullptr;
         (void)cudaStreamEndCapture(cond_cap_stream, &drop_g);
-        if (drop_g != nullptr) cudaGraphDestroy(drop_g);
+        if (drop_g != nullptr && drop_g != root_g &&
+            drop_g != owned_bodies[0] && drop_g != owned_bodies[1]) {
+          cudaGraphDestroy(drop_g);
+        }
       }
       if (root_g != nullptr) cudaGraphDestroy(root_g);
       (void)cudaGetLastError();
@@ -479,6 +485,9 @@ struct WarpPdaSparseLmWorkspace {
       cudaError_t err = detail::graph_add_node_compat(&out_node, root_g, &dep, 1, &np);
       if (err != cudaSuccess) return err;
       cudaGraph_t body_g = np.conditional.phGraph_out[0];
+      if (n_owned_bodies < 2) {
+        owned_bodies[n_owned_bodies++] = body_g;
+      }
       err = cudaStreamBeginCaptureToGraph(
           cond_cap_stream, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
       if (err != cudaSuccess) return err;

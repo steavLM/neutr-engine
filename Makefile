@@ -11,7 +11,7 @@ help:
 	@echo "  make preflight            Run full local gate (hygiene + audit + test-host + zig-test + zig-build)"
 	@echo "  make hygiene              Run SPDX, license, path, slang, link, secret, and syntax checks"
 	@echo "  make audit                Run env-var doc sync, arch-macro, and split-plan structural audits"
-	@echo "  make test-host            Build and run all 21 host C++20 unit tests + Python tooling/packer tests"
+	@echo "  make test-host            Build and run all 22 host C++20 unit tests + Python tooling/packer tests"
 	@echo "  make zig-build            Build native Zig server (ReleaseFast; override ISA with ZIG_CPU=x86_64_v3|baseline)"
 	@echo "  make zig-test             Run native Zig unit tests"
 	@echo "  make verify-lean          Verify all 6 Lean 4 formal certificates (-DwarningAsError=true)"
@@ -86,7 +86,8 @@ test-host:
 	run_cpp test_vision_cache -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_vision_cache.cpp; \
 	run_cpp test_shadow_suffix -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_shadow_suffix.cpp; \
 	run_cpp test_lossless_kv_codec -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_lossless_kv_codec.cpp; \
-	run_cpp test_grammar_mailbox -Wall -Wextra -Wpedantic -Werror -pthread -DNDEBUG -Iengines/common tests/common/test_grammar_mailbox.cpp
+	run_cpp test_grammar_mailbox -Wall -Wextra -Wpedantic -Werror -pthread -DNDEBUG -Iengines/common tests/common/test_grammar_mailbox.cpp; \
+	run_cpp test_neutr_cartridge -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include tests/common/test_neutr_cartridge.cpp
 
 verify-lean:
 	@for cert in formal/lean/NeuTRGlimmer*Cert.lean; do \
@@ -117,7 +118,7 @@ qwen-hip:
 	STRATA_HIP_ARCH="$(HIP_ARCH)" ./engines/qwen/build_hip.sh
 
 clean:
-	rm -rf zig/zig-out zig/.zig-cache .zig-cache
+	rm -rf zig/zig-out zig/.zig-cache .zig-cache cartridges/build
 	rm -f engines/glimmer/*.so engines/glimmer/test_glimmer_parity
 	rm -f engines/qwen/*.so
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +

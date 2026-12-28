@@ -1,0 +1,94 @@
+{
+  "cards": [
+    {
+      "content": "Core signals & DSP laws: (1) Nyquist-Shannon Sampling: exact bandlimited reconstruction requires f_s > 2 * B (aliasing folds frequencies above f_s/2; always apply analog anti-aliasing filter before ADC!). Shannon-Hartley Channel Capacity C = B * log_2(1 + SNR). (2) Stability Domains: continuous-time LTI (Laplace s-plane) is BIBO stable iff ALL poles have Re(s) < 0; discrete-time LTI (Z-plane) is stable iff ALL poles satisfy |z| < 1 (unit circle). (3) FIR vs IIR: FIR (all-zero) is ALWAYS stable and easily achieves exact linear phase (symmetric taps -> constant group delay); IIR (poles+zeros: Butterworth maximally flat, Chebyshev equiripple, Elliptic sharpest transition) achieves steep rolloff at lower order but has nonlinear phase & quantization limit-cycle risks. (4) Matched Filter h(t) = s*(T-t) maximizes output SNR in AWGN.",
+      "id": "dsp_transforms_filters",
+      "immutable": true,
+      "tags": [
+        "dsp",
+        "fourier",
+        "laplace",
+        "z-transform",
+        "nyquist",
+        "fir",
+        "iir"
+      ],
+      "topic": "Signal Processing, Transforms, Nyquist-Shannon & Digital Filters",
+      "zone": 0
+    },
+    {
+      "content": "High-frequency RF invariants: (1) Reflection Coefficient Gamma = (Z_L - Z_0)/(Z_L + Z_0); VSWR = (1+|Gamma|)/(1-|Gamma|); Return Loss = -20 log10(|Gamma|). Quarter-wave transformer Z_q = sqrt(Z_0 * Z_L) matches real loads at f_0; maximum power transfer occurs at conjugate match Z_L = Z_S*. (2) S-Parameters: S_11 input reflection, S_21 forward gain/insertion loss, S_12 reverse isolation; passive lossless network is unitary (S^H S = I), reciprocal network is symmetric (S = S^T). (3) Friis Transmission Equation: P_r = P_t G_t G_r (lambda / (4*pi*R))^2; Friis Noise Figure cascade F_tot = F_1 + (F_2-1)/G_1 + (F_3-1)/(G_1 G_2) -> FIRST stage LNA noise figure and gain dominate receiver sensitivity! Thermal noise floor k_B T B = -174 dBm/Hz at 290 K.",
+      "id": "rf_microwave_antennas",
+      "immutable": true,
+      "tags": [
+        "rf",
+        "microwave",
+        "smith-chart",
+        "s-parameters",
+        "antenna",
+        "friis",
+        "vswr"
+      ],
+      "topic": "Transmission Lines, Impedance Matching, Smith Chart & S-Parameters",
+      "zone": 0
+    },
+    {
+      "content": "Silicon & digital hardware design: (1) Power Equation: P_tot = P_dyn + P_stat = alpha * C * V_dd^2 * f + I_leak * V_dd (voltage scaling cuts dynamic power quadratically, but reducing V_th increases subthreshold leakage exponentially!). (2) Static Timing Analysis (STA): Setup constraint T_clk >= T_cq + T_comb_max + T_setup - T_skew (fixed by lowering frequency, pipelining, or retiming); Hold constraint T_cq_min + T_comb_min >= T_hold + T_skew (INDEPENDENT of clock frequency — a hold violation breaks the chip at ANY speed and MUST be fixed with delay buffers!). (3) Clock-Domain Crossing (CDC): NEVER pass multi-bit binary buses through raw 2-FF synchronizers (causes skew corruption) — use 2-FF sync ONLY for single-bit control signals, Gray-coded pointers for async FIFOs, or req/ack handshake protocols to guarantee safe MTBF against metastability.",
+      "id": "vlsi_cmos_rtl_timing",
+      "immutable": true,
+      "tags": [
+        "cmos",
+        "vlsi",
+        "asic",
+        "sta",
+        "setup-hold",
+        "cdc",
+        "verilog",
+        "power"
+      ],
+      "topic": "CMOS Physics, Static Timing Analysis (STA), RTL & Clock-Domain Crossing",
+      "zone": 0
+    },
+    {
+      "content": "Photonics & optics essentials: (1) Diffraction Resolution Limit (Rayleigh): theta_min = 1.22 * lambda / D; numerical aperture NA = n sin(theta); Gaussian beam waist w(z) = w_0 sqrt(1 + (z/z_R)^2) with Rayleigh range z_R = pi w_0^2 / lambda. (2) Fresnel Reflection & Brewster Angle: tan(theta_B) = n_2 / n_1 eliminates p-polarized reflection completely; Total Internal Reflection occurs for sin(theta) > n_2/n_1 (n_1 > n_2). (3) Fabry-Perot Laser Cavity: longitudinal mode spacing (Free Spectral Range) Delta_nu = c / (2 n L); lasing requires round-trip gain >= cavity mirror + internal losses and population inversion (3/4-level media). (4) Single-Mode Fiber (1550 nm C-band minimum attenuation ~0.2 dB/km): chromatic dispersion D spreads pulses; Kerr nonlinearity causes self-phase modulation (balancing dispersion yields optical solitons!).",
+      "id": "photonics_optics_lasers",
+      "immutable": true,
+      "tags": [
+        "photonics",
+        "optics",
+        "laser",
+        "diffraction",
+        "fiber",
+        "fabry-perot"
+      ],
+      "topic": "Wave Optics, Laser Cavities, Optical Fiber & Photodetectors",
+      "zone": 0
+    }
+  ],
+  "description": "Signals & DSP, RF transmission lines & S-parameters, analog/digital CMOS VLSI & RTL timing closure, and photonics/optics.",
+  "id": "phd-electrical-rf-photonics-asic",
+  "keywords": [
+    "dsp",
+    "fourier",
+    "laplace",
+    "z-transform",
+    "nyquist",
+    "rf",
+    "smith-chart",
+    "s-parameters",
+    "waveguide",
+    "cmos",
+    "vlsi",
+    "asic",
+    "verilog",
+    "rtl",
+    "cdc",
+    "metastability",
+    "photonics",
+    "laser",
+    "fiber"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Electrical Engineering, DSP, RF/Microwave, Photonics & VLSI/ASIC Design",
+  "version": "1.0.0"
+}

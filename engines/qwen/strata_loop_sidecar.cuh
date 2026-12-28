@@ -1563,6 +1563,49 @@ struct LoopPackRuntime {
       cublas_ws_s2_bytes = ws_b;
       (void)cublasSetWorkspace(cublas_s2, d_cublas_ws_s2, ws_b);
     }
+    // Pre-warm cublas_s2 on copy_st BEFORE any CUDA Graph capture so cuBLAS never performs
+    // lazy handle/plan/workspace initialization inside an active stream capture.
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(copy_st, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+      constexpr int32_t kW = 16;
+      void* d_warm = nullptr;
+      const size_t a_bytes = static_cast<size_t>(kW) * kW * sizeof(__nv_bfloat16);
+      const size_t b_bytes = static_cast<size_t>(kW) * kW * sizeof(__nv_bfloat16);
+      const size_t c_bf16_bytes = static_cast<size_t>(kW) * kW * sizeof(__nv_bfloat16);
+      const size_t c_f32_bytes = static_cast<size_t>(kW) * kW * sizeof(float);
+      const size_t tot_bytes = a_bytes + b_bytes + c_bf16_bytes + c_f32_bytes;
+      if (cudaMalloc(&d_warm, tot_bytes) == cudaSuccess) {
+        (void)cudaMemsetAsync(d_warm, 0, tot_bytes, copy_st);
+        auto* p_a = reinterpret_cast<__nv_bfloat16*>(d_warm);
+        auto* p_b = reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(d_warm) + a_bytes);
+        auto* p_c_bf16 = reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(d_warm) + a_bytes + b_bytes);
+        auto* p_c_f32 = reinterpret_cast<float*>(static_cast<uint8_t*>(d_warm) + a_bytes + b_bytes + c_bf16_bytes);
+        const float alpha = 1.0f, beta = 0.0f;
+        const cublasStatus_t st_bf16 = cublasGemmEx(
+            cublas_s2, CUBLAS_OP_T, CUBLAS_OP_N,
+            kW, kW, kW, &alpha,
+            p_a, CUDA_R_16BF, kW,
+            p_b, CUDA_R_16BF, kW, &beta,
+            p_c_bf16, CUDA_R_16BF, kW,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        const cublasStatus_t st_f32 = cublasGemmEx(
+            cublas_s2, CUBLAS_OP_T, CUBLAS_OP_N,
+            kW, kW, kW, &alpha,
+            p_a, CUDA_R_16BF, kW,
+            p_b, CUDA_R_16BF, kW, &beta,
+            p_c_f32, CUDA_R_32F, kW,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        (void)cudaStreamSynchronize(copy_st);
+        (void)cudaFree(d_warm);
+        if (st_bf16 != CUBLAS_STATUS_SUCCESS || st_f32 != CUBLAS_STATUS_SUCCESS) {
+          fprintf(stderr,
+                  "[STRATA-LOOP] WARNING: cublas_s2 warmup failed (bf16=%d, f32=%d); disabling s2 cuBLAS\n",
+                  static_cast<int>(st_bf16), static_cast<int>(st_f32));
+          destroy_s2_cublas();
+          return false;
+        }
+      }
+    }
     return true;
   }
 
@@ -2644,34 +2687,50 @@ struct LoopPackRuntime {
     const float beta_y = Accum ? 1.0f : 0.0f;
     const __nv_bfloat16* mid_slice = mid_bf16 + rank_off;
     if constexpr (YKind == 0) {
-      cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                   N, M, rank,
-                   &alpha,
-                   B, CUDA_R_16BF, rank,
-                   mid_slice, CUDA_R_16BF, mid_ld,
-                   &beta_y,
-                   static_cast<float*>(y_ptr), CUDA_R_32F, N,
-                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      const cublasStatus_t st = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+          N, M, rank,
+          &alpha,
+          B, CUDA_R_16BF, rank,
+          mid_slice, CUDA_R_16BF, mid_ld,
+          &beta_y,
+          static_cast<float*>(y_ptr), CUDA_R_32F, N,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "[STRATA-LOOP] WARNING: dispatch_cublas_b_strided(f32) failed (status=%d, M=%d, N=%d, r=%d)\n",
+                static_cast<int>(st), M, N, rank);
+      }
     } else if constexpr (YKind == 2) {
-      cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                   N, M, rank,
-                   &alpha,
-                   B, CUDA_R_16BF, rank,
-                   mid_slice, CUDA_R_16BF, mid_ld,
-                   &beta_y,
-                   static_cast<__nv_bfloat16*>(y_ptr), CUDA_R_16BF, N,
-                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      const cublasStatus_t st = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+          N, M, rank,
+          &alpha,
+          B, CUDA_R_16BF, rank,
+          mid_slice, CUDA_R_16BF, mid_ld,
+          &beta_y,
+          static_cast<__nv_bfloat16*>(y_ptr), CUDA_R_16BF, N,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "[STRATA-LOOP] WARNING: dispatch_cublas_b_strided(bf16) failed (status=%d, M=%d, N=%d, r=%d)\n",
+                static_cast<int>(st), M, N, rank);
+      }
     } else {
       // cuBLAS does not support A=BF16, B=BF16, C=FP16 directly; compute F32 into delta_buf then add/store FP16
-      cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                   N, M, rank,
-                   &alpha,
-                   B, CUDA_R_16BF, rank,
-                   mid_slice, CUDA_R_16BF, mid_ld,
-                   &beta0,
-                   delta_buf, CUDA_R_32F, N,
-                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-      launch_loop_f32_to_f16_op<Accum>(delta_buf, static_cast<__half*>(y_ptr), static_cast<int64_t>(M) * N, stream);
+      const cublasStatus_t st = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+          N, M, rank,
+          &alpha,
+          B, CUDA_R_16BF, rank,
+          mid_slice, CUDA_R_16BF, mid_ld,
+          &beta0,
+          delta_buf, CUDA_R_32F, N,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "[STRATA-LOOP] WARNING: dispatch_cublas_b_strided(f16) failed (status=%d, M=%d, N=%d, r=%d)\n",
+                static_cast<int>(st), M, N, rank);
+      } else {
+        launch_loop_f32_to_f16_op<Accum>(delta_buf, static_cast<__half*>(y_ptr), static_cast<int64_t>(M) * N, stream);
+      }
     }
   }
 
@@ -2705,14 +2764,19 @@ struct LoopPackRuntime {
                                                  : (use_s2_lane ? d_mid_bf16_s2 : d_mid_bf16);
     const float alpha = 1.0f, beta0 = 0.0f;
     // Note: Do NOT call cublasSetStream — main cublas is bound to engine->stream, cublas_s2 to copy_stream!
-    cublasGemmEx(eff_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                 group.total_rank, M, group.in_dim,
-                 &alpha,
-                 group.a_stack, CUDA_R_16BF, group.in_dim,
-                 x_bf16, CUDA_R_16BF, group.in_dim,
-                 &beta0,
-                 mid_bf16_buf, CUDA_R_16BF, group.total_rank,
-                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    const cublasStatus_t st = cublasGemmEx(
+        eff_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        group.total_rank, M, group.in_dim,
+        &alpha,
+        group.a_stack, CUDA_R_16BF, group.in_dim,
+        x_bf16, CUDA_R_16BF, group.in_dim,
+        &beta0,
+        mid_bf16_buf, CUDA_R_16BF, group.total_rank,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+      fprintf(stderr, "[STRATA-LOOP] WARNING: apply_lora_group_stage1 cublasGemmEx failed (status=%d, use_s2=%d, M=%d, R=%d, K=%d)\n",
+              static_cast<int>(st), use_s2_lane ? 1 : 0, M, group.total_rank, group.in_dim);
+    }
   }
 
   // Batched Stage 2 for projection `idx_in_group` reading strided slice from Stage-1 mid buffer!
@@ -2816,14 +2880,20 @@ struct LoopPackRuntime {
     float*         delta_buf    = use_s2_lane ? d_delta_s2    : d_delta;
 
     // Stage 1: mid_bf16[M, rank] = x_bf16[M, K] @ A[rank, K]^T
-    cublasGemmEx(eff_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                 rank, M, K,
-                 &alpha,
-                 A, CUDA_R_16BF, K,
-                 x_bf16, CUDA_R_16BF, K,
-                 &beta0,
-                 mid_bf16_buf, CUDA_R_16BF, rank,
-                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    const cublasStatus_t st1 = cublasGemmEx(
+        eff_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        rank, M, K,
+        &alpha,
+        A, CUDA_R_16BF, K,
+        x_bf16, CUDA_R_16BF, K,
+        &beta0,
+        mid_bf16_buf, CUDA_R_16BF, rank,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st1 != CUBLAS_STATUS_SUCCESS) {
+      fprintf(stderr, "[STRATA-LOOP] WARNING: run_lowrank_bf16 stage1 cublasGemmEx failed (status=%d, use_s2=%d, M=%d, K=%d, r=%d)\n",
+              static_cast<int>(st1), use_s2_lane ? 1 : 0, M, K, rank);
+      return;
+    }
 
     // Stage 2: y[M, N] (+)= alpha_scale * (mid_bf16[M, rank] @ B[N, rank]^T)
     dispatch_cublas_b_strided<YKind, Accum>(

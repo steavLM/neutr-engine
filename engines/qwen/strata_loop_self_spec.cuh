@@ -814,64 +814,75 @@ struct LoopSelfSpecState {
     cudaGraph_t body = np.conditional.phGraph_out[0];
 
     CUDA_CHECK(cudaStreamSynchronize(E.stream));
-    if (cudaStreamBeginCaptureToGraph(E.stream, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-      cudaGraphDestroy(g);
-      return nullptr;
-    }
-
-    // 2a. DFlash2 draft (linear K=7 -> S=8)
-    E.df2.enqueue_draft_batch(
-        E.cublas, 1, K, E.tok_embd, df_lm, df_vmap,
-        E.d_slot_spec_params, nullptr, 0, 0,
-        E.cfg.is_neutr, E.d_tbl, E.d_excess, E.d_tail, E.stream, rescore_lm, /*tree_mode=*/0);
-
-    // 2b. Prep T=1 verify inputs + GPU PLE lookup
-    k_hv_cond_prep_t1<<<1, 32, 0, E.stream>>>(
-        d_draft_ctl, E.df2.d_b_anchor_tok, E.df2.d_b_pos0,
-        E.df2.d_b_drafts_out, E.df2.d_b_n_valid,
-        E.d_b_pos, E.d_step_toks, E.d_ver_row_draft_tok);
-    if (ple_enabled) {
-      k_hv_cond_ple_lookup<<<static_cast<unsigned>(S), 512, 0, E.stream>>>(
-          E.d_step_toks, d_draft_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
-    }
-
-    // 2c. T=1 forward (loop_half_mode = 1 -> captures L11 anchor & L27 s_0, fused NVFP4 lm_mode = 5 -> writes d_flm_margin!)
-    E.enqueue_cuda_forward_batch(
-        S, /*lm_mode=*/5, /*save_ver=*/true, false, true, S, 0, false, 0,
-        nullptr, nullptr, -1, nullptr, nullptr, nullptr, /*eff_T=*/1, nullptr, /*half_mode=*/1);
-
-    // 2d. Device-side T=1 commit + confidence/fork/EOS/think early-stop + WHILE condition update
-    k_hv_cond_commit_t1<<<1, 32, 0, E.stream>>>(
-        d_draft_ctl, E.d_step_toks, E.d_ver_accepted, E.d_ver_corr_tok, E.d_flm_margin,
-        E.d_b_m_acc, E.df2.d_b_anchor_tok, E.df2.d_b_pos0,
-        E.df2.d_b_inj_src_idx, E.df2.d_b_inj_slot_id, E.df2.d_b_inj_pos,
-        inj_pad, h_loop);
-
-    // 2e. Device-driven copy of accepted (anchor[0..m1-1], s_0[0..m1-1]) into d_anchor / d_s0
-    k_hv_copy_anchor_s0_rows_cond<<<dim3(8, static_cast<unsigned>(S)), 256, 0, E.stream>>>(
-        d_draft_ctl, E.loop_pack.d_anchor, E.loop_pack.d_s_prev, d_anchor, d_s0, static_cast<int32_t>(hc_dim));
-
-    // 2f. Device-driven GDN/PLE/KV rollback + ping-pong flip (T=1 Pass-0)
-    E.cuda_rollback_batch_seqs(1, S, false, 1, nullptr, nullptr);
-    if (E.d_b_gdn_S_buf_idx && E.d_b_gdn_S_bak) {
-      k_gdn_flip_accepted_buf_idx<<<1, 64, 0, E.stream>>>(
-          E.d_b_gdn_S_buf_idx, E.d_b_slot_ids, E.d_b_m_acc, 1, S, nullptr, nullptr);
-    }
-
-    // 2g. Masked DFlash2 KV injection (overlapped pre-proj scatter or standard ragged inject)
-    if (E.can_df2_preproj(S, true, true, false)) {
-      E.df2.enqueue_scatter_preproj_kv_batch_ragged(
-          inj_pad, E.cfg.is_neutr, E.d_tbl, E.d_excess, E.d_tail, E.stream);
-    } else {
-      E.df2.enqueue_inject_batch_ragged(
-          E.cublas, inj_pad, E.cfg.is_neutr, E.d_tbl, E.d_excess, E.d_tail, E.stream);
-    }
-
     cudaGraph_t captured = nullptr;
-    if (cudaStreamEndCapture(E.stream, &captured) != cudaSuccess ||
+    cudaError_t end_err = cudaSuccess;
+    cudaError_t mid_err = cudaSuccess;
+    {
+      CudaCaptureScopeGuard cap_guard(E.stream);
+      if (cudaStreamBeginCaptureToGraph(E.stream, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaGraphDestroy(g);
+        return nullptr;
+      }
+      cap_guard.active = true;
+
+      // 2a. DFlash2 draft (linear K=7 -> S=8)
+      E.df2.enqueue_draft_batch(
+          E.cublas, 1, K, E.tok_embd, df_lm, df_vmap,
+          E.d_slot_spec_params, nullptr, 0, 0,
+          E.cfg.is_neutr, E.d_tbl, E.d_excess, E.d_tail, E.stream, rescore_lm, /*tree_mode=*/0);
+
+      // 2b. Prep T=1 verify inputs + GPU PLE lookup
+      k_hv_cond_prep_t1<<<1, 32, 0, E.stream>>>(
+          d_draft_ctl, E.df2.d_b_anchor_tok, E.df2.d_b_pos0,
+          E.df2.d_b_drafts_out, E.df2.d_b_n_valid,
+          E.d_b_pos, E.d_step_toks, E.d_ver_row_draft_tok);
+      if (ple_enabled) {
+        k_hv_cond_ple_lookup<<<static_cast<unsigned>(S), 512, 0, E.stream>>>(
+            E.d_step_toks, d_draft_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
+      }
+
+      // 2c. T=1 forward (loop_half_mode = 1 -> captures L11 anchor & L27 s_0, fused NVFP4 lm_mode = 5 -> writes d_flm_margin!)
+      E.enqueue_cuda_forward_batch(
+          S, /*lm_mode=*/5, /*save_ver=*/true, false, true, S, 0, false, 0,
+          nullptr, nullptr, -1, nullptr, nullptr, nullptr, /*eff_T=*/1, nullptr, /*half_mode=*/1);
+
+      // 2d. Device-side T=1 commit + confidence/fork/EOS/think early-stop + WHILE condition update
+      k_hv_cond_commit_t1<<<1, 32, 0, E.stream>>>(
+          d_draft_ctl, E.d_step_toks, E.d_ver_accepted, E.d_ver_corr_tok, E.d_flm_margin,
+          E.d_b_m_acc, E.df2.d_b_anchor_tok, E.df2.d_b_pos0,
+          E.df2.d_b_inj_src_idx, E.df2.d_b_inj_slot_id, E.df2.d_b_inj_pos,
+          inj_pad, h_loop);
+
+      // 2e. Device-driven copy of accepted (anchor[0..m1-1], s_0[0..m1-1]) into d_anchor / d_s0
+      k_hv_copy_anchor_s0_rows_cond<<<dim3(8, static_cast<unsigned>(S)), 256, 0, E.stream>>>(
+          d_draft_ctl, E.loop_pack.d_anchor, E.loop_pack.d_s_prev, d_anchor, d_s0, static_cast<int32_t>(hc_dim));
+
+      // 2f. Device-driven GDN/PLE/KV rollback + ping-pong flip (T=1 Pass-0)
+      E.cuda_rollback_batch_seqs(1, S, false, 1, nullptr, nullptr);
+      if (E.d_b_gdn_S_buf_idx && E.d_b_gdn_S_bak) {
+        k_gdn_flip_accepted_buf_idx<<<1, 64, 0, E.stream>>>(
+            E.d_b_gdn_S_buf_idx, E.d_b_slot_ids, E.d_b_m_acc, 1, S, nullptr, nullptr);
+      }
+
+      // 2g. Masked DFlash2 KV injection (overlapped pre-proj scatter or standard ragged inject)
+      if (E.can_df2_preproj(S, true, true, false)) {
+        E.df2.enqueue_scatter_preproj_kv_batch_ragged(
+            inj_pad, E.cfg.is_neutr, E.d_tbl, E.d_excess, E.d_tail, E.stream);
+      } else {
+        E.df2.enqueue_inject_batch_ragged(
+            E.cublas, inj_pad, E.cfg.is_neutr, E.d_tbl, E.d_excess, E.d_tail, E.stream);
+      }
+
+      end_err = cudaStreamEndCapture(E.stream, &captured);
+      cap_guard.active = false;
+      mid_err = detail_cap::capture_err_tls();
+    }
+    if (end_err != cudaSuccess || mid_err != cudaSuccess ||
         cudaGraphInstantiate(&ex, g, 0) != cudaSuccess) {
       if (ex) cudaGraphExecDestroy(ex);
       cudaGraphDestroy(g);
+      (void)cudaGetLastError();
       return nullptr;
     }
 
@@ -1069,20 +1080,27 @@ struct LoopSelfSpecState {
         it = graphs.end();
       }
       if (it == graphs.end()) {
-        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
         GraphEntry ge{};
         ge.loop_work_ptr = cur_lp_ptr;
         ge.loop_scratch_cap = cur_lp_cap;
         ge.loop_s2_cap = cur_s2_cap;
-        CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeThreadLocal));
+        (void)try_capture_and_instantiate_graph(
+            eng->stream, &ge.graph, &ge.exec, "hv_self_spec",
+            [&]() {
+              eng->enqueue_cuda_forward_batch(
+                  M, lm_mode, save_ver, false, true, seqs_S, 0, false, 0,
+                  nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_T, nullptr, half_mode);
+            },
+            cudaStreamCaptureModeThreadLocal, false);
+        it = graphs.emplace(gkey, ge).first;
+      }
+      if (it->second.exec != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(it->second.exec, eng->stream));
+      } else {
         eng->enqueue_cuda_forward_batch(
             M, lm_mode, save_ver, false, true, seqs_S, 0, false, 0,
             nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_T, nullptr, half_mode);
-        CUDA_CHECK(cudaStreamEndCapture(eng->stream, &ge.graph));
-        CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
-        it = graphs.emplace(gkey, ge).first;
       }
-      CUDA_CHECK(cudaGraphLaunch(it->second.exec, eng->stream));
     } else {
       eng->enqueue_cuda_forward_batch(
           M, lm_mode, save_ver, false, true, seqs_S, 0, false, 0,

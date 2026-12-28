@@ -2275,27 +2275,33 @@ void k_sdl_hist_append_step_batch(
         !loop_pack.adaptive_halt_active(eff_loop_T)) {
       if (eff_loop_T == 1) {
         if (!graph_captured[M]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+          graph_captured[M] = true;
+          (void)try_capture_and_instantiate_graph(stream, &decode_graphs[M], &decode_graph_execs[M], "single_verify", [&]() {
+            cuda_snapshot_verify_state(1);
+            enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+          });
+        }
+        if (decode_graph_execs[M] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[M], stream));
+        } else {
           cuda_snapshot_verify_state(1);
           enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &decode_graphs[M]));
-          CUDA_CHECK(instantiate_and_release_graph(&decode_graph_execs[M], &decode_graphs[M]));
-          graph_captured[M] = true;
         }
-        CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[M], stream));
       } else {
         const int32_t ep = eff_loop_T - 2;
         if (!loop_graph_captured[ep][M]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+          loop_graph_captured[ep][M] = true;
+          (void)try_capture_and_instantiate_graph(stream, &loop_decode_graphs[ep][M], &loop_decode_graph_execs[ep][M], "single_loop_verify", [&]() {
+            cuda_snapshot_verify_state(eff_loop_T);
+            enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+          });
+        }
+        if (loop_decode_graph_execs[ep][M] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][M], stream));
+        } else {
           cuda_snapshot_verify_state(eff_loop_T);
           enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &loop_decode_graphs[ep][M]));
-          CUDA_CHECK(instantiate_and_release_graph(&loop_decode_graph_execs[ep][M], &loop_decode_graphs[ep][M]));
-          loop_graph_captured[ep][M] = true;
         }
-        CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][M], stream));
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() && M <= kMaxVerifyM &&
                try_launch_loop_cond_halt_graph(
@@ -2329,25 +2335,29 @@ void k_sdl_hist_append_step_batch(
       if (cfg.use_cuda_graph && m_acc >= 1 && m_acc <= kMaxVerifyM) {
         if (eff_loop_T == 1) {
           if (!rollback_captured[m_acc]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            cuda_rollback_to_accepted(m_acc, 1);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &rollback_graphs[m_acc]));
-            CUDA_CHECK(instantiate_and_release_graph(&rollback_graph_execs[m_acc], &rollback_graphs[m_acc]));
             rollback_captured[m_acc] = true;
+            (void)try_capture_and_instantiate_graph(stream, &rollback_graphs[m_acc], &rollback_graph_execs[m_acc], "single_rollback", [&]() {
+              cuda_rollback_to_accepted(m_acc, 1);
+            });
           }
-          CUDA_CHECK(cudaGraphLaunch(rollback_graph_execs[m_acc], stream));
+          if (rollback_graph_execs[m_acc] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(rollback_graph_execs[m_acc], stream));
+          } else {
+            cuda_rollback_to_accepted(m_acc, 1);
+          }
         } else {
           const int32_t ep = eff_loop_T - 2;
           if (!loop_rollback_captured[ep][m_acc]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            cuda_rollback_to_accepted(m_acc, eff_loop_T);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &loop_rollback_graphs[ep][m_acc]));
-            CUDA_CHECK(instantiate_and_release_graph(&loop_rollback_graph_execs[ep][m_acc], &loop_rollback_graphs[ep][m_acc]));
             loop_rollback_captured[ep][m_acc] = true;
+            (void)try_capture_and_instantiate_graph(stream, &loop_rollback_graphs[ep][m_acc], &loop_rollback_graph_execs[ep][m_acc], "single_loop_rollback", [&]() {
+              cuda_rollback_to_accepted(m_acc, eff_loop_T);
+            });
           }
-          CUDA_CHECK(cudaGraphLaunch(loop_rollback_graph_execs[ep][m_acc], stream));
+          if (loop_rollback_graph_execs[ep][m_acc] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(loop_rollback_graph_execs[ep][m_acc], stream));
+          } else {
+            cuda_rollback_to_accepted(m_acc, eff_loop_T);
+          }
         }
       } else {
         cuda_rollback_to_accepted(m_acc, eff_loop_T);
@@ -2477,15 +2487,18 @@ void k_sdl_hist_append_step_batch(
     const int32_t tree_lm_mode = can_use_fused_lm_plain(M) ? 6 : 0;
     if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() && M <= kMaxVerifyM) {
       if (!tree_decode_captured[M][tree_alt_start]) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        tree_decode_captured[M][tree_alt_start] = true;
+        (void)try_capture_and_instantiate_graph(stream, &tree_decode_graphs[M][tree_alt_start], &tree_decode_graph_execs[M][tree_alt_start], "single_tree_verify", [&]() {
+          cuda_snapshot_verify_state();
+          enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start);
+        });
+      }
+      if (tree_decode_graph_execs[M][tree_alt_start] != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(tree_decode_graph_execs[M][tree_alt_start], stream));
+      } else {
         cuda_snapshot_verify_state();
         enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start);
-        CUDA_CHECK(cudaStreamEndCapture(stream, &tree_decode_graphs[M][tree_alt_start]));
-        CUDA_CHECK(instantiate_and_release_graph(&tree_decode_graph_execs[M][tree_alt_start], &tree_decode_graphs[M][tree_alt_start]));
-        tree_decode_captured[M][tree_alt_start] = true;
       }
-      CUDA_CHECK(cudaGraphLaunch(tree_decode_graph_execs[M][tree_alt_start], stream));
     } else {
       cuda_snapshot_verify_state();
       enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start);
@@ -2508,14 +2521,16 @@ void k_sdl_hist_append_step_batch(
       if (m_acc < tree_alt_start) {
         if (cfg.use_cuda_graph && m_acc >= 1 && m_acc <= kMaxVerifyM) {
           if (!rollback_captured[m_acc]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            cuda_rollback_to_accepted(m_acc);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &rollback_graphs[m_acc]));
-            CUDA_CHECK(instantiate_and_release_graph(&rollback_graph_execs[m_acc], &rollback_graphs[m_acc]));
             rollback_captured[m_acc] = true;
+            (void)try_capture_and_instantiate_graph(stream, &rollback_graphs[m_acc], &rollback_graph_execs[m_acc], "single_tree_main_rollback", [&]() {
+              cuda_rollback_to_accepted(m_acc);
+            });
           }
-          CUDA_CHECK(cudaGraphLaunch(rollback_graph_execs[m_acc], stream));
+          if (rollback_graph_execs[m_acc] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(rollback_graph_execs[m_acc], stream));
+          } else {
+            cuda_rollback_to_accepted(m_acc);
+          }
         } else {
           cuda_rollback_to_accepted(m_acc);
         }
@@ -2536,14 +2551,16 @@ void k_sdl_hist_append_step_batch(
       const int32_t alt_cnt = m_acc - 1;
       if (cfg.use_cuda_graph && alt_cnt >= 1 && alt_cnt < 3) {
         if (!tree_rb_captured[tree_alt_start][alt_cnt]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          cuda_rollback_tree_alt(tree_alt_start, alt_cnt);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &tree_rb_graphs[tree_alt_start][alt_cnt]));
-          CUDA_CHECK(instantiate_and_release_graph(&tree_rb_graph_execs[tree_alt_start][alt_cnt], &tree_rb_graphs[tree_alt_start][alt_cnt]));
           tree_rb_captured[tree_alt_start][alt_cnt] = true;
+          (void)try_capture_and_instantiate_graph(stream, &tree_rb_graphs[tree_alt_start][alt_cnt], &tree_rb_graph_execs[tree_alt_start][alt_cnt], "single_tree_alt_rollback", [&]() {
+            cuda_rollback_tree_alt(tree_alt_start, alt_cnt);
+          });
         }
-        CUDA_CHECK(cudaGraphLaunch(tree_rb_graph_execs[tree_alt_start][alt_cnt], stream));
+        if (tree_rb_graph_execs[tree_alt_start][alt_cnt] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(tree_rb_graph_execs[tree_alt_start][alt_cnt], stream));
+        } else {
+          cuda_rollback_tree_alt(tree_alt_start, alt_cnt);
+        }
       } else {
         cuda_rollback_tree_alt(tree_alt_start, alt_cnt);
       }
@@ -2555,14 +2572,16 @@ void k_sdl_hist_append_step_batch(
       // Both main and alt rejected at root -> roll back to m_acc = 1!
       if (cfg.use_cuda_graph) {
         if (!rollback_captured[1]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          cuda_rollback_to_accepted(1);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &rollback_graphs[1]));
-          CUDA_CHECK(instantiate_and_release_graph(&rollback_graph_execs[1], &rollback_graphs[1]));
           rollback_captured[1] = true;
+          (void)try_capture_and_instantiate_graph(stream, &rollback_graphs[1], &rollback_graph_execs[1], "single_tree_root_rollback", [&]() {
+            cuda_rollback_to_accepted(1);
+          });
         }
-        CUDA_CHECK(cudaGraphLaunch(rollback_graph_execs[1], stream));
+        if (rollback_graph_execs[1] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(rollback_graph_execs[1], stream));
+        } else {
+          cuda_rollback_to_accepted(1);
+        }
       } else {
         cuda_rollback_to_accepted(1);
       }
@@ -2727,14 +2746,16 @@ void k_sdl_hist_append_step_batch(
           CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos, h_step_pos_pinned + 2, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
           if (cfg.use_cuda_graph && kv_cnt <= kMaxVerifyM) {
             if (!mtp_kv_captured[kv_cnt]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_cuda_mtp_forward(kv_cnt, true);
-              CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_kv_graphs[kv_cnt]));
-              CUDA_CHECK(instantiate_and_release_graph(&mtp_kv_graph_execs[kv_cnt], &mtp_kv_graphs[kv_cnt]));
               mtp_kv_captured[kv_cnt] = true;
+              (void)try_capture_and_instantiate_graph(stream, &mtp_kv_graphs[kv_cnt], &mtp_kv_graph_execs[kv_cnt], "single_mtp_kv", [&]() {
+                enqueue_cuda_mtp_forward(kv_cnt, true);
+              });
             }
-            CUDA_CHECK(cudaGraphLaunch(mtp_kv_graph_execs[kv_cnt], stream));
+            if (mtp_kv_graph_execs[kv_cnt] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(mtp_kv_graph_execs[kv_cnt], stream));
+            } else {
+              enqueue_cuda_mtp_forward(kv_cnt, true);
+            }
           } else {
             enqueue_cuda_mtp_forward(kv_cnt, true);
           }
@@ -2780,15 +2801,18 @@ void k_sdl_hist_append_step_batch(
           };
           if (cfg.use_cuda_graph) {
             if (!mtp_tree_captured[K_want][k_alt_cand]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_tree_draft();
-              CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_tree_graphs[K_want][k_alt_cand]));
-              CUDA_CHECK(instantiate_and_release_graph(&mtp_tree_graph_execs[K_want][k_alt_cand], &mtp_tree_graphs[K_want][k_alt_cand]));
               mtp_tree_captured[K_want][k_alt_cand] = true;
-              stats.mtp_graph_captured = 1;
+              if (try_capture_and_instantiate_graph(stream, &mtp_tree_graphs[K_want][k_alt_cand], &mtp_tree_graph_execs[K_want][k_alt_cand], "single_mtp_tree", [&]() {
+                    enqueue_tree_draft();
+                  })) {
+                stats.mtp_graph_captured = 1;
+              }
             }
-            CUDA_CHECK(cudaGraphLaunch(mtp_tree_graph_execs[K_want][k_alt_cand], stream));
+            if (mtp_tree_graph_execs[K_want][k_alt_cand] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(mtp_tree_graph_execs[K_want][k_alt_cand], stream));
+            } else {
+              enqueue_tree_draft();
+            }
           } else {
             enqueue_tree_draft();
           }
@@ -2811,15 +2835,18 @@ void k_sdl_hist_append_step_batch(
           };
           if (cfg.use_cuda_graph) {
             if (!mtp_chain_captured[K_want]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_chain();
-              CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_chain_graphs[K_want]));
-              CUDA_CHECK(instantiate_and_release_graph(&mtp_chain_graph_execs[K_want], &mtp_chain_graphs[K_want]));
               mtp_chain_captured[K_want] = true;
-              stats.mtp_graph_captured = 1;
+              if (try_capture_and_instantiate_graph(stream, &mtp_chain_graphs[K_want], &mtp_chain_graph_execs[K_want], "single_mtp_chain", [&]() {
+                    enqueue_chain();
+                  })) {
+                stats.mtp_graph_captured = 1;
+              }
             }
-            CUDA_CHECK(cudaGraphLaunch(mtp_chain_graph_execs[K_want], stream));
+            if (mtp_chain_graph_execs[K_want] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(mtp_chain_graph_execs[K_want], stream));
+            } else {
+              enqueue_chain();
+            }
           } else {
             enqueue_chain();
           }
@@ -2844,15 +2871,18 @@ void k_sdl_hist_append_step_batch(
           };
           if (cfg.use_cuda_graph) {
             if (!mtp_chain_prob_captured[K_want]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_chain_prob();
-              CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_chain_prob_graphs[K_want]));
-              CUDA_CHECK(instantiate_and_release_graph(&mtp_chain_prob_graph_execs[K_want], &mtp_chain_prob_graphs[K_want]));
               mtp_chain_prob_captured[K_want] = true;
-              stats.mtp_graph_captured = 1;
+              if (try_capture_and_instantiate_graph(stream, &mtp_chain_prob_graphs[K_want], &mtp_chain_prob_graph_execs[K_want], "single_mtp_chain_prob", [&]() {
+                    enqueue_chain_prob();
+                  })) {
+                stats.mtp_graph_captured = 1;
+              }
             }
-            CUDA_CHECK(cudaGraphLaunch(mtp_chain_prob_graph_execs[K_want], stream));
+            if (mtp_chain_prob_graph_execs[K_want] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(mtp_chain_prob_graph_execs[K_want], stream));
+            } else {
+              enqueue_chain_prob();
+            }
           } else {
             enqueue_chain_prob();
           }
@@ -4068,36 +4098,42 @@ void k_sdl_hist_append_step_batch(
       if (batch_T == 1) {
         if (use_batch_lm6) {
           if (!batch_graph_lm6_captured[B]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_forward_batch(B, 6, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_graph_lm6[B]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_graph_lm6_execs[B], &batch_graph_lm6[B]));
             batch_graph_lm6_captured[B] = true;
+            (void)try_capture_and_instantiate_graph(stream, &batch_graph_lm6[B], &batch_graph_lm6_execs[B], "batch_decode_lm6", [&]() {
+              enqueue_cuda_forward_batch(B, 6, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
+            });
           }
-          CUDA_CHECK(cudaGraphLaunch(batch_graph_lm6_execs[B], stream));
+          if (batch_graph_lm6_execs[B] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(batch_graph_lm6_execs[B], stream));
+          } else {
+            enqueue_cuda_forward_batch(B, 6, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
+          }
         } else {
           if (!batch_graph_captured[B]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_forward_batch(B, 0, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_graphs[B]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_graph_execs[B], &batch_graphs[B]));
             batch_graph_captured[B] = true;
+            (void)try_capture_and_instantiate_graph(stream, &batch_graphs[B], &batch_graph_execs[B], "batch_decode", [&]() {
+              enqueue_cuda_forward_batch(B, 0, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
+            });
           }
-          CUDA_CHECK(cudaGraphLaunch(batch_graph_execs[B], stream));
+          if (batch_graph_execs[B] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(batch_graph_execs[B], stream));
+          } else {
+            enqueue_cuda_forward_batch(B, 0, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
+          }
         }
       } else {
         const int32_t ep = batch_T - 2;
         if (!loop_batch_graph_captured[ep][B]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_cuda_forward_batch(B, 0, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &loop_batch_graphs[ep][B]));
-          CUDA_CHECK(instantiate_and_release_graph(&loop_batch_graph_execs[ep][B], &loop_batch_graphs[ep][B]));
           loop_batch_graph_captured[ep][B] = true;
+          (void)try_capture_and_instantiate_graph(stream, &loop_batch_graphs[ep][B], &loop_batch_graph_execs[ep][B], "batch_loop_decode", [&]() {
+            enqueue_cuda_forward_batch(B, 0, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T);
+          });
         }
-        CUDA_CHECK(cudaGraphLaunch(loop_batch_graph_execs[ep][B], stream));
+        if (loop_batch_graph_execs[ep][B] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(loop_batch_graph_execs[ep][B], stream));
+        } else {
+          enqueue_cuda_forward_batch(B, 0, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T);
+        }
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
                try_launch_loop_cond_halt_graph(
@@ -4205,14 +4241,18 @@ void k_sdl_hist_append_step_batch(
         if (ce == cudaSuccess) body = np.conditional.phGraph_out[0];
       }
       if (ce == cudaSuccess && body != nullptr) {
+        CudaCaptureScopeGuard cap_guard(stream);
         ce = cudaStreamBeginCaptureToGraph(stream, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed);
         if (ce == cudaSuccess) {
+          cap_guard.active = true;
           enqueue_cuda_mtp_forward_batch_seqs(B, false, nullptr, true);
           k_mtp_record_batch_cond_step<<<1, 64, 0, stream>>>(
               d_mtp_draft_tok, d_top1_prob, d_mtp_draft_buf, d_mtp_draft_prob,
               d_b_pos, d_b_mtp_cond_ctl, h);
           cudaGraph_t cap_out = nullptr;
           ce = cudaStreamEndCapture(stream, &cap_out);
+          cap_guard.active = false;
+          if (detail_cap::capture_err_tls() != cudaSuccess) ce = detail_cap::capture_err_tls();
         }
       }
       if (ce == cudaSuccess) {
@@ -4228,17 +4268,16 @@ void k_sdl_hist_append_step_batch(
       if (g) cudaGraphDestroy(g);
     }
 #endif
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    k_gather_slot_rin_batch<<<dim3((hc_dim + 255) / 256, B), 256, 0, stream>>>(d_b_mtp_rin_last, d_mtp_rin, d_b_slot_ids, hc_dim, B);
-    for (int32_t j = 0; j < K; ++j) {
-      enqueue_cuda_mtp_forward_batch_seqs(B, false, nullptr, true);
-      k_mtp_record_batch_and_advance<<<1, 64, 0, stream>>>(
-          d_mtp_draft_tok, d_mtp_draft_buf, d_b_pos, B, j, (j + 1 < K) ? 1 : 0,
-          d_top1_prob, d_mtp_draft_prob);
-    }
-    CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_chain_prob_graphs[B][K]));
-    CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_chain_prob_graph_execs[B][K], &batch_mtp_chain_prob_graphs[B][K]));
     batch_mtp_chain_prob_captured[B][K] = true;
+    (void)try_capture_and_instantiate_graph(stream, &batch_mtp_chain_prob_graphs[B][K], &batch_mtp_chain_prob_graph_execs[B][K], "batch_mtp_chain_prob", [&]() {
+      k_gather_slot_rin_batch<<<dim3((hc_dim + 255) / 256, B), 256, 0, stream>>>(d_b_mtp_rin_last, d_mtp_rin, d_b_slot_ids, hc_dim, B);
+      for (int32_t j = 0; j < K; ++j) {
+        enqueue_cuda_mtp_forward_batch_seqs(B, false, nullptr, true);
+        k_mtp_record_batch_and_advance<<<1, 64, 0, stream>>>(
+            d_mtp_draft_tok, d_mtp_draft_buf, d_b_pos, B, j, (j + 1 < K) ? 1 : 0,
+            d_top1_prob, d_mtp_draft_prob);
+      }
+    });
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     batch_mtp_chain_prob_is_cond[B][K] = false;
 #endif
@@ -4821,14 +4860,16 @@ void k_sdl_hist_append_step_batch(
       };
       if (cfg.exec_mode == 0 && cfg.use_cuda_graph) {
         if (!batch_mtp_suf_kv_captured[B]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_suf_kv();
-          CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_suf_kv_graphs[B]));
-          CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_suf_kv_graph_execs[B], &batch_mtp_suf_kv_graphs[B]));
           batch_mtp_suf_kv_captured[B] = true;
+          (void)try_capture_and_instantiate_graph(stream, &batch_mtp_suf_kv_graphs[B], &batch_mtp_suf_kv_graph_execs[B], "batch_mtp_suf_kv", [&]() {
+            enqueue_suf_kv();
+          });
         }
-        CUDA_CHECK(cudaGraphLaunch(batch_mtp_suf_kv_graph_execs[B], stream));
+        if (batch_mtp_suf_kv_graph_execs[B] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(batch_mtp_suf_kv_graph_execs[B], stream));
+        } else {
+          enqueue_suf_kv();
+        }
       } else {
         enqueue_suf_kv();
       }
@@ -4865,15 +4906,18 @@ void k_sdl_hist_append_step_batch(
           };
           if (cfg.exec_mode == 0 && cfg.use_cuda_graph) {
             if (!batch_mtp_hip_step_spec_captured[B][j]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_step_spec();
-              CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_hip_step_spec_graphs[B][j]));
-              CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_hip_step_spec_execs[B][j], &batch_mtp_hip_step_spec_graphs[B][j]));
               batch_mtp_hip_step_spec_captured[B][j] = true;
-              stats.mtp_graph_captured = 1;
+              if (try_capture_and_instantiate_graph(stream, &batch_mtp_hip_step_spec_graphs[B][j], &batch_mtp_hip_step_spec_execs[B][j], "batch_mtp_hip_step_spec", [&]() {
+                    enqueue_step_spec();
+                  })) {
+                stats.mtp_graph_captured = 1;
+              }
             }
-            CUDA_CHECK(cudaGraphLaunch(batch_mtp_hip_step_spec_execs[B][j], stream));
+            if (batch_mtp_hip_step_spec_execs[B][j] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(batch_mtp_hip_step_spec_execs[B][j], stream));
+            } else {
+              enqueue_step_spec();
+            }
           } else {
             enqueue_step_spec();
           }
@@ -4927,15 +4971,18 @@ void k_sdl_hist_append_step_batch(
       };
       if (cfg.exec_mode == 0 && cfg.use_cuda_graph) {
         if (!batch_mtp_chain_spec_captured[B][K]) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_batch_mtp_chain_spec();
-          CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_chain_spec_graphs[B][K]));
-          CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_chain_spec_graph_execs[B][K], &batch_mtp_chain_spec_graphs[B][K]));
           batch_mtp_chain_spec_captured[B][K] = true;
-          stats.mtp_graph_captured = 1;
+          if (try_capture_and_instantiate_graph(stream, &batch_mtp_chain_spec_graphs[B][K], &batch_mtp_chain_spec_graph_execs[B][K], "batch_mtp_chain_spec", [&]() {
+                enqueue_batch_mtp_chain_spec();
+              })) {
+            stats.mtp_graph_captured = 1;
+          }
         }
-        CUDA_CHECK(cudaGraphLaunch(batch_mtp_chain_spec_graph_execs[B][K], stream));
+        if (batch_mtp_chain_spec_graph_execs[B][K] != nullptr) {
+          CUDA_CHECK(cudaGraphLaunch(batch_mtp_chain_spec_graph_execs[B][K], stream));
+        } else {
+          enqueue_batch_mtp_chain_spec();
+        }
       } else {
         enqueue_batch_mtp_chain_spec();
       }
@@ -4981,15 +5028,18 @@ void k_sdl_hist_append_step_batch(
           };
           if (cfg.exec_mode == 0 && cfg.use_cuda_graph) {
             if (!batch_mtp_hip_step_prob_captured[B][gi]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_step_prob();
-              CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_hip_step_prob_graphs[B][gi]));
-              CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_hip_step_prob_execs[B][gi], &batch_mtp_hip_step_prob_graphs[B][gi]));
               batch_mtp_hip_step_prob_captured[B][gi] = true;
-              stats.mtp_graph_captured = 1;
+              if (try_capture_and_instantiate_graph(stream, &batch_mtp_hip_step_prob_graphs[B][gi], &batch_mtp_hip_step_prob_execs[B][gi], "batch_mtp_hip_step_prob", [&]() {
+                    enqueue_step_prob();
+                  })) {
+                stats.mtp_graph_captured = 1;
+              }
             }
-            CUDA_CHECK(cudaGraphLaunch(batch_mtp_hip_step_prob_execs[B][gi], stream));
+            if (batch_mtp_hip_step_prob_execs[B][gi] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(batch_mtp_hip_step_prob_execs[B][gi], stream));
+            } else {
+              enqueue_step_prob();
+            }
           } else {
             enqueue_step_prob();
           }
@@ -5052,18 +5102,25 @@ void k_sdl_hist_append_step_batch(
             CUDA_CHECK(cudaMemcpyAsync(d_b_mtp_cond_ctl, h_b_mtp_cond_ctl, sizeof(BatchMtpCondCtl), cudaMemcpyHostToDevice, stream));
           }
 #endif
-          CUDA_CHECK(cudaGraphLaunch(batch_mtp_chain_prob_graph_execs[B][K], stream));
+          if (batch_mtp_chain_prob_graph_execs[B][K] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(batch_mtp_chain_prob_graph_execs[B][K], stream));
+          } else {
+            enqueue_batch_mtp_chain(true);
+          }
         } else {
           if (!batch_mtp_chain_captured[B][K]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_batch_mtp_chain(false);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_chain_graphs[B][K]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_chain_graph_execs[B][K], &batch_mtp_chain_graphs[B][K]));
             batch_mtp_chain_captured[B][K] = true;
-            stats.mtp_graph_captured = 1;
+            if (try_capture_and_instantiate_graph(stream, &batch_mtp_chain_graphs[B][K], &batch_mtp_chain_graph_execs[B][K], "batch_mtp_chain", [&]() {
+                  enqueue_batch_mtp_chain(false);
+                })) {
+              stats.mtp_graph_captured = 1;
+            }
           }
-          CUDA_CHECK(cudaGraphLaunch(batch_mtp_chain_graph_execs[B][K], stream));
+          if (batch_mtp_chain_graph_execs[B][K] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(batch_mtp_chain_graph_execs[B][K], stream));
+          } else {
+            enqueue_batch_mtp_chain(false);
+          }
         }
       } else {
         enqueue_batch_mtp_chain(use_prob_gate);
@@ -5555,29 +5612,50 @@ void k_sdl_hist_append_step_batch(
                             static_cast<uint64_t>(M_ver & 0xFFF);
       auto it = batch_ver_ragged_graphs.find(rkey);
       if (it == batch_ver_ragged_graphs.end()) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
         cudaGraph_t rg = nullptr;
         cudaGraphExec_t re = nullptr;
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        CUDA_CHECK(cudaGraphCreate(&rg, 0));
-        {
+        cudaError_t cap_err = cudaStreamSynchronize(stream);
+        if (cap_err == cudaSuccess) cap_err = cudaGraphCreate(&rg, 0);
+        if (cap_err == cudaSuccess) {
           HdShortFbGraphGuard fb_guard(*this, rg);
-          CUDA_CHECK(cudaStreamBeginCaptureToGraph(stream, rg, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
-          if (is_ragged) enqueue_cuda_forward_batch(M_pad, ver_lm_mode, true, want_mtp_rin, true, 0, batch_tree_alt_raw, false, B, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
-          else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
-          cudaGraph_t cap_rg = nullptr;
-          CUDA_CHECK(cudaStreamEndCapture(stream, &cap_rg));
+          CudaCaptureScopeGuard cap_guard(stream);
+          cap_err = cudaStreamBeginCaptureToGraph(stream, rg, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed);
+          if (cap_err == cudaSuccess) {
+            cap_guard.active = true;
+            if (is_ragged) enqueue_cuda_forward_batch(M_pad, ver_lm_mode, true, want_mtp_rin, true, 0, batch_tree_alt_raw, false, B, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
+            else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
+            cudaGraph_t cap_rg = nullptr;
+            cap_err = cudaStreamEndCapture(stream, &cap_rg);
+            cap_guard.active = false;
+            if (detail_cap::capture_err_tls() != cudaSuccess) cap_err = detail_cap::capture_err_tls();
+          }
+        }
+        if (cap_err == cudaSuccess && rg != nullptr) {
+          cap_err = instantiate_and_release_graph(&re, &rg);
+        }
+        if (cap_err != cudaSuccess || re == nullptr) {
+          fprintf(stderr,
+                  "[qwen:graph-cap] WARNING: batch_ver_ragged graph capture failed (rkey=0x%llx): %s (falling back to eager)\n",
+                  static_cast<unsigned long long>(rkey), cudaGetErrorString(cap_err));
+          if (re != nullptr) { cudaGraphExecDestroy(re); re = nullptr; }
+          if (rg != nullptr) { cudaGraphDestroy(rg); rg = nullptr; }
+          (void)cudaGetLastError();
         }
 #else
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        if (is_ragged) enqueue_cuda_forward_batch(M_pad, ver_lm_mode, true, want_mtp_rin, true, 0, batch_tree_alt_raw, false, B, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
-        else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
-        CUDA_CHECK(cudaStreamEndCapture(stream, &rg));
+        (void)try_capture_and_instantiate_graph(stream, &rg, &re, "batch_ver_ragged", [&]() {
+          if (is_ragged) enqueue_cuda_forward_batch(M_pad, ver_lm_mode, true, want_mtp_rin, true, 0, batch_tree_alt_raw, false, B, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
+          else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
+        });
 #endif
-        CUDA_CHECK(instantiate_and_release_graph(&re, &rg));
         it = batch_ver_ragged_graphs.emplace(rkey, std::make_pair(rg, re)).first;
       }
-      CUDA_CHECK(cudaGraphLaunch(it->second.second, stream));
+      if (it->second.second != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(it->second.second, stream));
+      } else {
+        if (is_ragged) enqueue_cuda_forward_batch(M_pad, ver_lm_mode, true, want_mtp_rin, true, 0, batch_tree_alt_raw, false, B, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
+        else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
+      }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
                ver_half_mode == 0 && loop_pack.adaptive_halt_active(batch_T)) {
       const uint32_t ver_flags =
@@ -6210,25 +6288,29 @@ void k_sdl_hist_append_step_batch(
         if (cfg.exec_mode == 0 && cfg.use_cuda_graph && !any_gt_pend && ver_half_mode == 0 && rb_ragged_graph_ok) {
           if (batch_T <= 1) {
             if (!batch_rb_ragged_captured[B]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              cuda_rollback_batch_seqs(B, 0, true, 1, nullptr, nullptr, gdn_defer_ready(1), M_ver);
-              CUDA_CHECK(cudaStreamEndCapture(stream, &batch_rb_ragged_graphs[B]));
-              CUDA_CHECK(instantiate_and_release_graph(&batch_rb_ragged_graph_execs[B], &batch_rb_ragged_graphs[B]));
               batch_rb_ragged_captured[B] = true;
+              (void)try_capture_and_instantiate_graph(stream, &batch_rb_ragged_graphs[B], &batch_rb_ragged_graph_execs[B], "batch_rb_ragged", [&]() {
+                cuda_rollback_batch_seqs(B, 0, true, 1, nullptr, nullptr, gdn_defer_ready(1), M_ver);
+              });
             }
-            CUDA_CHECK(cudaGraphLaunch(batch_rb_ragged_graph_execs[B], stream));
+            if (batch_rb_ragged_graph_execs[B] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(batch_rb_ragged_graph_execs[B], stream));
+            } else {
+              cuda_rollback_batch_seqs(B, 0, true, 1, nullptr, nullptr, gdn_defer_ready(1), M_ver);
+            }
           } else {
             const int32_t ep = batch_T - 2;
             if (!loop_batch_rb_ragged_captured[ep][B]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              cuda_rollback_batch_seqs(B, 0, true, batch_T, nullptr, nullptr, gdn_defer_ready(batch_T), M_ver);
-              CUDA_CHECK(cudaStreamEndCapture(stream, &loop_batch_rb_ragged_graphs[ep][B]));
-              CUDA_CHECK(instantiate_and_release_graph(&loop_batch_rb_ragged_graph_execs[ep][B], &loop_batch_rb_ragged_graphs[ep][B]));
               loop_batch_rb_ragged_captured[ep][B] = true;
+              (void)try_capture_and_instantiate_graph(stream, &loop_batch_rb_ragged_graphs[ep][B], &loop_batch_rb_ragged_graph_execs[ep][B], "batch_loop_rb_ragged", [&]() {
+                cuda_rollback_batch_seqs(B, 0, true, batch_T, nullptr, nullptr, gdn_defer_ready(batch_T), M_ver);
+              });
             }
-            CUDA_CHECK(cudaGraphLaunch(loop_batch_rb_ragged_graph_execs[ep][B], stream));
+            if (loop_batch_rb_ragged_graph_execs[ep][B] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(loop_batch_rb_ragged_graph_execs[ep][B], stream));
+            } else {
+              cuda_rollback_batch_seqs(B, 0, true, batch_T, nullptr, nullptr, gdn_defer_ready(batch_T), M_ver);
+            }
           }
         } else {
           cuda_rollback_batch_seqs(B, 0, true, batch_T, nullptr, nullptr, use_defer_gdn, M_ver);
@@ -6237,25 +6319,29 @@ void k_sdl_hist_append_step_batch(
         if (cfg.exec_mode == 0 && cfg.use_cuda_graph && !any_gt_pend && ver_half_mode == 0) {
           if (batch_T <= 1) {
             if (!batch_rb_graph_captured[B][S]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              cuda_rollback_batch_seqs(B, S, false, 1, nullptr, nullptr, gdn_defer_ready(1) && S <= kGdnMaxPendS);
-              CUDA_CHECK(cudaStreamEndCapture(stream, &batch_rb_graphs[B][S]));
-              CUDA_CHECK(instantiate_and_release_graph(&batch_rb_graph_execs[B][S], &batch_rb_graphs[B][S]));
               batch_rb_graph_captured[B][S] = true;
+              (void)try_capture_and_instantiate_graph(stream, &batch_rb_graphs[B][S], &batch_rb_graph_execs[B][S], "batch_rb", [&]() {
+                cuda_rollback_batch_seqs(B, S, false, 1, nullptr, nullptr, gdn_defer_ready(1) && S <= kGdnMaxPendS);
+              });
             }
-            CUDA_CHECK(cudaGraphLaunch(batch_rb_graph_execs[B][S], stream));
+            if (batch_rb_graph_execs[B][S] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(batch_rb_graph_execs[B][S], stream));
+            } else {
+              cuda_rollback_batch_seqs(B, S, false, 1, nullptr, nullptr, gdn_defer_ready(1) && S <= kGdnMaxPendS);
+            }
           } else {
             const int32_t ep = batch_T - 2;
             if (!loop_batch_rb_captured[ep][B][S]) {
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              cuda_rollback_batch_seqs(B, S, false, batch_T, nullptr, nullptr, gdn_defer_ready(batch_T) && S <= kGdnMaxPendS);
-              CUDA_CHECK(cudaStreamEndCapture(stream, &loop_batch_rb_graphs[ep][B][S]));
-              CUDA_CHECK(instantiate_and_release_graph(&loop_batch_rb_graph_execs[ep][B][S], &loop_batch_rb_graphs[ep][B][S]));
               loop_batch_rb_captured[ep][B][S] = true;
+              (void)try_capture_and_instantiate_graph(stream, &loop_batch_rb_graphs[ep][B][S], &loop_batch_rb_graph_execs[ep][B][S], "batch_loop_rb", [&]() {
+                cuda_rollback_batch_seqs(B, S, false, batch_T, nullptr, nullptr, gdn_defer_ready(batch_T) && S <= kGdnMaxPendS);
+              });
             }
-            CUDA_CHECK(cudaGraphLaunch(loop_batch_rb_graph_execs[ep][B][S], stream));
+            if (loop_batch_rb_graph_execs[ep][B][S] != nullptr) {
+              CUDA_CHECK(cudaGraphLaunch(loop_batch_rb_graph_execs[ep][B][S], stream));
+            } else {
+              cuda_rollback_batch_seqs(B, S, false, batch_T, nullptr, nullptr, gdn_defer_ready(batch_T) && S <= kGdnMaxPendS);
+            }
           }
         } else {
           cuda_rollback_batch_seqs(B, S, false, batch_T, nullptr, nullptr, use_defer_gdn);
@@ -6346,14 +6432,16 @@ void k_sdl_hist_append_step_batch(
             d_mtp_rin, d_res_hc, d_b_src_idx, hc_dim, cu_pad);
         if (cfg.exec_mode == 0 && cfg.use_cuda_graph && cu_pad <= kMaxBatchVerM) {
           if (!batch_mtp_kv_graph_captured[cu_pad]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_mtp_forward_batch_seqs(cu_pad, true, d_res_hc);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_kv_graphs[cu_pad]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_kv_graph_execs[cu_pad], &batch_mtp_kv_graphs[cu_pad]));
             batch_mtp_kv_graph_captured[cu_pad] = true;
+            (void)try_capture_and_instantiate_graph(stream, &batch_mtp_kv_graphs[cu_pad], &batch_mtp_kv_graph_execs[cu_pad], "batch_mtp_kv", [&]() {
+              enqueue_cuda_mtp_forward_batch_seqs(cu_pad, true, d_res_hc);
+            });
           }
-          CUDA_CHECK(cudaGraphLaunch(batch_mtp_kv_graph_execs[cu_pad], stream));
+          if (batch_mtp_kv_graph_execs[cu_pad] != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(batch_mtp_kv_graph_execs[cu_pad], stream));
+          } else {
+            enqueue_cuda_mtp_forward_batch_seqs(cu_pad, true, d_res_hc);
+          }
         } else {
           enqueue_cuda_mtp_forward_batch_seqs(cu_pad, true, d_res_hc);
         }
@@ -6830,77 +6918,77 @@ void k_sdl_hist_append_step_batch(
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     if (!graph_captured[1]) {
-      CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-      enqueue_cuda_forward_batch(1, 0, false, has_mtp);
-      CUDA_CHECK(cudaStreamEndCapture(stream, &decode_graphs[1]));
-      CUDA_CHECK(instantiate_and_release_graph(&decode_graph_execs[1], &decode_graphs[1]));
       graph_captured[1] = true;
-      stats.cuda_graph_captured = 1;
-      n_single += 1;
+      if (try_capture_and_instantiate_graph(stream, &decode_graphs[1], &decode_graph_execs[1], "warm_b1", [&]() {
+            enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+          })) {
+        stats.cuda_graph_captured = 1;
+        n_single += 1;
+      }
     }
     if (warm_legacy_mtp && d_gdn_S_bak && d_ver_qkv) {
       for (int32_t m = 2; m <= single_M_max; ++m) {
         if (!graph_captured[m]) {
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          cuda_snapshot_verify_state();
-          enqueue_cuda_forward_batch(m, 0, true, has_mtp);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &decode_graphs[m]));
-          CUDA_CHECK(instantiate_and_release_graph(&decode_graph_execs[m], &decode_graphs[m]));
           graph_captured[m] = true;
-          stats.cuda_graph_captured = 1;
-          n_single += 1;
+          if (try_capture_and_instantiate_graph(stream, &decode_graphs[m], &decode_graph_execs[m], "warm_single_ver", [&]() {
+                cuda_snapshot_verify_state();
+                enqueue_cuda_forward_batch(m, 0, true, has_mtp);
+              })) {
+            stats.cuda_graph_captured = 1;
+            n_single += 1;
+          }
         }
       }
       for (int32_t m = 1; m <= single_M_max; ++m) {
         if (!rollback_captured[m]) {
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          cuda_rollback_to_accepted(m);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &rollback_graphs[m]));
-          CUDA_CHECK(instantiate_and_release_graph(&rollback_graph_execs[m], &rollback_graphs[m]));
           rollback_captured[m] = true;
-          n_single += 1;
+          if (try_capture_and_instantiate_graph(stream, &rollback_graphs[m], &rollback_graph_execs[m], "warm_single_rb", [&]() {
+                cuda_rollback_to_accepted(m);
+              })) {
+            n_single += 1;
+          }
         }
       }
     }
     if (warm_legacy_mtp && has_mtp && single_K > 0) {
       for (int32_t kv_cnt = 1; kv_cnt <= single_K && kv_cnt <= kMaxVerifyM; ++kv_cnt) {
         if (!mtp_kv_captured[kv_cnt]) {
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_cuda_mtp_forward(kv_cnt, true);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_kv_graphs[kv_cnt]));
-          CUDA_CHECK(instantiate_and_release_graph(&mtp_kv_graph_execs[kv_cnt], &mtp_kv_graphs[kv_cnt]));
           mtp_kv_captured[kv_cnt] = true;
-          n_single += 1;
+          if (try_capture_and_instantiate_graph(stream, &mtp_kv_graphs[kv_cnt], &mtp_kv_graph_execs[kv_cnt], "warm_mtp_kv", [&]() {
+                enqueue_cuda_mtp_forward(kv_cnt, true);
+              })) {
+            n_single += 1;
+          }
         }
       }
       const int32_t dv = (lm_head_mtp_short.ptr != nullptr) ? lm_head_mtp_short.rows : cfg.vocab;
       for (int32_t k = 1; k <= single_K; ++k) {
         if (!mtp_chain_captured[k]) {
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          for (int32_t j = 0; j < k; ++j) {
-            enqueue_cuda_mtp_forward(1, false, false);
-            k_mtp_record_and_advance<<<1, 32, 0, stream>>>(
-                d_mtp_draft_tok, d_mtp_draft_buf, d_mtp_pos, j, (j + 1 < k) ? 1 : 0);
-          }
-          CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_chain_graphs[k]));
-          CUDA_CHECK(instantiate_and_release_graph(&mtp_chain_graph_execs[k], &mtp_chain_graphs[k]));
           mtp_chain_captured[k] = true;
-          stats.mtp_graph_captured = 1;
-          n_single += 1;
+          if (try_capture_and_instantiate_graph(stream, &mtp_chain_graphs[k], &mtp_chain_graph_execs[k], "warm_mtp_chain", [&]() {
+                for (int32_t j = 0; j < k; ++j) {
+                  enqueue_cuda_mtp_forward(1, false, false);
+                  k_mtp_record_and_advance<<<1, 32, 0, stream>>>(
+                      d_mtp_draft_tok, d_mtp_draft_buf, d_mtp_pos, j, (j + 1 < k) ? 1 : 0);
+                }
+              })) {
+            stats.mtp_graph_captured = 1;
+            n_single += 1;
+          }
         }
         if (!mtp_chain_prob_captured[k] && d_top1_prob && d_argmax_val) {
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          for (int32_t j = 0; j < k; ++j) {
-            enqueue_cuda_mtp_forward(1, false, false);
-            k_top1_prob_single<<<1, 1024, 0, stream>>>(d_logits, dv, d_argmax_val, d_top1_prob + j);
-            k_mtp_record_and_advance<<<1, 32, 0, stream>>>(
-                d_mtp_draft_tok, d_mtp_draft_buf, d_mtp_pos, j, (j + 1 < k) ? 1 : 0);
-          }
-          CUDA_CHECK(cudaStreamEndCapture(stream, &mtp_chain_prob_graphs[k]));
-          CUDA_CHECK(instantiate_and_release_graph(&mtp_chain_prob_graph_execs[k], &mtp_chain_prob_graphs[k]));
           mtp_chain_prob_captured[k] = true;
-          stats.mtp_graph_captured = 1;
-          n_single += 1;
+          if (try_capture_and_instantiate_graph(stream, &mtp_chain_prob_graphs[k], &mtp_chain_prob_graph_execs[k], "warm_mtp_chain_prob", [&]() {
+                for (int32_t j = 0; j < k; ++j) {
+                  enqueue_cuda_mtp_forward(1, false, false);
+                  k_top1_prob_single<<<1, 1024, 0, stream>>>(d_logits, dv, d_argmax_val, d_top1_prob + j);
+                  k_mtp_record_and_advance<<<1, 32, 0, stream>>>(
+                      d_mtp_draft_tok, d_mtp_draft_buf, d_mtp_pos, j, (j + 1 < k) ? 1 : 0);
+                }
+              })) {
+            stats.mtp_graph_captured = 1;
+            n_single += 1;
+          }
         }
       }
     }
@@ -6915,19 +7003,19 @@ void k_sdl_hist_append_step_batch(
       auto capture_pf = [&](int32_t pm, int32_t lm_mode, bool qsa_sp) {
         if (pm <= 0 || pm > scratch_max_m || pm > cfg.max_context) return;
         if (prefill_graphs.size() >= 64) return;
-                const uint64_t gkey = (static_cast<uint64_t>(1 & 7) << 28) |
+        const uint64_t gkey = (static_cast<uint64_t>(1 & 7) << 28) |
                               (static_cast<uint64_t>(w3_fp4_prefill_mode() & 3) << 24) |
                               (static_cast<uint64_t>(pm) << 5) | (static_cast<uint64_t>(qsa_sp ? 1 : 0) << 4) |
                               (static_cast<uint64_t>(lm_mode) << 1) | (has_mtp ? 1ULL : 0ULL);
         if (prefill_graphs.find(gkey) != prefill_graphs.end()) return;
         cudaGraph_t pg = nullptr;
         cudaGraphExec_t pe = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        enqueue_cuda_forward_batch(pm, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 1);
-        CUDA_CHECK(cudaStreamEndCapture(stream, &pg));
-        CUDA_CHECK(instantiate_and_release_graph(&pe, &pg));
+        if (try_capture_and_instantiate_graph(stream, &pg, &pe, "warm_prefill", [&]() {
+              enqueue_cuda_forward_batch(pm, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 1);
+            })) {
+          n_prefill += 1;
+        }
         prefill_graphs.emplace(gkey, std::make_pair(pg, pe));
-        n_prefill += 1;
       };
       for (int32_t pm : pf_ms) {
         capture_pf(pm, 1, false);
@@ -6974,12 +7062,12 @@ void k_sdl_hist_append_step_batch(
       // 3a. Plain batch decode graphs for ALL B = 1..B_max
       for (int32_t B = 1; B <= B_max; ++B) {
         if (!batch_graph_captured[B]) {
-          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-          enqueue_cuda_forward_batch(B, 0, false, false, true, 1);
-          CUDA_CHECK(cudaStreamEndCapture(stream, &batch_graphs[B]));
-          CUDA_CHECK(instantiate_and_release_graph(&batch_graph_execs[B], &batch_graphs[B]));
           batch_graph_captured[B] = true;
-          n_batch += 1;
+          if (try_capture_and_instantiate_graph(stream, &batch_graphs[B], &batch_graph_execs[B], "warm_batch_decode", [&]() {
+                enqueue_cuda_forward_batch(B, 0, false, false, true, 1);
+              })) {
+            n_batch += 1;
+          }
         }
       }
 
@@ -7000,50 +7088,50 @@ void k_sdl_hist_append_step_batch(
           if (want_prob) {
             if (!batch_mtp_chain_prob_captured[B][K]) {
               capture_batch_mtp_chain_prob_graph(B, K);
-              n_batch += 1;
+              if (batch_mtp_chain_prob_graph_execs[B][K] != nullptr) n_batch += 1;
             }
           } else {
             if (!batch_mtp_chain_captured[B][K]) {
-              CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-              enqueue_chain(false);
-              CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_chain_graphs[B][K]));
-              CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_chain_graph_execs[B][K], &batch_mtp_chain_graphs[B][K]));
               batch_mtp_chain_captured[B][K] = true;
-              n_batch += 1;
+              if (try_capture_and_instantiate_graph(stream, &batch_mtp_chain_graphs[B][K], &batch_mtp_chain_graph_execs[B][K], "warm_batch_mtp_chain", [&]() {
+                    enqueue_chain(false);
+                  })) {
+                n_batch += 1;
+              }
             }
           }
           if (cfg.suffix_lookup != 0 && !batch_mtp_suf_kv_captured[B]) {
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            k_gather_slot_rin_batch<<<dim3((hc_dim + 255) / 256, B), 256, 0, stream>>>(d_b_mtp_rin_last, d_mtp_rin, d_b_slot_ids, hc_dim, B);
-            enqueue_cuda_mtp_forward_batch_seqs(B, true);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_suf_kv_graphs[B]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_suf_kv_graph_execs[B], &batch_mtp_suf_kv_graphs[B]));
             batch_mtp_suf_kv_captured[B] = true;
-            n_batch += 1;
+            if (try_capture_and_instantiate_graph(stream, &batch_mtp_suf_kv_graphs[B], &batch_mtp_suf_kv_graph_execs[B], "warm_batch_mtp_suf_kv", [&]() {
+                  k_gather_slot_rin_batch<<<dim3((hc_dim + 255) / 256, B), 256, 0, stream>>>(d_b_mtp_rin_last, d_mtp_rin, d_b_slot_ids, hc_dim, B);
+                  enqueue_cuda_mtp_forward_batch_seqs(B, true);
+                })) {
+              n_batch += 1;
+            }
           }
           if (!batch_ver_graph_captured[B][S]) {
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_forward_batch(B * S, 0, true, true, true, S);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_ver_graphs[B][S]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_ver_graph_execs[B][S], &batch_ver_graphs[B][S]));
             batch_ver_graph_captured[B][S] = true;
-            n_batch += 1;
+            if (try_capture_and_instantiate_graph(stream, &batch_ver_graphs[B][S], &batch_ver_graph_execs[B][S], "warm_batch_ver", [&]() {
+                  enqueue_cuda_forward_batch(B * S, 0, true, true, true, S);
+                })) {
+              n_batch += 1;
+            }
           }
           if (!batch_rb_graph_captured[B][S]) {
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            cuda_rollback_batch_seqs(B, S, false, 1, nullptr, nullptr, gdn_defer_ready(1) && S <= kGdnMaxPendS);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_rb_graphs[B][S]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_rb_graph_execs[B][S], &batch_rb_graphs[B][S]));
             batch_rb_graph_captured[B][S] = true;
-            n_batch += 1;
+            if (try_capture_and_instantiate_graph(stream, &batch_rb_graphs[B][S], &batch_rb_graph_execs[B][S], "warm_batch_rb", [&]() {
+                  cuda_rollback_batch_seqs(B, S, false, 1, nullptr, nullptr, gdn_defer_ready(1) && S <= kGdnMaxPendS);
+                })) {
+              n_batch += 1;
+            }
           }
           if ((want_prob || cfg.suffix_lookup != 0) && !batch_rb_ragged_captured[B]) {
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            cuda_rollback_batch_seqs(B, 0, true, 1, nullptr, nullptr, gdn_defer_ready(1));
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_rb_ragged_graphs[B]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_rb_ragged_graph_execs[B], &batch_rb_ragged_graphs[B]));
             batch_rb_ragged_captured[B] = true;
-            n_batch += 1;
+            if (try_capture_and_instantiate_graph(stream, &batch_rb_ragged_graphs[B], &batch_rb_ragged_graph_execs[B], "warm_batch_rb_ragged", [&]() {
+                  cuda_rollback_batch_seqs(B, 0, true, 1, nullptr, nullptr, gdn_defer_ready(1));
+                })) {
+              n_batch += 1;
+            }
           }
           if (want_prob || cfg.suffix_lookup != 0) {
             const int32_t m_lo = (B + 3) & ~3;
@@ -7053,12 +7141,12 @@ void k_sdl_hist_append_step_batch(
               if (batch_ver_ragged_graphs.find(rkey) == batch_ver_ragged_graphs.end()) {
                 cudaGraph_t rg = nullptr;
                 cudaGraphExec_t re = nullptr;
-                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-                enqueue_cuda_forward_batch(mp, 0, true, true, true, 0, 0, false, B);
-                CUDA_CHECK(cudaStreamEndCapture(stream, &rg));
-                CUDA_CHECK(instantiate_and_release_graph(&re, &rg));
+                if (try_capture_and_instantiate_graph(stream, &rg, &re, "warm_batch_ver_ragged", [&]() {
+                      enqueue_cuda_forward_batch(mp, 0, true, true, true, 0, 0, false, B);
+                    })) {
+                  n_batch += 1;
+                }
                 batch_ver_ragged_graphs.emplace(rkey, std::make_pair(rg, re));
-                n_batch += 1;
               }
             }
           }
@@ -7067,12 +7155,12 @@ void k_sdl_hist_append_step_batch(
         for (int32_t cu : cu_buckets) {
           if (cu > kMaxBatchVerM || (cu > B_max * K && cu > 16)) continue;
           if (!batch_mtp_kv_graph_captured[cu]) {
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_cuda_mtp_forward_batch_seqs(cu, true, d_res_hc);
-            CUDA_CHECK(cudaStreamEndCapture(stream, &batch_mtp_kv_graphs[cu]));
-            CUDA_CHECK(instantiate_and_release_graph(&batch_mtp_kv_graph_execs[cu], &batch_mtp_kv_graphs[cu]));
             batch_mtp_kv_graph_captured[cu] = true;
-            n_batch += 1;
+            if (try_capture_and_instantiate_graph(stream, &batch_mtp_kv_graphs[cu], &batch_mtp_kv_graph_execs[cu], "warm_batch_mtp_kv", [&]() {
+                  enqueue_cuda_mtp_forward_batch_seqs(cu, true, d_res_hc);
+                })) {
+              n_batch += 1;
+            }
           }
         }
         if (d_b_gdn_S_buf_idx) {
@@ -10184,6 +10272,8 @@ void k_sdl_hist_append_step_batch(
       CUDA_CHECK(cudaMemcpy(excess, d_excess, CH_COUNT * sizeof(float), cudaMemcpyDeviceToHost));
       CUDA_CHECK(cudaMemcpy(tail, d_tail, CH_COUNT * sizeof(float), cudaMemcpyDeviceToHost));
       batch_async_tail_pending = false;
+      refresh_hyperdrive_stats_on_gpu_thread();
+      refresh_orbital_stats_on_gpu_thread();
     }
 #endif
     memcpy(out_excess, excess, CH_COUNT * sizeof(float));

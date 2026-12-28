@@ -5044,7 +5044,9 @@ void k_gdn_recurrence_batch_seqs_v4_s4(
 
   const int m0 = d_tok_off ? d_tok_off[bi] : (bi * S);
   const int sb = d_tok_off ? (d_tok_off[bi + 1] - m0) : S;
-  if (m0 < 0 || sb <= 0 || sb > kMaxVerifyM) return;
+  // Note: allow sb > kMaxVerifyM (WIDE_VERIFY_32/64 & ragged batch prefill 16<len<64 on >=80-SM GPUs);
+  // all kMaxVerifyM-sized shared arrays below are guarded by pre_splines / sb <= kMaxVerifyM / do_defer_now.
+  if (m0 < 0 || sb <= 0) return;
   const bool has_pend_bufs = (pend_k != nullptr && pend_v != nullptr && pend_gb != nullptr &&
                               d_pend_cnt != nullptr && d_pend_bank != nullptr);
   const bool do_defer_now = (defer_write && has_pend_bufs && sb <= kGdnMaxPendS);

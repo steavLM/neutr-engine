@@ -1,0 +1,106 @@
+{
+  "cards": [
+    {
+      "content": "Core algebraic topology computational tools: (1) Van Kampen computes pi_1(A union B) as amalgamated free product pi_1(A) *_{pi_1(A cap B)} pi_1(B). (2) Hurewicz Theorem: for (n-1)-connected space (n>=2), H_n(X;Z) = pi_n(X); for n=1, H_1(X;Z) = pi_1(X)^{ab}. (3) Long Exact Sequences: Pair (X,A), Mayer-Vietoris for X = U union V, and Fiber Bundle F -> E -> B giving ... -> pi_n(F) -> pi_n(E) -> pi_n(B) -> pi_{n-1}(F). (4) Universal Coefficient Theorem: H^n(X;G) = Hom(H_n(X),G) (+) Ext^1(H_{n-1}(X),G) and H_n(X;G) = (H_n(X) tensor G) (+) Tor_1(H_{n-1}(X),G). (5) Kunneth Formula computes H_*(X x Y) via tensor + Tor; Poincare Duality for closed orientable n-manifold M gives H^k(M;R) = H_{n-k}(M;R) via cap product with [M]. (6) Cup product ring H^*(CP^n;Z) = Z[x]/(x^{n+1}) (|x|=2), H^*(RP^n;Z/2) = Z/2[a]/(a^{n+1}) (|a|=1).",
+      "id": "homotopy_homology_cohomology",
+      "immutable": true,
+      "tags": [
+        "homotopy",
+        "homology",
+        "cohomology",
+        "poincare-duality",
+        "mayer-vietoris",
+        "kunneth"
+      ],
+      "topic": "Homotopy, Singular/Cellular Homology, Cohomology & Duality",
+      "zone": 0
+    },
+    {
+      "content": "Key homological machinery: (1) Short exact sequence 0 -> A -> B -> C -> 0 induces long exact sequences via Snake Lemma; projective resolutions compute left derived functors L_i F (e.g. Tor_i^R(M,N)), injective resolutions compute right derived functors R^i F (e.g. Ext^i_R(M,N), sheaf cohomology H^i(X,F)). (2) Spectral Sequences {E_r^{p,q}, d_r}: differential d_r has bidegree (+r, 1-r) in cohomological grading (or (-r, r-1) homological), E_{r+1} = H(E_r, d_r), converging to associated graded of filtration on H^{p+q}. (3) Leray-Serre Spectral Sequence for fibration F -> E -> B (pi_1(B) acting trivially): E_2^{p,q} = H^p(B; H^q(F;R)) => H^{p+q}(E;R); yields Gysin sequence (sphere bundles) and Wang sequence (base S^n). (4) Grothendieck Spectral Sequence: R^p G(R^q F(A)) => R^{p+q}(G o F)(A) when F sends injectives to G-acyclic objects.",
+      "id": "homological_algebra_spectral",
+      "immutable": true,
+      "tags": [
+        "ext",
+        "tor",
+        "derived-functor",
+        "snake-lemma",
+        "spectral-sequence",
+        "leray-serre"
+      ],
+      "topic": "Homological Algebra, Derived Functors & Spectral Sequences",
+      "zone": 0
+    },
+    {
+      "content": "Categorical & algebro-geometric invariants: (1) Yoneda Lemma: Nat(Hom(A,-), F) = F(A), embedding C fully faithfully into Presheaves [C^op, Set]. (2) Adjunctions (L -| R, Hom(LX,Y) = Hom(X,RY)): Left adjoints preserve ALL colimits (e.g. tensor product, free functor, sheafification); Right adjoints preserve ALL limits (e.g. Hom, forgetful functor, global sections). (3) Hilbert Nullstellensatz over algebraically closed k: I(V(J)) = sqrt(J); maximal ideals of k[x_1..x_n] biject with points of A^n_k. (4) Riemann-Roch for smooth projective curve C of genus g and divisor D: h^0(D) - h^0(K_C - D) = deg(D) + 1 - g, where deg(K_C) = 2g - 2; Hurwitz formula for degree-d branched cover f: C -> C' gives 2g(C)-2 = d(2g(C')-2) + sum (e_P - 1). (5) Bezout's Theorem in P^2: two plane curves of degrees d, e with no common component intersect in d*e points counted with multiplicity.",
+      "id": "category_theory_sheaves_schemes",
+      "immutable": true,
+      "tags": [
+        "category",
+        "yoneda",
+        "adjunction",
+        "monad",
+        "scheme",
+        "riemann-roch",
+        "bezout"
+      ],
+      "topic": "Category Theory, Adjunctions, Algebraic Geometry & Riemann-Roch",
+      "zone": 0
+    },
+    {
+      "content": "Representation invariants: (1) Finite Groups (char 0 / Maschke): every rep is completely reducible; number of irreps = number of conjugacy classes; sum_{i} (dim V_i)^2 = |G|; Character Orthogonality <chi_i, chi_j> = delta_{ij}; Schur's Lemma (G-equivariant map between irreps over C is 0 or scalar); Frobenius Reciprocity <Ind_H^G W, V>_G = <W, Res_H^G V>_H. (2) Semisimple Complex Lie Algebras: Cartan decomposition g = h (+) sum_{alpha in Phi} g_alpha; Killing form B(X,Y) = Tr(ad X ad Y) nondegenerate iff semisimple; classified completely by irreducible root systems A_n (sl_{n+1}), B_n (so_{2n+1}), C_n (sp_{2n}), D_n (so_{2n}), and five exceptionals G_2, F_4, E_6, E_7, E_8. (3) Highest-Weight Theorem: finite-dim irreps biject with dominant integral weights; Weyl Character & Dimension Formula dim V_lambda = prod_{alpha>0} <lambda+rho, alpha>/<rho, alpha>.",
+      "id": "lie_groups_representations",
+      "immutable": true,
+      "tags": [
+        "representation-theory",
+        "characters",
+        "schur",
+        "lie-algebra",
+        "dynkin",
+        "weyl"
+      ],
+      "topic": "Representation Theory of Finite Groups, Lie Algebras & Dynkin Classification",
+      "zone": 0
+    },
+    {
+      "content": "(1) Gauge Theory <-> Homotopy Type Theory (HoTT) Isomorphism: in HoTT, types are infinity-groupoids, identity proofs `p : x =_A y` are paths, path transport corresponds to parallel transport along a connection, and the Univalence Axiom `(A ~= B) ~= (A = B)` is the type-theoretic incarnation of gauge equivalence! Principal G-bundles over base X classify directly as maps X -> BG (delooping type of group G, with loop space Omega(BG) = G). (2) Von Neumann Operator Algebras & Factors: a von Neumann algebra M subset B(H) is a unital *-subalgebra equal to its bicommutant M = M'' (weakly closed); it is a FACTOR iff its center is trivial (M cap M' = C*I). Murray-von Neumann / Connes classification splits factors by projection equivalence & Tomita-Takesaki modular flow into Type I_n/I_inf (standard matrix/B(H)), Type II_1 (continuous trace in [0,1], hyperfinite R), Type II_inf, and Type III_lambda (no non-zero semifinite trace — local QFT observables!). (3) Strict Separator: NEVER conflate non-commutative von Neumann factor classification with commutative finite SMT model counting or syntactic HoTT equality.",
+      "id": "gauge_hott_von_neumann_spectral_separators",
+      "immutable": true,
+      "tags": [
+        "hott",
+        "univalence",
+        "gauge-theory",
+        "fiber-bundle",
+        "von-neumann",
+        "operator-algebra",
+        "separator"
+      ],
+      "topic": "Gauge Fiber Bundles <-> Homotopy Type Theory Bridge & Von Neumann Factor Classification",
+      "zone": 0
+    }
+  ],
+  "description": "Graduate mathematics across homotopy/homology/cohomology, spectral sequences, sheaves/schemes, category theory, and finite/Lie group representation theory.",
+  "id": "phd-algebraic-topology-geometry",
+  "keywords": [
+    "homotopy",
+    "homology",
+    "cohomology",
+    "mayer-vietoris",
+    "spectral-sequence",
+    "sheaf",
+    "scheme",
+    "riemann-roch",
+    "yoneda",
+    "category",
+    "functor",
+    "adjunction",
+    "lie-algebra",
+    "dynkin",
+    "representation",
+    "cohomological",
+    "chern",
+    "exact-sequence"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Algebraic Topology, Homological Algebra, Category Theory & Lie Theory",
+  "version": "1.0.0"
+}

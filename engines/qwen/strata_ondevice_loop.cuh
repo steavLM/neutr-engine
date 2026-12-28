@@ -1087,16 +1087,27 @@ struct StrataDevLoop {
     cudaGraph_t body = np.conditional.phGraph_out[0];
 
     if ((e = cudaStreamSynchronize(E.stream)) != cudaSuccess) return fail("pre-capture sync", e);
-    if ((e = cudaStreamBeginCaptureToGraph(E.stream, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed)) != cudaSuccess)
-      return fail("begin capture body", e);
-    if (ple_enabled) {
-      k_dl_ple_lookup<<<1, 512, 0, E.stream>>>(E.d_step_toks, d_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
+    {
+      CudaCaptureScopeGuard devloop_cap_guard(E.stream);
+      if ((e = cudaStreamBeginCaptureToGraph(E.stream, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return fail("begin capture body", e);
+      }
+      devloop_cap_guard.active = true;
+      if (ple_enabled) {
+        k_dl_ple_lookup<<<1, 512, 0, E.stream>>>(E.d_step_toks, d_ctl, d_ple_cfg, d_ple_table, E.d_ple_emb);
+      }
+      E.enqueue_cuda_forward_batch(1, 0, false, false);
+      k_dl_step<<<1, 32, 0, E.stream>>>(E.d_next_toks, E.d_step_toks, E.d_step_pos, d_ctl, d_gen_ids, h);
+      cudaGraph_t captured = nullptr;
+      e = cudaStreamEndCapture(E.stream, &captured);
+      devloop_cap_guard.active = false;
+      if (detail_cap::capture_err_tls() != cudaSuccess) e = detail_cap::capture_err_tls();
+      if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return fail("end capture body", e);
+      }
     }
-    E.enqueue_cuda_forward_batch(1, 0, false, false);
-    k_dl_step<<<1, 32, 0, E.stream>>>(E.d_next_toks, E.d_step_toks, E.d_step_pos, d_ctl, d_gen_ids, h);
-    cudaGraph_t captured = nullptr;
-    e = cudaStreamEndCapture(E.stream, &captured);
-    if (e != cudaSuccess) return fail("end capture body", e);
     if ((e = cudaGraphInstantiate(&exec, graph, 0)) != cudaSuccess) return fail("instantiate loop", e);
     E.stats.cuda_graph_captured = 1;
     return true;

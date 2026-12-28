@@ -47,6 +47,7 @@ struct GlimmerL2InversionPolicy {
   uint64_t    policy_epoch                  = 1;
   // Cached hardware state keyed by (device_id, policy_epoch, stream, ptr, bytes, hit_ratio)
   // so hot-path GEMM dispatch NEVER re-triggers ~2.3ms L2 flush or clobbers caller windows!
+  mutable std::mutex   cache_mu_{};
   mutable int32_t      cached_device_id      = -1;
   mutable uint64_t     cached_policy_epoch   = 0;
   mutable size_t       cached_hw_limit_bytes = 0;
@@ -56,6 +57,26 @@ struct GlimmerL2InversionPolicy {
   mutable float        cached_hit_ratio      = -1.0f;
   mutable uint64_t     stat_set_limit_calls  = 0;
   mutable uint64_t     stat_set_attr_calls   = 0;
+
+  GlimmerL2InversionPolicy() = default;
+
+  inline void seed_cached_window(
+      int32_t dev_id,
+      uint64_t epoch,
+      size_t hw_limit_bytes,
+      cudaStream_t stream,
+      void* win_ptr,
+      size_t win_bytes,
+      float hit_ratio = 1.0f) const noexcept {
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    cached_device_id      = dev_id;
+    cached_policy_epoch   = epoch;
+    cached_hw_limit_bytes = hw_limit_bytes;
+    cached_stream         = stream;
+    cached_win_ptr        = win_ptr;
+    cached_win_bytes      = win_bytes;
+    cached_hit_ratio      = hit_ratio;
+  }
 
   inline void init(int32_t dev_id = -1) noexcept {
     int32_t d = dev_id;
@@ -92,15 +113,18 @@ struct GlimmerL2InversionPolicy {
     arena_ptr                     = nullptr;
     arena_bytes                   = 0;
     ++policy_epoch;
-    cached_device_id              = -1;
-    cached_policy_epoch           = 0;
-    cached_hw_limit_bytes         = 0;
-    cached_stream                 = nullptr;
-    cached_win_ptr                = nullptr;
-    cached_win_bytes              = 0;
-    cached_hit_ratio              = -1.0f;
-    stat_set_limit_calls          = 0;
-    stat_set_attr_calls           = 0;
+    {
+      std::lock_guard<std::mutex> lk(cache_mu_);
+      cached_device_id              = -1;
+      cached_policy_epoch           = 0;
+      cached_hw_limit_bytes         = 0;
+      cached_stream                 = nullptr;
+      cached_win_ptr                = nullptr;
+      cached_win_bytes              = 0;
+      cached_hit_ratio              = -1.0f;
+      stat_set_limit_calls          = 0;
+      stat_set_attr_calls           = 0;
+    }
     for (int i = 0; i < 4; ++i) {
       regions[i]      = L2HotRegion{};
       regions[i].kind = static_cast<L2HotRegionKind>(i);
@@ -228,6 +252,7 @@ struct GlimmerL2InversionPolicy {
       (void)cudaGetLastError();
       cur_dev = device_id;
     }
+    std::lock_guard<std::mutex> lk(cache_mu_);
     return (cached_device_id == cur_dev &&
             cached_policy_epoch == policy_epoch &&
             cached_stream == stream &&
@@ -243,6 +268,14 @@ struct GlimmerL2InversionPolicy {
   //   so hot-path GEMM dispatch NEVER re-triggers ~2.3ms L2 flush or stale multi-GPU state!
   inline size_t apply_window(
       cudaStream_t stream, void* base_ptr, size_t num_bytes, float hit_ratio = 1.0f) const noexcept {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    if (cs != cudaStreamCaptureStatusNone) return 0;
+
     if (base_ptr == nullptr || num_bytes == 0) return 0;
     const size_t budget = effective_hot_budget_bytes();
     if (budget == 0 || persisting_hw_max_bytes == 0) return 0;
@@ -260,6 +293,7 @@ struct GlimmerL2InversionPolicy {
     const float hr = std::max<float>(0.0f, std::min<float>(hit_ratio, 1.0f));
     const size_t set_limit_bytes = win_bytes;
 
+    std::lock_guard<std::mutex> lk(cache_mu_);
     if (cached_device_id != cur_dev || cached_hw_limit_bytes != set_limit_bytes) {
       if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, set_limit_bytes) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -323,8 +357,28 @@ struct GlimmerL2InversionPolicy {
   //     so `cudaStreamSetAttribute` & `cudaDeviceSetLimit` hit the cache across ALL GEMM shapes!
   inline size_t ensure_hot_window_for_gemm(
       cudaStream_t stream, void* partials_ptr, size_t ring_cap_bytes) const noexcept {
-    if (has_active_window_on_stream(stream)) {
-      return cached_win_bytes;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    if (cs != cudaStreamCaptureStatusNone) return 0;
+
+    {
+      int32_t cur_dev = device_id;
+      if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cur_dev = device_id;
+      }
+      std::lock_guard<std::mutex> lk(cache_mu_);
+      if (cached_device_id == cur_dev &&
+          cached_policy_epoch == policy_epoch &&
+          cached_stream == stream &&
+          cached_win_ptr != nullptr &&
+          cached_win_bytes > 0) {
+        return cached_win_bytes;
+      }
     }
     if (arena_ptr != nullptr && arena_bytes > 0) {
       return apply_arena(stream, 1.0f);
@@ -342,6 +396,15 @@ struct GlimmerL2InversionPolicy {
   }
 
   inline void reset_window(cudaStream_t stream) const noexcept {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_q = cudaStreamIsCapturing(stream, &cs);
+    if (cap_q != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (cs != cudaStreamCaptureStatusNone) return;
+
+    std::lock_guard<std::mutex> lk(cache_mu_);
     cudaStreamAttrValue attr{};
     attr.accessPolicyWindow.num_bytes = 0;
     (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);

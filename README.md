@@ -13,6 +13,21 @@ Drop-in compatible with OpenAI (`/v1/chat/completions`, `/v1/completions`,
 
 ---
 
+## What's New (`v1.3` → `v1.6`)
+
+High-level release highlights — see [CHANGELOG.md](CHANGELOG.md) for full details and benchmarks.
+
+| Release | Highlights |
+| --- | --- |
+| **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), native lossless BF16 `lm_head` on-GPU `WHILE` CUDA Graph loop (`lm_qt=30`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, CUDA Graph capture hardening, Qwen4 `v4_s4` `W>16` fix, and fresh max-watt 4-GPU benchmarks. |
+| **`v1.5.1`** | Bit-exact GPU lossless KV & GDN compression (`NTLK`), async mid-graph arbitrary grammar delivery (`W > 1`), fail-closed `require_exact_prefix`, and calibrated ModelOpt MoE `input_scale` auto-loading. |
+| **`v1.5.0`** | Lossless Shadow Suffix (`W=16/32/64`), exact `T > 0` Exponential-Race speculative verification, Qwen4 `NVFP4_SH9` shared-expert fusion, zero-recapture VMM GPU sleep/wake, streaming prefill (`POST /v1/prefill`), and grammar-only `allowed_tools`. |
+| **`v1.4.0`–`1.4.1`** | Rolling circular `ORB1` (`10M–100M+` tok) with async auto-ingest, certified selective global-KV attention (`--selective-kv`) + 6th Lean 4 formal certificate, and deterministic host-RAM `VisionCache`. |
+| **`v1.3.1`** | Engine-native Three-Tier Orbital Memory (`ORB1`/`ORB2` + in-process embedder), portable `x86_64_v3` AVX2 release binaries (zero AVX-512), and five research whitepapers under [`docs/papers/`](docs/papers/README.md). |
+| **`v1.3.0`** | Initial public desktop release: Glimmer `WarpPDA` Tree-16 & `CascadeDF2`, Qwen4 `K=15` speculative devloop, `ORB2` multimodal recall, `strata-orbital-router`, and tiered-cache VRAM auto-fallback. |
+
+---
+
 ## Why NeuTR Engine?
 
 Most inference engines layer a Python scheduler over a general-purpose runtime,
@@ -37,9 +52,42 @@ accelerator behind a minimal native Zig server.
 
 ## Performance
 
-**Four engines on one RTX 5090.** Muse Glimmer 1.5 30B, one request at a time,
+### NeuTR Engine `v1.6.0` Max-Watt Multi-GPU Benchmarks (2026-12-27)
+
+Fresh standalone `:8085` Lossless (`--hyperdrive lossless`) benchmarks across all
+four supported NVIDIA desktop/workstation GPUs at maximum factory/enforced TDP,
+CUDA 13.0, prefix cache off (`prefix_cache_hits = 0`), temperature `0`, medians
+of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
+`unsafe_excess_total = 0.0` verified before and after every workload.
+
+**Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (`0 B` PTX register spills across all 4 archs; `5/5` valid tool calls & `1/1` needle PASS on every GPU):**
+
+| GPU (Arch, TDP) | Prose | Code | Math | Tool call | JSON | Raw decode | TTFT prose | TTFT tool | Prefill 1K | Prefill 8K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RTX 5090** (`sm_120a`, 600W/600W) | **270.1** | **321.5** | **531.8** | **762.9** | **1,143.2** | **97.5** | **49.1 ms** | **197.7 ms** | **8.62K** | **9.60K** |
+| **RTX 4090** (`sm_89`, 600W/600W) | 129.6 | 138.9 | 250.9 | 323.6 | 491.4 | 58.2 | 142.7 ms | 729.5 ms | 2.13K | 2.65K |
+| **RTX 3090** (`sm_86`, 420W/450W) | 133.8 | 147.4 | 235.2 | 317.0 | 481.7 | 51.5 | 176.3 ms | 951.9 ms | 1.62K | 1.88K |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | 53.9 | 53.4 | 97.2 | 119.8 | 175.9 | 16.4 | 189.1 ms | 728.9 ms | 2.48K | 2.78K |
+
+**Qwen4-35B-A3B-NVFP4 + DFlash-2 (native exact BF16 `lm_head` + on-GPU `WHILE` `lm_qt=30`, `0` spill regressions across all 4 archs; `1/1` 2K needle PASS & bit-exact parity on every GPU):**
+
+| GPU (Arch, TDP) | Placement (`--exec-mode`) | Raw decode | Prose | Code | Math | Prefill 2K | TTFT | Needle |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **177.3** | **294.6** | **537.3** | **448.7** | **14.87K** | **28.4 ms** | PASS |
+| **RTX 4090** (`sm_89`, 600W/600W) | `strata_tiered_cache` (24 GiB) | 94.1 | 62.3 | 63.5 | 90.5 | 2.31K | 58.8 ms | PASS |
+| **RTX 3090** (`sm_86`, 420W/450W) | `strata_tiered_cache` (24 GiB) | 87.6 | 115.2 | 130.1 | 179.4 | 732 | 150.6 ms | PASS |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 41.6 | 68.0 | 109.3 | 123.3 | 4.62K | 96.5 ms | PASS |
+
+- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090) with 100% unquantized exact BF16 target `lm_head` (`lm_qt=30` inside the zero-sync on-GPU `WHILE` CUDA Graph on `all_in_vram` GPUs: RTX 5090 needle `561.8 tok/s`, GB10 needle `125.9 tok/s`). Drivers: Glimmer `580.178.04` (5090/GB10), `610.57.04` (4090), `620.73.04` (3090); Qwen4 `580.173.02` (5090), `580.196.07` (GB10), `610.57.04` (4090), `620.85.02` (3090); RTX 3090 ran at its full 420 W factory TDP (450 W VBIOS ceiling locked inside unprivileged container).
+- **24 GiB Qwen4 tiered-cache behavior:** Because Qwen4-35B-A3B `all_in_vram` needs ~27.7 GiB VRAM, 24 GiB cards (`RTX 4090`, `RTX 3090`) automatically fall back to lossless `strata_tiered_cache` (~8,480–8,560 hot expert slots in VRAM + hybrid CPU-cold MoE overlap; on-GPU `WHILE` activates on `>= 32 GiB` `all_in_vram` GPUs). Decode throughput in tiered mode depends strongly on host CPU/RAM bandwidth and cache warmup (the 3090 test host used an EPYC 7R13 vs. an EPYC 7K62 on the 4090 host), whereas GPU-bound `Prefill 2K` (`2.31K` vs. `732`) and `TTFT` (`58.8 ms` vs. `150.6 ms`) reflect raw GPU compute.
+
+### Same-Machine Cross-Engine Baseline (`v1.3.0`, 2026-12-25)
+
+**Four engines on one RTX 5090 (400 W).** Muse Glimmer 1.5 30B, one request at a time,
 prefix and prompt caches off, each engine run in turn on the same machine
-(2026-12-25). Decode speed in tok/s; lower is better for first token.
+(2026-12-25; kept as our apples-to-apples cross-engine reference — `v1.6.0` numbers
+above are standalone max-watt runs on different prompts). Decode speed in tok/s;
+lower is better for first token.
 
 | Engine | Prose | Code | Math | Tool call | Raw decode | First token, prose | First token, tool call |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -71,6 +119,25 @@ compare with the table above.
 
 The technical report in `docs/papers/` predates this release: its figures come
 from earlier builds and a different harness, so they do not compare with these.
+
+**Cross-arch `ptxas` `"cutlass"` prefill & MMA scheduling (`sm_86`/`sm_89`/`sm_120a`/`sm_121a`, CUDA 13.0, 2026-12-27).**
+Following [Henry Zhu's analysis](https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/)
+of NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling pass, we ran interleaved
+baseline vs. `_cutlass` A/B benchmarks across all four supported NVIDIA desktop
+GPUs (bit-exact output hash checks, `0 B` register spills verified by `ptxas`
+across all four architectures) and kept the hint strictly on proven winners:
+
+| Kernel | RTX 5090 (`sm_120a`) | DGX Spark GB10 (`sm_121a`) | RTX 4090 (`sm_89`) | RTX 3090 (`sm_86`) | Scope |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `k_nvfp4_w4a16_prefill_128x128_cutlass` | **`+0.7% .. +1.5%`** | **`+3.5% .. +4.8%`** | **`+0.9% .. +6.5%`** | **`+6.1% .. +16.9%`** | All archs |
+| `k_nvfp4_w4a4_prefill_128x128_cutlass` | **`+1.1% .. +2.7%`** (`+24 TF`) | **`+1.6% .. +4.0%`** | N/A (Blackwell FP4) | N/A (Blackwell FP4) | Blackwell |
+| `k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass` | **`+1.3% .. +2.5%`** (`+23 TF`) | **`+0.9% .. +3.5%`** | N/A (Blackwell FP4) | N/A (Blackwell FP4) | Blackwell |
+| `k_nvfp4_w4a16_bf16_mma_mb_cutlass` (`M=8..16`) | untouched | untouched (`-1.4%..-2.0%` avoided) | **`+4.0% .. +5.6%`** | **`+5.5% .. +6.2%`** | `sm_8x` only |
+| `k_probe_fp4_mma_tflops_cutlass` / `bf16_mma` | **`+7.9%`** (`+137 TF`) / flat | flat | **`+5.1%`** (BF16) | **`+4.8%`** (BF16) | All archs |
+
+- Bandwidth-bound decode (`attn_kv`, `lmhead`, `pdl_attn`, `streamk` `M<=16`) and
+  128-register-capped kernels (`bk128_occ2`, `tc_flash_prefill`) showed `0%` to
+  `-3.1%` (`-14%` on `O W4A16 M=1`) and remain untouched.
 
 Datacenter GPUs are not supported in this repository. They are covered by a
 separately licensed commercial edition: contact `nicholas@steav.io`.
@@ -198,8 +265,10 @@ STRATA_GLIMMER_NVME_DIR=/path/to/nvme_spill STRATA_GLIMMER_NVME_MAX_GB=64 \
   the speculative verify loop (exact with respect to the checkpoint's quantized
   target distribution).
 - **Memory & Prefix Efficiency:** Tier-isolated `RadixCoW` GPU + NVMe prefix
-  caching, hybrid SWA/NoPE VMM KV paging, and sink-protected eviction for long
-  conversations and multi-agent workloads.
+  caching, hybrid SWA/NoPE VMM KV paging, sink-protected eviction, and
+  standalone zero-Python **Knowledge Cartridges** (`NCRT0002`, deterministic
+  KV prefix blocks for `POST /v1/prefill` reuse; see
+  [docs/CARTRIDGES.md](docs/CARTRIDGES.md)).
 - **Strict Dual-Port Isolation:** Hard firewall separating lossless (`:8085`)
   from experimental high-speed tiers (`:8086`) — experimental features fail
   closed on lossless endpoints.
@@ -271,15 +340,15 @@ below.
 
 ```bash
 # Detects OS, arch, and GPU; checks CUDA 13 runtime; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.5.1
+sh install.sh --version v1.6.0
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.5.1 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.6.0 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.5.1 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.6.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -296,7 +365,7 @@ make zig-build && make zig-test
 # Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
 #   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
 #   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
-#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.5.1 .
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.6.0 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
@@ -307,12 +376,54 @@ make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal header
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 21 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 22 host C++20 tests, Zig, Lean 4)
 make preflight
+
+# Build and self-test the standalone C++20 Knowledge Cartridge CLI
+make -C cartridges test
 ```
 
 Run `make help` for all targets. Compiled binaries in `zig/zig-out/bin/`:
 `strata-openai-server`, `strata-tok-check`, and `strata-bench`.
+
+---
+
+## Knowledge Cartridges (`NCRT0002`) & `ORB1` Memory
+
+NeuTR separates **shared curated domain knowledge** from **per-tenant episodic
+session memory** so both can be mounted together without thrashing GPU KV
+prefix caches or mixing trust levels:
+
+| Layer | Format & Scope | Governance & Lifecycle | Prefix Cache & Provenance | Port Support |
+| --- | --- | --- | --- | --- |
+| **Knowledge Cartridges** (`cartridges/`) | Shared, CRC32-verified `.ncrt` binary packs (`NCRT0002`) across all users and sessions | Two-zone: **Zone A** immutable canon (`.proposal.json` on automated edits) + **Zone B** TTL & lift-prunable operational cards | Rendered as a deterministic, score-free `[NEUTR_KV_CARTRIDGE ...]` system block for GPU/RAM/NVMe `RadixCoW` reuse; `PROV_VERIFIED_TOOL` (`1`) | **`:8085` Lossless** (`POST /v1/prefill`, `require_exact_prefix`) **and `:8086` Superluminal** |
+| **`ORB1` Orbital Memory** (`docs/THREE_TIER_ORBITAL.md`) | Per-tenant (`owner_hash`), restart-safe NVMe episodic log (`records.orb1` + circular `ring/seg_*.orb1` + `mmap` `dense.f16`, `10M–100M+` tok) | Intrinsic band-pass write gate, live background auto-ingest, `/pin`, GDPR `/forget`, `/supersede`, `/branch`, `as_of` time travel | Prefix-cache-safe pinned block + per-turn `orbital_delta_recall`; untrusted/recalled provenance (`2` or `5`) enforced on GPU via `d_kv_prov` | **`:8086` Superluminal only** (rejected on `:8085` lossless) |
+
+When used together on `:8086`, place the cartridge's canonical block above
+`ORB1`'s per-session pinned and delta recall blocks:
+
+```text
+1. System Preamble                          (static; RadixCoW GPU KV hit)
+2. [NEUTR_KV_CARTRIDGE ...]                 (shared domain canon, PROV=1; RadixCoW GPU KV hit across turns & tenants)
+3. ORB1 Pinned Session Facts (/pin)         (per-tenant stable invariants, exempt from circular roll-off; RadixCoW hit)
+4. ORB1 Delta Recall (orbital_delta_recall) (per-turn episodic facts from records.orb1; PROV=2/5 via d_kv_prov)
+5. Active User Turn
+```
+
+Because `[NEUTR_KV_CARTRIDGE ...]` omits query-dependent scores and sorts cards
+deterministically by `card_id`, the shared domain KV prefix stays resident in
+`RadixCoW` across every turn and tenant while `ORB1` dynamically injects only
+per-session episodic deltas underneath — and active `:8086` `d_kv_prov`
+provenance bias keeps untrusted recalled chat history separated from curated
+cartridge canon. Run `neutr-cartridge serve` in front of `strata-openai-server`
+(`:8085` or `:8086`) for automatic multi-source routing (`.ncrt` cartridges +
+built-in CODATA 2022 science oracle + local docs BM25 + optional web lookup)
+with live SSE streaming and transparent `ORB1` field pass-through. Both
+subsystems also share the `BAAI/bge-small-en-v1.5` 384-d embedding space
+(`neutr-cartridge --embed-url` and `ORB1`'s pure-Zig in-process embedder). See
+[cartridges/README.md](cartridges/README.md),
+[docs/CARTRIDGES.md](docs/CARTRIDGES.md), and
+[docs/THREE_TIER_ORBITAL.md](docs/THREE_TIER_ORBITAL.md).
 
 ---
 
@@ -344,12 +455,13 @@ PDF, arXiv LaTeX sources, and GitHub Markdown—are indexed in
 - **[docs/papers/non-evicting-kv-and-halting/](docs/papers/non-evicting-kv-and-halting/)** — Non-evicting `MXFP4+KIVI2` KV rescue, diagonal Fisher rank allocation, Weitzman hybrid Bellman adaptive-depth halting, token-0 branching, and calibration.
 
 ```text
-engines/   CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
-zig/       Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
-formal/    6 Lean 4.35 formal specification certificates
-tests/     CUDA, ROCm/HIP, and host C++20 test suites
-tools/     Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
-docs/      Architecture reference, comparison diagrams, and technical report
+engines/     CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
+zig/         Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
+cartridges/  Standalone C++20 Knowledge Cartridge engine (NCRT0002), CLI, and 25 starter packs
+formal/      6 Lean 4.35 formal specification certificates
+tests/       CUDA, ROCm/HIP, and host C++20 test suites
+tools/       Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
+docs/        Architecture reference, cartridge spec, comparison diagrams, and technical reports
 ```
 
 ---
@@ -359,6 +471,13 @@ docs/      Architecture reference, comparison diagrams, and technical report
 NeuTR Engine is original clean-room software, and we owe a huge debt of
 gratitude to the open research, libraries, and engineers whose work inspired
 specific components:
+
+### Neural-to-Runtime Origins & Circuit Foundations
+- **[chenglou/handwired](https://github.com/chenglou/handwired)** (Cheng Lou) —
+  hand-constructed affine and **ReGLU** neural arithmetic circuit primitives
+  that originally inspired NeuTR's neural-to-runtime architecture and sparse
+  ALU circuit foundations (also cited in
+  [docs/papers/neutr-single-graph/](docs/papers/neutr-single-graph/)).
 
 ### Speculative Decoding, Kernels & Serving
 - **[z-lab/dflash](https://github.com/z-lab/dflash)** (Jian Chen, Yesheng Liang,
@@ -389,6 +508,11 @@ specific components:
   on-GPU `WarpPDA`.
 - **andginja (`spark.cu`)** — `sm_121a` DGX Spark cache-hint and bandwidth
   investigations.
+- **[Henry Zhu (`maknee`)](https://maknee.github.io/blog/2025/Maybe-Consider-Putting-Cutlass-In-Your-CUDA-Kernels/)**
+  — reverse-engineering NVIDIA `ptxas`'s `"cutlass"` symbol-name scheduling
+  heuristic, which led directly to our A/B-verified bit-exact NVFP4 prefill and
+  `sm_8x` MMA GEMM speedups across `sm_86`, `sm_89`, `sm_120a`, and `sm_121a`
+  (`nvfp4_tc_kernels.cuh`, `streamk_gemm_kernels.cuh`).
 - **`shardiolabs/recipes`** (`muse-glimmer-1.5-30b-tool-calling-rtx5090`) —
   surfacing Muse Glimmer tool-calling and tokenizer sanitizer edge cases.
 - **Yueyang (Landy) Zhong** (University of Washington) — raising the fused vs.

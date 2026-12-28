@@ -1,0 +1,189 @@
+{
+  "cards": [
+    {
+      "content": "1) Entity Choice: If raising VC/angel SAFEs or issuing employee options, incorporate as a Delaware C-Corp (via Stripe Atlas, Clerky, or startup counsel — NOT an LLC, which creates K-1 tax headaches for VCs and cannot issue ISOs). Standard initial charter: 10,000,000 authorized shares of Common Stock, $0.00001 par value. 2) Founder Vesting: Put EVERY founder (even solo founders!) on 4-year vesting with a 1-year cliff (25% at month 12, then 1/48 monthly) plus double-trigger acceleration (acquisition + termination without cause). Skipping vesting causes catastrophic dead-equity if a co-founder leaves. 3) THE 83(b) ELECTION TRAP (UNFIXABLE!): Within 30 CALENDAR DAYS of purchasing restricted founder stock, EVERY founder must mail a signed IRS Section 83(b) election via USPS Certified Mail with Return Receipt (keep stamped receipt forever!). Missing this 30-day window means paying ordinary income tax on massive paper gains as shares vest at future valuations. 4) PIIA / IP Assignment: Every founder, advisor, and contractor MUST sign a Proprietary Information & Inventions Assignment Agreement (PIIA) transferring all code/patents/brand to the Corp on Day 1 (check prior employer agreements for moonlighting/IP conflicts!). 5) Delaware Franchise Tax Trap: Delaware's default 'Authorized Shares' bill on 10M shares looks like ~$85,000+. ALWAYS recalculate online using the 'Assumed Par Value Capital Method' before March 1 — for an early startup this drops the annual tax to ~$450!",
+      "id": "formation_83b_piia",
+      "immutable": true,
+      "source_uri": "canon://irs-83b-delaware-ccorp-law",
+      "tags": [
+        "incorporation",
+        "delaware",
+        "c-corp",
+        "83(b)",
+        "vesting",
+        "piia",
+        "franchise-tax"
+      ],
+      "topic": "Incorporation, Founder Stock, 83(b) 30-Day Trap & IP Assignment (PIIA)",
+      "zone": 0
+    },
+    {
+      "content": "1) YC Post-Money SAFE Math: Unlike old pre-money SAFEs, post-money SAFEs lock exact ownership BEFORE the priced round: Investor % = Investment / Post-Money Valuation Cap. Example: Raising $1.0M on a $10M post-money cap sells 10.0%; raising ANOTHER $1.0M on a $10M cap sells another 10.0% (total 20% to SAFE holders — ALL dilution from stacked SAFEs falls strictly on founders, NOT earlier SAFE holders!). Track cumulative SAFE dilution in a spreadsheet (or Carta/Pulley) BEFORE signing every check. 2) Watch Out For: (a) MFN (Most Favored Nation) clauses without caps — if you later give anyone a lower cap or discount, MFN holders inherit the best terms retroactively; (b) Pro-rata side letters — reserve only for lead/high-value investors (giving pro-rata to 20 tiny angels slows down Series A); (c) Uncapped SAFEs with high discounts (>20%). 3) Option Pool Shuffle: At your first priced Seed/Series A, investors typically ask for a 10-15% unallocated Employee Option Pool created 'pre-money' (meaning founders bear 100% of the pool dilution). Counter by sizing the pool to a real bottom-up 18-month hiring plan (often 8-10% instead of an arbitrary 15%).",
+      "id": "safe_and_cap_table_math",
+      "immutable": true,
+      "tags": [
+        "safe",
+        "fundraising",
+        "dilution",
+        "cap-table",
+        "option-pool",
+        "mfn",
+        "pro-rata"
+      ],
+      "topic": "Post-Money SAFE Fundraising, Dilution Math & Option Pool Mechanics",
+      "zone": 0
+    },
+    {
+      "content": "1) 409A Valuation Rule: NEVER grant stock options (ISOs/NSOs) without an independent 409A valuation establishing Fair Market Value (FMV) of Common Stock (typically 20-35% of Preferred share price). Granting below FMV triggers brutal IRS Section 409A penalties (immediate tax + 20% penalty + interest on employees!). Renew 409A every 12 months OR immediately after any material financing/term sheet. Every option grant requires formal Board Consent before the vesting start date. 2) Standard Clean Seed/Series A Terms (Accept): 1x non-participating liquidation preference, broad-based weighted-average anti-dilution, 2-founder + 1-investor (3-seat) board at Seed or 2-founder + 2-investor + 1-independent (5-seat) at Series A, standard protective provisions. 3) Toxic Term Sheet Red Flags (Push Back / Walk Away): Participating preferred ('double-dip'), >1x liquidation preference, full-ratchet anti-dilution, cumulative accruing dividends, investor board majority at Seed, or redemption rights.",
+      "id": "409a_and_term_sheet_red_flags",
+      "immutable": true,
+      "source_uri": "canon://irs-409a-nvca-terms",
+      "tags": [
+        "409a",
+        "options",
+        "iso",
+        "nso",
+        "term-sheet",
+        "liquidation-preference",
+        "board"
+      ],
+      "topic": "409A Valuations, Equity Grants & Priced Term Sheet Red Flags",
+      "zone": 0
+    },
+    {
+      "content": "1) Corporate Veil & Banking: Open a dedicated corporate bank account (Mercury, Brex, SVB/First Citizens) using your EIN immediately upon incorporation. NEVER pay personal expenses from the corp account or mix personal funds — commingling lets creditors 'pierce the corporate veil' and sue founders personally. Keep >$250K in FDIC-swept treasury accounts (T-bills) for safety + yield. 2) Burn & Runway Discipline: Gross Burn = total monthly cash out; Net Burn = Gross Burn - monthly cash collected; Runway = Cash Balance / Net Burn. Start raising your next round with AT LEAST 9 months of runway left (raising takes 3-6 months!). Know whether you are 'default alive' or 'default dead'. 3) Bookkeeping & Tax Calendar: Use accrual-basis GAAP bookkeeping (Pilot, Puzzle, Bench, or startup CPA) from day one. Mandatory US filings: Federal Form 1120 (due April 15; file extension Form 7004 if needed), Delaware Annual Report + Franchise Tax (due March 1 — use Assumed Par Value method!), state foreign qualification & franchise taxes wherever you have W-2 employees or physical offices, Form 1099-NEC by Jan 31 for US contractors paid >=$600 (collect W-9 BEFORE paying any invoice!). 4) Free Cash — R&D Payroll Tax Credit: Qualified small businesses (<5 years with gross receipts, <$5M receipts) building software/AI/hardware can claim up to $500,000/year in Federal R&D Tax Credits directly against employer FICA payroll taxes! Coordinate with a startup CPA on Section 174 R&D capitalization rules.",
+      "id": "banking_finance_taxes_runway",
+      "immutable": true,
+      "tags": [
+        "banking",
+        "accounting",
+        "burn",
+        "runway",
+        "taxes",
+        "rd-credit",
+        "1120",
+        "payroll"
+      ],
+      "topic": "Corporate Banking, Accounting, Runway Math & Startup Tax Credits",
+      "zone": 0
+    },
+    {
+      "content": "1) Hiring Your First 10 People: Hire missionaries with high agency who ship end-to-end, NOT big-company specialists who need PMs/infra teams. Write a concrete 1-page Scorecard (3-5 measurable 90-day outcomes) BEFORE posting. Use paid work-sample projects (2-4 hours or 1-week paid trial on a real isolated task) over abstract LeetCode trivia. Always do back-channel reference checks ('Would you enthusiastically rehire them for your own startup tomorrow?'). 2) W-2 vs 1099 Misclassification: If you dictate someone's hours, tools, and full-time workflow, they are a W-2 employee, NOT a 1099 contractor — misclassifying triggers huge back-tax & penalty bills. Register for state payroll withholding & unemployment accounts BEFORE paying a W-2 employee in a new state (Gusto or Rippling automates W-2 payroll, I-9 verification within 3 business days of start, and state tax filings). 3) Framing Equity Offers: Always show total shares, % of fully diluted cap table, 409A strike price, last preferred price, 4-yr/1-yr cliff vesting, and post-termination exercise window (standard 90 days; consider extending for tenured early hires). 4) Managing & Firing Cleanly: In a <15 person company, one low-output or toxic hire slows everyone by 30%. Give direct, written feedback early; if performance doesn't turn around in 2-4 weeks, part ways swiftly, respectfully, with a clean severance agreement + general release (reviewed by employment counsel) and immediate revocation of repo/cloud/bank access.",
+      "id": "hiring_payroll_and_people_ops",
+      "immutable": true,
+      "tags": [
+        "hiring",
+        "payroll",
+        "gusto",
+        "rippling",
+        "contractors",
+        "firing",
+        "culture",
+        "offers"
+      ],
+      "topic": "First 10 Hires, Payroll Compliance, Equity Offers & Firing Cleanly",
+      "zone": 0
+    },
+    {
+      "content": "1) Founder-Led Sales Funnel: Do NOT hire a VP of Sales before founders close the first 10-20 paying customers yourself (nobody understands the product/objections better). Flow: Discovery (find an urgent, budgeted pain with an economic buyer) -> Design Partner LOI / Paid Pilot (60-90 days, $10K-$50K, explicit written conversion criteria -> NEVER do open-ended free pilots!) -> Annual MSA + Order Form (auto-renew, Net-30 payment upfront!). 2) Pricing & SaaS/AI Unit Economics: Price on customer value (ROI / headcount saved / compute replaced), NOT cost-plus. Track ACV (Annual Contract Value), Gross Margin (target >75% SaaS, >60-70% AI infra; local-first inference hardware has massive gross-margin advantage!), CAC Payback (<12 months), and Net Dollar Retention (>110%). 3) MSA Redlining Essentials (Save $20K in Legal Fees): Standard startup positions: (a) Limitation of Liability cap = 12 months of fees paid (super-cap 2x only for data breach/IP indemnity if forced — NEVER accept unlimited liability!); (b) Customer owns their raw inputs & outputs; Company owns platform, weights, models, and aggregated non-identifying telemetry; (c) Mutual confidentiality (3-5 years); (d) No free source-code escrow or custom feature ownership ('work for hire' trap — always keep IP of features you build!). Always attach a clean DPA (Data Processing Addendum) for enterprise privacy review.",
+      "id": "enterprise_sales_contracts_pricing",
+      "immutable": true,
+      "tags": [
+        "sales",
+        "enterprise",
+        "pricing",
+        "msa",
+        "dpa",
+        "pilot",
+        "loi",
+        "redlining"
+      ],
+      "topic": "Founder-Led Enterprise Sales, Pilots, Pricing & MSA Contract Redlining",
+      "zone": 0
+    },
+    {
+      "content": "1) SOC 2 Fast-Track: Enterprise procurement blocks deals without SOC 2. Start SOC 2 Type I as soon as you have your first serious enterprise pipeline (~4-8 weeks with Vanta or Drata + an auditor, ~$10K-$20K total), then roll directly into a 3-month observation window for SOC 2 Type II. Core controls: SSO/MFA everywhere, GitHub branch protection + PR review, encrypted DBs/backups, MDM on company laptops, vendor security review, incident response policy, and background checks on hires. For local/on-prem deployments (on-prem workstations), highlight zero third-party data egress — this dramatically shrinks customer InfoSec review! 2) Mandatory Insurance Stack (via Vouch, Embroker, or Founder Shield): Buy BEFORE signing enterprise MSAs or taking institutional board seats: (a) D&O (Directors & Officers) — protects founders' personal assets from shareholder/regulatory claims (required by VCs at priced rounds); (b) Tech E&O + Cyber Liability ($1M-$5M aggregate — required by virtually every enterprise MSA); (c) Commercial General Liability (CGL) + Business Personal Property; (d) Statutory Workers' Compensation (legally mandatory in almost every state the day you hire W-2 #1!).",
+      "id": "security_compliance_insurance",
+      "immutable": true,
+      "tags": [
+        "soc2",
+        "insurance",
+        "d&o",
+        "cyber",
+        "e&o",
+        "compliance",
+        "gdpr",
+        "hipaa"
+      ],
+      "topic": "Enterprise Security Readiness (SOC 2) & Mandatory Startup Insurance",
+      "zone": 0
+    },
+    {
+      "content": "1) Weekly Execution Cadence: Run a tight 30-minute Monday metrics & priorities review tracking 1 North Star metric (e.g., Weekly Active Paid Workloads or Net New ARR) + 3-5 leading input metrics (demos booked, pipeline added, P0 bugs, benchmark lift). Every major initiative has ONE directly responsible individual (DRI) and a binary Friday ship date. 2) Monthly 1-Page Investor Update (Highest-ROI Habit): Send on the 1st week of every month to ALL investors & key advisors, good months AND bad months! Exact template: (a) TL;DR (3 bullets); (b) Key Metrics Table (Cash, Net Burn, Runway, Revenue/ARR, Pipeline, Key Product KPI); (c) Wins; (d) Challenges/Lowlights (honesty builds massive trust when you need a bridge or intro!); (e) Specific Asks (exact customer intros, candidate profiles, advice). 3) Corporate Governance Hygiene: Keep a clean Data Room updated monthly (Charter, Bylaws, Board Consents, Cap Table, signed SAFEs, all signed PIIAs & 83(b) receipts, 409A report, Financials, Customer MSAs, Insurance COIs). When Series A due diligence hits, a spotless data room closes the wire weeks faster.",
+      "id": "operating_cadence_and_investors",
+      "immutable": true,
+      "tags": [
+        "cadence",
+        "investor-update",
+        "board",
+        "metrics",
+        "okrs",
+        "governance"
+      ],
+      "topic": "Weekly Operating Cadence, Monthly Investor Updates & Board Hygiene",
+      "zone": 0
+    },
+    {
+      "content": "DAYS 1-7 (Foundation): Incorporate DE C-Corp -> Obtain IRS EIN -> Issue founder stock with 4-yr/1-yr cliff vesting -> Sign ALL PIIAs -> Mail IRS 83(b) elections via USPS Certified Mail (DEADLINE: 30 DAYS!) -> Open corporate bank account & fund founder stock purchase from personal bank accounts (proves consideration!). DAYS 8-30 (Ops & Legal Hygiene): Set up cap table (Carta/Pulley) -> Set up accrual bookkeeping + payroll (Gusto/Rippling) before W-2 #1 -> Buy CGL + Tech E&O/Cyber + Workers' Comp (and D&O upon institutional raise) -> File state foreign qualification where founders reside -> Set up SSO/MFA/password manager & GitHub branch protection. DAYS 31-90 (Revenue & Product Velocity): Talk to 30-50 target buyers -> Close 3-5 paid design-partner pilots with crisp conversion criteria -> Ship weekly measurable product releases -> Send monthly 1-page Investor Update #1 & #2 -> Keep Delaware March 1 Assumed Par Value tax & April 15 Form 1120 on calendar -> Build SOC 2 Type I foundation as enterprise pipeline grows. Reminder: always have qualified startup legal counsel and a CPA review final formation, equity, tax, and enterprise contract filings.",
+      "id": "first_90_days_checklist",
+      "immutable": true,
+      "tags": [
+        "checklist",
+        "day-1",
+        "90-days",
+        "roadmap",
+        "launch"
+      ],
+      "topic": "First-Time Founder Day-1 to Day-90 Master Execution Checklist",
+      "zone": 0
+    }
+  ],
+  "description": "Everything a first-time technical founder needs to incorporate, manage equity/SAFEs/409A, run finance/taxes/payroll, close enterprise contracts, hire & fire cleanly, stay SOC2/insurance compliant, and operate a company from Day 1 through Series A. Always confirm final legal/tax filings with licensed startup counsel and a CPA.",
+  "id": "startup-founder-os",
+  "keywords": [
+    "startup",
+    "company",
+    "founder",
+    "delaware",
+    "c-corp",
+    "llc",
+    "83(b)",
+    "83b",
+    "vesting",
+    "piia",
+    "safe",
+    "cap table",
+    "409a",
+    "seed",
+    "series a",
+    "term sheet",
+    "runway",
+    "burn",
+    "taxes",
+    "payroll",
+    "franchise tax",
+    "enterprise",
+    "msa",
+    "soc2",
+    "hiring",
+    "equity",
+    "insurance",
+    "board",
+    "investor update",
+    "d&o",
+    "pricing"
+  ],
+  "provenance_tag": 1,
+  "title": "First-Time Startup & Company Operating System (0 to Series A Complete Playbook)",
+  "version": "1.0.0"
+}

@@ -5979,7 +5979,12 @@ struct StrataSpecDevLoop {
         ctx = OvlHookCtx{d_ctl_, E_.d_step_toks, &E_.df2, M_full, ovl_map_en_, ovl_tree_en_, ovl_map_tau_, 0, nullptr, true};
         if (cudaGraphConditionalHandleCreate(&ctx.h_ovl, root_g, 0, 0) != cudaSuccess) return false;
         CUDA_CHECK(cudaStreamSynchronize(E_.df2_proj_stream));
-        if (cudaStreamBeginCapture(E_.df2_proj_stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+        CudaCaptureScopeGuard ovl_cap_guard(E_.df2_proj_stream);
+        if (cudaStreamBeginCapture(E_.df2_proj_stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+        ovl_cap_guard.active = true;
         const SlotSpecParams* ovl_sp = nullptr;
         float*   ovl_dq = nullptr;
         int32_t* ovl_qi = nullptr;
@@ -6012,7 +6017,11 @@ struct StrataSpecDevLoop {
             nullptr, nullptr, ovl_sp, ovl_dq, ovl_qi, ovl_qp,
             eff_ovl_tree, ovl_adq, ovl_aqi, ovl_aqp,
             (ovl_map_en_ != 0) ? &d_ctl_->ovl_alt_pack : nullptr);
-        if (cudaStreamEndCapture(E_.df2_proj_stream, &ctx.g_ovl_body) != cudaSuccess || ctx.g_ovl_body == nullptr) {
+        const cudaError_t ovl_end = cudaStreamEndCapture(E_.df2_proj_stream, &ctx.g_ovl_body);
+        ovl_cap_guard.active = false;
+        if (ovl_end != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || ctx.g_ovl_body == nullptr) {
+          if (ctx.g_ovl_body) { cudaGraphDestroy(ctx.g_ovl_body); ctx.g_ovl_body = nullptr; }
+          (void)cudaGetLastError();
           return false;
         }
         E_.df2.ovl_draft_hook = cb;
@@ -6153,8 +6162,13 @@ struct StrataSpecDevLoop {
         if (direct_cap) {
           // Capture directly into target_g to avoid nested child-graph wrapper overhead inside SWITCH/WHILE.
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
+          CudaCaptureScopeGuard pre_cap_guard(E.stream);
           if (cudaStreamBeginCaptureToGraph(E.stream, target_g, nullptr, nullptr, 0,
-                                            cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+                                            cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+          }
+          pre_cap_guard.active = true;
           emit_pre();
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           unsigned long long cid = 0;
@@ -6166,13 +6180,29 @@ struct StrataSpecDevLoop {
             cur_deps.assign(cd, cd + cnd);
           }
           cudaGraph_t cap_pre = nullptr;
-          if (cudaStreamEndCapture(E.stream, &cap_pre) != cudaSuccess || cur_deps.empty()) return false;
+          const cudaError_t pre_end = cudaStreamEndCapture(E.stream, &cap_pre);
+          pre_cap_guard.active = false;
+          if (pre_end != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || cur_deps.empty()) {
+            (void)cudaGetLastError();
+            return false;
+          }
         } else {
           cudaGraph_t g_pre = nullptr;
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
-          if (cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+          CudaCaptureScopeGuard pre_cap_guard(E.stream);
+          if (cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+          }
+          pre_cap_guard.active = true;
           emit_pre();
-          if (cudaStreamEndCapture(E.stream, &g_pre) != cudaSuccess || g_pre == nullptr) return false;
+          const cudaError_t pre_end = cudaStreamEndCapture(E.stream, &g_pre);
+          pre_cap_guard.active = false;
+          if (pre_end != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || g_pre == nullptr) {
+            if (g_pre) cudaGraphDestroy(g_pre);
+            (void)cudaGetLastError();
+            return false;
+          }
 
           cudaGraphNode_t n_pre = nullptr;
           if (cudaGraphAddChildGraphNode(&n_pre, target_g, nullptr, 0, g_pre) != cudaSuccess) {
@@ -6222,10 +6252,13 @@ struct StrataSpecDevLoop {
             }
             Qwen38Engine::HdShortFbGraphGuard fb_guard(E, g);  // [Wave 12 / W12-A+B] arms cudaGraphCondTypeIf(h_short_fb) on root graph g!
             CUDA_CHECK(cudaStreamSynchronize(E.stream));
+            CudaCaptureScopeGuard l12_cap_guard(E.stream);
             if (cudaStreamBeginCaptureToGraph(E.stream, np_l12.conditional.phGraph_out[bi],
                                               nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+              (void)cudaGetLastError();
               return false;
             }
+            l12_cap_guard.active = true;
             if (l20_act) {
               // Layers 12..19 on compacted m_eff rows (l20_split_mode=4) + L20 probe!
               E.enqueue_cuda_forward_batch(m_eff, 5, true, false, true, m_eff, 0, false, 0,
@@ -6258,8 +6291,12 @@ struct StrataSpecDevLoop {
             }
             cudaGraph_t cap_sw = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(E.stream, &cap_sw);
+            l12_cap_guard.active = false;
             ovl_arm.disarm();
-            if (ce != cudaSuccess || (arm_ovl && !ovl_arm.ctx.ok)) return false;
+            if (ce != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || (arm_ovl && !ovl_arm.ctx.ok)) {
+              (void)cudaGetLastError();
+              return false;
+            }
           }
           cur_deps.assign(1, n_l12_sw);
         }
@@ -6303,10 +6340,13 @@ struct StrataSpecDevLoop {
             }
             Qwen38Engine::HdShortFbGraphGuard fb_guard(E, g);  // [Wave 12 / W12-A+B] arms cudaGraphCondTypeIf(h_short_fb) on root graph g!
             CUDA_CHECK(cudaStreamSynchronize(E.stream));
+            CudaCaptureScopeGuard l20_cap_guard(E.stream);
             if (cudaStreamBeginCaptureToGraph(E.stream, np_l20.conditional.phGraph_out[bi],
                                               nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+              (void)cudaGetLastError();
               return false;
             }
+            l20_cap_guard.active = true;
             // Layers 20..39 + lm_head (7=shortlist-direct, 8/9=fused-sampled-topk, 4=full+HD-pass1/sampled, 5=fused-greedy) on ONLY compacted m_eff rows!
             Df2OvlWaitGuard ovl_wait_g(E);
             E.enqueue_cuda_forward_batch(m_eff, ver_lm_mode_sw, true, false, true, m_eff, 0, false, 0,
@@ -6364,8 +6404,12 @@ struct StrataSpecDevLoop {
             ovl_wait_g.wait_now();
             cudaGraph_t cap_sw = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(E.stream, &cap_sw);
+            l20_cap_guard.active = false;
             ovl_arm.disarm();
-            if (ce != cudaSuccess || (arm_ovl && !ovl_arm.ctx.ok)) return false;
+            if (ce != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || (arm_ovl && !ovl_arm.ctx.ok)) {
+              (void)cudaGetLastError();
+              return false;
+            }
           }
           cur_deps.assign(1, n_l20_sw);
         }
@@ -6465,17 +6509,39 @@ struct StrataSpecDevLoop {
         if (direct_cap) {
           // Capture directly into target_g to avoid nested child-graph wrapper overhead inside SWITCH/WHILE.
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
+          CudaCaptureScopeGuard post_cap_guard(E.stream);
           if (cudaStreamBeginCaptureToGraph(E.stream, target_g, cur_deps.data(), nullptr, cur_deps.size(),
-                                            cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+                                            cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+          }
+          post_cap_guard.active = true;
           emit_post();
           cudaGraph_t cap_post = nullptr;
-          return (cudaStreamEndCapture(E.stream, &cap_post) == cudaSuccess);
+          const cudaError_t post_end = cudaStreamEndCapture(E.stream, &cap_post);
+          post_cap_guard.active = false;
+          if (post_end != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+          }
+          return true;
         } else {
           cudaGraph_t g_post = nullptr;
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
-          if (cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+          CudaCaptureScopeGuard post_cap_guard(E.stream);
+          if (cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+          }
+          post_cap_guard.active = true;
           emit_post();
-          if (cudaStreamEndCapture(E.stream, &g_post) != cudaSuccess || g_post == nullptr) return false;
+          const cudaError_t post_end = cudaStreamEndCapture(E.stream, &g_post);
+          post_cap_guard.active = false;
+          if (post_end != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || g_post == nullptr) {
+            if (g_post) cudaGraphDestroy(g_post);
+            (void)cudaGetLastError();
+            return false;
+          }
           cudaGraphNode_t n_post = nullptr;
           const bool ok_post = (cudaGraphAddChildGraphNode(&n_post, target_g, cur_deps.data(), cur_deps.size(), g_post) == cudaSuccess);
           cudaGraphDestroy(g_post);
@@ -6492,9 +6558,12 @@ struct StrataSpecDevLoop {
       }
       Qwen38Engine::HdShortFbGraphGuard fb_guard(E, g);  // [Wave 12 / W12-A] arms cudaGraphCondTypeIf(h_short_fb) on root graph g!
       CUDA_CHECK(cudaStreamSynchronize(E.stream));
+      CudaCaptureScopeGuard br_cap_guard(E.stream);
       if (cudaStreamBeginCaptureToGraph(E.stream, target_g, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void)cudaGetLastError();
         return false;
       }
+      br_cap_guard.active = true;
 
       // 2a. DFlash2 parallel block-diffusion draft (W2 96K + exact NVFP4 rescore + 4-branch Sequoia/CoactTree!)
       if (include_draft) {
@@ -6718,8 +6787,13 @@ struct StrataSpecDevLoop {
 
       cudaGraph_t cap = nullptr;
       const cudaError_t ce = cudaStreamEndCapture(E.stream, &cap);
+      br_cap_guard.active = false;
       ovl_arm.disarm();
-      return (ce == cudaSuccess && (!can_ovl_br || ovl_arm.ctx.ok));
+      if (ce != cudaSuccess || detail_cap::capture_err_tls() != cudaSuccess || (can_ovl_br && !ovl_arm.ctx.ok)) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      return true;
     };
 
     bool cap_ok = false;
@@ -6756,8 +6830,10 @@ struct StrataSpecDevLoop {
         cudaGraphNode_t n_if_draft = nullptr;
         if (dl_graph_add_node(&n_if_draft, body, n_draft_dep ? &n_draft_dep : nullptr, n_draft_dep ? 1 : 0, &np_id) == cudaSuccess) {
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
+          CudaCaptureScopeGuard id_cap_guard(E.stream);
           if (cudaStreamBeginCaptureToGraph(E.stream, np_id.conditional.phGraph_out[0],
                                             nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            id_cap_guard.active = true;
             E.df2.enqueue_draft_batch(
                 E.cublas, 1, K, E.tok_embd, df_lm, df_vmap,
                 E.d_slot_spec_params, nullptr, 0, 0,
@@ -6767,10 +6843,16 @@ struct StrataSpecDevLoop {
                 nullptr, hop2_selfkv_on, nullptr, nullptr, nullptr,
                 wide_tree_s16_on, sdl_s12_enabled());
             cudaGraph_t cap_d = nullptr;
-            if (cudaStreamEndCapture(E.stream, &cap_d) == cudaSuccess) {
+            const cudaError_t id_end = cudaStreamEndCapture(E.stream, &cap_d);
+            id_cap_guard.active = false;
+            if (id_end == cudaSuccess && detail_cap::capture_err_tls() == cudaSuccess) {
               n_pre_choose = n_if_draft;
               top_ok = true;
+            } else {
+              (void)cudaGetLastError();
             }
+          } else {
+            (void)cudaGetLastError();
           }
         }
         if (top_ok && gpu_sfx_on) {
@@ -6860,8 +6942,10 @@ struct StrataSpecDevLoop {
         if (direct_cap) {
           // Capture directly into WHILE body graph to avoid child-graph wrapper overhead across iterations.
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
+          CudaCaptureScopeGuard dr_cap_guard(E.stream);
           if (cudaStreamBeginCaptureToGraph(E.stream, body, nullptr, nullptr, 0,
                                             cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            dr_cap_guard.active = true;
             emit_draft();
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             unsigned long long cid = 0;
@@ -6873,23 +6957,38 @@ struct StrataSpecDevLoop {
               pre_choose_deps.assign(cd, cd + cnd);
             }
             cudaGraph_t cap_d = nullptr;
-            if (cudaStreamEndCapture(E.stream, &cap_d) == cudaSuccess && !pre_choose_deps.empty()) {
+            const cudaError_t dr_end = cudaStreamEndCapture(E.stream, &cap_d);
+            dr_cap_guard.active = false;
+            if (dr_end == cudaSuccess && detail_cap::capture_err_tls() == cudaSuccess && !pre_choose_deps.empty()) {
               top_ok = true;
+            } else {
+              (void)cudaGetLastError();
             }
+          } else {
+            (void)cudaGetLastError();
           }
         } else {
           cudaGraph_t g_draft = nullptr;
           CUDA_CHECK(cudaStreamSynchronize(E.stream));
+          CudaCaptureScopeGuard dr_cap_guard(E.stream);
           if (cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            dr_cap_guard.active = true;
             emit_draft();
-            if (cudaStreamEndCapture(E.stream, &g_draft) == cudaSuccess && g_draft != nullptr) {
+            const cudaError_t dr_end = cudaStreamEndCapture(E.stream, &g_draft);
+            dr_cap_guard.active = false;
+            if (dr_end == cudaSuccess && detail_cap::capture_err_tls() == cudaSuccess && g_draft != nullptr) {
               cudaGraphNode_t n_draft = nullptr;
               if (cudaGraphAddChildGraphNode(&n_draft, body, nullptr, 0, g_draft) == cudaSuccess) {
                 pre_choose_deps.assign(1, n_draft);
                 top_ok = true;
               }
               cudaGraphDestroy(g_draft);
+            } else {
+              if (g_draft) cudaGraphDestroy(g_draft);
+              (void)cudaGetLastError();
             }
+          } else {
+            (void)cudaGetLastError();
           }
         }
       }
@@ -6925,8 +7024,10 @@ struct StrataSpecDevLoop {
               dl_graph_add_node(&n_if_h2, body, &n_h2_eval, 1, &np_h2) == cudaSuccess) {
             const int32_t k_hop2 = std::max<int32_t>(1, std::min<int32_t>(7, E.df2.cfg.block_size - 1));
             CUDA_CHECK(cudaStreamSynchronize(E.stream));
+            CudaCaptureScopeGuard h2_cap_guard(E.stream);
             if (cudaStreamBeginCaptureToGraph(E.stream, np_h2.conditional.phGraph_out[0],
                                               nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+              h2_cap_guard.active = true;
               if (is_sampled) {
                 k_sampled_trust_burst_save_prefix<<<1, 64, 0, E.stream>>>(
                     E.df2.d_b_drafts_out, E.df2.d_b_draft_q, E.df2.d_b_q_ids, E.df2.d_b_q_probs,
@@ -6969,12 +7070,16 @@ struct StrataSpecDevLoop {
                     E.df2.d_b_draft_q, E.df2.d_b_q_ids, E.df2.d_b_q_probs, k_hop2);
               }
               cudaGraph_t cap_h2 = nullptr;
-              if (cudaStreamEndCapture(E.stream, &cap_h2) == cudaSuccess) {
+              const cudaError_t h2_end = cudaStreamEndCapture(E.stream, &cap_h2);
+              h2_cap_guard.active = false;
+              if (h2_end == cudaSuccess && detail_cap::capture_err_tls() == cudaSuccess) {
                 pre_choose_deps.assign(1, n_if_h2);
               } else {
+                (void)cudaGetLastError();
                 top_ok = false;
               }
             } else {
+              (void)cudaGetLastError();
               top_ok = false;
             }
           } else {
@@ -7009,8 +7114,10 @@ struct StrataSpecDevLoop {
               dl_graph_add_node(&n_if_tb, body, &n_tb_eval, 1, &np_tb) == cudaSuccess) {
             const int32_t tb_k = std::max<int32_t>(K + 1, std::min<int32_t>(kSdlMaxExtK, E.hd_spec_rt.cfg.trust_burst_k));
             CUDA_CHECK(cudaStreamSynchronize(E.stream));
+            CudaCaptureScopeGuard tb_cap_guard(E.stream);
             if (cudaStreamBeginCaptureToGraph(E.stream, np_tb.conditional.phGraph_out[0],
                                               nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+              tb_cap_guard.active = true;
               if (is_sampled) {
                 k_sampled_trust_burst_save_prefix<<<1, 64, 0, E.stream>>>(
                     E.df2.d_b_drafts_out, E.df2.d_b_draft_q, E.df2.d_b_q_ids, E.df2.d_b_q_probs,
@@ -7036,12 +7143,16 @@ struct StrataSpecDevLoop {
                     d_ctl, E.df2.d_b_drafts_out, E.df2.d_b_n_valid, E.df2.d_b_draft_q, K, tb_k);
               }
               cudaGraph_t cap_tb = nullptr;
-              if (cudaStreamEndCapture(E.stream, &cap_tb) == cudaSuccess) {
+              const cudaError_t tb_end = cudaStreamEndCapture(E.stream, &cap_tb);
+              tb_cap_guard.active = false;
+              if (tb_end == cudaSuccess && detail_cap::capture_err_tls() == cudaSuccess) {
                 pre_choose_deps.assign(1, n_if_tb);
               } else {
+                (void)cudaGetLastError();
                 top_ok = false;
               }
             } else {
+              (void)cudaGetLastError();
               top_ok = false;
             }
           } else {
@@ -7225,8 +7336,8 @@ struct StrataSpecDevLoop {
     g = nullptr;
 
     auto res = graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, cur_l20_wh, cur_l12_wh, cur_l0_sig, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, cur_sampled_ovl_q, cur_sampled_tb_q, cur_sampled_alt_q, cur_hd_eps, cur_hd_tbp, ++lru_clock, cur_gm_arena});
-    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured conditional WHILE graph (K=%d, S=%d, T=%d, tree=%d, max_br=%d, sampled=%d, fused_topk=%d, adapt_k=%d, s12=%d, l12=%d, l20=%d, ovl=%d, ovl_map=%d, hop2=%d, selfkv=%d, wtree=%d, inj_pad=%d, df_v=%d, dyn_ctx=%d, gpu_sfx=%d, cpu_hint=%d, hd_len=%d, hd_sb=%d, hd_short=%d, hd_tb=%d, direct_cap=%d)\n",
-            K, S, T, tree_mode, eff_max_tree_br, is_sampled ? 1 : 0, fused_topk_mode, adapt_mode, sdl_s12_enabled() ? 1 : 0, l12_on ? 1 : 0, l20_on ? 1 : 0, ovl_draft_on ? 1 : 0, ovl_map_on ? 1 : 0, hop2_cascade_on ? 1 : 0, hop2_selfkv_on ? 1 : 0, wide_tree_s16_on ? 1 : 0, inj_pad, df_lm.rows, dyn_on ? 1 : 0, gpu_sfx_on ? 1 : 0, cpu_hint_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_sampled_boost_on ? 1 : 0, hd_short_direct ? 1 : 0, hd_trust_burst_on ? 1 : 0, direct_cap ? 1 : 0);
+    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured conditional WHILE graph (K=%d, S=%d, T=%d, lm_qt=%d, tree=%d, max_br=%d, sampled=%d, fused_topk=%d, adapt_k=%d, s12=%d, l12=%d, l20=%d, ovl=%d, ovl_map=%d, hop2=%d, selfkv=%d, wtree=%d, inj_pad=%d, df_v=%d, dyn_ctx=%d, gpu_sfx=%d, cpu_hint=%d, hd_len=%d, hd_sb=%d, hd_short=%d, hd_tb=%d, direct_cap=%d)\n",
+            K, S, T, E.lm_head.qtype, tree_mode, eff_max_tree_br, is_sampled ? 1 : 0, fused_topk_mode, adapt_mode, sdl_s12_enabled() ? 1 : 0, l12_on ? 1 : 0, l20_on ? 1 : 0, ovl_draft_on ? 1 : 0, ovl_map_on ? 1 : 0, hop2_cascade_on ? 1 : 0, hop2_selfkv_on ? 1 : 0, wide_tree_s16_on ? 1 : 0, inj_pad, df_lm.rows, dyn_on ? 1 : 0, gpu_sfx_on ? 1 : 0, cpu_hint_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_sampled_boost_on ? 1 : 0, hd_short_direct ? 1 : 0, hd_trust_burst_on ? 1 : 0, direct_cap ? 1 : 0);
     return &res.first->second;
 #endif
   }
@@ -7539,10 +7650,13 @@ struct StrataSpecDevLoop {
     {
       Qwen38Engine::HdShortFbGraphGuard fb_guard(E, g);  // [Wave 12 / W12-A] arms cudaGraphCondTypeIf(h_short_fb) on root graph g!
       CUDA_CHECK(cudaStreamSynchronize(E.stream));
+      CudaCaptureScopeGuard batch_cap_guard(E.stream);
       if (cudaStreamBeginCaptureToGraph(E.stream, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void)cudaGetLastError();
         cudaGraphDestroy(g);
         return nullptr;
       }
+      batch_cap_guard.active = true;
 
       E.df2.enqueue_draft_batch(
           E.cublas, B, K, E.tok_embd, df_lm, df_vmap,
@@ -7670,6 +7784,13 @@ struct StrataSpecDevLoop {
 
       cudaGraph_t captured = nullptr;
       cap_end_err = cudaStreamEndCapture(E.stream, &captured);
+      batch_cap_guard.active = false;
+      if (detail_cap::capture_err_tls() != cudaSuccess) {
+        cap_end_err = detail_cap::capture_err_tls();
+      }
+      if (cap_end_err != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
     }
     cudaError_t inst_err_b = cudaSuccess;
     int32_t inst_res_b = 0;
@@ -7722,10 +7843,30 @@ struct StrataSpecDevLoop {
     cudaGraphDestroy(g);
     g = nullptr;
     auto res = batch_graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, nullptr, nullptr, nullptr, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, nullptr, nullptr, nullptr, 0.0f, 0.0f, ++lru_clock, cur_gm_arena});
-    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured BATCHED conditional WHILE graph (B=%d, K=%d, S=%d, M=%d, T=%d, df_v=%d, dyn_ctx=%d, batch_sfx=%d, hd_len=%d, hd_short=%d)\n",
-            B, K, S, M_tot, T, df_lm.rows, dyn_on ? 1 : 0, batch_sfx_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_short_direct ? 1 : 0);
+    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured BATCHED conditional WHILE graph (B=%d, K=%d, S=%d, M=%d, T=%d, lm_qt=%d, df_v=%d, dyn_ctx=%d, batch_sfx=%d, hd_len=%d, hd_short=%d)\n",
+            B, K, S, M_tot, T, E.lm_head.qtype, df_lm.rows, dyn_on ? 1 : 0, batch_sfx_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_short_direct ? 1 : 0);
     return &res.first->second;
 #endif
+  }
+
+  static inline bool lm_head_supports_fused_greedy(const Qwen38Engine& E) {
+    if (!E.d_flm_val || !E.d_hc_gate) return false;
+    if (E.lm_head.qtype == GGML_NVFP4) return true;
+#ifndef STRATA_HIP_AMD
+    if (E.lm_head.qtype == GGML_BF16 && E.lm_head.p5_bf16_active == 0u &&
+        E.lm_head.cols == E.cfg.hidden &&
+        E.lm_head.row_bytes == E.lm_head.cols * 2 &&
+        (E.lm_head.cols & 63) == 0 &&
+        (reinterpret_cast<uintptr_t>(E.lm_head.ptr) & 15) == 0) {
+      return true;
+    }
+#endif
+    return false;
+  }
+
+  static inline bool lm_head_supports_devloop_greedy(const Qwen38Engine& E) {
+    if (lm_head_supports_fused_greedy(E)) return true;
+    return (E.lm_head.qtype == GGML_BF16 && E.d_logits != nullptr);
   }
 
   // Returns >0 tokens emitted, 0 if SAM hit / fallback requested, <0 on error/ineligible.
@@ -7751,7 +7892,7 @@ struct StrataSpecDevLoop {
                        !E.d_ver_row_q_ids || !E.d_ver_row_q_probs)) {
       return -1;
     }
-    if (!is_sampled && !async_gram_on && (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate)) return -1;
+    if (!is_sampled && !async_gram_on && !lm_head_supports_devloop_greedy(E)) return -1;
     const bool hd_lenient_rb =
         (!async_gram_on && !is_sampled && E.hd_spec_rt.cfg.is_lenient_active() &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
@@ -8259,7 +8400,7 @@ struct StrataSpecDevLoop {
           M_tot > E.gm_rt.layout.max_packed_rows) {
         return -1;
       }
-    } else if (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate) {
+    } else if (!lm_head_supports_devloop_greedy(E)) {
       return -1;
     }
     const bool hd_lenient_bb =
@@ -8534,9 +8675,11 @@ struct SparseSelfSpecState {
   cudaGraph_t     draft_graph[2]{};
   cudaGraphExec_t draft_exec[2]{};
   int32_t         draft_k_exp[2]{};
+  bool            draft_cap_failed[2]{};
   cudaGraph_t     ver_graph[2][kMaxVerifyM + 1]{};
   cudaGraphExec_t ver_exec[2][kMaxVerifyM + 1]{};
   bool            ver_graph_df2[2][kMaxVerifyM + 1]{};
+  bool            ver_cap_failed[2][kMaxVerifyM + 1]{};
 
   int64_t total_steps = 0;
   int64_t total_drafted = 0;
@@ -8563,10 +8706,12 @@ struct SparseSelfSpecState {
       if (draft_exec[i])  { cudaGraphExecDestroy(draft_exec[i]); draft_exec[i] = nullptr; }
       if (draft_graph[i]) { cudaGraphDestroy(draft_graph[i]);    draft_graph[i] = nullptr; }
       draft_k_exp[i] = 0;
+      draft_cap_failed[i] = false;
       for (int s = 0; s <= kMaxVerifyM; ++s) {
         if (ver_exec[i][s])  { cudaGraphExecDestroy(ver_exec[i][s]); ver_exec[i][s] = nullptr; }
         if (ver_graph[i][s]) { cudaGraphDestroy(ver_graph[i][s]);    ver_graph[i][s] = nullptr; }
         ver_graph_df2[i][s] = false;
+        ver_cap_failed[i][s] = false;
       }
     }
   }
@@ -8776,11 +8921,7 @@ struct SparseSelfSpecState {
     E.df2.enabled           = false;
 
     const int s_idx = is_sampled ? 1 : 0;
-    if (!draft_exec[s_idx] || draft_k_exp[s_idx] != k_draft_exps) {
-      if (draft_exec[s_idx])  { cudaGraphExecDestroy(draft_exec[s_idx]); draft_exec[s_idx] = nullptr; }
-      if (draft_graph[s_idx]) { cudaGraphDestroy(draft_graph[s_idx]);    draft_graph[s_idx] = nullptr; }
-      CUDA_CHECK(cudaStreamSynchronize(E.stream));
-      CUDA_CHECK(cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeThreadLocal));
+    auto enqueue_sparse_draft = [&]() {
       E.enqueue_cuda_forward_batch(1, 4, false, false, true, 1);
       const bool use_sp1 = (E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
       const bool use_sp2 = (use_sp1 && is_sampled && Qwen38Engine::splitv_pass2_enabled() && E.has_splitv_p2_bufs());
@@ -8819,11 +8960,14 @@ struct SparseSelfSpecState {
       k_hv_logits_top2_margin<<<1, 256, 0, E.stream>>>(
           E.d_logits, E.cfg.vocab, 1, E.d_flm_margin, 1,
           nullptr, nullptr, E.d_slot_spec_params, nullptr, 0, 0);
-      CUDA_CHECK(cudaStreamEndCapture(E.stream, &draft_graph[s_idx]));
-      CUDA_CHECK(cudaGraphInstantiate(&draft_exec[s_idx], draft_graph[s_idx], nullptr, nullptr, 0));
-      // [W12-C] Release cudaGraph_t template immediately after instantiate (-24% host RAM)
-      if (draft_graph[s_idx]) { cudaGraphDestroy(draft_graph[s_idx]); draft_graph[s_idx] = nullptr; }
+    };
+    if ((!draft_exec[s_idx] && !draft_cap_failed[s_idx]) || draft_k_exp[s_idx] != k_draft_exps) {
+      if (draft_exec[s_idx])  { cudaGraphExecDestroy(draft_exec[s_idx]); draft_exec[s_idx] = nullptr; }
+      if (draft_graph[s_idx]) { cudaGraphDestroy(draft_graph[s_idx]);    draft_graph[s_idx] = nullptr; }
       draft_k_exp[s_idx] = k_draft_exps;
+      draft_cap_failed[s_idx] = !try_capture_and_instantiate_graph(
+          E.stream, &draft_graph[s_idx], &draft_exec[s_idx], "sparse_self_spec_draft",
+          enqueue_sparse_draft);
     }
 
     h_pin->slot_id = slot_id;
@@ -8857,7 +9001,11 @@ struct SparseSelfSpecState {
         CUDA_CHECK(cudaMemcpyAsync(E.d_ple_emb, E.h_ple_emb_pinned,
                                    static_cast<size_t>(ple_dim) * sizeof(float), cudaMemcpyHostToDevice, E.stream));
       }
-      CUDA_CHECK(cudaGraphLaunch(draft_exec[s_idx], E.stream));
+      if (draft_exec[s_idx] != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(draft_exec[s_idx], E.stream));
+      } else {
+        enqueue_sparse_draft();
+      }
       if (is_sampled) {
         k_sparse_record_q_step<<<1, 64, 0, E.stream>>>(
             E.d_ver_p_ids, E.d_ver_p_probs, E.d_ver_p_nkeep, E.d_ver_corr_tok,
@@ -8917,12 +9065,8 @@ struct SparseSelfSpecState {
     const bool want_ver_df2 = (df2_was_synced && E.df2.ensure_feat_cap(S_ver));
     E.df2.enabled = want_ver_df2;
 
-    if (!ver_exec[s_idx][S_ver] || ver_graph_df2[s_idx][S_ver] != want_ver_df2) {
-      if (ver_exec[s_idx][S_ver])  { cudaGraphExecDestroy(ver_exec[s_idx][S_ver]); ver_exec[s_idx][S_ver] = nullptr; }
-      if (ver_graph[s_idx][S_ver]) { cudaGraphDestroy(ver_graph[s_idx][S_ver]);    ver_graph[s_idx][S_ver] = nullptr; }
-      CUDA_CHECK(cudaStreamSynchronize(E.stream));
-      CUDA_CHECK(cudaStreamBeginCapture(E.stream, cudaStreamCaptureModeThreadLocal));
-      const bool use_fused_greedy = (!is_sampled && E.lm_head.qtype == GGML_NVFP4 && E.d_flm_val != nullptr && E.d_hc_gate != nullptr);
+    auto enqueue_sparse_verify = [&]() {
+      const bool use_fused_greedy = (!is_sampled && StrataSpecDevLoop::lm_head_supports_fused_greedy(E));
       E.enqueue_cuda_forward_batch(S_ver, use_fused_greedy ? 5 : 4, true, false, true, S_ver);
       if (!use_fused_greedy) {
         const bool use_sp1 = (S_ver <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
@@ -8960,11 +9104,14 @@ struct SparseSelfSpecState {
             use_sp2 ? E.d_ver_p2_filt_l : nullptr,
             use_sp2 ? E.d_ver_p2_filt_i : nullptr);
       }
-      CUDA_CHECK(cudaStreamEndCapture(E.stream, &ver_graph[s_idx][S_ver]));
-      CUDA_CHECK(cudaGraphInstantiate(&ver_exec[s_idx][S_ver], ver_graph[s_idx][S_ver], nullptr, nullptr, 0));
-      // [W12-C] Release cudaGraph_t template immediately after instantiate (-24% host RAM)
-      if (ver_graph[s_idx][S_ver]) { cudaGraphDestroy(ver_graph[s_idx][S_ver]); ver_graph[s_idx][S_ver] = nullptr; }
+    };
+    if ((!ver_exec[s_idx][S_ver] && !ver_cap_failed[s_idx][S_ver]) || ver_graph_df2[s_idx][S_ver] != want_ver_df2) {
+      if (ver_exec[s_idx][S_ver])  { cudaGraphExecDestroy(ver_exec[s_idx][S_ver]); ver_exec[s_idx][S_ver] = nullptr; }
+      if (ver_graph[s_idx][S_ver]) { cudaGraphDestroy(ver_graph[s_idx][S_ver]);    ver_graph[s_idx][S_ver] = nullptr; }
       ver_graph_df2[s_idx][S_ver] = want_ver_df2;
+      ver_cap_failed[s_idx][S_ver] = !try_capture_and_instantiate_graph(
+          E.stream, &ver_graph[s_idx][S_ver], &ver_exec[s_idx][S_ver], "sparse_self_spec_verify",
+          enqueue_sparse_verify);
     }
 
     h_pin->pos = pos0;
@@ -8987,7 +9134,11 @@ struct SparseSelfSpecState {
                                  static_cast<size_t>(S_ver) * ple_dim * sizeof(float), cudaMemcpyHostToDevice, E.stream));
     }
 
-    CUDA_CHECK(cudaGraphLaunch(ver_exec[s_idx][S_ver], E.stream));
+    if (ver_exec[s_idx][S_ver] != nullptr) {
+      CUDA_CHECK(cudaGraphLaunch(ver_exec[s_idx][S_ver], E.stream));
+    } else {
+      enqueue_sparse_verify();
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_pin->ver_accepted, E.d_ver_accepted, static_cast<size_t>(S_ver) * sizeof(int32_t), cudaMemcpyDeviceToHost, E.stream));
     CUDA_CHECK(cudaMemcpyAsync(h_pin->ver_corr_tok, E.d_ver_corr_tok, static_cast<size_t>(S_ver) * sizeof(int32_t), cudaMemcpyDeviceToHost, E.stream));
     CUDA_CHECK(cudaMemcpyAsync(h_pin->ver_noeos_tok, E.d_ver_noeos_tok, static_cast<size_t>(S_ver) * sizeof(int32_t), cudaMemcpyDeviceToHost, E.stream));

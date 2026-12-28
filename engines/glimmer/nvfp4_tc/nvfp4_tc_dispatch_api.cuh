@@ -103,8 +103,8 @@ inline void gemm_nvfp4_w4a4(
       const int gx = (W.n_row_tiles + 7) / 8;
       const int gy = (M + 127) / 128;
       constexpr size_t smem_b = sizeof(detail::PrefillW4A4Smem<P6>);
-      auto kfn = detail::k_nvfp4_w4a4_prefill_128x128<P6, OBF>;
-      detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+      auto kfn = detail::k_nvfp4_w4a4_prefill_128x128_cutlass<P6, OBF>;
+      detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
       detail::launch_pdl(
           kfn, dim3(gy, gx), dim3(256), smem_b, stream,
           W.q_tiles, W.s_tiles, W.N, W.n_k128_tiles, W.n_k256_tiles,
@@ -179,16 +179,46 @@ inline void gemm_nvfp4_w4a16_bf16(
     } else if (M <= 8) {
       constexpr int WARPS = 4;
       const int gx = (W.n_row_tiles + WARPS - 1) / WARPS;
+      auto sm8x = []() -> bool {
+        static thread_local int cached_dev = -1;
+        static thread_local bool cached_is_sm8x = false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (dev != cached_dev) {
+          int maj = 0;
+          cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+          cached_dev = dev;
+          cached_is_sm8x = (maj == 8);
+        }
+        return cached_is_sm8x;
+      };
+      auto kfn = sm8x() ? detail::k_nvfp4_w4a16_bf16_mma_mb_cutlass<1, WARPS, P6, OBF>
+                        : detail::k_nvfp4_w4a16_bf16_mma_mb<1, WARPS, P6, OBF>;
       detail::launch_pdl(
-          detail::k_nvfp4_w4a16_bf16_mma_mb<1, WARPS, P6, OBF>,
+          kfn,
           dim3(gx, 1), dim3(WARPS * 32), 0, stream,
           W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
           W.seg_desc, W.p6_base_off, x_bf16, M, y_bf16, y_f32, out_scale);
     } else if (M <= 16) {
       constexpr int WARPS = 4;
       const int gx = (W.n_row_tiles + WARPS - 1) / WARPS;
+      auto sm8x = []() -> bool {
+        static thread_local int cached_dev = -1;
+        static thread_local bool cached_is_sm8x = false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (dev != cached_dev) {
+          int maj = 0;
+          cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+          cached_dev = dev;
+          cached_is_sm8x = (maj == 8);
+        }
+        return cached_is_sm8x;
+      };
+      auto kfn = sm8x() ? detail::k_nvfp4_w4a16_bf16_mma_mb_cutlass<2, WARPS, P6, OBF>
+                        : detail::k_nvfp4_w4a16_bf16_mma_mb<2, WARPS, P6, OBF>;
       detail::launch_pdl(
-          detail::k_nvfp4_w4a16_bf16_mma_mb<2, WARPS, P6, OBF>,
+          kfn,
           dim3(gx, 1), dim3(WARPS * 32), 0, stream,
           W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
           W.seg_desc, W.p6_base_off, x_bf16, M, y_bf16, y_f32, out_scale);
@@ -196,8 +226,8 @@ inline void gemm_nvfp4_w4a16_bf16(
       const int gx = (W.n_row_tiles + 7) / 8;
       const int gy = (M + 127) / 128;
       constexpr size_t smem_b = sizeof(detail::PrefillW4A16Smem<P6>);
-      auto kfn = detail::k_nvfp4_w4a16_prefill_128x128<P6, OBF>;
-      detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+      auto kfn = detail::k_nvfp4_w4a16_prefill_128x128_cutlass<P6, OBF>;
+      detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
       detail::launch_pdl(
           kfn, dim3(gy, gx), dim3(256), smem_b, stream,
           W.q_tiles, W.s_tiles, W.N, W.K, W.n_k128_tiles, W.n_k256_tiles,
@@ -290,8 +320,8 @@ inline void fused_gate_up_swiglu_w4a4(
       const int gx = (n_inter_tiles + 3) / 4;
       const int gy = (M + 127) / 128;
       constexpr size_t smem_b = sizeof(detail::PrefillGateUpSmem<P6>);
-      auto kfn = detail::k_nvfp4_w4a4_gate_up_swiglu_prefill<P6>;
-      detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b));
+      auto kfn = detail::k_nvfp4_w4a4_gate_up_swiglu_prefill_cutlass<P6>;
+      detail::ensure_optin_smem_tc(kfn, static_cast<int>(smem_b), stream);
       detail::launch_pdl(
           kfn, dim3(gy, gx), dim3(256), smem_b, stream,
           W_gate_up.q_tiles, W_gate_up.s_tiles, inter_N,

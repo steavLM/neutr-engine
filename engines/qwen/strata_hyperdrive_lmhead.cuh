@@ -2541,8 +2541,14 @@ struct TargetLmHeadShortlist {
   inline ShortlistTelemetry fetch_telemetry(cudaStream_t stream = nullptr) const {
     ShortlistTelemetry tel{};
     if (d_telemetry != nullptr) {
-      if (cudaMemcpyAsync(&tel, d_telemetry, sizeof(ShortlistTelemetry), cudaMemcpyDeviceToHost, stream) == cudaSuccess) {
-        cudaStreamSynchronize(stream);
+      bool cap_active = false;
+      if (stream != nullptr) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cap_active = (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone);
+      }
+      if (!cap_active &&
+          cudaMemcpyAsync(&tel, d_telemetry, sizeof(ShortlistTelemetry), cudaMemcpyDeviceToHost, stream) == cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
       }
     }
     return tel;

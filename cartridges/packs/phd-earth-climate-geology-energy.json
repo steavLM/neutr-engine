@@ -1,0 +1,86 @@
+{
+  "cards": [
+    {
+      "content": "Solid-Earth physics: (1) Seismic Body Waves: P-waves (compressional, v_p = sqrt((K + 4/3 mu)/rho)) travel through solids AND liquids; S-waves (shear, v_s = sqrt(mu/rho)) CANNOT propagate through liquids (shear modulus mu=0) -> S-wave shadow zone beyond 103 deg proves Earth's outer core is liquid! (2) Radiometric Isochron Dating (e.g. Rb-87 -> Sr-87, U-Pb Concordia): plotting daughter/stable-isotope D/D_0 vs parent/stable-isotope P/D_0 yields straight line slope = (exp(lambda t) - 1) and y-intercept = initial (D/D_0)_0, eliminating unknown initial daughter concentration without assumptions! (3) Plate Boundaries: Divergent (mid-ocean ridges, basaltic decompression melting), Convergent (subduction trenches, Wadati-Benioff deep earthquakes, calc-alkaline volcanic arcs), Transform (strike-slip faults, shallow quakes).",
+      "id": "geophysics_tectonics_dating",
+      "immutable": true,
+      "tags": [
+        "geophysics",
+        "seismic",
+        "radiometric",
+        "isochron",
+        "plate-tectonics"
+      ],
+      "topic": "Seismology, Earth Interior, Plate Tectonics & Radiometric Isochron Dating",
+      "zone": 0
+    },
+    {
+      "content": "Quantitative atmospheric & climate physics: (1) Planetary Radiative Equilibrium: T_eff = [S_0 (1 - alpha) / (4 sigma)]^{1/4} (~255 K for Earth; greenhouse absorption lifts surface T_s to ~288 K). CO2 radiative forcing scales logarithmically: Delta F ~ 5.35 * ln(C / C_0) W/m^2 (~3.7 W/m^2 per doubling -> equilibrium climate sensitivity ~3 C including water-vapor & albedo feedbacks). (2) Thermodynamics: Dry Adiabatic Lapse Rate Gamma_d = g / c_p ~ 9.8 K/km; Moist Adiabatic ~ 5-6 K/km (latent heat release); Clausius-Clapeyron increases saturation vapor pressure ~7% per K warming! (3) Geophysical Fluid Dynamics: Rossby number Ro = U / (f L) with Coriolis f = 2 Omega sin(phi); for Ro << 1, Geostrophic Balance aligns wind PARALLEL to isobars (cyclonic counterclockwise in Northern Hemisphere low-pressure systems); Ekman transport moves net ocean surface water 90 deg right of wind in NH.",
+      "id": "atmospheric_climate_physics",
+      "immutable": true,
+      "tags": [
+        "climate",
+        "radiative-forcing",
+        "coriolis",
+        "geostrophic",
+        "clausius-clapeyron",
+        "lapse-rate"
+      ],
+      "topic": "Radiative Transfer, Greenhouse Forcing, Lapse Rates & Geostrophic Dynamics",
+      "zone": 0
+    },
+    {
+      "content": "Nuclear engineering invariants: (1) Semi-Empirical Mass Formula (Bethe-Weizsacker) peaks binding energy per nucleon at Fe-56 / Ni-62 (~8.8 MeV/nucleon) -> fusing light nuclei (D + T -> He-4 + n + 17.6 MeV) and fissioning heavy nuclei (U-235 + n -> ~200 MeV) both release energy! (2) Fission Criticality: effective multiplication factor k_eff = 1 critical; delayed neutrons (~0.65% beta_eff for U-235) make mechanical control possible — exceeding prompt criticality (k_eff >= 1 + beta_eff) causes microsecond runaway; negative void & Doppler temperature coefficients provide passive safety. (3) Fusion Ignition (Lawson Criterion for D-T at T ~ 15 keV): triple product n * T * tau_E >= 3e21 keV*s/m^3; Tokamak safety factor q > 2 prevents kink instability; Greenwald density limit; Breeder blanket Li-6(n,alpha)T closes tritium fuel cycle (TBR > 1.05).",
+      "id": "nuclear_fission_fusion_physics",
+      "immutable": true,
+      "tags": [
+        "nuclear",
+        "fission",
+        "fusion",
+        "lawson",
+        "tokamak",
+        "binding-energy"
+      ],
+      "topic": "Nuclear Binding Energy, Fission Reactors & Fusion Lawson Triple Product",
+      "zone": 0
+    },
+    {
+      "content": "Energy conversion limits: (1) Carnot Upper Bound: eta_max = 1 - T_cold / T_hot (Kelvin!). Real plants: Rankine (steam, ~35-45%), Brayton (gas turbine, ~35-42%), Combined-Cycle Gas Turbine (CCGT: Brayton + waste-heat Rankine -> ~60-64%!). Heat pump COP_heating = T_hot / (T_hot - T_cold) > 1 (typically 3-4x electrical input!). (2) Photovoltaics: Shockley-Queisser detailed-balance efficiency limit for a single-junction cell under 1-sun AM1.5 is ~33.7% at optimal bandgap E_g ~ 1.34 eV (Si E_g = 1.12 eV -> ~29.4% practical limit; multi-junction tandems beat single-junction by splitting spectrum). (3) AC Grid Physics: Complex power S = P + jQ (Power Factor = cos phi); high-voltage transmission cuts I^2 R loss quadratically with V; grid frequency (60/50 Hz) directly tracks instantaneous generation-load balance via synchronous rotational inertia.",
+      "id": "power_cycles_grid_solar",
+      "immutable": true,
+      "tags": [
+        "carnot",
+        "rankine",
+        "brayton",
+        "solar",
+        "shockley-queisser",
+        "power-grid"
+      ],
+      "topic": "Thermodynamic Power Cycles, Photovoltaics & AC Power Grid Physics",
+      "zone": 0
+    }
+  ],
+  "description": "Seismology & radiometric geology, radiative forcing & atmospheric dynamics, nuclear fission/fusion Lawson criterion, and thermodynamic power cycles / grid engineering.",
+  "id": "phd-earth-climate-geology-energy",
+  "keywords": [
+    "geophysics",
+    "seismic",
+    "radiometric",
+    "climate",
+    "radiative-forcing",
+    "coriolis",
+    "geostrophic",
+    "nuclear",
+    "fusion",
+    "lawson",
+    "carnot",
+    "rankine",
+    "brayton",
+    "grid",
+    "solar",
+    "shockley-queisser"
+  ],
+  "provenance_tag": 1,
+  "title": "PhD Geophysics, Atmospheric/Climate Physics, Nuclear Fusion & Energy Systems",
+  "version": "1.0.0"
+}

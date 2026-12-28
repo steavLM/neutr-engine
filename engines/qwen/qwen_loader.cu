@@ -3544,6 +3544,14 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
 #ifdef STRATA_GPU
   init_cuda_iq_tables();
   upload_fast_spline_meta_const(eng->h_spline_meta);
+#ifndef STRATA_HIP_AMD
+  // Pre-warm W3 FC2 S4 shared-memory carveout outside any CUDA Graph capture.
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 640>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<true,  512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaFuncSetAttribute(k_moe_w3_fc2_wide_s4<false, 512>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  (void)cudaGetLastError();
+#endif
   {
     int cur_dev = (eng->dist_device_id >= 0) ? eng->dist_device_id : 0;
     (void)cudaGetDevice(&cur_dev);
@@ -3564,7 +3572,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     {
       // [LANE-B] Fallback SM-partitioned CUDA Green Context streams or standard streams
       if (!eng->green_ctx.try_init(&eng->stream, &eng->copy_stream)) {
-        CUDA_CHECK(cudaStreamCreate(&eng->stream));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&eng->copy_stream, cudaStreamNonBlocking));
       }
       CUDA_CHECK(cudaStreamCreateWithFlags(&eng->df2_proj_stream, cudaStreamNonBlocking));
@@ -6187,6 +6195,9 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     cublasGemmEx(eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 32, 64,
                  &w_alpha, eng->d_fp16_w, CUDA_R_16F, 64, eng->d_fp16_x, CUDA_R_16F, 64,
                  &w_beta, eng->d_mixed, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    cublasGemmEx(eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 32, 64,
+                 &w_alpha, eng->d_fp16_w, CUDA_R_16BF, 64, eng->d_fp16_x, CUDA_R_16BF, 64,
+                 &w_beta, eng->d_mixed, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
   }
 
@@ -6265,11 +6276,17 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
         for (int32_t i = 0; i < n_spec; ++i) h_vmap[static_cast<size_t>(n_base + i)] = spec_start + i;
         const bool base_is_p6 = (base_draft.qtype == GGML_NVFP4 && base_draft.p6_dense_active != 0u &&
                                  (base_draft.cols & 255) == 0);
+        const bool quant_bf16_to_nvfp4 =
+            (base_draft.qtype == GGML_BF16 && base_draft.p5_bf16_active == 0u &&
+             base_draft.row_bytes == base_draft.cols * 2 && (base_draft.cols & 15) == 0);
         const int32_t q_rb_s  = base_draft.cols >> 1;
         const int32_t s6_rb_s = nvfp4_p6_s6_row_bytes(base_draft.cols);
+        const int32_t nv_rb_s = quant_bf16_to_nvfp4 ? nvfp4_row_bytes(base_draft.cols) : 0;
         const size_t short_bytes = base_is_p6
             ? (static_cast<size_t>(v_short) * static_cast<size_t>(q_rb_s + s6_rb_s))
-            : (static_cast<size_t>(v_short) * static_cast<size_t>(base_draft.row_bytes));
+            : (quant_bf16_to_nvfp4
+                   ? (static_cast<size_t>(v_short) * static_cast<size_t>(nv_rb_s))
+                   : (static_cast<size_t>(v_short) * static_cast<size_t>(base_draft.row_bytes)));
         CUDA_CHECK(cudaMalloc(&eng->d_mtp_draft_vocab_map, static_cast<size_t>(v_short) * sizeof(int32_t)));
         CUDA_CHECK(cudaMemcpy(eng->d_mtp_draft_vocab_map, h_vmap.data(),
                               static_cast<size_t>(v_short) * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -6283,6 +6300,25 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
               base_draft.ptr + static_cast<size_t>(base_draft.rows) * static_cast<size_t>(q_rb_s),
               eng->d_lm_head_mtp_short + static_cast<size_t>(v_short) * static_cast<size_t>(q_rb_s),
               eng->d_mtp_draft_vocab_map, v_short, s6_rb_s);
+        } else if (quant_bf16_to_nvfp4) {
+          // Quantize draft-only shortlist BF16 -> NVFP4 in bounded 16K-row chunks (~64 MiB temp peak,
+          // -275 MiB permanent VRAM, 3.6x faster DF2 draft LM head, unlocks ovl_draft_on in WHILE!).
+          // Target verification ALWAYS uses exact full BF16 eng->lm_head.
+          const int32_t chunk_r = std::min<int32_t>(v_short, 16384);
+          uint8_t* d_tmp_bf16_s = nullptr;
+          CUDA_CHECK(cudaMalloc(&d_tmp_bf16_s, static_cast<size_t>(chunk_r) * static_cast<size_t>(base_draft.row_bytes)));
+          for (int32_t off = 0; off < v_short; off += chunk_r) {
+            const int32_t cnt = std::min<int32_t>(chunk_r, v_short - off);
+            k_gather_rows_u8<<<cnt, 256, 0, eng->stream>>>(
+                base_draft.ptr, d_tmp_bf16_s, eng->d_mtp_draft_vocab_map + off,
+                cnt, base_draft.row_bytes);
+            k_quant_bf16_to_nvfp4_rows<<<cnt, 256, 0, eng->stream>>>(
+                reinterpret_cast<const uint16_t*>(d_tmp_bf16_s),
+                eng->d_lm_head_mtp_short + static_cast<size_t>(off) * static_cast<size_t>(nv_rb_s),
+                cnt, base_draft.cols, nv_rb_s);
+          }
+          CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+          CUDA_CHECK(cudaFree(d_tmp_bf16_s));
         } else {
           k_gather_rows_u8<<<v_short, 256, 0, eng->stream>>>(
               base_draft.ptr, eng->d_lm_head_mtp_short, eng->d_mtp_draft_vocab_map,
@@ -6292,10 +6328,18 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
         eng->lm_head_mtp_short = base_draft;
         eng->lm_head_mtp_short.ptr = eng->d_lm_head_mtp_short;
         eng->lm_head_mtp_short.rows = v_short;
+        if (quant_bf16_to_nvfp4) {
+          eng->lm_head_mtp_short.qtype = GGML_NVFP4;
+          eng->lm_head_mtp_short.row_bytes = nv_rb_s;
+          eng->lm_head_mtp_short.p5_bf16_active = 0u;
+          eng->lm_head_mtp_short.p6_dense_active = 0u;
+          eng->lm_head_mtp_short.uniform_s2 = 0.0f;
+        }
         eng->d_mtp_bytes += short_bytes + static_cast<size_t>(v_short) * sizeof(int32_t);
-        fprintf(stderr, "%s Built %d-row draft lm_head (planar_p6=%d, %.2f MiB)\n",
+        fprintf(stderr, "%s Built %d-row draft lm_head (qtype=%d, planar_p6=%d, %.2f MiB)\n",
                 eng->has_mtp ? "[STRATA-MTP-SHORT]" : "[STRATA-DF2-SHORT]",
-                v_short, base_is_p6 ? 1 : 0, static_cast<double>(short_bytes) / (1024.0 * 1024.0));
+                v_short, eng->lm_head_mtp_short.qtype, base_is_p6 ? 1 : 0,
+                static_cast<double>(short_bytes) / (1024.0 * 1024.0));
       }
     }
   }
@@ -6330,7 +6374,8 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
           const char* pg1_ev = getenv("STRATA_SBM_MOE_PASS_GE1");
           eng->sbm_pack.pass_ge1_only = (pg1_ev && pg1_ev[0] && atoi(pg1_ev) != 0);
           const int32_t max_r = eng->sbm_pack.max_rank();
-          CUDA_CHECK(eng->sbm_ws.allocate(std::max<int32_t>(64, cfg.n_experts_used), std::max<int32_t>(cfg.n_experts_used, 8),
+          const int32_t init_sbm_m = std::max<int32_t>(std::max<int32_t>(64, kMaxBatchVerM), cfg.n_experts_used);
+          CUDA_CHECK(eng->sbm_ws.allocate(init_sbm_m, std::max<int32_t>(cfg.n_experts_used, 8),
                                           cfg.hidden, cfg.moe_inter, cfg.n_experts, max_r));
           fprintf(stderr, "[qwen:sbm] Loaded %s (v%u, %zu layers, max_r_gu=%d max_r_dn=%d, %s, pass_ge1_only=%d, %.2f GiB VRAM)\n",
                   sbm_ev, eng->sbm_pack.hdr.version, eng->sbm_pack.layers.size(),
@@ -6692,6 +6737,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
             L0.hc_ffn_down.qtype, static_cast<unsigned>(L0.hc_ffn_down.p5_bf16_active),
             L0.hc_ffn_up.qtype, static_cast<unsigned>(L0.hc_ffn_up.p5_bf16_active));
   }
+  eng->refresh_hyperdrive_stats_on_gpu_thread();
   strata_host_malloc_trim();
   return true;
 #else

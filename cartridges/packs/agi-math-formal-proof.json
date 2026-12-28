@@ -1,0 +1,122 @@
+{
+  "cards": [
+    {
+      "content": "Core exact tools: (1) Lifting the Exponent (LTE): for odd prime p dividing x-y with p not dividing x,y, v_p(x^n - y^n) = v_p(x-y) + v_p(n); for p=2 and even n with 2|(x-y), v_2(x^n - y^n) = v_2(x-y) + v_2(x+y) + v_2(n) - 1. (2) Order & Carmichael: a^k == 1 (mod m) iff ord_m(a) | k; always factor m = prod p_i^{e_i} and solve per prime power via Hensel's Lemma + Chinese Remainder Theorem (CRT). (3) Quadratic Reciprocity: (p/q)(q/p) = (-1)^{(p-1)(q-1)/4}, (-1/p) = (-1)^{(p-1)/2}, (2/p) = (-1)^{(p^2-1)/8}. (4) Vieta Jumping for symmetric Diophantine fractions (a^2+b^2)/(ab+1)=k: fix k, take minimal solution (a,b) with a>=b, replace a by second root a' = kb - a = (b^2-k)/a to force descent. (5) Always test n=1..30 in a 15-line C11 program to spot exact periods, p-adic valuations, and edge cases before finalizing.",
+      "id": "number_theory_invariants",
+      "immutable": true,
+      "tags": [
+        "number-theory",
+        "modular",
+        "lte",
+        "crt",
+        "hensel",
+        "quadratic-reciprocity"
+      ],
+      "topic": "Number Theory & Modular Arithmetic Power Tools",
+      "zone": 0
+    },
+    {
+      "content": "Core counting & structural toolkit: (1) Burnside's Lemma / Polya Enumeration: distinct orbits under group G = (1/|G|) * sum_{g in G} |Fix(g)|. (2) Roots of Unity Filter: sum_{k == r mod m} [x^k] F(x) = (1/m) * sum_{j=0}^{m-1} omega^{-jr} F(omega^j). (3) Inclusion-Exclusion & Mobius Inversion: f(n) = sum_{d|n} g(d) <=> g(n) = sum_{d|n} mu(d) f(n/d). (4) Bijections & Recurrences: Catalan C_n = C(2n,n)/(n+1), Stirling numbers S(n,k) for surjections/set partitions, Lindstrom-Gessel-Viennot (LGV) determinant for non-intersecting lattice paths, Matrix-Tree Theorem (cofactor of graph Laplacian = spanning tree count). (5) Probabilistic Method: Linearity of Expectation works WITHOUT independence; Lovasz Local Lemma guarantees avoidance when e*p*(d+1) <= 1.",
+      "id": "combinatorics_genfuncs",
+      "immutable": true,
+      "tags": [
+        "combinatorics",
+        "generating-functions",
+        "burnside",
+        "catalan",
+        "inclusion-exclusion",
+        "probabilistic"
+      ],
+      "topic": "Combinatorics, Generating Functions & Probabilistic Method",
+      "zone": 0
+    },
+    {
+      "content": "Key tools: (1) Inequalities hierarchy: Cauchy-Schwarz (Titu's Lemma sum a_i^2/b_i >= (sum a_i)^2 / sum b_i), Holder (sum |x_i y_i| <= ||x||_p ||y||_q), AM-GM, Jensen (convexity), Muirhead/Karamata majorization, Schur (sum x^r(x-y)(x-z) >= 0), Rearrangement & Chebyshev. (2) Polynomials: Lagrange interpolation, Newton's sums linking power sums p_k to elementary symmetric e_k, Eisenstein irreducibility, Vieta relations, Resultant/Discriminant. (3) Linear Algebra: Spectral Theorem (real symmetric -> orthogonal eigendecomposition), SVD (best rank-k approximation by Eckart-Young), Cayley-Hamilton (every matrix satisfies its own characteristic polynomial), Perron-Frobenius (positive matrix has unique positive dominant eigenvalue), Woodbury Matrix Identity (A + UCV)^{-1} = A^{-1} - A^{-1}U(C^{-1} + VA^{-1}U)^{-1}VA^{-1}.",
+      "id": "algebra_inequalities_spectral",
+      "immutable": true,
+      "tags": [
+        "algebra",
+        "polynomials",
+        "inequalities",
+        "linear-algebra",
+        "spectral",
+        "galois"
+      ],
+      "topic": "Algebra, Polynomials, Inequalities & Linear/Spectral Algebra",
+      "zone": 0
+    },
+    {
+      "content": "Core analytical & geometric tools: (1) Euclidean Geometry: Power of a Point & Radical Axis, Inversion (maps circles through center to lines, preserves angles), Projective cross-ratio invariance, Complex numbers on unit circle (chord reflection, orthocenter H=a+b+c), Barycentric coordinates for triangle centers & area ratios. (2) Complex & Real Analysis: Cauchy Residue Theorem (int f = 2*pi*i * sum Res), Rouche's Theorem for zero counting, Dominated Convergence & Fubini-Tonelli for limit/integral swaps, Parseval/Plancherel & Poisson Summation. (3) Differential Geometry & Topology: Generalized Stokes int_M d(omega) = int_{dM} omega, Euler characteristic chi = V - E + F = 2 - 2g, Gauss-Bonnet int K dA = 2*pi*chi, Brouwer/Banach Fixed Point Theorems.",
+      "id": "geometry_topology_analysis",
+      "immutable": true,
+      "tags": [
+        "geometry",
+        "complex-analysis",
+        "residue",
+        "topology",
+        "measure",
+        "stokes"
+      ],
+      "topic": "Geometry, Complex Analysis, Measure Theory & Topology",
+      "zone": 0
+    },
+    {
+      "content": "Turn uncertain reasoning into deterministic proof: (1) C11 Sanity & Brute-Force Verification: compute exact small cases (n=1..12) using 64-bit/128-bit integer arithmetic (avoid floating-point rounding traps!) and assert() closed-form formula matches brute force on EVERY test case. (2) Z3 SMT-LIB2 (runs natively in-process in ~50ms via libz3.so): encode discrete constraints, Diophantine bounds, inequalities, and counterexample searches (`(assert (not <claim>)) (check-sat)` -> `unsat` is a machine-checked proof!). (3) Lean 4 Proof Strategy: split goal into clean lemmas, check definitional equality (`rfl`), use `omega` for linear integer arithmetic, `ring`/`linarith`/`nlinarith` for polynomial/order goals, and eliminate every `sorry` before accepting.",
+      "id": "formal_verification_z3_lean",
+      "immutable": true,
+      "tags": [
+        "z3",
+        "smt2",
+        "lean4",
+        "formal-verification",
+        "counterexample",
+        "assert"
+      ],
+      "topic": "Executable Verification Patterns (C11 Exhaustive Check, Z3 SMT-LIB2 & Lean 4)",
+      "zone": 0
+    },
+    {
+      "content": "(1) Spectral Graph Theory & Cheeger Conductance: for normalized Laplacian L_sym = I - D^{-1/2} A D^{-1/2}, Cheeger's Inequality brackets edge expansion h(G) strictly via the Fiedler eigenvalue: lambda_2 / 2 <= h(G) <= sqrt(2 * lambda_2) (e.g., on C_8, lambda_2 = 1 - sqrt(2)/2 ~ 0.293, h(C_8) = 0.25); Ramanujan d-regular expanders achieve the optimal Alon-Boppana spectral gap |lambda| <= 2*sqrt(d-1). (2) Random Matrix Theory <-> Modular Forms / L-Functions: sample covariance matrices of aspect ratio gamma = p/n follow Marchenko-Pastur with exact edges lambda_+/- = (1 +/- sqrt(gamma))^2 (gamma=0.25 -> [0.25, 2.25]); zeros of Riemann zeta & modular L-functions obey GUE pair correlation 1 - (sin(pi*x)/(pi*x))^2 (Montgomery-Odlyzko). (3) Reed-Solomon & LDPC Coding: RS[n,k] codes over F_q achieve the exact Singleton MDS bound d = n - k + 1, correcting t = floor((d-1)/2) symbol errors (e.g., RS[255,223] -> d=33, t=16); sparse LDPC graphs approach Shannon capacity C = (1/2) log_2(1 + SNR) via belief propagation. (4) Strict Separator: Algebraic Number Theory / general Diophantine solvability over Z is UNDECIDABLE (Matiyasevich/Hilbert 10th), strictly distinct from decidable finite bitvector/QF_LIA SMT solvers!",
+      "id": "spectral_graph_cheeger_rmt_modular_codes",
+      "immutable": true,
+      "tags": [
+        "spectral-graph",
+        "cheeger",
+        "expander",
+        "rmt",
+        "marchenko-pastur",
+        "modular-forms",
+        "reed-solomon",
+        "ldpc"
+      ],
+      "topic": "Spectral Graph Cheeger Bounds, Random Matrix <-> Modular Forms & Reed-Solomon/LDPC Codes",
+      "zone": 0
+    }
+  ],
+  "description": "High-leverage theorems, invariants, algebraic/analytic tools, and executable C11/Z3/Lean 4 proof verification patterns across number theory, combinatorics, algebra, geometry, topology, and analysis.",
+  "id": "agi-math-formal-proof",
+  "keywords": [
+    "math",
+    "proof",
+    "theorem",
+    "olympiad",
+    "number theory",
+    "combinatorics",
+    "generating function",
+    "galois",
+    "topology",
+    "residue",
+    "inequality",
+    "z3",
+    "smt2",
+    "lean4",
+    "modular",
+    "crt",
+    "lte",
+    "burnside",
+    "spectral"
+  ],
+  "provenance_tag": 1,
+  "title": "AGI Pillar 1 — Universal Mathematics, Olympiad Proofcraft & Formal Verification (Z3/Lean)",
+  "version": "1.0.0"
+}

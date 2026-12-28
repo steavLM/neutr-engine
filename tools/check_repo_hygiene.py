@@ -23,6 +23,7 @@ REQUIRED_ROOT_FILES = (
 )
 
 IGNORED_DIRS = {".git", ".zig-cache", "zig-out", "__pycache__", ".venv", "venv"}
+IGNORED_REL_DIRS = {"cartridges/build"}
 
 FORBIDDEN_FILE_GLOBS = (
     "*.so",
@@ -228,7 +229,16 @@ def scan_repo(root: Path) -> list[str]:
 
     scanned = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        cur_rel = Path(dirpath).relative_to(root).as_posix()
+        next_dirs = []
+        for d in sorted(dirnames):
+            if d in IGNORED_DIRS:
+                continue
+            d_rel = d if cur_rel == "." else f"{cur_rel}/{d}"
+            if d_rel in IGNORED_REL_DIRS:
+                continue
+            next_dirs.append(d)
+        dirnames[:] = next_dirs
         for fn in sorted(filenames):
             if fn == ".git":
                 continue

@@ -427,7 +427,7 @@ static inline cudaError_t launch_stage1_qkvgate_and_rope(
     if (smem > kMaxOptInSmemBytes) return cudaErrorInvalidValue;
     if (W_qkvg.is_p6) {
       auto kfn = k_pdl_qkvgate_roworder_w4a16_m1<true, USE_PDL>;
-      err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem));
+      err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 0, s);
       if (err != cudaSuccess) return err;
       err = ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x), dim3(128), smem, s,
@@ -437,7 +437,7 @@ static inline cudaError_t launch_stage1_qkvgate_and_rope(
           x_norm_f16, ws.d_qkvg, kQkvN64Tiles, out_scale);
     } else {
       auto kfn = k_pdl_qkvgate_roworder_w4a16_m1<false, USE_PDL>;
-      err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem));
+      err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 0, s);
       if (err != cudaSuccess) return err;
       err = ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x), dim3(128), smem, s,
@@ -770,7 +770,7 @@ static inline cudaError_t launch_stage3_oproj_res_sumsq(
     }
     if (W_o.is_p6) {
       auto kfn = k_pdl_oproj_w4a16_res_sumsq_m1<true, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x), dim3(128), smem, s,
@@ -779,7 +779,7 @@ static inline cudaError_t launch_stage3_oproj_res_sumsq(
           attn_f16, res_in, out_bf16, partial_sum_sq, out_scale);
     } else {
       auto kfn = k_pdl_oproj_w4a16_res_sumsq_m1<false, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x), dim3(128), smem, s,
@@ -827,7 +827,7 @@ static inline cudaError_t launch_stage3_oproj_res_sumsq(
     constexpr int    static_h = 33280;  // s_b (32 KiB) + s_ss (512 B)
     if (W_o.is_p6) {
       auto kfn = k_pdl_oproj_w4a16_res_sumsq_mb<4, true, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x, m_blocks), dim3(128), dyn_b, s,
@@ -836,7 +836,7 @@ static inline cudaError_t launch_stage3_oproj_res_sumsq(
           attn_f16, M, res_in, out_bf16, partial_sum_sq, out_scale);
     } else {
       auto kfn = k_pdl_oproj_w4a16_res_sumsq_mb<4, false, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x, m_blocks), dim3(128), dyn_b, s,
@@ -901,7 +901,7 @@ static inline cudaError_t launch_stage3_oproj_bf16_res_sumsq(
     }
     if (W_o.is_p6) {
       auto kfn = k_pdl_oproj_w4a16_bf16_res_sumsq_m1<true, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x), dim3(128), smem, s,
@@ -910,7 +910,7 @@ static inline cudaError_t launch_stage3_oproj_bf16_res_sumsq(
           attn_bf16, res_in, out_bf16, partial_sum_sq, out_scale);
     } else {
       auto kfn = k_pdl_oproj_w4a16_bf16_res_sumsq_m1<false, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(smem), 784, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x), dim3(128), smem, s,
@@ -958,7 +958,7 @@ static inline cudaError_t launch_stage3_oproj_bf16_res_sumsq(
     constexpr int    static_h = 33280;
     if (W_o.is_p6) {
       auto kfn = k_pdl_oproj_w4a16_bf16_res_sumsq_mb<4, true, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x, m_blocks), dim3(128), dyn_b, s,
@@ -967,7 +967,7 @@ static inline cudaError_t launch_stage3_oproj_bf16_res_sumsq(
           attn_bf16, M, res_in, out_bf16, partial_sum_sq, out_scale);
     } else {
       auto kfn = k_pdl_oproj_w4a16_bf16_res_sumsq_mb<4, false, MODE, USE_PDL>;
-      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h);
+      cudaError_t err = ptx::ensure_optin_smem(kfn, static_cast<int>(dyn_b), static_h, s);
       if (err != cudaSuccess) return err;
       return ptx::launch_pdl<USE_PDL>(
           kfn, dim3(ctas_x, m_blocks), dim3(128), dyn_b, s,

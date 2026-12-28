@@ -845,7 +845,7 @@ GLIMMER_API int32_t glimmer_telemetry(
                              : 0.0;
 
   if (h->spline_bank.is_initialized()) {
-    if (h->sleep_level > 0) {
+    if (h->sleep_level > 0 || h->is_stream_capturing()) {
       if (h->cached_audit_valid) {
         out->unsafe_excess_total = h->cached_audit_snap.unsafe_excess_total;
         for (int i = 0; i < glimmer_neutr::SPLINE_COUNT && i < 16; ++i) {
@@ -957,7 +957,11 @@ GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h) {
   h->wave8_mmap_brain_loads            = 0;
   h->wave8_super_thought_gate_triggers = 0;
   h->wave8_super_turboquant_certified  = 0;
-  h->cached_audit_valid = false;
+  h->cached_audit_valid           = false;
+  h->cached_cascade_m16_steps     = 0ULL;
+  h->cached_cascade_m32_df2_steps = 0ULL;
+  h->cached_cascade_m32_sam_steps = 0ULL;
+  h->cached_orbital_injected_tot  = 0ULL;
   if (h->spline_bank.is_initialized()) (void)h->spline_bank.reset_audit(h->stream);
   if (h->spec_state.initialized())     (void)h->spec_state.reset_stats(h->stream);
   if (h->spec_state.d_cascade_step_counts != nullptr) {
@@ -1531,27 +1535,34 @@ GLIMMER_API int32_t glimmer_get_wave5_telemetry(void* h_raw, GlimmerWave5Telemet
   out->nvme_spilled_mib = 0.0;
 #endif
 
-  if (h->sleep_level == 0 && h->spec_state.d_cascade_step_counts != nullptr) {
+  const bool stream_capturing = h->is_stream_capturing();
+  if (!stream_capturing && h->sleep_level == 0 && h->spec_state.d_cascade_step_counts != nullptr) {
     uint64_t counts[3] = {0ULL, 0ULL, 0ULL};
     if (cudaMemcpyAsync(counts, h->spec_state.d_cascade_step_counts, sizeof(counts),
                         cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
         cudaStreamSynchronize(h->stream) == cudaSuccess) {
-      out->cascade_m16_steps     = counts[0];
-      out->cascade_m32_df2_steps = counts[1];
-      out->cascade_m32_sam_steps = counts[2];
+      h->cached_cascade_m16_steps     = counts[0];
+      h->cached_cascade_m32_df2_steps = counts[1];
+      h->cached_cascade_m32_sam_steps = counts[2];
     }
   }
+  out->cascade_m16_steps     = h->cached_cascade_m16_steps;
+  out->cascade_m32_df2_steps = h->cached_cascade_m32_df2_steps;
+  out->cascade_m32_sam_steps = h->cached_cascade_m32_sam_steps;
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (h->kv_mode == GLIMMER_KV_NARMER_ORBITAL && h->narmer_orbital.ready) {
     out->orbital_blocks_injected_total =
         h->narmer_orbital.stats(&h->nvme_pager).recalled_blocks_loaded;
-  } else if (h->sleep_level == 0 && h->qsa4m.d_orbital_injected_total != nullptr) {
-    uint64_t orb_tot = 0ULL;
-    if (cudaMemcpyAsync(&orb_tot, h->qsa4m.d_orbital_injected_total, sizeof(uint64_t),
-                        cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
-        cudaStreamSynchronize(h->stream) == cudaSuccess) {
-      out->orbital_blocks_injected_total = orb_tot;
+  } else if (h->qsa4m.d_orbital_injected_total != nullptr) {
+    if (!stream_capturing && h->sleep_level == 0) {
+      uint64_t orb_tot = 0ULL;
+      if (cudaMemcpyAsync(&orb_tot, h->qsa4m.d_orbital_injected_total, sizeof(uint64_t),
+                          cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
+          cudaStreamSynchronize(h->stream) == cudaSuccess) {
+        h->cached_orbital_injected_tot = orb_tot;
+      }
     }
+    out->orbital_blocks_injected_total = h->cached_orbital_injected_tot;
   }
   out->nope_gist_compactions_total = h->nope_gist_compactions_total;
 #else
@@ -2142,9 +2153,15 @@ GLIMMER_API int32_t glimmer_wave8_get_telemetry(const void* h_raw, GlimmerWave8T
   out->super_turboquant_certified  = h->wave8_super_turboquant_certified;
   out->unsafe_excess_total         = 0.0;
   if (h->spline_bank.is_initialized()) {
-    glimmer_neutr::GlimmerNeutrAuditSnapshot audit{};
-    if (h->fetch_audit_once(&audit)) {
-      out->unsafe_excess_total = audit.unsafe_excess_total;
+    if (h->sleep_level > 0 || h->is_stream_capturing()) {
+      if (h->cached_audit_valid) {
+        out->unsafe_excess_total = h->cached_audit_snap.unsafe_excess_total;
+      }
+    } else {
+      glimmer_neutr::GlimmerNeutrAuditSnapshot audit{};
+      if (h->fetch_audit_once(&audit)) {
+        out->unsafe_excess_total = audit.unsafe_excess_total;
+      }
     }
   }
   out->sm_count            = glimmer_engine::glimmer_device_sm_count();
@@ -2455,9 +2472,15 @@ GLIMMER_API int32_t glimmer_wave11_get_telemetry(
   const int32_t rc = h->w11_mflash.get_telemetry(&mtel);
   if (rc != GLIMMER_W8_OK) return rc;
   if (h->spline_bank.is_initialized() && h->is_superluminal_tier()) {
-    glimmer_neutr::GlimmerNeutrAuditSnapshot audit{};
-    if (h->fetch_audit_once(&audit)) {
-      mtel.unsafe_excess_total += audit.unsafe_excess_total;
+    if (h->sleep_level > 0 || h->is_stream_capturing()) {
+      if (h->cached_audit_valid) {
+        mtel.unsafe_excess_total += h->cached_audit_snap.unsafe_excess_total;
+      }
+    } else {
+      glimmer_neutr::GlimmerNeutrAuditSnapshot audit{};
+      if (h->fetch_audit_once(&audit)) {
+        mtel.unsafe_excess_total += audit.unsafe_excess_total;
+      }
     }
   }
   std::memcpy(out, &mtel, sizeof(*out));

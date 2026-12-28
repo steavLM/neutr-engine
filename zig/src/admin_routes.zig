@@ -245,8 +245,7 @@ pub fn formatHealthJsonEx(allocator: std.mem.Allocator, ctx: *ServerCtx, include
     );
     try w.print(
         "\"vmm_kv\":{{\"enabled\":{s},\"mapped_mib\":{d:.1},\"cap_mib\":{d:.1},\"warm_cap_mib\":{d:.1},\"free_cache_mib\":{d:.1},\"peak_mib\":{d:.1}}}," ++
-            "\"loop_pack\":{{\"loaded\":{s},\"default_passes\":{d},\"max_passes\":{d},\"default_cd_omega\":{d:.3},\"core_start\":{d},\"core_end\":{d}}}," ++
-            "\"photon\":{{\"loaded\":{s},\"mode\":\"{s}\",\"compress_factor\":{d},\"c4_loaded\":{s},\"adaptive_r_c4\":{d:.3},\"c4_weight_mib\":{d:.2},\"threshold\":{d},\"lazy_spans\":{d},\"front_anchor\":{d},\"tail_exact\":{d},\"adaptive_r_thresh\":{d:.3},\"decode_lazy\":{s},\"vram_mib\":{d:.2}}},",
+            "\"loop_pack\":{{\"loaded\":{s},\"default_passes\":{d},\"max_passes\":{d},\"default_cd_omega\":{d:.3},\"core_start\":{d},\"core_end\":{d},\"halt_eps_enabled\":{s},\"halt_eps_by_pass\":[{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6}]}},",
         .{
             if (h.vmm_kv.enabled) "true" else "false",
             @as(f64, @floatFromInt(h.vmm_kv.mapped_bytes)) / mib_div,
@@ -260,6 +259,20 @@ pub fn formatHealthJsonEx(allocator: std.mem.Allocator, ctx: *ServerCtx, include
             h.default_loop_cd_omega,
             h.loop_core_start,
             h.loop_core_end,
+            if (h.loop_halt_eps_enabled) "true" else "false",
+            h.loop_halt_eps_by_pass[0],
+            h.loop_halt_eps_by_pass[1],
+            h.loop_halt_eps_by_pass[2],
+            h.loop_halt_eps_by_pass[3],
+            h.loop_halt_eps_by_pass[4],
+            h.loop_halt_eps_by_pass[5],
+            h.loop_halt_eps_by_pass[6],
+            h.loop_halt_eps_by_pass[7],
+        },
+    );
+    try w.print(
+        "\"photon\":{{\"loaded\":{s},\"mode\":\"{s}\",\"compress_factor\":{d},\"c4_loaded\":{s},\"adaptive_r_c4\":{d:.3},\"c4_weight_mib\":{d:.2},\"threshold\":{d},\"lazy_spans\":{d},\"front_anchor\":{d},\"tail_exact\":{d},\"adaptive_r_thresh\":{d:.3},\"decode_lazy\":{s},\"vram_mib\":{d:.2}}},",
+        .{
             if (h.photon_loaded) "true" else "false",
             h.photon_mode.asStr(),
             h.photon_compress_factor,
@@ -634,6 +647,170 @@ pub fn handleWakeUpPost(
     sendJson(writer, 200, out.items, "") catch {};
 }
 
+/// Per-pass Weitzman loop halting thresholds (`GET`/`POST /v1/admin/loop_halt_eps`).
+/// Admin-authenticated, fail-closed, enforces 8 finite non-negative floats with eps[0] == 0.0.
+pub fn tryHandleLoopHaltEpsRoute(
+    allocator: std.mem.Allocator,
+    ctx: *ServerCtx,
+    conn: std.net.Server.Connection,
+    writer: anytype,
+    method: []const u8,
+    path: []const u8,
+    auth_hdr: ?[]const u8,
+    x_admin_key_hdr: ?[]const u8,
+    content_len: usize,
+    expect_continue: bool,
+    body_pref: []const u8,
+) bool {
+    if (!std.mem.eql(u8, path, "/v1/admin/loop_halt_eps")) return false;
+
+    const is_get = std.mem.eql(u8, method, "GET");
+    const is_post = std.mem.eql(u8, method, "POST");
+    if (!is_get and !is_post) {
+        sendErrorJson(allocator, writer, 405, "Method not allowed: expected GET or POST /v1/admin/loop_halt_eps", "invalid_request_error") catch {};
+        return true;
+    }
+
+    if (ctx.admin_keys.len == 0) {
+        sendErrorJson(allocator, writer, 403, "Admin endpoints disabled: start server with --admin-key-file", "permission_error") catch {};
+        return true;
+    }
+    if (!json_util.verifyAdminAuth(auth_hdr, x_admin_key_hdr, ctx.admin_keys)) {
+        sendErrorJson(allocator, writer, 401, "Invalid or missing admin bearer API key", "authentication_error") catch {};
+        return true;
+    }
+
+    if (is_get) {
+        const st = ctx.engine.getLoopHaltEpsState();
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const w = out.writer();
+        w.print(
+            "{{\"ok\":true,\"enabled\":{s},\"loop_pack_loaded\":{s},\"eps_by_pass\":[",
+            .{
+                if (st.enabled) "true" else "false",
+                if (st.loop_pack_loaded) "true" else "false",
+            },
+        ) catch return true;
+        for (st.eps_by_pass, 0..) |v, idx| {
+            if (idx > 0) w.writeByte(',') catch return true;
+            w.print("{d:.6}", .{@as(f64, @floatCast(v))}) catch return true;
+        }
+        w.writeAll("]}") catch return true;
+        sendJson(writer, 200, out.items, "") catch {};
+        return true;
+    }
+
+    if (content_len == 0 or content_len > 64 * 1024) {
+        sendErrorJson(allocator, writer, 400, "Request body empty or exceeds 64 KiB limit", "invalid_request_error") catch {};
+        return true;
+    }
+
+    const body_buf = (if (body_pref.len >= content_len) blk_pref: {
+        var empty_fbs = std.io.fixedBufferStream(@as([]const u8, ""));
+        break :blk_pref http_common.readBoundedBody(allocator, empty_fbs.reader(), writer, content_len, expect_continue, body_pref, 64 * 1024);
+    } else http_common.readBoundedBody(allocator, conn.stream.reader(), writer, content_len, expect_continue, body_pref, 64 * 1024)) catch {
+        sendErrorJson(allocator, writer, 400, "Failed to read request body", "invalid_request_error") catch {};
+        return true;
+    };
+    defer allocator.free(body_buf);
+
+    if (!grammar_pda.validateJsonNestingDepth(body_buf, 32)) {
+        sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error") catch {};
+        return true;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_buf, .{}) catch {
+        sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error") catch {};
+        return true;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        sendErrorJson(allocator, writer, 400, "JSON body must be an object", "invalid_request_error") catch {};
+        return true;
+    }
+    const obj = parsed.value.object;
+
+    var enabled = true;
+    if (obj.get("enabled")) |ev| {
+        if (ev != .bool) {
+            sendErrorJson(allocator, writer, 400, "Invalid enabled: expected boolean", "invalid_request_error") catch {};
+            return true;
+        }
+        enabled = ev.bool;
+    }
+
+    var eps: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    if (obj.get("eps_by_pass") orelse obj.get("halt_eps")) |arr_val| {
+        if (arr_val != .array or arr_val.array.items.len != 8) {
+            sendErrorJson(allocator, writer, 400, "eps_by_pass must be an array of exactly 8 finite non-negative floats", "invalid_request_error") catch {};
+            return true;
+        }
+        for (arr_val.array.items, 0..) |item, idx| {
+            const val_f64: f64 = switch (item) {
+                .float => |fv| fv,
+                .integer => |iv| @floatFromInt(iv),
+                else => {
+                    sendErrorJson(allocator, writer, 400, "eps_by_pass entries must be finite non-negative numbers", "invalid_request_error") catch {};
+                    return true;
+                },
+            };
+            if (!std.math.isFinite(val_f64) or val_f64 < 0.0 or val_f64 > 1.0e6) {
+                sendErrorJson(allocator, writer, 400, "eps_by_pass entries must be finite non-negative numbers", "invalid_request_error") catch {};
+                return true;
+            }
+            const val_f32: f32 = @floatCast(val_f64);
+            if (!std.math.isFinite(val_f32) or val_f32 < 0.0) {
+                sendErrorJson(allocator, writer, 400, "eps_by_pass entries must be finite non-negative numbers", "invalid_request_error") catch {};
+                return true;
+            }
+            eps[idx] = val_f32;
+        }
+        if (eps[0] != 0.0) {
+            sendErrorJson(allocator, writer, 400, "Invalid eps_by_pass[0]: Pass-1 must be strictly 0.0", "invalid_request_error") catch {};
+            return true;
+        }
+    } else if (enabled) {
+        sendErrorJson(allocator, writer, 400, "Missing required field eps_by_pass (array of 8 non-negative numbers)", "invalid_request_error") catch {};
+        return true;
+    }
+
+    const res = ctx.engine.setLoopHaltEpsByPass(enabled, eps) catch |err| {
+        const code: u16 = switch (err) {
+            error.InvalidLoopHaltEps => 400,
+            error.LoopPackNotLoaded => 400,
+            error.LoopHaltEpsUnsupported => 501,
+            error.BackendFailure => 500,
+        };
+        const msg = switch (err) {
+            error.InvalidLoopHaltEps => "Invalid eps_by_pass schedule",
+            error.LoopPackNotLoaded => "Loop pack is not loaded on this server",
+            error.LoopHaltEpsUnsupported => "Backend library does not export strata_set_loop_halt_eps_by_pass",
+            error.BackendFailure => "Failed applying per-pass loop halt schedule",
+        };
+        sendErrorJson(allocator, writer, code, msg, if (code == 400) "invalid_request_error" else "server_error") catch {};
+        return true;
+    };
+
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+    w.print(
+        "{{\"ok\":true,\"enabled\":{s},\"loop_pack_loaded\":{s},\"eps_by_pass\":[",
+        .{
+            if (res.enabled) "true" else "false",
+            if (res.loop_pack_loaded) "true" else "false",
+        },
+    ) catch return true;
+    for (res.eps_by_pass, 0..) |v, idx| {
+        if (idx > 0) w.writeByte(',') catch return true;
+        w.print("{d:.6}", .{@as(f64, @floatCast(v))}) catch return true;
+    }
+    w.writeAll("]}") catch return true;
+    sendJson(writer, 200, out.items, "") catch {};
+    return true;
+}
+
 /// Agentic Zero-Decode Streaming Prefill (`POST /v1/prefill`) and Prefix Eviction (`DELETE /v1/prefill`).
 pub fn tryHandlePrefillRoute(
     allocator: std.mem.Allocator,
@@ -648,6 +825,20 @@ pub fn tryHandlePrefillRoute(
     expect_continue: bool,
     body_pref: []const u8,
 ) bool {
+    if (tryHandleLoopHaltEpsRoute(
+        allocator,
+        ctx,
+        conn,
+        writer,
+        method,
+        path,
+        auth_hdr,
+        x_admin_key_hdr,
+        content_len,
+        expect_continue,
+        body_pref,
+    )) return true;
+
     if (!std.mem.eql(u8, path, "/v1/prefill")) return false;
 
     const is_post = std.mem.eql(u8, method, "POST");
@@ -1744,6 +1935,9 @@ test "admin_routes: formatHealthJsonEx minimal unauthenticated response, cached 
     const alloc = std.testing.allocator;
     const Mock = struct {
         fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn forbiddenHdStats(_: *anyopaque, _: *hyperdrive.HyperdriveCStats) callconv(.c) i32 {
+            @panic("formatHealthJson MUST read cached HealthSnapshot.hyperdrive, not call C ABI on HTTP threads");
+        }
         fn forbiddenOrbStats(_: *anyopaque, _: *cabi.StrataQwenOrbitalStats) callconv(.c) i32 {
             @panic("formatHealthJson MUST read cached HealthSnapshot.orbital_stats, not call C ABI on HTTP threads");
         }
@@ -1753,7 +1947,7 @@ test "admin_routes: formatHealthJsonEx minimal unauthenticated response, cached 
     lib.strata_prefix_free = &Mock.freeFn;
     lib.strata_get_vision_info = null;
     lib.strata_get_vision_mode = null;
-    lib.strata_get_hyperdrive_stats = null;
+    lib.strata_get_hyperdrive_stats = &Mock.forbiddenHdStats;
     lib.strata_get_solospec_status = null;
     lib.strata_qwen_orbital_get_stats = &Mock.forbiddenOrbStats;
 
@@ -2039,5 +2233,156 @@ test "admin_routes: kv_codec and async_grammar telemetry in authenticated health
         try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 409 Conflict\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"conflict_error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"prefix_cache_miss\"") != null);
+    }
+}
+
+test "admin_routes: GET/POST /v1/admin/loop_halt_eps auth, validation, and C ABI dispatch" {
+    const alloc = std.testing.allocator;
+    const State = struct {
+        var calls: usize = 0;
+        var last_enabled: i32 = -1;
+        var last_eps: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        fn freeFn(_: *anyopaque, _: i32) callconv(.c) void {}
+        fn setHaltEpsFn(_: *anyopaque, en: i32, ptr: ?[*]const f32) callconv(.c) i32 {
+            calls += 1;
+            last_enabled = en;
+            if (ptr) |p| {
+                for (0..8) |i| last_eps[i] = p[i];
+            }
+            return 0;
+        }
+    };
+    State.calls = 0;
+    State.last_enabled = -1;
+    State.last_eps = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    var dummy: u8 = 0;
+    var lib: cabi.StrataLib = undefined;
+    lib.strata_prefix_free = &State.freeFn;
+    lib.strata_set_loop_halt_eps_by_pass = &State.setHaltEpsFn;
+
+    var grace_suf = try grace_soc.GraceSlotSuffixPool.init(alloc, 2, false, 1);
+    defer grace_suf.deinit();
+    const grace_ple = try grace_soc.GracePlePrefetcher.init(alloc, .{}, null, "", 0, false);
+    defer grace_ple.deinit();
+
+    var eng = eng_mod.NeuTRServingEngine{
+        .allocator = alloc,
+        .lib = &lib,
+        .eng_handle = @ptrCast(&dummy),
+        .model_cfg = .{ .n_layers = 40, .use_cuda = 0, .use_cuda_graph = 0 },
+        .tokenizer = undefined,
+        .cfg = .{ .served_models = &.{"qwen4"} },
+        .created_ts = 0,
+        .max_slots = 4,
+        .loop_pack_loaded = true,
+        .default_loop_passes = 1,
+        .max_loop_passes = 8,
+        .prefix_cache = eng_mod.PrefixCache.init(alloc, &lib, @ptrCast(&dummy), 8, 2, 0, 100, 100),
+        .grace_suffix = grace_suf,
+        .grace_ple = grace_ple,
+        .park_registry = agent_pb.AgentParkRegistry.init(alloc, .{ .max_pinned_sessions = 8 }),
+        .branch_mgr = agent_pb.BranchGroupManager.init(alloc),
+        .session_last_snap = std.StringHashMap(i32).init(alloc),
+        .waiting = std.ArrayList(*eng_mod.GenRequest).init(alloc),
+        .waiting_flag = std.atomic.Value(bool).init(false),
+        .stop_flag = std.atomic.Value(bool).init(false),
+        .free_slots = std.ArrayList(i32).init(alloc),
+        .vocab_grammar_idx = undefined,
+        .host_grammar_scratch = &.{},
+    };
+    defer {
+        eng.session_last_snap.deinit();
+        eng.prefix_cache.deinit();
+        eng.park_registry.deinit();
+        eng.branch_mgr.deinit();
+        eng.waiting.deinit();
+        eng.free_slots.deinit();
+    }
+
+    const dummy_conn: std.net.Server.Connection = undefined;
+
+    // 1. Disabled admin keys -> 403 fail-closed
+    {
+        var ctx_no_admin = ServerCtx{
+            .allocator = alloc,
+            .engine = &eng,
+            .valid_keys = &.{"user-key"},
+            .admin_keys = &.{},
+            .req_counter = std.atomic.Value(u64).init(1),
+        };
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"enabled\":true,\"eps_by_pass\":[0,0,0,0.1416,0.3848,0.4553,0.342,0]}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx_no_admin, dummy_conn, resp.writer(), "POST", "/v1/admin/loop_halt_eps", "Bearer user-key", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 403 Forbidden\r\n"));
+    }
+
+    var ctx = ServerCtx{
+        .allocator = alloc,
+        .engine = &eng,
+        .valid_keys = &.{"user-key"},
+        .admin_keys = &.{"admin-secret"},
+        .req_counter = std.atomic.Value(u64).init(1),
+    };
+
+    // 2. User key rejected -> 401
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"enabled\":true,\"eps_by_pass\":[0,0,0,0.1416,0.3848,0.4553,0.342,0]}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, dummy_conn, resp.writer(), "POST", "/v1/admin/loop_halt_eps", "Bearer user-key", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    // 3. Reject non-zero Pass-1 eps[0] -> 400
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"enabled\":true,\"eps_by_pass\":[0.05,0,0,0.1416,0.3848,0.4553,0.342,0]}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, dummy_conn, resp.writer(), "POST", "/v1/admin/loop_halt_eps", "Bearer admin-secret", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expectEqual(@as(usize, 0), State.calls);
+    }
+
+    // 4. Reject negative entry and wrong length -> 400
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"enabled\":true,\"eps_by_pass\":[0,-0.1,0,0.1416,0.3848,0.4553,0.342,0]}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, dummy_conn, resp.writer(), "POST", "/v1/admin/loop_halt_eps", "Bearer admin-secret", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"enabled\":true,\"eps_by_pass\":[0,0,0]}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, dummy_conn, resp.writer(), "POST", "/v1/admin/loop_halt_eps", "Bearer admin-secret", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    // 5. Valid POST succeeds -> 200 and dispatches exact schedule to C ABI
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        const body = "{\"enabled\":true,\"eps_by_pass\":[0.0,0.0,0.0,0.1416,0.3848,0.4553,0.3420,0.0]}";
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, dummy_conn, resp.writer(), "POST", "/v1/admin/loop_halt_eps", "Bearer admin-secret", null, body.len, false, body));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expectEqual(@as(usize, 1), State.calls);
+        try std.testing.expectEqual(@as(i32, 1), State.last_enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), State.last_eps[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.1416), State.last_eps[3], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.4553), State.last_eps[5], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.3420), State.last_eps[6], 1e-5);
+    }
+
+    // 6. GET returns active schedule
+    {
+        var resp = std.ArrayList(u8).init(alloc);
+        defer resp.deinit();
+        try std.testing.expect(tryHandlePrefillRoute(alloc, &ctx, dummy_conn, resp.writer(), "GET", "/v1/admin/loop_halt_eps", null, "admin-secret", 0, false, ""));
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"enabled\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "0.141600") != null);
     }
 }
