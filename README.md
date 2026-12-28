@@ -19,7 +19,7 @@ High-level release highlights — see [CHANGELOG.md](CHANGELOG.md) for full deta
 
 | Release | Highlights |
 | --- | --- |
-| **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, CUDA Graph capture hardening, Qwen4 `v4_s4` `W>16` fix, and fresh max-watt 4-GPU benchmarks. |
+| **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), native lossless BF16 `lm_head` on-GPU `WHILE` CUDA Graph loop (`lm_qt=30`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, CUDA Graph capture hardening, Qwen4 `v4_s4` `W>16` fix, and fresh max-watt 4-GPU benchmarks. |
 | **`v1.5.1`** | Bit-exact GPU lossless KV & GDN compression (`NTLK`), async mid-graph arbitrary grammar delivery (`W > 1`), fail-closed `require_exact_prefix`, and calibrated ModelOpt MoE `input_scale` auto-loading. |
 | **`v1.5.0`** | Lossless Shadow Suffix (`W=16/32/64`), exact `T > 0` Exponential-Race speculative verification, Qwen4 `NVFP4_SH9` shared-expert fusion, zero-recapture VMM GPU sleep/wake, streaming prefill (`POST /v1/prefill`), and grammar-only `allowed_tools`. |
 | **`v1.4.0`–`1.4.1`** | Rolling circular `ORB1` (`10M–100M+` tok) with async auto-ingest, certified selective global-KV attention (`--selective-kv`) + 6th Lean 4 formal certificate, and deterministic host-RAM `VisionCache`. |
@@ -69,17 +69,17 @@ of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
 | **RTX 3090** (`sm_86`, 420W/450W) | 133.8 | 147.4 | 235.2 | 317.0 | 481.7 | 51.5 | 176.3 ms | 951.9 ms | 1.62K | 1.88K |
 | **DGX Spark GB10** (`sm_121a`, UMA SoC) | 53.9 | 53.4 | 97.2 | 119.8 | 175.9 | 16.4 | 189.1 ms | 728.9 ms | 2.48K | 2.78K |
 
-**Qwen4-35B-A3B-NVFP4 + DFlash-2 (`0` spill regressions across all 4 archs; `1/1` 1.5K needle PASS & bit-exact parity on every GPU):**
+**Qwen4-35B-A3B-NVFP4 + DFlash-2 (native exact BF16 `lm_head` + on-GPU `WHILE` `lm_qt=30`, `0` spill regressions across all 4 archs; `1/1` 2K needle PASS & bit-exact parity on every GPU):**
 
 | GPU (Arch, TDP) | Placement (`--exec-mode`) | Raw decode | Prose | Code | Math | Prefill 2K | TTFT | Needle |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **181.2** | **296.1** | **462.8** | **371.2** | **15.50K** | **27.2 ms** | PASS |
-| **RTX 4090** (`sm_89`, 600W/600W) | `strata_tiered_cache` (24 GiB) | 61.7 | 41.4 | 25.9 | 48.5 | 1.41K | 90.6 ms | PASS |
-| **RTX 3090** (`sm_86`, 420W/450W) | `strata_tiered_cache` (24 GiB) | 89.2 | 111.8 | 164.2 | 196.6 | 731 | 153.2 ms | PASS |
-| **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 41.6 | 68.3 | 111.2 | 100.2 | 4.82K | 94.8 ms | PASS |
+| **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **177.3** | **294.6** | **537.3** | **448.7** | **14.87K** | **28.4 ms** | PASS |
+| **RTX 4090** (`sm_89`, 600W/600W) | `strata_tiered_cache` (24 GiB) | 94.1 | 62.3 | 63.5 | 90.5 | 2.31K | 58.8 ms | PASS |
+| **RTX 3090** (`sm_86`, 420W/450W) | `strata_tiered_cache` (24 GiB) | 87.6 | 115.2 | 130.1 | 179.4 | 732 | 150.6 ms | PASS |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 41.6 | 68.0 | 109.3 | 123.3 | 4.62K | 96.5 ms | PASS |
 
-- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090). Drivers: `580.178.04` (5090, GB10), `610.57.04` (4090), `620.73.04` (3090); RTX 3090 ran at its full 420 W factory TDP (450 W VBIOS ceiling locked inside unprivileged container).
-- **24 GiB Qwen4 tiered-cache behavior:** Because Qwen4-35B-A3B `all_in_vram` needs ~27.7 GiB VRAM, 24 GiB cards (`RTX 4090`, `RTX 3090`) automatically fall back to lossless `strata_tiered_cache` (~8,320–8,400 hot expert slots in VRAM + hybrid CPU-cold MoE overlap). Decode throughput in tiered mode depends strongly on host CPU/RAM speed (the 3090 test host used an i5-11600K while the 4090 host used a slower single-thread EPYC 7K62), whereas GPU-bound `Prefill 2K` (`1.41K` vs. `731`) and `TTFT` (`90.6 ms` vs. `153.2 ms`) reflect raw GPU compute.
+- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090) with 100% unquantized exact BF16 target `lm_head` (`lm_qt=30` inside the zero-sync on-GPU `WHILE` CUDA Graph on `all_in_vram` GPUs: RTX 5090 needle `561.8 tok/s`, GB10 needle `125.9 tok/s`). Drivers: Glimmer `580.178.04` (5090/GB10), `610.57.04` (4090), `620.73.04` (3090); Qwen4 `580.173.02` (5090), `580.196.07` (GB10), `610.57.04` (4090), `620.85.02` (3090); RTX 3090 ran at its full 420 W factory TDP (450 W VBIOS ceiling locked inside unprivileged container).
+- **24 GiB Qwen4 tiered-cache behavior:** Because Qwen4-35B-A3B `all_in_vram` needs ~27.7 GiB VRAM, 24 GiB cards (`RTX 4090`, `RTX 3090`) automatically fall back to lossless `strata_tiered_cache` (~8,480–8,560 hot expert slots in VRAM + hybrid CPU-cold MoE overlap; on-GPU `WHILE` activates on `>= 32 GiB` `all_in_vram` GPUs). Decode throughput in tiered mode depends strongly on host CPU/RAM bandwidth and cache warmup (the 3090 test host used an EPYC 7R13 vs. an EPYC 7K62 on the 4090 host), whereas GPU-bound `Prefill 2K` (`2.31K` vs. `732`) and `TTFT` (`58.8 ms` vs. `150.6 ms`) reflect raw GPU compute.
 
 ### Same-Machine Cross-Engine Baseline (`v1.3.0`, 2026-12-25)
 
