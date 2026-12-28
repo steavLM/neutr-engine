@@ -42,6 +42,7 @@ using cudaGraph_t = hipGraph_t;
 using cudaGraphExec_t = hipGraphExec_t;
 using cudaGraphNode_t = hipGraphNode_t;
 using cudaDeviceProp = hipDeviceProp_t;
+using cudaStreamCaptureMode = hipStreamCaptureMode;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 using cudaDataType_t = hipDataType;
 using cudaKernelNodeParams = hipKernelNodeParams;

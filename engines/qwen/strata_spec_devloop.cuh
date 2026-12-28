@@ -7336,8 +7336,8 @@ struct StrataSpecDevLoop {
     g = nullptr;
 
     auto res = graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, cur_l20_wh, cur_l12_wh, cur_l0_sig, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, cur_sampled_ovl_q, cur_sampled_tb_q, cur_sampled_alt_q, cur_hd_eps, cur_hd_tbp, ++lru_clock, cur_gm_arena});
-    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured conditional WHILE graph (K=%d, S=%d, T=%d, tree=%d, max_br=%d, sampled=%d, fused_topk=%d, adapt_k=%d, s12=%d, l12=%d, l20=%d, ovl=%d, ovl_map=%d, hop2=%d, selfkv=%d, wtree=%d, inj_pad=%d, df_v=%d, dyn_ctx=%d, gpu_sfx=%d, cpu_hint=%d, hd_len=%d, hd_sb=%d, hd_short=%d, hd_tb=%d, direct_cap=%d)\n",
-            K, S, T, tree_mode, eff_max_tree_br, is_sampled ? 1 : 0, fused_topk_mode, adapt_mode, sdl_s12_enabled() ? 1 : 0, l12_on ? 1 : 0, l20_on ? 1 : 0, ovl_draft_on ? 1 : 0, ovl_map_on ? 1 : 0, hop2_cascade_on ? 1 : 0, hop2_selfkv_on ? 1 : 0, wide_tree_s16_on ? 1 : 0, inj_pad, df_lm.rows, dyn_on ? 1 : 0, gpu_sfx_on ? 1 : 0, cpu_hint_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_sampled_boost_on ? 1 : 0, hd_short_direct ? 1 : 0, hd_trust_burst_on ? 1 : 0, direct_cap ? 1 : 0);
+    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured conditional WHILE graph (K=%d, S=%d, T=%d, lm_qt=%d, tree=%d, max_br=%d, sampled=%d, fused_topk=%d, adapt_k=%d, s12=%d, l12=%d, l20=%d, ovl=%d, ovl_map=%d, hop2=%d, selfkv=%d, wtree=%d, inj_pad=%d, df_v=%d, dyn_ctx=%d, gpu_sfx=%d, cpu_hint=%d, hd_len=%d, hd_sb=%d, hd_short=%d, hd_tb=%d, direct_cap=%d)\n",
+            K, S, T, E.lm_head.qtype, tree_mode, eff_max_tree_br, is_sampled ? 1 : 0, fused_topk_mode, adapt_mode, sdl_s12_enabled() ? 1 : 0, l12_on ? 1 : 0, l20_on ? 1 : 0, ovl_draft_on ? 1 : 0, ovl_map_on ? 1 : 0, hop2_cascade_on ? 1 : 0, hop2_selfkv_on ? 1 : 0, wide_tree_s16_on ? 1 : 0, inj_pad, df_lm.rows, dyn_on ? 1 : 0, gpu_sfx_on ? 1 : 0, cpu_hint_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_sampled_boost_on ? 1 : 0, hd_short_direct ? 1 : 0, hd_trust_burst_on ? 1 : 0, direct_cap ? 1 : 0);
     return &res.first->second;
 #endif
   }
@@ -7843,10 +7843,30 @@ struct StrataSpecDevLoop {
     cudaGraphDestroy(g);
     g = nullptr;
     auto res = batch_graphs.emplace(key, GraphEntry{nullptr, ex, df_lm.ptr, cur_df2_feat, cur_df2_cap, cur_lp_work, cur_lp_cap, cur_lp_s2_cap, nullptr, nullptr, nullptr, cur_dyn_ids, cur_w2_sl, cur_sdl_hist, cur_hd_short_lm, cur_mix1_rot, nullptr, nullptr, nullptr, 0.0f, 0.0f, ++lru_clock, cur_gm_arena});
-    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured BATCHED conditional WHILE graph (B=%d, K=%d, S=%d, M=%d, T=%d, df_v=%d, dyn_ctx=%d, batch_sfx=%d, hd_len=%d, hd_short=%d)\n",
-            B, K, S, M_tot, T, df_lm.rows, dyn_on ? 1 : 0, batch_sfx_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_short_direct ? 1 : 0);
+    fprintf(stderr, "[STRATA-SPEC-DEVLOOP] Captured BATCHED conditional WHILE graph (B=%d, K=%d, S=%d, M=%d, T=%d, lm_qt=%d, df_v=%d, dyn_ctx=%d, batch_sfx=%d, hd_len=%d, hd_short=%d)\n",
+            B, K, S, M_tot, T, E.lm_head.qtype, df_lm.rows, dyn_on ? 1 : 0, batch_sfx_on ? 1 : 0, hd_lenient_on ? 1 : 0, hd_short_direct ? 1 : 0);
     return &res.first->second;
 #endif
+  }
+
+  static inline bool lm_head_supports_fused_greedy(const Qwen38Engine& E) {
+    if (!E.d_flm_val || !E.d_hc_gate) return false;
+    if (E.lm_head.qtype == GGML_NVFP4) return true;
+#ifndef STRATA_HIP_AMD
+    if (E.lm_head.qtype == GGML_BF16 && E.lm_head.p5_bf16_active == 0u &&
+        E.lm_head.cols == E.cfg.hidden &&
+        E.lm_head.row_bytes == E.lm_head.cols * 2 &&
+        (E.lm_head.cols & 63) == 0 &&
+        (reinterpret_cast<uintptr_t>(E.lm_head.ptr) & 15) == 0) {
+      return true;
+    }
+#endif
+    return false;
+  }
+
+  static inline bool lm_head_supports_devloop_greedy(const Qwen38Engine& E) {
+    if (lm_head_supports_fused_greedy(E)) return true;
+    return (E.lm_head.qtype == GGML_BF16 && E.d_logits != nullptr);
   }
 
   // Returns >0 tokens emitted, 0 if SAM hit / fallback requested, <0 on error/ineligible.
@@ -7872,7 +7892,7 @@ struct StrataSpecDevLoop {
                        !E.d_ver_row_q_ids || !E.d_ver_row_q_probs)) {
       return -1;
     }
-    if (!is_sampled && !async_gram_on && (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate)) return -1;
+    if (!is_sampled && !async_gram_on && !lm_head_supports_devloop_greedy(E)) return -1;
     const bool hd_lenient_rb =
         (!async_gram_on && !is_sampled && E.hd_spec_rt.cfg.is_lenient_active() &&
          E.hd_spec_rt.d_ver_log_z != nullptr && E.hd_spec_rt.d_ver_draft_l != nullptr &&
@@ -8380,7 +8400,7 @@ struct StrataSpecDevLoop {
           M_tot > E.gm_rt.layout.max_packed_rows) {
         return -1;
       }
-    } else if (E.lm_head.qtype != GGML_NVFP4 || !E.d_flm_val || !E.d_hc_gate) {
+    } else if (!lm_head_supports_devloop_greedy(E)) {
       return -1;
     }
     const bool hd_lenient_bb =
@@ -9046,7 +9066,7 @@ struct SparseSelfSpecState {
     E.df2.enabled = want_ver_df2;
 
     auto enqueue_sparse_verify = [&]() {
-      const bool use_fused_greedy = (!is_sampled && E.lm_head.qtype == GGML_NVFP4 && E.d_flm_val != nullptr && E.d_hc_gate != nullptr);
+      const bool use_fused_greedy = (!is_sampled && StrataSpecDevLoop::lm_head_supports_fused_greedy(E));
       E.enqueue_cuda_forward_batch(S_ver, use_fused_greedy ? 5 : 4, true, false, true, S_ver);
       if (!use_fused_greedy) {
         const bool use_sp1 = (S_ver <= 64 && E.d_flm_val != nullptr && E.d_ver_p1_max_l != nullptr);
