@@ -3,7 +3,7 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
-## [1.7.0] - Unreleased
+## [1.7.0] - 2026-12-29
 
 ### Added
 
@@ -18,7 +18,7 @@ This project uses [Semantic Versioning](https://semver.org/).
   - Added desktop-only `engines/qwen/strata_qwen_hyperloop.cuh` (`STRATA_HYPERLOOP=1`, `STRATA_HYPERLOOP_MAX_T`, `STRATA_HYPERLOOP_COST_LAMBDA`, `STRATA_HYPERLOOP_ULOOP`, `STRATA_HYPERLOOP_EARLY_TOPK`) implementing Bellman reflexive loop depth, hole-free multi-bank minimum pass floors, lockstep `M > 1` batch/verify halting, safety-capped U-Loop non-uniform suffix spans with anchored re-entry (`arXiv:2612.41726`), and LatentLoop early-visit MoE thinning (always full `K=8` on final pass).
   - Hardened Qwen4 QSA cold-start boundary handling in `engines/qwen/qwen_attn_gdn.cu` and `engines/qwen/qwen_runtime_impl.cuh`.
 - **Hyper-LMHead Dual-Tier Accelerator (`engines/glimmer/strata_glimmer_hyperlmhead.cuh`, `engines/qwen/strata_qwen_hyperlmhead.cuh`):**
-  - **Tier A (`STRATA_HYPERLMHEAD_ZERO_MAT=1`, strictly `0.000000 KL`, `:8085` & `:8086` on Glimmer):** Zero-materialization `Tree-64` online Philox-4x32-10 Exponential-Race ZE epilogue with exact single-row fallback when `top_p`/`top_k`/`min_p` reaches rank 64 on an accepted-path node (`0 B` `[M, V]` `d_logits` DRAM traffic).
+  - **Tier A (`STRATA_HYPERLMHEAD_ZERO_MAT=1`, strictly `0.000000 KL`, `:8085` & `:8086` on Glimmer):** Zero-materialization `Tree-64` online SplitMix64 Exponential-Race ZE epilogue (bit-identical to Glimmer's canonical draft-target ZE coupling) with exact single-row fallback when `top_p`/`top_k`/`min_p` reaches rank 64 on an accepted-path node (`0 B` `[M, V]` `d_logits` DRAM traffic).
   - **Tier B (`STRATA_HYPERLMHEAD_TIERB=1` on Glimmer, `STRATA_HYPERLMHEAD_SHORTLIST=1` on Qwen4, `:8086` fast mode only):** Ancestral tree-walk `32K + 1K DynCtx` shortlist checking margin (`STRATA_HYPERLMHEAD_MARGIN`), LSE probability (`STRATA_HYPERLMHEAD_PTOP1`), and OOV guards strictly on accepted path rows with row-compacted complement fallback (`STRATA_HYPERLMHEAD_MAX_FB_ROWS`).
 - **Hyper-Prefill Global NoPE Accelerator (`engines/glimmer/strata_glimmer_hyperprefill.cuh`):**
   - **Path 1 (`GLIMMER_HYPERPREFILL_MULTIQ32=1`, strictly `0.000000 KL`, `:8085` & `:8086`):** `MultiQ-32` (`8 warps/CTA`, `32 Q/CTA`) Global NoPE FlashAttention-2 prefill sharing each `Bc=64` NVFP4 KV tile across 32 Q tokens (`8x` Global KV DRAM traffic reduction, `32 KiB` SMEM).
@@ -36,6 +36,28 @@ This project uses [Semantic Versioning](https://semver.org/).
   - Added zero-dependency `engines/common/neutr_loop_spec.hpp` (`U-Loop+EARS`, `LatentLoop`, `LoopKV`, `LoopVQ`, `PASTree`, `DraftPort`, `DSpine2+SpecDiag`) and standalone offline calibration/planning CLI `tools/neutr_precision_cli.cpp`.
 - **Host C++20 & CUDA Test Coverage:**
   - Added `tests/qwen/test_qwen_hyper_suite.cpp`, `tests/glimmer/test_glimmer_hyper_suite.cpp`, `tests/common/test_nvfp4_precision.{cpp,cu}`, `tests/common/test_loop_spec.cpp`, `tests/common/test_blackwell_tma_splitk.cu`, `tests/common/test_param_graph_locality.cu`, and `tests/glimmer/test_hyperflash.cu`, wired into `Makefile` (`28` host C++20 checks) and `.github/workflows/ci.yml` (host + 4-arch CUDA matrix + `tests/qwen/test_moe_input_scales.py`).
+
+### Verified (`v1.7.0` Max-Watt 4-GPU Benchmarks, `0 B` Glimmer Spills, `unsafe_excess = 0.0`, `needle = PASS` Everywhere)
+
+- **Multi-Architecture Spill Audits & Real-GPU Tests (`sm_120a`, `sm_121a`, `sm_89`, `sm_86`, CUDA 13.0):**
+  - Glimmer CUDA (`STRATA_SPILL_AUDIT=strict`): **`0 B` spills** across all 4 arches (`1,349/1,349` lossless kernels & `1,537/1,537` superluminal kernels, `79/79` C ABI exports).
+  - Qwen4 CUDA (`STRATA_SPILL_AUDIT=ratchet`): **`0` spill regressions** across all 4 arches (`6` improved on `sm_120a`/`sm_121a`, `16` improved on `sm_89`, `12` improved on `sm_86`; `148/148` C ABI exports).
+  - `tests/common/test_nvfp4_precision.cu` (ResServe `NMSE 0.0296 -> 0.0155`, SpliceGEMM `0.0041`) and `tests/common/test_param_graph_locality.cu` (`499/499` checks, `0` failures) verified on all 4 architectures, plus live Green Context SM quotas (`STRATA_SM_QUOTA_PCT=50`: `88/170 SMs` on RTX 5090, `24/48 SMs` on GB10).
+- **Muse Glimmer 1.5 30B NVFP4 (`:8085` Lossless + DFlash-2, `prefix_cache_hits = 0`, `5/5` valid tool calls & `1/1` needle PASS):**
+  - RTX 5090 (`sm_120a`, 600W/600W): Prose **282.3** · Code **347.5** · Math **564.2** · Tool **799.5** · JSON **1,130.3** · Raw **97.8 tok/s** · Prefill 1K **9.00K** · Prefill 8K **9.88K tok/s** · TTFT Prose **47.8 ms** (opt-in `:8086` Hyper-Suite: Prose **286.3** · Tool **807.5** · JSON **1,138.6** · Prefill 8K **9.98K** · Zero-Mat `T=0.7` **237.6 tok/s** · Hyper-Grammar **513.3 tok/s** `5/5` PASS)
+  - RTX 4090 (`sm_89`, 500W/600W): Prose **169.1** (`+30.5%` vs `v1.6.0`) · Code **173.8** (`+25.1%`) · Math **303.5** (`+21.0%`) · Tool **394.3** (`+21.8%`) · JSON **612.7** (`+24.7%`) · Raw **59.3 tok/s** · Prefill 1K **2.96K** (`+39.0%`) · Prefill 8K **3.92K tok/s** (`+47.9%`) · TTFT Prose **105.3 ms**
+  - RTX 3090 (`sm_86`, 350W/350W): Prose **114.1** · Code **121.3** · Math **217.3** · Tool **274.1** · JSON **432.0** · Raw **48.1 tok/s** · Prefill 1K **1.40K** · Prefill 8K **1.57K tok/s**
+  - DGX Spark GB10 (`sm_121a`, UMA SoC): Prose **53.2** · Code **58.3** · Math **89.8** · Tool **114.0** · JSON **174.8** · Raw **16.3 tok/s** · Prefill 1K **2.45K** · Prefill 8K **2.73K tok/s** (opt-in `:8086`: Math **101.0** `+12.5%` · Prefill 1K **2.74K** `+12.2%`)
+- **Qwen4-35B-A3B-NVFP4 (`:8085` Lossless + DFlash-2, `prefix_cache_hits = 0`, `1/1` 2K needle PASS):**
+  - RTX 5090 (`sm_120a`, 600W/600W, `all_in_vram`): Raw **182.2** · Prose **309.8** · Code **485.2** · Math **498.6** · Needle **569.9 tok/s** · Prefill 2K **16.33K tok/s** · TTFT **24.3 ms** (opt-in `:8086` Hyper-Suite: Math **514.5** `+3.2%` · Prefill 2K **17.25K** `+5.7%` · TTFT **23.2 ms**)
+  - RTX 4090 (`sm_89`, 500W/600W, `strata_tiered_cache`): Raw **111.4** · Prose **160.5** · Code **219.9** · Math **337.4** · Needle **227.7 tok/s** · Prefill 2K **2.26K tok/s** · TTFT **61.2 ms**
+  - RTX 3090 (`sm_86`, 350W/350W, `strata_tiered_cache`): Raw **79.3** · Prose **99.8** · Code **135.5** · Math **137.8** · Needle **81.0 tok/s** · Prefill 2K **695 tok/s** · TTFT **157.8 ms**
+  - DGX Spark GB10 (`sm_121a`, `all_in_vram`): Raw **40.2** · Prose **66.9** · Code **113.4** · Math **110.6** · Needle **103.6 tok/s** · Prefill 2K **4.16K tok/s** · TTFT **101.4 ms** (opt-in `:8086` Hyper-Suite: Code **122.1** `+7.7%` · Prefill 2K **4.67K** `+12.2%` · Needle **157.6 tok/s** `+52.1%`)
+- **Looped Qwen4 Knowledge (`n=30`) & Reasoning (`n=15`) Non-Regression Ablation (RTX 5090 600W, `T=0.0`, `unsafe_excess = 0.0`):**
+  - Unlooped `T=1` (`:8085`): **30/30 (100.0%)** Knowledge · **14/15 (93.3%)** Reasoning · **283.6 tok/s**
+  - Fixed Looped `T=2` (`:8085 --loop-pack`): **30/30 (100.0%)** Knowledge · **14/15 (93.3%)** Reasoning · **213.6 tok/s** (zero collapse)
+  - Fixed Looped `T=3` (`:8085 --loop-pack`): **30/30 (100.0%)** Knowledge · **14/15 (93.3%)** Reasoning · **158.1 tok/s** (zero collapse)
+  - Isolated `STRATA_HYPERLOOP=1` (`:8086`, `ULOOP=0, EARLY_TOPK=8`, `lenient_eps=0`): **29/30 (96.7%)** Knowledge · **10/15 (66.7%)** Reasoning · **245.4 tok/s** (`+14.9%` vs fixed `T=2`; kept strictly `:8086`-only)
 
 ## [1.6.0] - 2026-12-27
 
