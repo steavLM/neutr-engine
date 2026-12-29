@@ -49,6 +49,8 @@
 #include <vector>
 
 #include "../common/strata_arch_macros.h"
+#include "../common/strata_env.h"
+#include "../common/strata_locality_domain_compat.cuh"
 #include "../common/neutr_selective_kv_cert.h"
 #include "../common/neutr_lossless_kv_codec.cuh"
 #define NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS
@@ -76,6 +78,7 @@
 #include "strata_glimmer_neutr_splines.cuh"
 #include "strata_glimmer_okc_spec.cuh"
 #include "strata_glimmer_cascade_df2.cuh"
+#include "strata_glimmer_hyperflash.cuh"
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
 #include "strata_glimmer_qsa_4m.cuh"
 #include "strata_glimmer_nope_gist.cuh"

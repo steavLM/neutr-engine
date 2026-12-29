@@ -70,6 +70,7 @@ static inline int32_t strata_gqa8_nvfp4_splitk(int32_t M, int32_t Hkv = 0, bool 
 #include "strata_lossless_kernels.cuh"
 #include "strata_blackwell_moonshot.cuh"  // [M9-1A]
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
+#include "../common/strata_locality_domain_compat.cuh"
 #if STRATA_ENABLE_GREEN_CTX_ENABLED
 #include "strata_green_ctx.cuh"           // [Galaxy G1.3] CUDA 13.0 Green Contexts Hardware SM Partitioner
 #endif
@@ -699,6 +700,7 @@ struct Qwen38Engine {
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
   strata::mix1::StrataMix1MoePack mix1_moe_pack{};       // [M9-B1] Opt-in STRATA_MOE_MIX1
   strata::mix1::Mix1TcPrefillWorkspace mix1_tc_ws{};     // [Galaxy G4.1a] MIX1 TC Prefill scratch
+  strata::locality_domain::ProcessSmQuotaPartitioner sm_quota_partitioner{};
 #if STRATA_ENABLE_GREEN_CTX_ENABLED
   strata::green_ctx::GreenCtxPartitioner galaxy_green_ctx{}; // [Galaxy G1.3] CUDA 13.0 SM partitioner
 #endif

@@ -528,6 +528,10 @@ struct GlimmerSpecRoundConfig {
   bool                                   enable_cascade_df2 = false;
   glimmer_cascade::CascadeGateConfig     cascade_cfg{};
 
+  // Reflexive Multi-Hop Hyper-Flash (1x -> 2x -> 3x -> 4x DFlash-2 + Tree-64 + M64 SAM + PASTree)
+  int32_t                                  hyperflash_max_hops = 2;
+  glimmer_hyperflash::HyperFlashGateConfig hyperflash_cfg{};
+
   // Stop token IDs (Meta Muse Glimmer 1.5 dual EOS: 200001 <|end_of_text|>, 200008 <|eot|>)
   int32_t         n_stop_ids          = 2;
   int32_t         stop_ids[kSpecMaxStopIds] = {
@@ -1095,6 +1099,8 @@ struct alignas(64) GlimmerSpecPinnedSlotMeta {
   int32_t  round_emitted[kSpecMaxBatch * kSpecMaxVerifyNodes];
   GlimmerSingleReadbackPacket single_pkt;
   int32_t  cascade_mode[kSpecMaxBatch];
+  int32_t  hyperflash_mode[kSpecMaxBatch];
+  int32_t  hyperflash_continue[kSpecMaxBatch];
 };
 
 struct GlimmerSpecDevLoopState {
@@ -1187,6 +1193,30 @@ struct GlimmerSpecDevLoopState {
   uint64_t*                             d_cascade_step_counts = nullptr;  // [3]: m16, m32_df2, m32_sam
   uint64_t*                             d_cascade_ts          = nullptr;  // [3]: %globaltimer draft_t0, draft_t1, ver_t0
   uint32_t*                             d_cascade_obs_counts  = nullptr;  // [3]: real obs counts {m16, m32, draft}
+
+  // Reflexive Adaptive Multi-Hop Hyper-Flash (1x..4x DFlash-2 + Tree-64 + M64 SAM + PASTree)
+  glimmer_hyperflash::GlimmerHyperFlashTree64 hf_tree{};
+  glimmer_hyperflash::HyperFlashLatencyModel* d_hf_lat          = nullptr;  // [1]
+  glimmer_hyperflash::HyperFlashGateState*    d_hf_state        = nullptr;  // [max_batch]
+  int32_t*                                    d_hf_mode         = nullptr;  // [max_batch] 0..5
+  int32_t*                                    d_hf_target_m     = nullptr;  // [max_batch] 16/32/48/64
+  int32_t*                                    d_hf_continue     = nullptr;  // [max_batch] 0/1
+  int32_t*                                    d_hop3_anchor     = nullptr;  // [max_batch]
+  int32_t*                                    d_hop3_pos0       = nullptr;  // [max_batch]
+  int32_t*                                    d_hop3_draft_toks = nullptr;  // [max_batch, 16]
+  int32_t*                                    d_hop3_draft_len  = nullptr;  // [max_batch]
+  int32_t*                                    d_hop3_cand_ids   = nullptr;  // [max_batch, 15 * 16]
+  float*                                      d_hop3_cand_q     = nullptr;  // [max_batch, 15 * 16]
+  int32_t*                                    d_hop4_anchor     = nullptr;  // [max_batch]
+  int32_t*                                    d_hop4_pos0       = nullptr;  // [max_batch]
+  int32_t*                                    d_hop4_draft_toks = nullptr;  // [max_batch, 16]
+  int32_t*                                    d_hop4_draft_len  = nullptr;  // [max_batch]
+  int32_t*                                    d_hop4_cand_ids   = nullptr;  // [max_batch, 15 * 16]
+  float*                                      d_hop4_cand_q     = nullptr;  // [max_batch, 15 * 16]
+  int32_t*                                    d_hf_sam_toks     = nullptr;  // [max_batch, 48]
+  int32_t*                                    d_hf_sam_len      = nullptr;  // [max_batch]
+  int32_t*                                    d_hf_sam_byp      = nullptr;  // [max_batch]
+  uint64_t*                                   d_hf_step_counts  = nullptr;  // [6]: hop1..hop4, sam32, sam64
 
   // Wave 4-N5 Grace Coherent C2C device state
   glimmer_grace::GlimmerGracePollMeta*    d_grace_poll_meta    = nullptr;  // [max_batch]
@@ -1372,6 +1402,64 @@ struct GlimmerSpecDevLoopState {
       }
     }
 
+    // Reflexive Multi-Hop Hyper-Flash buffers (~16 KiB/slot; hardware-calibrated desktop defaults)
+    if ((ce = hf_tree.allocate(max_batch))                != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_lat,          1))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_state,        B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_mode,         B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_target_m,     B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_continue,     B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop3_anchor,     B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop3_pos0,       B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop3_draft_toks, B16))            != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop3_draft_len,  B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop3_cand_ids,   B240))           != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop3_cand_q,     B240))           != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop4_anchor,     B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop4_pos0,       B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop4_draft_toks, B16))            != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop4_draft_len,  B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop4_cand_ids,   B240))           != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hop4_cand_q,     B240))           != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_sam_toks,     B * 48))         != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_sam_len,      B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_sam_byp,      B))              != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_step_counts,  glimmer_hyperflash::kNumHyperFlashModes)) != cudaSuccess) { destroy(); return ce; }
+    {
+      glimmer_hyperflash::HyperFlashLatencyModel init_hf_lat{};
+      const auto& hw_p = glimmer_hw::glimmer_device_profile();
+      if (hw_p.sm_arch_tag >= 120 && hw_p.num_sms > 64) {
+        init_hf_lat.t_flash_ms = 2.2f;
+        init_hf_lat.t_ver16_ms = 11.5f;
+        init_hf_lat.t_ver32_ms = 14.5f;
+        init_hf_lat.t_ver48_ms = 16.0f;
+        init_hf_lat.t_ver64_ms = 17.5f;
+      } else if (hw_p.sm_arch_tag == 89) {
+        init_hf_lat.t_flash_ms = 4.0f;
+        init_hf_lat.t_ver16_ms = 22.0f;
+        init_hf_lat.t_ver32_ms = 30.0f;
+        init_hf_lat.t_ver48_ms = 35.0f;
+        init_hf_lat.t_ver64_ms = 40.0f;
+      } else if (hw_p.sm_arch_tag == 86) {
+        init_hf_lat.t_flash_ms = 5.5f;
+        init_hf_lat.t_ver16_ms = 32.0f;
+        init_hf_lat.t_ver32_ms = 43.0f;
+        init_hf_lat.t_ver48_ms = 50.0f;
+        init_hf_lat.t_ver64_ms = 57.0f;
+      } else {
+        init_hf_lat.t_flash_ms = 7.0f;
+        init_hf_lat.t_ver16_ms = 55.4f;
+        init_hf_lat.t_ver32_ms = 65.0f;
+        init_hf_lat.t_ver48_ms = 70.0f;
+        init_hf_lat.t_ver64_ms = 75.0f;
+      }
+      if ((ce = cudaMemcpyAsync(d_hf_lat, &init_hf_lat, sizeof(init_hf_lat),
+                                cudaMemcpyHostToDevice, stream)) != cudaSuccess) {
+        destroy();
+        return ce;
+      }
+    }
+
     // Wave 9 OmniTrie-64 & B6-2 shifted-suffix buffers
     if ((ce = omni_tree64.allocate(max_batch))      != cudaSuccess) { destroy(); return ce; }
     if ((ce = alloc_z(d_b62_branch,         B))     != cudaSuccess) { destroy(); return ce; }
@@ -1478,12 +1566,23 @@ struct GlimmerSpecDevLoopState {
     freep(d_cascade_step_counts);
     freep(d_cascade_ts);
     freep(d_cascade_obs_counts);
+    freep(d_hf_lat); freep(d_hf_state);
+    freep(d_hf_mode); freep(d_hf_target_m); freep(d_hf_continue);
+    freep(d_hop3_anchor); freep(d_hop3_pos0);
+    freep(d_hop3_draft_toks); freep(d_hop3_draft_len);
+    freep(d_hop3_cand_ids); freep(d_hop3_cand_q);
+    freep(d_hop4_anchor); freep(d_hop4_pos0);
+    freep(d_hop4_draft_toks); freep(d_hop4_draft_len);
+    freep(d_hop4_cand_ids); freep(d_hop4_cand_q);
+    freep(d_hf_sam_toks); freep(d_hf_sam_len); freep(d_hf_sam_byp);
+    freep(d_hf_step_counts);
     freep(d_b62_branch);
     freep(d_grace_poll_meta); freep(d_while_decide_state); freep(d_sam_matched_len); freep(d_single_pkt);
     calib.free_buffers();
     tree.free_buffers();
     fast_verify_scratch.free_buffers();
     cascade_tree.free_buffers();
+    hf_tree.free_buffers();
     omni_tree64.free_buffers();
     b51_head_view    = nullptr;
     d_b51_hidden_f32 = nullptr;
@@ -1499,6 +1598,11 @@ struct GlimmerSpecDevLoopState {
     if (ce != cudaSuccess) return ce;
     if (d_cascade_step_counts) {
       ce = cudaMemsetAsync(d_cascade_step_counts, 0, 3 * sizeof(uint64_t), stream);
+      if (ce != cudaSuccess) return ce;
+    }
+    if (d_hf_step_counts) {
+      ce = cudaMemsetAsync(d_hf_step_counts, 0,
+                           glimmer_hyperflash::kNumHyperFlashModes * sizeof(uint64_t), stream);
     }
     return ce;
   }

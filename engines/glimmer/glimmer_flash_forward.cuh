@@ -2882,12 +2882,22 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
       (kv_mode != GLIMMER_KV_NARMER_ORBITAL) &&
       !is_kivi2_mode();
   rcfg.enable_cascade_df2   = kv_allows_cascade && (rcfg.draft_k == 15);
+  rcfg.hyperflash_max_hops  = std::max<int32_t>(1, std::min<int32_t>(hyperflash_max_hops, 4));
+  rcfg.hyperflash_cfg.max_hops = rcfg.hyperflash_max_hops;
   if (!is_greedy_t && !is_ze_safe) {
     rcfg.cascade_cfg.t_ver16_ms        = 70.0f;
     rcfg.cascade_cfg.t_ver32_ms        = 105.0f;
     rcfg.cascade_cfg.min_p_tail        = 0.92f;
     rcfg.cascade_cfg.min_e1            = 10.0f;
     rcfg.cascade_cfg.hysteresis_margin = 0.08f;
+    rcfg.hyperflash_cfg.t_flash_ms     = 7.0f;
+    rcfg.hyperflash_cfg.t_ver16_ms     = 70.0f;
+    rcfg.hyperflash_cfg.t_ver32_ms     = 105.0f;
+    rcfg.hyperflash_cfg.t_ver48_ms     = 125.0f;
+    rcfg.hyperflash_cfg.t_ver64_ms     = 145.0f;
+    rcfg.hyperflash_cfg.min_p_tail     = 0.92f;
+    rcfg.hyperflash_cfg.min_e1         = 10.0f;
+    rcfg.hyperflash_cfg.hysteresis_margin = 0.08f;
   } else if (glimmer_hw::glimmer_device_profile().sm_arch_tag >= 120 &&
              glimmer_hw::glimmer_device_profile().num_sms > 64) {
     rcfg.cascade_cfg.t_draft_ms        = 2.2f;
@@ -2896,6 +2906,14 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
     rcfg.cascade_cfg.min_p_tail        = 0.50f;
     rcfg.cascade_cfg.min_e1            = 5.5f;
     rcfg.cascade_cfg.hysteresis_margin = 0.01f;
+    rcfg.hyperflash_cfg.t_flash_ms     = 2.2f;
+    rcfg.hyperflash_cfg.t_ver16_ms     = 11.5f;
+    rcfg.hyperflash_cfg.t_ver32_ms     = 14.5f;
+    rcfg.hyperflash_cfg.t_ver48_ms     = 16.0f;
+    rcfg.hyperflash_cfg.t_ver64_ms     = 17.5f;
+    rcfg.hyperflash_cfg.min_p_tail     = 0.78f;
+    rcfg.hyperflash_cfg.min_e1         = 6.0f;
+    rcfg.hyperflash_cfg.hysteresis_margin = 0.03f;
   } else if (glimmer_hw::glimmer_device_profile().sm_arch_tag == 89) {
     rcfg.cascade_cfg.t_draft_ms        = 4.0f;
     rcfg.cascade_cfg.t_ver16_ms        = 22.0f;
@@ -2903,6 +2921,14 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
     rcfg.cascade_cfg.min_p_tail        = 0.80f;
     rcfg.cascade_cfg.min_e1            = 6.8f;
     rcfg.cascade_cfg.hysteresis_margin = 0.04f;
+    rcfg.hyperflash_cfg.t_flash_ms     = 4.0f;
+    rcfg.hyperflash_cfg.t_ver16_ms     = 22.0f;
+    rcfg.hyperflash_cfg.t_ver32_ms     = 30.0f;
+    rcfg.hyperflash_cfg.t_ver48_ms     = 35.0f;
+    rcfg.hyperflash_cfg.t_ver64_ms     = 40.0f;
+    rcfg.hyperflash_cfg.min_p_tail     = 0.80f;
+    rcfg.hyperflash_cfg.min_e1         = 6.5f;
+    rcfg.hyperflash_cfg.hysteresis_margin = 0.04f;
   } else if (glimmer_hw::glimmer_device_profile().sm_arch_tag == 86) {
     rcfg.cascade_cfg.t_draft_ms        = 5.5f;
     rcfg.cascade_cfg.t_ver16_ms        = 32.0f;
@@ -2910,6 +2936,14 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
     rcfg.cascade_cfg.min_p_tail        = 0.80f;
     rcfg.cascade_cfg.min_e1            = 6.8f;
     rcfg.cascade_cfg.hysteresis_margin = 0.04f;
+    rcfg.hyperflash_cfg.t_flash_ms     = 5.5f;
+    rcfg.hyperflash_cfg.t_ver16_ms     = 32.0f;
+    rcfg.hyperflash_cfg.t_ver32_ms     = 43.0f;
+    rcfg.hyperflash_cfg.t_ver48_ms     = 50.0f;
+    rcfg.hyperflash_cfg.t_ver64_ms     = 57.0f;
+    rcfg.hyperflash_cfg.min_p_tail     = 0.80f;
+    rcfg.hyperflash_cfg.min_e1         = 6.5f;
+    rcfg.hyperflash_cfg.hysteresis_margin = 0.04f;
   } else {
     rcfg.cascade_cfg.t_draft_ms        = 7.0f;
     rcfg.cascade_cfg.t_ver16_ms        = 58.0f;
@@ -2917,6 +2951,14 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
     rcfg.cascade_cfg.min_p_tail        = 0.82f;
     rcfg.cascade_cfg.min_e1            = 7.0f;
     rcfg.cascade_cfg.hysteresis_margin = 0.05f;
+    rcfg.hyperflash_cfg.t_flash_ms     = 7.0f;
+    rcfg.hyperflash_cfg.t_ver16_ms     = 55.4f;
+    rcfg.hyperflash_cfg.t_ver32_ms     = 65.0f;
+    rcfg.hyperflash_cfg.t_ver48_ms     = 70.0f;
+    rcfg.hyperflash_cfg.t_ver64_ms     = 75.0f;
+    rcfg.hyperflash_cfg.min_p_tail     = 0.78f;
+    rcfg.hyperflash_cfg.min_e1         = 5.0f;
+    rcfg.hyperflash_cfg.hysteresis_margin = 0.02f;
   }
   if (is_greedy_t || is_ze_safe) {
     static const float env_tver16 = []() -> float {

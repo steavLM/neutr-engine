@@ -11,7 +11,7 @@ help:
 	@echo "  make preflight            Run full local gate (hygiene + audit + test-host + zig-test + zig-build)"
 	@echo "  make hygiene              Run SPDX, license, path, slang, link, secret, and syntax checks"
 	@echo "  make audit                Run env-var doc sync, arch-macro, and split-plan structural audits"
-	@echo "  make test-host            Build and run all 22 host C++20 unit tests + Python tooling/packer tests"
+	@echo "  make test-host            Build and run all 26 host C++20 unit tests + Python tooling/packer tests"
 	@echo "  make zig-build            Build native Zig server (ReleaseFast; override ISA with ZIG_CPU=x86_64_v3|baseline)"
 	@echo "  make zig-test             Run native Zig unit tests"
 	@echo "  make verify-lean          Verify all 6 Lean 4 formal certificates (-DwarningAsError=true)"
@@ -87,7 +87,11 @@ test-host:
 	run_cpp test_shadow_suffix -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_shadow_suffix.cpp; \
 	run_cpp test_lossless_kv_codec -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_lossless_kv_codec.cpp; \
 	run_cpp test_grammar_mailbox -Wall -Wextra -Wpedantic -Werror -pthread -DNDEBUG -Iengines/common tests/common/test_grammar_mailbox.cpp; \
-	run_cpp test_neutr_cartridge -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include tests/common/test_neutr_cartridge.cpp
+	run_cpp test_neutr_cartridge -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include tests/common/test_neutr_cartridge.cpp; \
+	run_cpp test_nvfp4_precision -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_nvfp4_precision.cpp; \
+	run_cpp test_loop_spec -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_loop_spec.cpp; \
+	run_cpp test_param_graph_locality -Wall -Wextra -Wpedantic -Werror -DNDEBUG -DSTRATA_HOST_ONLY_TEST -Iengines/common -x c++ tests/common/test_param_graph_locality.cu; \
+	run_cpp neutr_precision_cli -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tools/neutr_precision_cli.cpp
 
 verify-lean:
 	@for cert in formal/lean/NeuTRGlimmer*Cert.lean; do \

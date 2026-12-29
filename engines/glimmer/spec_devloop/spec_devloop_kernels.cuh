@@ -651,11 +651,348 @@ void k_glimmer_cascade_dispatch_and_bypass(
   }
 }
 
-// 4g-w5e. Count standard non-cascade M=16 step in Wave 5 telemetry (`<<<1, 32>>>`, 0B spills)
+// 4g-w5e. Count standard non-cascade M=16 step in Wave 5 & HyperFlash telemetry (`<<<1, 32>>>`, 0B spills)
 __global__ __launch_bounds__(32)
-void k_glimmer_cascade_count_m16(uint64_t* __restrict__ d_cascade_step_counts) {
-  if (blockIdx.x == 0 && threadIdx.x == 0 && d_cascade_step_counts != nullptr) {
-    spec_devloop_detail::atomic_add_u64(d_cascade_step_counts + 0, 1ULL);
+void k_glimmer_cascade_count_m16(
+    uint64_t* __restrict__ d_cascade_step_counts,
+    uint64_t* __restrict__ d_hf_step_counts = nullptr) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    if (d_cascade_step_counts != nullptr) {
+      spec_devloop_detail::atomic_add_u64(d_cascade_step_counts + 0, 1ULL);
+    }
+    if (d_hf_step_counts != nullptr) {
+      spec_devloop_detail::atomic_add_u64(d_hf_step_counts + 0, 1ULL);
+    }
+  }
+}
+
+// 4g-hf1. Prepare Hop-N anchor & RoPE offset (pos0 + pos_offset) (`<<<1, 32>>>`, 0B spills)
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_prep_hop_inputs(
+    const int32_t* __restrict__ d_prev_draft_toks,
+    const int32_t* __restrict__ d_pos0,
+    int32_t                     prev_k,
+    int32_t                     pos_offset,
+    int32_t                     vocab_size,
+    int32_t*       __restrict__ d_next_anchor,
+    int32_t*       __restrict__ d_next_pos0,
+    int32_t*       __restrict__ d_hf_sam_len = nullptr,
+    int32_t*       __restrict__ d_hf_sam_byp = nullptr) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  const int32_t tail_idx = (prev_k > 0) ? (prev_k - 1) : 0;
+  const int32_t tok = spec_devloop_detail::clamp_valid_tok(d_prev_draft_toks[tail_idx], vocab_size);
+  d_next_anchor[0] = tok;
+  d_next_pos0[0]   = d_pos0[0] + pos_offset;
+  if (d_hf_sam_len) d_hf_sam_len[0] = 0;
+  if (d_hf_sam_byp) d_hf_sam_byp[0] = 0;
+}
+
+// 4g-hf2. Zero-cost 1-warp GPU SAM/N-gram tail probe at Hop-1 tail (`<<<1, 32>>>`, 0B spills).
+// Probes BOTH per-slot `st` AND optional `shared_state` (`sam_shared_slot`, e.g. `spec_draft_hint`)
+// and extracts up to 48 continuation tokens for `M64_SAM_EXTEND`.
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_gpu_sam_tail_probe(
+    GlimmerNgramSamSlotState                     st,
+    const GlimmerNgramSamSlotState* __restrict__ shared_state,
+    const int32_t*                  __restrict__ d_hop1_draft_toks,
+    int32_t                                      hop1_k,
+    int32_t                                      min_match_out,
+    int32_t*                        __restrict__ d_hf_sam_toks,  // [48]
+    int32_t*                        __restrict__ d_hf_sam_len,   // [1]
+    int32_t*                        __restrict__ d_hf_sam_byp) { // [1]
+  if (blockIdx.x != 0) return;
+  const uint32_t lane = threadIdx.x;
+  if (d_hop1_draft_toks == nullptr || d_hf_sam_toks == nullptr ||
+      d_hf_sam_len == nullptr || hop1_k < 4) {
+    return;
+  }
+  const int32_t min_out = (min_match_out > 1) ? min_match_out : 12;
+  if (__ldg(d_hf_sam_len) >= 48) return;
+
+  __shared__ int32_t  s_tail[kNgramSamMaxN];
+  __shared__ uint32_t s_hash_lo[kNgramSamMaxN + 1];
+  __shared__ uint32_t s_tags[kNgramSamMaxN + 1];
+
+  const uint32_t min_n = 4u;
+  const uint32_t max_n = (static_cast<uint32_t>(hop1_k) < static_cast<uint32_t>(kNgramSamMaxN))
+      ? static_cast<uint32_t>(hop1_k) : static_cast<uint32_t>(kNgramSamMaxN);
+  if (max_n < min_n) return;
+
+  if (lane == 0u) {
+    uint64_t acc = 0ULL;
+    for (uint32_t len = 1u; len <= max_n; ++len) {
+      const int32_t tok = __ldg(d_hop1_draft_toks + (hop1_k - static_cast<int32_t>(len)));
+      s_tail[len - 1u] = tok;
+      acc = ngram_sam_detail::ng_hash_step(acc, tok);
+      if (len >= min_n) {
+        const uint64_t h = ngram_sam_detail::ng_hash_final(acc, len);
+        s_hash_lo[len] = static_cast<uint32_t>(h);
+        s_tags[len]    = ngram_sam_detail::ng_tag(h, len);
+      }
+    }
+  }
+  __syncwarp();
+
+  uint32_t best_n     = 0u;
+  uint32_t best_pos   = 0u;
+  uint32_t best_avail = 0u;
+  int32_t  best_src   = 0;  // 0=none, 1=slot, 2=shared
+
+  GlimmerNgramSamSlotState sh_copy{};
+  const bool has_sh = (shared_state != nullptr);
+  if (has_sh) sh_copy = *shared_state;
+
+  for (int pass = 0; pass < 2; ++pass) {
+    const GlimmerNgramSamSlotState& cur = (pass == 0) ? st : sh_copy;
+    if ((pass == 1 && !has_sh) || !cur.valid()) continue;
+    if (pass == 1 && st.valid() && cur.hdr == st.hdr) continue;
+    const uint32_t cur_len = cur.hdr->ring_len;
+    if (cur_len < static_cast<uint32_t>(min_out) + min_n) continue;
+    const uint32_t win_start = (cur_len > cur.ring_cap) ? (cur_len - cur.ring_cap) : 0u;
+
+    uint32_t my_n = 0u, my_pos = 0u, my_av = 0u;
+    if (lane < 24u) {
+      const uint32_t g     = lane >> 2;
+      const uint32_t probe = lane & 3u;
+      const uint32_t n     = static_cast<uint32_t>(cur.min_ngram) + g;
+      if (n >= min_n && n <= max_n) {
+        const uint32_t idx = ((s_hash_lo[n] & cur.ng_mask) + probe) & cur.ng_mask;
+        if (cur.ng_keys[idx] == s_tags[n]) {
+          const uint32_t cand_end = cur.ng_pos[idx];
+          if (cand_end >= win_start + (n - 1u) &&
+              cand_end + static_cast<uint32_t>(min_out) < cur_len) {
+            bool eq = true;
+            for (uint32_t j = 0u; j < n; ++j) {
+              if (cur.ring_toks[(cand_end - j) & cur.ring_mask] != s_tail[j]) {
+                eq = false;
+                break;
+              }
+            }
+            if (eq) {
+              const uint32_t av = cur_len - 1u - cand_end;
+              my_n   = n;
+              my_pos = cand_end;
+              my_av  = (av > 48u) ? 48u : av;
+            }
+          }
+        }
+      }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const uint32_t on  = __shfl_xor_sync(0xFFFFFFFFu, my_n,   off);
+      const uint32_t op  = __shfl_xor_sync(0xFFFFFFFFu, my_pos, off);
+      const uint32_t oav = __shfl_xor_sync(0xFFFFFFFFu, my_av,  off);
+      if (on > my_n || (on == my_n && on > 0u && (oav > my_av || (oav == my_av && op > my_pos)))) {
+        my_n   = on;
+        my_pos = op;
+        my_av  = oav;
+      }
+    }
+    if (my_n >= min_n && my_av >= static_cast<uint32_t>(min_out)) {
+      if (my_av > best_avail || (my_av == best_avail && my_n > best_n)) {
+        best_n     = my_n;
+        best_pos   = my_pos;
+        best_avail = my_av;
+        best_src   = (pass == 0) ? 1 : 2;
+      }
+    }
+  }
+
+  const int32_t existing_len = __ldg(d_hf_sam_len);
+  if (best_src != 0 && static_cast<int32_t>(best_avail) > existing_len) {
+    const GlimmerNgramSamSlotState& win = (best_src == 1) ? st : sh_copy;
+    if (lane < best_avail && lane < 32u) {
+      d_hf_sam_toks[lane] = win.ring_toks[(best_pos + 1u + lane) & win.ring_mask];
+    }
+    if ((lane + 32u) < best_avail && (lane + 32u) < 48u) {
+      d_hf_sam_toks[lane + 32u] = win.ring_toks[(best_pos + 1u + lane + 32u) & win.ring_mask];
+    }
+    if (lane == 0u) {
+      d_hf_sam_len[0] = static_cast<int32_t>(best_avail);
+      if (d_hf_sam_byp != nullptr) d_hf_sam_byp[0] = 1;
+    }
+  }
+}
+
+// 4g-hf3. Zero-cost SAM bypass extension up to 63 tokens (`<<<1, 32>>>`, 0B spills).
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_sam64_extend_bypass(
+    GlimmerNgramSamSlotState                     st,
+    const GlimmerNgramSamSlotState* __restrict__ shared_state,
+    const GlimmerNgramSamMeta*      __restrict__ d_sam_meta,
+    const int32_t*                  __restrict__ d_bypass_flag,
+    int32_t*                        __restrict__ d_draft_toks,
+    int32_t*                        __restrict__ d_draft_len) {
+  if (blockIdx.x != 0) return;
+  const uint32_t lane = threadIdx.x;
+  if (d_sam_meta == nullptr || d_bypass_flag == nullptr ||
+      d_draft_toks == nullptr || d_draft_len == nullptr) {
+    return;
+  }
+  if (__ldg(d_bypass_flag) == 0) return;
+  const GlimmerNgramSamMeta m = d_sam_meta[0];
+  if (m.bypass_dflash == 0 || m.avail_cont <= 15u) return;
+
+  const bool from_sh = (m.source == GLIMMER_SRC_SHARED);
+  GlimmerNgramSamSlotState src = st;
+  if (from_sh) {
+    if (shared_state == nullptr) return;
+    src = *shared_state;
+  }
+  if (!src.valid()) return;
+
+  const uint32_t want = (m.avail_cont > 63u) ? 63u : m.avail_cont;
+  const uint32_t cur_dl = static_cast<uint32_t>(max(__ldg(d_draft_len), 0));
+  if (want <= cur_dl) return;
+
+  const uint32_t i0 = lane;
+  const uint32_t i1 = lane + 32u;
+  if (i0 < want) d_draft_toks[i0] = src.ring_toks[(m.match_end_pos + 1u + i0) & src.ring_mask];
+  if (i1 < want) d_draft_toks[i1] = src.ring_toks[(m.match_end_pos + 1u + i1) & src.ring_mask];
+  if (lane == 0u) d_draft_len[0] = static_cast<int32_t>(want);
+}
+
+// 4g-hf4. Hyper-Flash Post-Hop-1 Conditional Gate Dispatch (`<<<1, 32>>>`, 0B spills).
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_dispatch_hop1(
+    const int32_t* __restrict__ d_bypass_flag,
+    const int32_t* __restrict__ d_hf_continue,
+    GlimmerCondHandle_t         h_hop2,
+    GlimmerCondHandle_t         h_hop3,
+    GlimmerCondHandle_t         h_hop4) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  const bool bypassed = (d_bypass_flag != nullptr && __ldg(d_bypass_flag) != 0);
+  const uint32_t do_h2 = (!bypassed && d_hf_continue != nullptr && __ldg(d_hf_continue) != 0) ? 1u : 0u;
+#if GLIMMER_HAS_COND_GRAPH
+  if (h_hop2 != 0) cudaGraphSetConditional(h_hop2, do_h2);
+  if (h_hop3 != 0) cudaGraphSetConditional(h_hop3, 0u);
+  if (h_hop4 != 0) cudaGraphSetConditional(h_hop4, 0u);
+#else
+  (void)do_h2; (void)h_hop2; (void)h_hop3; (void)h_hop4;
+#endif
+}
+
+// 4g-hf5. Hyper-Flash Final Mode Dispatch + SAM-64 Bypass Tree Builder (`<<<1, 32>>>`, 0B spills).
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_dispatch_final(
+    const int32_t*                              __restrict__ d_bypass_flag,
+    const int32_t*                              __restrict__ d_anchor_tok,
+    const int32_t*                              __restrict__ d_draft_toks,
+    int32_t*                                    __restrict__ d_draft_len,
+    int32_t                                                  vocab_size,
+    int32_t*                                    __restrict__ d_hf_mode,
+    int32_t*                                    __restrict__ d_hf_target_m,
+    glimmer_hyperflash::GlimmerHyperFlashTree64View          hftree,
+    uint64_t*                                   __restrict__ d_hf_step_counts,      // [6]
+    uint64_t*                                   __restrict__ d_cascade_step_counts, // [3]
+    GlimmerCondHandle_t                                      h_build_t64,
+    GlimmerCondHandle_t                                      h_ver16,
+    GlimmerCondHandle_t                                      h_ver32,
+    GlimmerCondHandle_t                                      h_ver48,
+    GlimmerCondHandle_t                                      h_ver64) {
+  if (blockIdx.x != 0) return;
+  const int lane = threadIdx.x & 31;
+  const bool bypassed = (d_bypass_flag != nullptr && __ldg(d_bypass_flag) != 0);
+
+  if (bypassed) {
+    int32_t dl = (d_draft_len != nullptr) ? __ldg(d_draft_len) : 0;
+    if (dl < 0) dl = 0;
+    if (dl > 63) dl = 63;
+
+    int32_t active = 16;
+    int32_t mode   = static_cast<int32_t>(glimmer_hyperflash::HyperFlashMode::M16_1HOP);
+    if (dl > 31) {
+      active = 64;
+      mode   = static_cast<int32_t>(glimmer_hyperflash::HyperFlashMode::M64_SAM_EXTEND);
+    } else if (dl > 15) {
+      active = 32;
+      mode   = static_cast<int32_t>(glimmer_hyperflash::HyperFlashMode::M32_SAM_EXTEND);
+    }
+
+    if (active > 16) {
+      const int32_t anchor = spec_devloop_detail::clamp_valid_tok(__ldg(d_anchor_tok), vocab_size);
+      #pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const int32_t idx = lane + (pass << 5);
+        int32_t  tok_o = 0;
+        int32_t  par_o = -1;
+        int32_t  dep_o = 0;
+        uint64_t msk_o = 0ULL;
+        if (idx == 0) {
+          tok_o = anchor;
+          par_o = -1;
+          dep_o = 0;
+          msk_o = 1ULL;
+        } else if (idx <= dl && idx < active) {
+          tok_o = spec_devloop_detail::clamp_valid_tok(__ldg(d_draft_toks + (idx - 1)), vocab_size);
+          par_o = idx - 1;
+          dep_o = idx;
+          msk_o = glimmer_hyperflash::prefix_mask_u64(idx + 1);
+        } else if (idx < active) {
+          tok_o = 0;
+          par_o = -2;
+          dep_o = 0;
+          msk_o = 1ULL | (1ULL << idx);
+        }
+        hftree.d_tree_tokens[idx] = tok_o;
+        hftree.d_tree_parent[idx] = par_o;
+        hftree.d_tree_depth[idx]  = dep_o;
+        hftree.d_tree_mask[idx]   = msk_o;
+        if (hftree.d_tree_pos_offset) hftree.d_tree_pos_offset[idx] = dep_o;
+      }
+    }
+
+    if (lane == 0) {
+      if (hftree.d_active_nodes) hftree.d_active_nodes[0] = active;
+      if (d_hf_mode)             d_hf_mode[0]             = mode;
+      if (d_hf_target_m)         d_hf_target_m[0]         = active;
+      if (d_hf_step_counts) {
+        spec_devloop_detail::atomic_add_u64(d_hf_step_counts + mode, 1ULL);
+      }
+      if (d_cascade_step_counts) {
+        const int32_t w5_b = (active > 16) ? 2 : 0;
+        spec_devloop_detail::atomic_add_u64(d_cascade_step_counts + w5_b, 1ULL);
+      }
+#if GLIMMER_HAS_COND_GRAPH
+      if (h_build_t64 != 0) cudaGraphSetConditional(h_build_t64, 0u);
+      if (h_ver16     != 0) cudaGraphSetConditional(h_ver16,     (active == 16) ? 1u : 0u);
+      if (h_ver32     != 0) cudaGraphSetConditional(h_ver32,     (active == 32) ? 1u : 0u);
+      if (h_ver48     != 0) cudaGraphSetConditional(h_ver48,     0u);
+      if (h_ver64     != 0) cudaGraphSetConditional(h_ver64,     (active == 64) ? 1u : 0u);
+#else
+      (void)h_build_t64; (void)h_ver16; (void)h_ver32; (void)h_ver48; (void)h_ver64;
+#endif
+    }
+  } else if (lane == 0) {
+    int32_t mode = (d_hf_mode != nullptr) ? d_hf_mode[0] : 0;
+    if (mode < 0 || mode >= glimmer_hyperflash::kNumHyperFlashModes) mode = 0;
+    const int32_t active = glimmer_hyperflash::mode_target_m(mode);
+    if (d_hf_target_m) d_hf_target_m[0] = active;
+    if (d_draft_len)   d_draft_len[0]   = active - 1;
+
+    if (d_hf_step_counts) {
+      spec_devloop_detail::atomic_add_u64(d_hf_step_counts + mode, 1ULL);
+    }
+    if (d_cascade_step_counts) {
+      int32_t w5_b = 0;
+      if (mode == static_cast<int32_t>(glimmer_hyperflash::HyperFlashMode::M32_SAM_EXTEND) ||
+          mode == static_cast<int32_t>(glimmer_hyperflash::HyperFlashMode::M64_SAM_EXTEND)) {
+        w5_b = 2;
+      } else if (mode != static_cast<int32_t>(glimmer_hyperflash::HyperFlashMode::M16_1HOP)) {
+        w5_b = 1;
+      }
+      spec_devloop_detail::atomic_add_u64(d_cascade_step_counts + w5_b, 1ULL);
+    }
+#if GLIMMER_HAS_COND_GRAPH
+    if (h_build_t64 != 0) cudaGraphSetConditional(h_build_t64, (active > 16)  ? 1u : 0u);
+    if (h_ver16     != 0) cudaGraphSetConditional(h_ver16,     (active == 16) ? 1u : 0u);
+    if (h_ver32     != 0) cudaGraphSetConditional(h_ver32,     (active == 32) ? 1u : 0u);
+    if (h_ver48     != 0) cudaGraphSetConditional(h_ver48,     (active == 48) ? 1u : 0u);
+    if (h_ver64     != 0) cudaGraphSetConditional(h_ver64,     (active == 64) ? 1u : 0u);
+#else
+    (void)h_build_t64; (void)h_ver16; (void)h_ver32; (void)h_ver48; (void)h_ver64;
+#endif
   }
 }
 

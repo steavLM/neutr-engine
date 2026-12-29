@@ -5,7 +5,7 @@ Runtime `STRATA_*`, `NEUTR_*`, and `GLIMMER_*` environment variable inventory (e
 
 ## Summary
 
-- **Total documented runtime variables:** **774** (`627` `STRATA_*`, `138` `NEUTR_*`, `9` `GLIMMER_*`)
+- **Total documented runtime variables:** **782** (`634` `STRATA_*`, `138` `NEUTR_*`, `10` `GLIMMER_*`)
 - **Directly scanned by `tools/audit_env_vars.py`:** **758** unique variables (**1248** references across **274** source files)
 - **Wrapper-only & indirect/table-driven keys:** **16** (11 local typed wrappers + 5 indirect/table-driven keys)
 - **Safety classes:** each entry is classified into one of four tiers:
@@ -39,9 +39,9 @@ Per `AGENTS.md` Section 4, runtime configuration should be parsed **once** at en
 | [AMD HIP](#amd-hip) | 82 | 82 | 0 | 0 |
 | [Additional Runtime Variables](#additional-runtime-variables-synced-with-auditenvvarspy---check-docs) | 131 | 112 | 10 | 9 |
 | [V16 Runtime Tuning Keys](#v16-runtime-tuning-keys-lossless-0000000-kl) | 22 | 22 | 0 | 0 |
-| [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 40 | 29 | 11 | 0 |
+| [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 48 | 36 | 11 | 1 |
 | [Indirect / Table-Driven Keys](#indirect-table-driven-keys-not-literal-in-getenv) | 5 | 5 | 0 | 0 |
-| **Total** | **774** | **627** | **138** | **9** |
+| **Total** | **782** | **634** | **138** | **10** |
 
 ## Loader/Quant
 
@@ -851,7 +851,7 @@ Total: **22** variable(s).
 
 ## V17 Runtime Tuning Keys (Lossless 0.000000 KL)
 
-Total: **40** variable(s).
+Total: **48** variable(s).
 
 | Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
 |---|---|---|---:|---|---|
@@ -896,6 +896,14 @@ Total: **40** variable(s).
 | `NEUTR_ASYNC_GRAMMAR` | `auto` (`off\|auto\|on`) | `lossless` | 2 | `zig/src/cli_config.zig:837` | Async mid-graph `MappedHost` grammar delivery mode at full `W > 1` (`auto` = arbitrary regex/CFG/Lark/GBNF/JSON-Schema and Glimmer complex-schema fallback; `on` = also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through mailbox; `off` = disabled; overridden by `--async-grammar`) |
 | `NEUTR_GRAMMAR_TIMEOUT_MS` | `500` (`10..30000`) | `lossless` | 2 | `engines/qwen/qwen_config.h:322` | GPU watchdog timeout in milliseconds for async `MappedHost` grammar mailbox response before fail-closed stop |
 | `NEUTR_GRAMMAR_MAX_COMPACT_ROWS` | `128` (`16..512`) | `lossless` | 2 | `engines/qwen/qwen_config.h:323` | Maximum deduplicated compact bitmask rows per staging frame in the async `MappedHost` grammar mailbox |
+| `STRATA_TMA_SPLITK_REDUCE` | `0 (off)` | `perf-tuning` | 1 | `engines/common/strata_blackwell_tma_splitk.cuh:86` | Opt-in Blackwell `sm_120a`/`sm_121a` 1-wave 2-D TMA atomic FP32 reduce-add Split-K BF16 decode GEMM (always disabled when `STRATA_DETERMINISTIC=1`) |
+| `STRATA_SM_QUOTA_COUNT` | `0 (off)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:336` | Explicit hardware SM quota count for CUDA 12.4+/13.5 Green Context / Locality Domain process stream partitioning |
+| `STRATA_SM_QUOTA_PCT` | `0.0 (off)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:337` | Percentage `(0..100]` of GPU SMs for hardware Green Context process stream partitioning (overridden by `STRATA_SM_QUOTA_COUNT`) |
+| `STRATA_LOCALITY_DOMAIN_ID` | `-1 (unset)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:338` | Target CUDA 13.5+ Locality Domain ID (`0..15`) for hardware SM partition affinity |
+| `STRATA_SM_QUOTA_IGNORE_COSCHED` | `0 (off)` | `perf-tuning` | 1 | `engines/common/strata_locality_domain_compat.cuh:343` | Allow fine SM split granularity ignoring coscheduled SM alignment when creating Green Context SM quota partitions |
+| `STRATA_SM_QUOTA_SUPPLEMENTAL_SMS` | `1 (on)` | `perf-tuning` | 1 | `engines/common/strata_locality_domain_compat.cuh:344` | Allow CUDA 13.5+ supplemental SMs flag when splitting SMs inside a requested locality domain |
+| `STRATA_RESSERVE_MEXT` | `0 (off)` | `experimental` | 1 | `engines/common/quant/quant_dispatch.cuh:16` | Opt-in ResServe M-Ext two-pass base+residue NVFP4 decode precision recovery (`arXiv:2611.08713`) for raw `GGML_NVFP4` matrices |
+| `GLIMMER_HYPERFLASH_MAX_HOPS` | `2` (`1..4`) | `lossless` | 1 | `engines/glimmer/glimmer_flash_cabi_lifecycle.cuh:55` | Maximum Bellman-gated Reflexive Multi-Hop Hyper-Flash cascade hops (`2` = default CascadeDF2 M=32; `3` or `4` opts into Tree-64 3/4-hop cascade + `M64_SAM_EXTEND`) |
 
 ## Indirect / Table-Driven Keys (Not Literal in `getenv`)
 
@@ -911,6 +919,6 @@ These 5 variables appear as string constants/tables passed indirectly to `getenv
 
 ## Build-Script & Non-Prefixed Env Vars (Out of Primary Count)
 
-For reference, the following build-time and toolchain variables are excluded from the 774-variable runtime count above:
+For reference, the following build-time and toolchain variables are excluded from the 782-variable runtime count above:
 
 - **Build scripts (`build_cuda.sh`, `build_glimmer_cuda.sh`, `build_hip.sh`):** `STRATA_CUDA_ARCH`, `STRATA_HIP_ARCH`, `STRATA_SPILL_AUDIT`, `STRATA_SPILL_AUDIT_MAX_SPILLS`, `STRATA_SPILL_BASELINE`, `STRATA_REQUIRE_CABI_EXPORTS`, `NVCC`, `HIPCC`, `ROCM_PATH`, `ROCM_LIB`, `CLANG_OFFLOAD_BUNDLER`, `LLVM_READOBJ`, `LLVM_OBJDUMP`.

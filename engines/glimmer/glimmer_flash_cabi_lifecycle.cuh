@@ -50,6 +50,10 @@ GLIMMER_API GlimmerHandle* glimmer_create(
       h->cascade_df2_enabled = 1;
     }
   }
+  // Default 2 preserves existing CascadeDF2 M=32 behavior; set GLIMMER_HYPERFLASH_MAX_HOPS=3|4 to opt into 3/4-hop Tree-64.
+  h->hyperflash_max_hops = h->cascade_df2_enabled
+                               ? strata_env_int("GLIMMER_HYPERFLASH_MAX_HOPS", 2, 1, 4)
+                               : 1;
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   h->qsa4m_threshold   = GlimmerHandle::resolve_qsa4m_threshold_env();
 #endif
@@ -107,9 +111,15 @@ GLIMMER_API GlimmerHandle* glimmer_create(
     return nullptr;
   }
 
-  if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
-    delete h;
-    return nullptr;
+  {
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    if (!h->sm_quota_partitioner.try_init_from_env(&h->stream, cur_dev)) {
+      if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        delete h;
+        return nullptr;
+      }
+    }
   }
 
   {
@@ -883,6 +893,7 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
   h->hyperdrive_mode     = h->use_graphs ? GLIMMER_HYPERDRIVE_SAFE : GLIMMER_HYPERDRIVE_OFF;
   h->graph_hd_mode       = h->hyperdrive_mode;
   h->cascade_df2_enabled = 0;  // TP verify graph uses Tree-16 (M<=16)
+  h->hyperflash_max_hops = 1;
   h->use_lmhead_0kl_turbo = parse_env_bool("GLIMMER_LMHEAD_0KL_TURBO", true);
   const bool tp_default_frspec_32k = (glimmer_hw::glimmer_device_profile(dev_ids[0]).num_sms <= 64);
   h->use_lm0kl_frspec     = h->use_lmhead_0kl_turbo && parse_env_bool("NEUTR_DF2_FRSPEC_32K", tp_default_frspec_32k);
@@ -931,9 +942,15 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
     return nullptr;
   }
 
-  if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
-    delete h;
-    return nullptr;
+  {
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    if (!h->sm_quota_partitioner.try_init_from_env(&h->stream, cur_dev)) {
+      if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        delete h;
+        return nullptr;
+      }
+    }
   }
 
   {

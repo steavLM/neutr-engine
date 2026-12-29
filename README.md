@@ -376,7 +376,7 @@ make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal header
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 22 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 26 host C++20 tests, Zig, Lean 4)
 make preflight
 
 # Build and self-test the standalone C++20 Knowledge Cartridge CLI

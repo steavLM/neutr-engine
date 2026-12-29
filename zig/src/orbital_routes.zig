@@ -1511,7 +1511,7 @@ pub fn parseRollingConfigJson(
 
 pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats) !void {
     try w.print(
-        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d}",
+        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d},\"era_chronicle_count\":{d},\"era_compacted_tokens\":{d},\"active_window_tokens\":{d},\"lifetime_scale_ratio\":{d:.4}",
         .{
             ss.rolling_window_tokens,
             ss.rolling_segment_tokens,
@@ -1522,6 +1522,10 @@ pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats
             ss.rolling_active_segments,
             ss.rolling_segments_unlinked,
             ss.rolling_auto_ingested_turns,
+            ss.era_chronicle_count,
+            ss.era_compacted_tokens,
+            ss.active_window_tokens,
+            ss.lifetime_scale_ratio,
         },
     );
 }
@@ -1665,6 +1669,123 @@ pub fn handleMemoryOpsSubroute(
     writer: anytype,
 ) !bool {
     const is_head = std.mem.eql(u8, method, "HEAD");
+
+    if (std.mem.eql(u8, sub, "/compact-era")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJson(allocator, writer, 404, "Session not found", "not_found_error");
+            return true;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const obj = parsed.value.object;
+        const era_name = server_ctx.jsonNonEmptyStr(obj, "era_name") orelse {
+            try sendErrorJson(allocator, writer, 400, "Missing 'era_name'", "invalid_request_error");
+            return true;
+        };
+        const summary = server_ctx.jsonNonEmptyStr(obj, "summary") orelse {
+            try sendErrorJson(allocator, writer, 400, "Missing 'summary'", "invalid_request_error");
+            return true;
+        };
+        const advance_tokens: u64 = parseU64Flexible(obj.get("advance_tokens")) orelse 0;
+        const era_level_u64: u64 = parseU64Flexible(obj.get("era_level")) orelse 0;
+        const era_level: u8 = @intCast(@min(era_level_u64, 4));
+        const pin_chronicle: bool = if (obj.get("pin_chronicle")) |pv| (if (pv == .bool) pv.bool else true) else true;
+        const auto_embed: bool = if (obj.get("auto_embed")) |aev| (if (aev == .bool) aev.bool else true) else true;
+
+        const cres = sess.compactEra(.{
+            .era_name = era_name,
+            .summary = summary,
+            .advance_tokens = advance_tokens,
+            .era_level = era_level,
+            .pin_chronicle = pin_chronicle,
+            .auto_embed = auto_embed,
+        }) catch |err| {
+            const code: u16 = switch (err) {
+                error.RollingWindowRequired, error.InvalidEraName, error.InvalidEraSummary, error.EraAdvanceTooLarge => 400,
+                else => 500,
+            };
+            try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
+            return true;
+        };
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.print(
+            ",\"era_index\":{d},\"era_level\":{d},\"record_id\":{d},\"span_start_tokens\":{d},\"span_end_tokens\":{d},\"advance_tokens\":{d},\"total_tokens\":{d},\"total_records\":{d},\"spill_bytes\":{d}",
+            .{
+                cres.era_index,
+                cres.era_level,
+                cres.record_id,
+                cres.span_start_tokens,
+                cres.span_end_tokens,
+                cres.advance_tokens,
+                cres.stats.total_tokens,
+                cres.stats.total_records,
+                cres.stats.spill_bytes,
+            },
+        );
+        try writeRollingStatsFieldsJson(ow, cres.stats);
+        try ow.writeByte('}');
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
+
+    if (std.mem.eql(u8, sub, "/eras")) {
+        if (!std.mem.eql(u8, method, "GET") and !is_head) {
+            try sendErrorJson(allocator, writer, 405, "Method not allowed", "invalid_request_error");
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJsonMaybeHead(allocator, writer, 404, "Session not found", "not_found_error", is_head);
+            return true;
+        };
+        defer sess.release();
+        const ss = sess.stats();
+        const eras = try sess.listErasAlloc(allocator);
+        defer {
+            for (eras) |e| allocator.free(e.text);
+            allocator.free(eras);
+        }
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.print(",\"total_tokens\":{d}", .{ss.total_tokens});
+        try writeRollingStatsFieldsJson(ow, ss);
+        try ow.writeAll(",\"eras\":[");
+        for (eras, 0..) |e, i| {
+            if (i > 0) try ow.writeByte(',');
+            try ow.print("{{\"record_id\":{d},\"abs_end_tok\":{d},\"pinned\":{s},\"text\":", .{
+                e.record_id,
+                e.abs_end_tok,
+                if (e.pinned) "true" else "false",
+            });
+            try std.json.stringify(e.text, .{}, ow);
+            try ow.writeByte('}');
+        }
+        try ow.writeAll("]}");
+        try sendJsonMaybeHead(writer, 200, out.items, is_head);
+        return true;
+    }
 
     if (std.mem.eql(u8, sub, "/config")) {
         if (!std.mem.eql(u8, method, "PATCH") and !std.mem.eql(u8, method, "POST")) {

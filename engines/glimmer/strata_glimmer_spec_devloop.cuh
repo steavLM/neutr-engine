@@ -57,6 +57,7 @@
 #include "strata_glimmer_ngram_sam.cuh"
 #include "strata_glimmer_okc_spec.cuh"
 #include "strata_glimmer_cascade_df2.cuh"
+#include "strata_glimmer_hyperflash.cuh"
 #include "strata_glimmer_neutr_splines.cuh"
 #include "strata_glimmer_tree64_spec.cuh"
 #include "strata_glimmer_df2_online_head.cuh"

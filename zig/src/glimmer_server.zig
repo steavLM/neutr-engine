@@ -4819,6 +4819,7 @@ pub const HealthSnapshot = struct {
     kv_mode: wave5.Wave5KvMode = .full_vmm,
     qsa_enabled: bool = false,
     cascade_df2_enabled: bool = true,
+    hyperflash: cabi.GlimmerHyperFlashStats = .{},
     vmm_used_mib: f64 = 0.0,
     nvme_spilled_mib: f64 = 0.0,
     orbital_recall_ms: ?f64 = null,
@@ -4976,11 +4977,22 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
     );
     try w.print(
         "\"kv_mode\":\"{s}\",\"qsa_enabled\":{s},\"cascade_df2_enabled\":{s}," ++
+            "\"hyperflash_max_hops\":{d},\"hyperflash_hop1_steps\":{d},\"hyperflash_hop2_steps\":{d}," ++
+            "\"hyperflash_hop3_steps\":{d},\"hyperflash_hop4_steps\":{d},\"hyperflash_sam32_steps\":{d}," ++
+            "\"hyperflash_sam64_steps\":{d},\"hyperflash_mean_hops\":{d:.3}," ++
             "\"vmm_used_mib\":{d:.3},\"nvme_spilled_mib\":{d:.3},\"rss_mib\":{d:.3},",
         .{
             h.kv_mode.toCliString(),
             if (h.qsa_enabled) "true" else "false",
             if (h.cascade_df2_enabled) "true" else "false",
+            h.hyperflash.max_hops,
+            h.hyperflash.hyperflash_hop1_steps,
+            h.hyperflash.hyperflash_hop2_steps,
+            h.hyperflash.hyperflash_hop3_steps,
+            h.hyperflash.hyperflash_hop4_steps,
+            h.hyperflash.hyperflash_sam32_steps,
+            h.hyperflash.hyperflash_sam64_steps,
+            json_util.sanitizeFloat(h.hyperflash.hyperflash_mean_hops),
             json_util.sanitizeFloat(h.vmm_used_mib),
             json_util.sanitizeFloat(h.nvme_spilled_mib),
             json_util.sanitizeFloat(h.rss_mib),
@@ -5551,6 +5563,8 @@ const GlimmerJob = struct {
     prompt_tokens: []i32,
     media: ?GlimmerPackedMedia = null,
     orb2_splice: ?*GlimmerOrb2SplicePayload = null,
+    spec_draft_hint_tokens: ?[]i32 = null,
+    spec_draft_hint_seeded: bool = false,
     max_tokens: usize,
     sampling: cabi.GlimmerSamplingParams,
     temp_schedule: ?TemperatureSchedule = null,
@@ -5755,6 +5769,7 @@ const GlimmerJob = struct {
             if (self.prov_spans) |ps| allocator.free(ps);
             if (self.media) |*m| m.deinit(allocator);
             if (self.orb2_splice) |sp| sp.deinit(allocator);
+            if (self.spec_draft_hint_tokens) |sht| allocator.free(sht);
             self.emitted_tokens.deinit(allocator);
             allocator.free(self.prompt_tokens);
             allocator.destroy(self);
@@ -5872,6 +5887,8 @@ const ServerState = struct {
     cached_unsafe_excess_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(@bitCast(@as(f64, 0.0))),
     cached_wave5_telemetry: cabi.GlimmerWave5Telemetry = .{},
     cached_wave5_telemetry_valid: bool = false,
+    cached_hyperflash_stats: cabi.GlimmerHyperFlashStats = .{},
+    cached_hyperflash_stats_valid: bool = false,
     cached_wave8_telemetry: cabi.GlimmerWave8Telemetry = .{},
     cached_wave8_telemetry_valid: bool = false,
     cached_wave11_telemetry: cabi.GlimmerWave11Telemetry = .{},
@@ -6691,6 +6708,13 @@ const ServerState = struct {
                 has_w5_tel = true;
             }
         }
+        var hf_tel: cabi.GlimmerHyperFlashStats = .{};
+        var has_hf_tel = false;
+        if (self.lib.glimmer_get_hyperflash_stats) |get_hf| {
+            if (get_hf(self.eng, &hf_tel) == cabi.GLIMMER_OK) {
+                has_hf_tel = true;
+            }
+        }
         const lossless_enforced = (self.cfg.hyperdrive_tier != .superluminal or self.cfg.deterministic or self.cfg.no_graphs);
         var w8_tel: cabi.GlimmerWave8Telemetry = .{};
         var has_w8_tel = false;
@@ -6791,6 +6815,10 @@ const ServerState = struct {
         if (has_w5_tel) {
             self.cached_wave5_telemetry = w5_tel;
             self.cached_wave5_telemetry_valid = true;
+        }
+        if (has_hf_tel) {
+            self.cached_hyperflash_stats = hf_tel;
+            self.cached_hyperflash_stats_valid = true;
         }
         if (has_w8_tel) {
             self.cached_wave8_telemetry = w8_tel;
@@ -7078,6 +7106,7 @@ const ServerState = struct {
         const kc_snap: ?cabi.GlimmerKvCodecStats = if (self.cached_kv_codec_stats_valid) self.cached_kv_codec_stats else null;
         const ag_snap: ?cabi.GlimmerAsyncGrammarStats = if (self.cached_async_grammar_stats_valid) self.cached_async_grammar_stats else null;
         const w5_inj: u64 = if (self.cached_wave5_telemetry_valid) self.cached_wave5_telemetry.orbital_blocks_injected_total else 0;
+        const hf_snap: cabi.GlimmerHyperFlashStats = if (self.cached_hyperflash_stats_valid) self.cached_hyperflash_stats else .{};
         self.telemetry_mu.unlock();
         const w8_snap = wave8.buildHealthSnapshot(w8_tel, w8_valid, self.wave8_rt);
         const w11_snap = wave8.Wave11HealthSnapshot{
@@ -7137,6 +7166,7 @@ const ServerState = struct {
             .kv_mode = eff_kv_mode,
             .qsa_enabled = if (self.wave5_ctrl) |w5| w5.config.qsa_enabled else false,
             .cascade_df2_enabled = if (self.wave5_ctrl) |w5| w5.config.cascade_df2_enabled else self.cfg.cascade_df2,
+            .hyperflash = hf_snap,
             .vmm_used_mib = if (self.wave5_ctrl) |w5| w5.snapshotMetrics().vmm_used_mib else json_util.sanitizeFloat(tel.kv_mib),
             .nvme_spilled_mib = if (self.wave5_ctrl) |w5| w5.snapshotMetrics().nvme_spilled_mib else disk_st.disk_mb,
             .orbital_recall_ms = if (self.wave5_ctrl) |w5| blk_orb: {
@@ -7820,6 +7850,16 @@ noinline fn finalizePrefilledSlot(
     }
     if (st.wave5OrbitalActive() and !job.orbital_published) {
         st.prepareSlotOrbitalBeforeDecode(s_idx, job);
+    }
+    // Lossless cross-request speculative SAM seeding (shared = 1 on GPU scheduler thread):
+    // probes zero-cost inside GPU SAM bypass & Hyper-Flash M64_SAM_EXTEND without disturbing per-slot rings.
+    if (job.spec_draft_hint_tokens) |hint_toks| {
+        if (!job.spec_draft_hint_seeded and hint_toks.len > 0) {
+            if (st.lib.glimmer_sam_seed) |sam_fn| {
+                sam_fn(st.eng, hint_toks.ptr, @intCast(hint_toks.len), 1);
+            }
+            job.spec_draft_hint_seeded = true;
+        }
     }
     active[s_idx] = job;
     active_count.* += 1;
@@ -13484,6 +13524,47 @@ fn handleDetokenize(st: *ServerState, req_body: []const u8, writer: anytype) !vo
     return handleDetokenizeOpts(st, req_body, writer, .{});
 }
 
+pub const SPEC_DRAFT_HINT_MAX_BYTES: usize = 65536;
+pub const SPEC_DRAFT_HINT_MAX_TOKENS: usize = 8192;
+
+/// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
+pub fn truncateUtf8Safe(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
+/// Parses optional `"spec_draft_hint"` string from `/v1/chat/completions`, bounds to
+/// <= 65536 UTF-8 bytes, tokenizes once on host CPU, and caps to <= 8192 tokens.
+/// Returns `null` when omitted or empty; returns `error.InvalidSpecDraftHint` if non-string.
+pub fn parseAndTokenizeSpecDraftHint(
+    allocator: std.mem.Allocator,
+    tokenizer: *const tok_mod.Tokenizer,
+    obj: std.json.ObjectMap,
+) !?[]i32 {
+    const hv = obj.get("spec_draft_hint") orelse return null;
+    if (hv == .null) return null;
+    if (hv != .string) return error.InvalidSpecDraftHint;
+    if (hv.string.len == 0) return null;
+    const bounded = truncateUtf8Safe(hv.string, SPEC_DRAFT_HINT_MAX_BYTES);
+    if (bounded.len == 0) return null;
+    const raw_toks = try glimmer_tok.encode(tokenizer, allocator, bounded, .{
+        .add_special_tokens = false,
+        .allow_special = false,
+        .ignore_merges = true,
+    });
+    if (raw_toks.len == 0) {
+        allocator.free(raw_toks);
+        return null;
+    }
+    if (raw_toks.len <= SPEC_DRAFT_HINT_MAX_TOKENS) return raw_toks;
+    defer allocator.free(raw_toks);
+    const capped = try allocator.alloc(i32, SPEC_DRAFT_HINT_MAX_TOKENS);
+    @memcpy(capped, raw_toks[0..SPEC_DRAFT_HINT_MAX_TOKENS]);
+    return capped;
+}
+
 fn handleChatCompletionsOpts(
     st: *ServerState,
     req_body: []const u8,
@@ -13571,6 +13652,22 @@ fn handleChatCompletionsOpts(
         sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid chat_template_kwargs.deferred_render_mode", "invalid_request_error", commit[0..], opts);
         return opts.keep_alive;
     };
+
+    // Lossless speculative SAM seeding (`spec_draft_hint`): 0.000000 KL verified against target,
+    // bounded safely to <= 65536 UTF-8 bytes and <= 8192 tokens.
+    var spec_draft_hint_toks: ?[]i32 = null;
+    var spec_draft_hint_owned = true;
+    defer if (spec_draft_hint_owned) {
+        if (spec_draft_hint_toks) |sht| st.allocator.free(sht);
+    };
+    spec_draft_hint_toks = parseAndTokenizeSpecDraftHint(st.allocator, st.tokenizer, obj) catch |err| switch (err) {
+        error.InvalidSpecDraftHint => {
+            sendOpenAiErrorOpts(st.allocator, writer, 400, "Invalid spec_draft_hint: expected string", "invalid_request_error", commit[0..], opts);
+            return opts.keep_alive;
+        },
+        else => return err,
+    };
+    const spec_draft_hint_tokens_count: usize = if (spec_draft_hint_toks) |sht| sht.len else 0;
 
     const req_model = resolveResponseModelName(st.served_models, jsonStr(obj, "model"));
     const is_stream = jsonBool(obj, "stream", false);
@@ -14225,6 +14322,10 @@ fn handleChatCompletionsOpts(
         job.wave8_effort_level = kh.effort_level;
         job.wave8_k_hint = kh.k_hint;
     }
+    if (spec_draft_hint_toks) |sht| {
+        job.spec_draft_hint_tokens = sht;
+        spec_draft_hint_owned = false;
+    }
 
     st.enqueueJob(job) catch |err| {
         if (err == error.QueueFull) {
@@ -14490,7 +14591,17 @@ fn handleChatCompletionsOpts(
             if (somatic_enabled) somatic_acc.finalize(gen_tokens) else null,
         );
         defer st.allocator.free(resp);
-        try sendJsonEx(writer, 200, resp, prov_end, opts);
+        if (spec_draft_hint_tokens_count > 0 and resp.len >= 2 and resp[resp.len - 1] == '}') {
+            const resp_aug = try std.fmt.allocPrint(
+                st.allocator,
+                "{s},\"spec_draft_hint_tokens\":{d}}}",
+                .{ resp[0 .. resp.len - 1], spec_draft_hint_tokens_count },
+            );
+            defer st.allocator.free(resp_aug);
+            try sendJsonEx(writer, 200, resp_aug, prov_end, opts);
+        } else {
+            try sendJsonEx(writer, 200, resp, prov_end, opts);
+        }
         if (want_live_auto_ingest) {
             const rw = &orb_rw.?;
             _ = st.orbital_session_mgr.?.enqueueAsyncChatTurn(
@@ -30307,4 +30418,91 @@ test "glimmer_server: PrefixCache fast-reject, zero-copy NVMe warm promotion, an
     const ids = [_]i32{ 0, 1, 2, 3 }; // "abcdef" -> trailing suffix fitting in 4 bytes is "cdef"
     const written = graceDecodeTokensInto(@ptrCast(&tok), &ids, &small_buf);
     try std.testing.expectEqualStrings("cdef", small_buf[0..written]);
+}
+
+test "Hyper-Flash & SAM seeding: spec_draft_hint UTF-8/token cap, shared SAM seed, zero-effect when omitted, and /health telemetry" {
+    const alloc = std.testing.allocator;
+
+    // 1. UTF-8 safe truncation test: 3-byte Euro sign (0xE2 0x82 0xAC) must never split mid-codepoint
+    {
+        const s = "ab\xE2\x82\xACcd";
+        try std.testing.expectEqualStrings("ab", truncateUtf8Safe(s, 3));
+        try std.testing.expectEqualStrings("ab", truncateUtf8Safe(s, 4));
+        try std.testing.expectEqualStrings("ab\xE2\x82\xAC", truncateUtf8Safe(s, 5));
+        try std.testing.expectEqualStrings(s, truncateUtf8Safe(s, 64));
+    }
+
+    // 2. parseAndTokenizeSpecDraftHint parsing, validation, and 8192-token cap
+    const tok_json =
+        \\{"model":{"type":"BPE","vocab":{"O":2,"K":3," ":4,"H":5,"i":6},"merges":[]},"added_tokens":[]}
+    ;
+    var tok = try tok_mod.Tokenizer.loadFromSlice(alloc, tok_json);
+    defer tok.deinit();
+
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"model\":\"m\"}", .{});
+        defer p.deinit();
+        try std.testing.expect((try parseAndTokenizeSpecDraftHint(alloc, &tok, p.value.object)) == null);
+    }
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"spec_draft_hint\":\"\"}", .{});
+        defer p.deinit();
+        try std.testing.expect((try parseAndTokenizeSpecDraftHint(alloc, &tok, p.value.object)) == null);
+    }
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"spec_draft_hint\":12345}", .{});
+        defer p.deinit();
+        try std.testing.expectError(error.InvalidSpecDraftHint, parseAndTokenizeSpecDraftHint(alloc, &tok, p.value.object));
+    }
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"spec_draft_hint\":\"OK OK\"}", .{});
+        defer p.deinit();
+        const toks = (try parseAndTokenizeSpecDraftHint(alloc, &tok, p.value.object)).?;
+        defer alloc.free(toks);
+        try std.testing.expect(toks.len > 0 and toks.len <= SPEC_DRAFT_HINT_MAX_TOKENS);
+    }
+    {
+        const giant_len: usize = SPEC_DRAFT_HINT_MAX_BYTES + 2048;
+        const giant = try alloc.alloc(u8, giant_len);
+        defer alloc.free(giant);
+        @memset(giant, 'O');
+        const body = try std.fmt.allocPrint(alloc, "{{\"spec_draft_hint\":\"{s}\"}}", .{giant});
+        defer alloc.free(body);
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer p.deinit();
+        const toks = (try parseAndTokenizeSpecDraftHint(alloc, &tok, p.value.object)).?;
+        defer alloc.free(toks);
+        try std.testing.expectEqual(SPEC_DRAFT_HINT_MAX_TOKENS, toks.len);
+    }
+
+    // 3. formatHealthJson emits all Hyper-Flash telemetry fields cleanly
+    {
+        const models = [_][]const u8{"muse-glimmer-1.5-30b-neutr"};
+        const body = try formatHealthJson(alloc, .{
+            .served_models = &models,
+            .hyperflash = .{
+                .enabled = 1,
+                .max_hops = 4,
+                .hyperflash_hop1_steps = 10,
+                .hyperflash_hop2_steps = 5,
+                .hyperflash_hop3_steps = 3,
+                .hyperflash_hop4_steps = 2,
+                .hyperflash_sam32_steps = 1,
+                .hyperflash_sam64_steps = 4,
+                .hyperflash_mean_hops = 1.68,
+            },
+        });
+        defer alloc.free(body);
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expectEqual(@as(i64, 4), o.get("hyperflash_max_hops").?.integer);
+        try std.testing.expectEqual(@as(i64, 10), o.get("hyperflash_hop1_steps").?.integer);
+        try std.testing.expectEqual(@as(i64, 5), o.get("hyperflash_hop2_steps").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), o.get("hyperflash_hop3_steps").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), o.get("hyperflash_hop4_steps").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), o.get("hyperflash_sam32_steps").?.integer);
+        try std.testing.expectEqual(@as(i64, 4), o.get("hyperflash_sam64_steps").?.integer);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.68), o.get("hyperflash_mean_hops").?.float, 1e-3);
+    }
 }

@@ -47,6 +47,7 @@ struct GlimmerHandle {
   float                          hyperdrive_eps     = 0.0f;
   int32_t                        hyperdrive_max_k   = 15;
 
+  strata::locality_domain::ProcessSmQuotaPartitioner sm_quota_partitioner{};
   cudaStream_t                   stream             = nullptr;
   cudaStream_t                   dynctx_cap_stream  = nullptr;
   size_t                         weight_vram_bytes  = 0;
@@ -105,6 +106,9 @@ struct GlimmerHandle {
   int32_t                                   kv_mode                      = GLIMMER_KV_FULL_VMM;
   uint64_t                                  kv_tier_commit_hash          = 0ULL;
   int32_t                                   cascade_df2_enabled          = 1;
+  int32_t                                   hyperflash_max_hops          = 2;
+  mutable uint64_t                          cached_hf_step_counts[glimmer_hyperflash::kNumHyperFlashModes] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+  mutable uint64_t                          cached_hf_w5_counts[3]       = {0ULL, 0ULL, 0ULL};
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   int32_t                                   qsa4m_threshold              = glimmer_qsa4m::kSuperluminalQsa4MThresh;
   glimmer_qsa4m::GlimmerOrbitalCoherentRing orbital_ring;
@@ -606,7 +610,13 @@ struct GlimmerHandle {
     kv.destroy();
 
     if (dynctx_cap_stream) { cudaStreamDestroy(dynctx_cap_stream); dynctx_cap_stream = nullptr; }
-    if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    if (sm_quota_partitioner.active && sm_quota_partitioner.owns_stream) {
+      stream = nullptr;
+      sm_quota_partitioner.destroy();
+    } else {
+      if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+      sm_quota_partitioner.destroy();
+    }
   }
 
   ~GlimmerHandle() { destroy_all(); }

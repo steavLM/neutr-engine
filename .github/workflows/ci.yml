@@ -141,6 +141,18 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include \
             tests/common/test_neutr_cartridge.cpp -o "$RUNNER_TEMP/test_neutr_cartridge"
           "$RUNNER_TEMP/test_neutr_cartridge"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_nvfp4_precision.cpp -o "$RUNNER_TEMP/test_nvfp4_precision"
+          "$RUNNER_TEMP/test_nvfp4_precision"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_loop_spec.cpp -o "$RUNNER_TEMP/test_loop_spec"
+          "$RUNNER_TEMP/test_loop_spec"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -DSTRATA_HOST_ONLY_TEST -Iengines/common \
+            -x c++ tests/common/test_param_graph_locality.cu -o "$RUNNER_TEMP/test_param_graph_locality"
+          "$RUNNER_TEMP/test_param_graph_locality"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tools/neutr_precision_cli.cpp -o "$RUNNER_TEMP/neutr_precision_cli"
+          "$RUNNER_TEMP/neutr_precision_cli" --self-test
 
       - name: Knowledge Cartridge CLI build and self-test
         run: make -C cartridges test
@@ -476,16 +488,38 @@ jobs:
           wait "$P_T4" || RC_T4=$?
           wait "$P_T5" || RC_T5=$?
 
+          NVCC_FLAGS_20=(-O3 -std=c++20 "-gencode=arch=compute_${SUFFIX},code=${TARGET_ARCH}" -Iengines/common -Iengines/qwen -Iengines/glimmer)
+          if [[ "$TARGET_ARCH" == "sm_120a" || "$TARGET_ARCH" == "sm_121a" ]]; then
+            NVCC_FLAGS_20+=(-DSTRATA_HAS_BLACKWELL_FP4=1)
+          fi
+          nvcc "${NVCC_FLAGS_20[@]}" tests/common/test_nvfp4_precision.cu -o "$OUT_TMP/test_nvfp4_precision" \
+            >"$OUT_TMP/test6.log" 2>&1 &
+          P_T6=$!
+          nvcc "${NVCC_FLAGS_20[@]}" tests/common/test_blackwell_tma_splitk.cu -lcuda -ldl -o "$OUT_TMP/test_blackwell_tma_splitk" \
+            >"$OUT_TMP/test7.log" 2>&1 &
+          P_T7=$!
+          nvcc "${NVCC_FLAGS_20[@]}" tests/common/test_param_graph_locality.cu -ldl -o "$OUT_TMP/test_param_graph_locality_gpu" \
+            >"$OUT_TMP/test8.log" 2>&1 &
+          P_T8=$!
+          nvcc "${NVCC_FLAGS_20[@]}" tests/glimmer/test_hyperflash.cu -ldl -o "$OUT_TMP/test_hyperflash" \
+            >"$OUT_TMP/test9.log" 2>&1 &
+          P_T9=$!
+          RC_T6=0; RC_T7=0; RC_T8=0; RC_T9=0
+          wait "$P_T6" || RC_T6=$?
+          wait "$P_T7" || RC_T7=$?
+          wait "$P_T8" || RC_T8=$?
+          wait "$P_T9" || RC_T9=$?
+
           echo "=== CUDA unit-test compiles ($TARGET_ARCH) ==="
-          cat "$OUT_TMP/test1.log" "$OUT_TMP/test2.log" "$OUT_TMP/test3.log" "$OUT_TMP/test4.log" "$OUT_TMP/test5.log"
+          cat "$OUT_TMP/test1.log" "$OUT_TMP/test2.log" "$OUT_TMP/test3.log" "$OUT_TMP/test4.log" "$OUT_TMP/test5.log" "$OUT_TMP/test6.log" "$OUT_TMP/test7.log" "$OUT_TMP/test8.log" "$OUT_TMP/test9.log"
 
           RC_QWEN=0
           wait "$PID_QWEN" || RC_QWEN=$?
           echo "=== Qwen4 ($TARGET_ARCH) ==="
           cat "$OUT_TMP/qwen.log"
 
-          if (( RC_GLIM_DEF != 0 || RC_GLIM_SUP != 0 || RC_T1 != 0 || RC_T2 != 0 || RC_T3 != 0 || RC_T4 != 0 || RC_T5 != 0 || RC_QWEN != 0 )); then
-            echo "FAIL: glimmer_def=${RC_GLIM_DEF} glimmer_sup=${RC_GLIM_SUP} tests=(${RC_T1},${RC_T2},${RC_T3},${RC_T4},${RC_T5}) qwen=${RC_QWEN}" >&2
+          if (( RC_GLIM_DEF != 0 || RC_GLIM_SUP != 0 || RC_T1 != 0 || RC_T2 != 0 || RC_T3 != 0 || RC_T4 != 0 || RC_T5 != 0 || RC_T6 != 0 || RC_T7 != 0 || RC_T8 != 0 || RC_T9 != 0 || RC_QWEN != 0 )); then
+            echo "FAIL: glimmer_def=${RC_GLIM_DEF} glimmer_sup=${RC_GLIM_SUP} tests=(${RC_T1},${RC_T2},${RC_T3},${RC_T4},${RC_T5},${RC_T6},${RC_T7},${RC_T8},${RC_T9}) qwen=${RC_QWEN}" >&2
             exit 1
           fi
 

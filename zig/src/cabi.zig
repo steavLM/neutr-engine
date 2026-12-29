@@ -1080,6 +1080,34 @@ comptime {
     }
 }
 
+pub const GlimmerHyperFlashStats = extern struct {
+    enabled: i32 = 0,
+    max_hops: i32 = 0,
+    hyperflash_hop1_steps: u64 = 0,
+    hyperflash_hop2_steps: u64 = 0,
+    hyperflash_hop3_steps: u64 = 0,
+    hyperflash_hop4_steps: u64 = 0,
+    hyperflash_sam32_steps: u64 = 0,
+    hyperflash_sam64_steps: u64 = 0,
+    hyperflash_mean_hops: f64 = 0.0,
+};
+
+comptime {
+    if (@sizeOf(GlimmerHyperFlashStats) != 64 or
+        @offsetOf(GlimmerHyperFlashStats, "enabled") != 0 or
+        @offsetOf(GlimmerHyperFlashStats, "max_hops") != 4 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_hop1_steps") != 8 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_hop2_steps") != 16 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_hop3_steps") != 24 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_hop4_steps") != 32 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_sam32_steps") != 40 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_sam64_steps") != 48 or
+        @offsetOf(GlimmerHyperFlashStats, "hyperflash_mean_hops") != 56)
+    {
+        @compileError("GlimmerHyperFlashStats ABI layout mismatch vs glimmer_cabi.h");
+    }
+}
+
 // =============================================================================
 // Wave 8 Unified C-ABI Constants & POD Structs (`glimmer/glimmer_wave8_cabi.h`)
 // =============================================================================
@@ -1780,6 +1808,7 @@ pub const GlimmerCabi = struct {
     glimmer_set_cascade_df2: ?*const fn (?*anyopaque, i32) callconv(.c) i32 = null,
     glimmer_get_orbital_ring_ptr: ?*const fn (?*anyopaque, *i32) callconv(.c) ?*anyopaque = null,
     glimmer_get_wave5_telemetry: ?*const fn (?*anyopaque, *GlimmerWave5Telemetry) callconv(.c) i32 = null,
+    glimmer_get_hyperflash_stats: ?*const fn (?*const anyopaque, *GlimmerHyperFlashStats) callconv(.c) i32 = null,
 
     // 10. Wave 8 Unified Flags, WarpPDA, GPU Penalties/Logprobs, Adaptive K*, MmapKV-Brain & Telemetry (nullable)
     glimmer_wave8_set_flags: ?*const fn (*anyopaque, u64) callconv(.c) i32 = null,
@@ -1910,6 +1939,7 @@ pub const GlimmerCabi = struct {
             .glimmer_set_cascade_df2 = lib.lookup(*const fn (?*anyopaque, i32) callconv(.c) i32, "glimmer_set_cascade_df2"),
             .glimmer_get_orbital_ring_ptr = lib.lookup(*const fn (?*anyopaque, *i32) callconv(.c) ?*anyopaque, "glimmer_get_orbital_ring_ptr"),
             .glimmer_get_wave5_telemetry = lib.lookup(*const fn (?*anyopaque, *GlimmerWave5Telemetry) callconv(.c) i32, "glimmer_get_wave5_telemetry"),
+            .glimmer_get_hyperflash_stats = lib.lookup(*const fn (?*const anyopaque, *GlimmerHyperFlashStats) callconv(.c) i32, "glimmer_get_hyperflash_stats"),
             .glimmer_wave8_set_flags = lib.lookup(*const fn (*anyopaque, u64) callconv(.c) i32, "glimmer_wave8_set_flags"),
             .glimmer_wave8_get_flags = lib.lookup(*const fn (*const anyopaque) callconv(.c) u64, "glimmer_wave8_get_flags"),
             .glimmer_wave8_set_slot_warp_pda = lib.lookup(*const fn (*anyopaque, i32, ?*const anyopaque, u32, i32) callconv(.c) i32, "glimmer_wave8_set_slot_warp_pda"),
@@ -1997,6 +2027,10 @@ test "Glimmer C ABI struct layout assertions" {
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(GlimmerWave5Telemetry, "cascade_m32_sam_steps"));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(GlimmerWave5Telemetry, "orbital_blocks_injected_total"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(GlimmerWave5Telemetry, "nope_gist_compactions_total"));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(GlimmerHyperFlashStats));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(GlimmerHyperFlashStats, "hyperflash_hop1_steps"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(GlimmerHyperFlashStats, "hyperflash_sam64_steps"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(GlimmerHyperFlashStats, "hyperflash_mean_hops"));
 
     // Wave 8 ABI parity assertions vs glimmer/glimmer_wave8_cabi.h
     try std.testing.expectEqual(@as(usize, 168), @sizeOf(GlimmerWave8TopLogprobsResult));

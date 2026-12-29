@@ -518,6 +518,14 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     dfree(d_ckpt_zero64);
     // Destroy lossless KV codec workspace (and any Green Context codec stream) BEFORE primary stream teardown.
     kv_codec.destroy();
+#if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
+    if (sm_quota_partitioner.active) {
+      stream = nullptr;
+      if (df2_proj_stream) { cudaStreamDestroy(df2_proj_stream); df2_proj_stream = nullptr; }
+      if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+      sm_quota_partitioner.destroy();
+    } else
+#endif
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_GREEN_CTX_ENABLED
     if (galaxy_green_ctx.active) {
       // [Galaxy G1.3] GreenCtxPartitioner owns primary_stream (`stream`) and aux_stream (`df2_proj_stream`)
@@ -3562,6 +3570,12 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     if (strata::c2c::env_c2c_zerocopy_enabled()) {
       strata::c2c::log_c2c_caps(eng->c2c_caps, eng->c2c_zc_on);
     }
+#endif
+#if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
+    if (eng->sm_quota_partitioner.try_init_from_env(&eng->stream, cur_dev)) {
+      CUDA_CHECK(cudaStreamCreateWithFlags(&eng->copy_stream, cudaStreamNonBlocking));
+      CUDA_CHECK(cudaStreamCreateWithFlags(&eng->df2_proj_stream, cudaStreamNonBlocking));
+    } else
 #endif
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_GREEN_CTX_ENABLED
     // [Galaxy G1.3] Optional CUDA 13.0 Green Contexts SM partition for `stream` + `df2_proj_stream` (opt-in STRATA_GREEN_CTX=1)

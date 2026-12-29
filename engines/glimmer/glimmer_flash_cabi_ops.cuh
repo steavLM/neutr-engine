@@ -962,10 +962,16 @@ GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h) {
   h->cached_cascade_m32_df2_steps = 0ULL;
   h->cached_cascade_m32_sam_steps = 0ULL;
   h->cached_orbital_injected_tot  = 0ULL;
+  for (int i = 0; i < glimmer_hyperflash::kNumHyperFlashModes; ++i) h->cached_hf_step_counts[i] = 0ULL;
+  for (int i = 0; i < 3; ++i) h->cached_hf_w5_counts[i] = 0ULL;
   if (h->spline_bank.is_initialized()) (void)h->spline_bank.reset_audit(h->stream);
   if (h->spec_state.initialized())     (void)h->spec_state.reset_stats(h->stream);
   if (h->spec_state.d_cascade_step_counts != nullptr) {
     (void)cudaMemsetAsync(h->spec_state.d_cascade_step_counts, 0, 3u * sizeof(uint64_t), h->stream);
+  }
+  if (h->spec_state.d_hf_step_counts != nullptr) {
+    (void)cudaMemsetAsync(h->spec_state.d_hf_step_counts, 0,
+                          glimmer_hyperflash::kNumHyperFlashModes * sizeof(uint64_t), h->stream);
   }
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (h->qsa4m.d_orbital_injected_total != nullptr) {
@@ -1569,6 +1575,70 @@ GLIMMER_API int32_t glimmer_get_wave5_telemetry(void* h_raw, GlimmerWave5Telemet
   out->orbital_blocks_injected_total = 0ULL;
   out->nope_gist_compactions_total   = 0ULL;
 #endif
+  return GLIMMER_OK;
+}
+
+GLIMMER_API int32_t glimmer_get_hyperflash_stats(const void* h_raw, GlimmerHyperFlashStats* out) {
+  const auto* h = static_cast<const GlimmerHandle*>(h_raw);
+  if (!h || !out) return GLIMMER_ERR_INVALID_ARG;
+  std::memset(out, 0, sizeof(*out));
+  out->enabled  = (!h->is_tp() && h->cascade_df2_enabled != 0) ? 1 : 0;
+  out->max_hops = (!h->is_tp() && h->cascade_df2_enabled != 0) ? h->hyperflash_max_hops : 1;
+
+  // Capture-safe & VMM-sleep-safe telemetry readback matching glimmer_get_wave5_telemetry.
+  const bool stream_capturing = h->is_stream_capturing();
+  if (!stream_capturing && h->sleep_level == 0) {
+    if (h->spec_state.d_hf_step_counts != nullptr) {
+      uint64_t hf_cnt[glimmer_hyperflash::kNumHyperFlashModes] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+      if (cudaMemcpyAsync(hf_cnt, h->spec_state.d_hf_step_counts, sizeof(hf_cnt),
+                          cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
+          cudaStreamSynchronize(h->stream) == cudaSuccess) {
+        for (int i = 0; i < glimmer_hyperflash::kNumHyperFlashModes; ++i) {
+          h->cached_hf_step_counts[i] = hf_cnt[i];
+        }
+      }
+    }
+    if (h->spec_state.d_cascade_step_counts != nullptr) {
+      uint64_t w5_cnt[3] = {0ULL, 0ULL, 0ULL};
+      if (cudaMemcpyAsync(w5_cnt, h->spec_state.d_cascade_step_counts, sizeof(w5_cnt),
+                          cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
+          cudaStreamSynchronize(h->stream) == cudaSuccess) {
+        for (int i = 0; i < 3; ++i) h->cached_hf_w5_counts[i] = w5_cnt[i];
+      }
+    }
+  }
+
+  const uint64_t hf_sum = h->cached_hf_step_counts[0] + h->cached_hf_step_counts[1] +
+                          h->cached_hf_step_counts[2] + h->cached_hf_step_counts[3] +
+                          h->cached_hf_step_counts[4] + h->cached_hf_step_counts[5];
+  if (hf_sum > 0ULL) {
+    out->hyperflash_hop1_steps  = h->cached_hf_step_counts[0];
+    out->hyperflash_hop2_steps  = h->cached_hf_step_counts[1];
+    out->hyperflash_hop3_steps  = h->cached_hf_step_counts[2];
+    out->hyperflash_hop4_steps  = h->cached_hf_step_counts[3];
+    out->hyperflash_sam32_steps = h->cached_hf_step_counts[4];
+    out->hyperflash_sam64_steps = h->cached_hf_step_counts[5];
+  } else {
+    // Mirror Wave 5 CascadeDF2 counters when running in 2-hop default mode (GLIMMER_HYPERFLASH_MAX_HOPS=2)
+    out->hyperflash_hop1_steps  = h->cached_hf_w5_counts[0];
+    out->hyperflash_hop2_steps  = h->cached_hf_w5_counts[1];
+    out->hyperflash_sam32_steps = h->cached_hf_w5_counts[2];
+  }
+
+  const uint64_t total_steps =
+      out->hyperflash_hop1_steps + out->hyperflash_hop2_steps +
+      out->hyperflash_hop3_steps + out->hyperflash_hop4_steps +
+      out->hyperflash_sam32_steps + out->hyperflash_sam64_steps;
+  if (total_steps > 0ULL) {
+    const double weighted_hops =
+        1.0 * static_cast<double>(out->hyperflash_hop1_steps +
+                                  out->hyperflash_sam32_steps +
+                                  out->hyperflash_sam64_steps) +
+        2.0 * static_cast<double>(out->hyperflash_hop2_steps) +
+        3.0 * static_cast<double>(out->hyperflash_hop3_steps) +
+        4.0 * static_cast<double>(out->hyperflash_hop4_steps);
+    out->hyperflash_mean_hops = weighted_hops / static_cast<double>(total_steps);
+  }
   return GLIMMER_OK;
 }
 
