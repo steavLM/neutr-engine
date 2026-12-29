@@ -357,7 +357,7 @@ static inline cudaError_t graph_add_memcpy_batch_1d_compat(
     cudaGraphNodeParams np{};
     np.type                  = cudaGraphNodeTypeMemcpyBatch;
     np.memcpyBatch.dsts      = nz_dsts.data();
-    np.memcpyBatch.srcs      = const_cast<void**>(reinterpret_cast<void* const*>(nz_srcs.data()));
+    np.memcpyBatch.srcs      = const_cast<decltype(np.memcpyBatch.srcs)>(nz_srcs.data());
     np.memcpyBatch.sizes     = nz_bytes.data();
     np.memcpyBatch.count     = nz_dsts.size();
     np.memcpyBatch.attrs     = &attr;

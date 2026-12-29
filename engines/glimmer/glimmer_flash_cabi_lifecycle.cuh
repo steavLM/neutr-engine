@@ -120,8 +120,8 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         return nullptr;
       }
     } else if (h->sm_quota_partitioner.active) {
-      // P1-7: Clamp cached device num_sms to active Green Context SM quota so all
-      // Glimmer grid sizers (LM-head, DFlash-2, Stream-K, PDL attn, Wave9) respect it!
+      // P1-7 / NEW-P2-4: Set non-sticky SM-quota override (`effective_sms()`) without mutating
+      // physical hardware `num_sms` so chip-tier checks stay exact while persistent grids scale!
       const int32_t eff_sms = h->sm_quota_partitioner.effective_sms(
           glimmer_hw::glimmer_device_profile(cur_dev).num_sms);
       glimmer_hw::set_sm_quota_override(cur_dev, eff_sms);
@@ -995,8 +995,8 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
         return nullptr;
       }
     } else if (h->sm_quota_partitioner.active) {
-      // P1-7: Clamp cached device num_sms to active Green Context SM quota so all
-      // Glimmer grid sizers (LM-head, DFlash-2, Stream-K, PDL attn, Wave9) respect it!
+      // P1-7 / NEW-P2-4: Set non-sticky SM-quota override (`effective_sms()`) without mutating
+      // physical hardware `num_sms` so chip-tier checks stay exact while persistent grids scale!
       const int32_t eff_sms = h->sm_quota_partitioner.effective_sms(
           glimmer_hw::glimmer_device_profile(cur_dev).num_sms);
       glimmer_hw::set_sm_quota_override(cur_dev, eff_sms);
@@ -1320,6 +1320,7 @@ GLIMMER_API int32_t glimmer_slot_reset(GlimmerHandle* h, int32_t slot_id) {
   h->slot_seq_len[slot_id] = 0;
   h->slot_sam_len[slot_id] = 0;
   h->slot_tokens[slot_id].clear();
+  h->hyperprefill_qsa_ws.reset_slot(slot_id);
   if (static_cast<size_t>(slot_id) < h->slot_last_hidden_valid.size()) {
     h->slot_last_hidden_valid[static_cast<size_t>(slot_id)] = 0u;
   }
@@ -2740,6 +2741,7 @@ GLIMMER_API int32_t glimmer_sleep(GlimmerHandle* h, int32_t level) {
 
   // Reset lightweight slot side-state on stream BEFORE draining & unmapping VMM KV.
   // None of these calls invalidate captured CUDA Graphs.
+  h->hyperprefill_qsa_ws.reset_all();
   for (int32_t s = 0; s < h->max_slots; ++s) {
     if (h->has_dflash) h->dflash.reset_kv(s, h->stream);
     if (h->sam_ready)  h->sam_pool.reset_slot(s, h->stream);

@@ -770,6 +770,33 @@ pub const Orb2Sidecar = struct {
     /// - Enforces overflow-safe total payload byte cap (`budget.max_total_bytes`), zero-token
     ///   handle cap (`budget.max_zero_token_handles`), and whole-frame token caps
     ///   (`max_vision_tokens` / `video_max_tokens`) — never truncates `grid_{t,h,w}`.
+    /// Ring wrap modulus matching `OrbitalSession.ringStartTokLocked` (`MAX_100M_TOKENS - 2`).
+    pub const ORB1_RING_MOD: u64 = 100_000_000 - 2;
+
+    /// Computes monotonic 64-bit start position for an ORB2 blob linked to an ORB1 record
+    /// (`m.record_id != NO_RECORD_ID`) when `record_abs_end_tok` is supplied, preventing
+    /// wrapped `u32 m.start_tok` values (>100M) from leaking past historical `as_of_tokens`.
+    pub fn blobAbsStartPos(m: BlobMeta, record_abs_end_tok: ?[]const u64) u64 {
+        if (record_abs_end_tok) |ae| {
+            if (m.record_id != NO_RECORD_ID and m.record_id < ae.len) {
+                const abs_e = ae[m.record_id];
+                if (abs_e > 0) {
+                    if (abs_e < ORB1_RING_MOD and @as(u64, m.start_tok) < abs_e) {
+                        return @as(u64, m.start_tok);
+                    }
+                    const end_mod = abs_e % ORB1_RING_MOD;
+                    const start_mod = @as(u64, m.start_tok) % ORB1_RING_MOD;
+                    const delta = (end_mod + ORB1_RING_MOD - start_mod) % ORB1_RING_MOD;
+                    if (delta > 0 and delta <= 1_000_000 and delta <= abs_e) {
+                        return abs_e - delta;
+                    }
+                    return abs_e -| @max(@as(u64, m.n_media_tokens), 1);
+                }
+            }
+        }
+        return @as(u64, m.start_tok);
+    }
+
     pub fn recallMediaHandles(
         self: *const Orb2Sidecar,
         allocator: std.mem.Allocator,
@@ -787,6 +814,7 @@ pub const Orb2Sidecar = struct {
             max_vision_tokens,
             video_max_tokens,
             .{},
+            null,
         );
     }
 
@@ -799,6 +827,7 @@ pub const Orb2Sidecar = struct {
         max_vision_tokens: u32,
         video_max_tokens: u32,
         budget: RecallByteBudget,
+        record_abs_end_tok: ?[]const u64,
     ) !RecallHandlesResult {
         var out = std.ArrayList(RecalledMediaHandle).init(allocator);
         errdefer out.deinit();
@@ -827,7 +856,7 @@ pub const Orb2Sidecar = struct {
             const entry = self.index.get(bid) orelse continue;
             const m = entry.meta;
             if (as_of_tokens) |lim| {
-                if (@as(u64, m.start_tok) >= lim) {
+                if (blobAbsStartPos(m, record_abs_end_tok) >= lim) {
                     skipped_as_of += 1;
                     continue;
                 }
@@ -854,7 +883,7 @@ pub const Orb2Sidecar = struct {
                 if (m.record_id != NO_RECORD_ID) {
                     if (self.compressed_by_record.get(m.record_id)) |cbid| {
                         if (self.index.get(cbid)) |ce| {
-                            const in_as_of = if (as_of_tokens) |lim| @as(u64, ce.meta.start_tok) < lim else true;
+                            const in_as_of = if (as_of_tokens) |lim| blobAbsStartPos(ce.meta, record_abs_end_tok) < lim else true;
                             if (in_as_of and ce.meta.modality == m.modality and ce.meta.isVideo() == m.isVideo()) {
                                 resolution = .fallback_compressed;
                                 payload_bid = cbid;
@@ -1492,7 +1521,7 @@ test "ORB2: recallMediaHandles deduplicates repeated blob_ids, bounds zero-token
         var rr = try sc.recallMediaHandlesWithBudget(testing.allocator, &twenty, null, VIT_HASH_V2, 4096, 8192, .{
             .max_total_bytes = 2500,
             .max_zero_token_handles = 64,
-        });
+        }, null);
         defer rr.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 2), rr.handles.len);
         try testing.expectEqual(@as(u64, 2048), rr.bytes_used);
@@ -1584,4 +1613,72 @@ test "ORB2: rejects u64::MAX blob_id without saturating nextBlobId and blocks st
     try testing.expect(!rr.handles[0].is_video);
     try testing.expectEqual(MediaResolution.fallback_text_stub, rr.handles[1].resolution);
     try testing.expect(rr.handles[1].is_video);
+}
+
+test "ORB2: recallMediaHandlesWithBudget uses 64-bit record_abs_end_tok to block wrapped >100M future blobs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(&tmp);
+    defer testing.allocator.free(dir);
+
+    var sc = try Orb2Sidecar.openOrCreate(testing.allocator, dir, "wrapped_as_of.orb2", testCfg(0));
+    defer sc.deinit();
+
+    // Record 0 at 100..164 (unwrapped early turn); Record 1 wrapped past 5B with u32 start_tok = 5_000_000_000 % (100M - 2) = 100!
+    const wrapped_start_5b: u32 = @intCast(@as(u64, 5_000_000_000) % Orb2Sidecar.ORB1_RING_MOD);
+    _ = try sc.append(.{
+        .blob_id = 1,
+        .record_id = 0,
+        .start_tok = 100,
+        .modality = .vision,
+        .payload_kind = .media_compressed,
+        .prov_tag = PROV_UNTRUSTED_EXTERNAL,
+        .n_media_tokens = 32,
+    }, "early-img-bytes");
+    _ = try sc.append(.{
+        .blob_id = 2,
+        .record_id = 1,
+        .start_tok = wrapped_start_5b,
+        .modality = .vision,
+        .payload_kind = .media_compressed,
+        .prov_tag = PROV_UNTRUSTED_EXTERNAL,
+        .n_media_tokens = 32,
+    }, "future-5b-img-bytes");
+
+    const abs_ends = [_]u64{ 164, 5_000_000_064 };
+
+    // 1. Historical as_of_tokens = 1_000_000 MUST include blob 1 and skip wrapped 5B blob 2!
+    {
+        var rr = try sc.recallMediaHandlesWithBudget(
+            testing.allocator,
+            &.{ 1, 2 },
+            1_000_000,
+            VIT_HASH_V2,
+            1024,
+            1024,
+            .{},
+            &abs_ends,
+        );
+        defer rr.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), rr.handles.len);
+        try testing.expectEqual(@as(u64, 1), rr.handles[0].blob_id);
+        try testing.expectEqual(@as(usize, 1), rr.skipped_as_of);
+    }
+
+    // 2. > 2^32 as_of_tokens = 5_000_000_100 MUST admit BOTH blob 1 and blob 2!
+    {
+        var rr = try sc.recallMediaHandlesWithBudget(
+            testing.allocator,
+            &.{ 1, 2 },
+            5_000_000_100,
+            VIT_HASH_V2,
+            1024,
+            1024,
+            .{},
+            &abs_ends,
+        );
+        defer rr.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), rr.handles.len);
+        try testing.expectEqual(@as(usize, 0), rr.skipped_as_of);
+    }
 }

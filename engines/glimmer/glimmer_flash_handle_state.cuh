@@ -635,6 +635,10 @@ struct GlimmerHandle {
     kv.destroy();
 
     if (dynctx_cap_stream) { cudaStreamDestroy(dynctx_cap_stream); dynctx_cap_stream = nullptr; }
+    if (sm_quota_partitioner.active) {
+      // NEW-P2-4: Clear non-sticky SM-quota override so subsequent handles see full physical SMs!
+      glimmer_hw::set_sm_quota_override(tp_dev0, 0);
+    }
     if (sm_quota_partitioner.active && sm_quota_partitioner.owns_stream) {
       stream = nullptr;
       sm_quota_partitioner.destroy();
@@ -964,6 +968,7 @@ struct GlimmerHandle {
   void teardown_wave5_kv_modes() {
     if (stream) (void)cudaStreamSynchronize(stream);
     qsa4m.destroy();
+    hyperprefill_qsa_ws.reset_all();
     narmer_orbital.destroy();
     orbital_ring.destroy();
     nvme_pager.destroy();

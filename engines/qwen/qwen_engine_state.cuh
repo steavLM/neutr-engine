@@ -774,9 +774,29 @@ struct Qwen38Engine {
   std::vector<float> slot_last_top1_prob;
   std::vector<float> slot_last_margin;
 
-  inline int32_t select_hyperloop_slot_passes(int32_t slot_id, float top1_prob, float margin) const {
+  inline void update_slot_confidence(int32_t slot_id, float top1_prob, float margin) {
+    if (slot_id < 0 || slot_id >= kMaxBatchSlots) return;
+    const size_t si = static_cast<size_t>(slot_id);
+    if (si >= slot_last_top1_prob.size()) {
+      slot_last_top1_prob.resize(si + 1u, 0.5f);
+    }
+    if (si >= slot_last_margin.size()) {
+      slot_last_margin.resize(si + 1u, 1.0f);
+    }
+    if (std::isfinite(top1_prob)) {
+      slot_last_top1_prob[si] = std::max<float>(0.01f, std::min<float>(0.9999f, top1_prob));
+    }
+    if (std::isfinite(margin) && margin >= 0.0f) {
+      slot_last_margin[si] = margin;
+    }
+  }
+
+  inline int32_t select_hyperloop_slot_passes(int32_t slot_id, float top1_prob, float margin,
+                                              int32_t base_T_override = 0) const {
 #ifdef STRATA_GPU
-    const int32_t base_T = get_slot_loop_passes(slot_id);
+    const int32_t base_T = (base_T_override > 0)
+        ? loop_pack.clamp_passes(base_T_override)
+        : get_slot_loop_passes(slot_id);
     if (!hyperloop_cfg.enabled || !loop_pack.loaded) return base_T;
     const int32_t avail_T = std::max<int32_t>(base_T, loop_pack.max_passes);
     const int32_t n_slots = loop_pack.num_state_slots();
@@ -792,7 +812,22 @@ struct Qwen38Engine {
         nullptr, min_T, n_slots, u_caps);
     return loop_pack.clamp_passes(chosen);
 #else
-    (void)slot_id; (void)top1_prob; (void)margin;
+    (void)slot_id; (void)top1_prob; (void)margin; (void)base_T_override;
+    return 1;
+#endif
+  }
+
+  // [NEW-P0-2] Explicit single-sequence loop pass resolver used by cuda_step, cuda_prefill_impl,
+  // multimodal prefill, and cuda_verify_custom so callers allocate scratch_cap_m and snapshot/rollback
+  // for the EXACT eff_loop_T passed to enqueue_cuda_forward_batch(..., loop_T_override).
+  inline int32_t resolve_single_loop_passes() const {
+#ifdef STRATA_GPU
+    if (!loop_pack.loaded) return 1;
+    if (hyperloop_cfg.enabled) {
+      return select_hyperloop_slot_passes(0, single_last_top1_prob, single_last_margin, cur_single_loop_passes);
+    }
+    return (cur_single_loop_passes > 1) ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
+#else
     return 1;
 #endif
   }
@@ -1927,6 +1962,12 @@ struct Qwen38Engine {
     if (static_cast<size_t>(slot_id) < slot_loop_passes.size()) {
       slot_loop_passes[static_cast<size_t>(slot_id)] = loop_pack.loaded ? loop_pack.default_passes : 1;
     }
+    if (static_cast<size_t>(slot_id) < slot_last_top1_prob.size()) {
+      slot_last_top1_prob[static_cast<size_t>(slot_id)] = 0.5f;
+    }
+    if (static_cast<size_t>(slot_id) < slot_last_margin.size()) {
+      slot_last_margin[static_cast<size_t>(slot_id)] = 1.0f;
+    }
     if (static_cast<size_t>(slot_id) < slot_loop_cd_omegas.size()) {
       slot_loop_cd_omegas[static_cast<size_t>(slot_id)] = default_loop_cd_omega;
     }
@@ -2660,6 +2701,12 @@ struct Qwen38Engine {
     if (batch_pool_cap > 0) {
       init_loop_batch_state(batch_pool_cap);
       slot_loop_passes.assign(static_cast<size_t>(batch_pool_cap), loop_pack.default_passes);
+      if (slot_last_top1_prob.size() < static_cast<size_t>(batch_pool_cap)) {
+        slot_last_top1_prob.resize(static_cast<size_t>(batch_pool_cap), 0.5f);
+      }
+      if (slot_last_margin.size() < static_cast<size_t>(batch_pool_cap)) {
+        slot_last_margin.resize(static_cast<size_t>(batch_pool_cap), 1.0f);
+      }
     }
     cur_single_loop_passes = loop_pack.default_passes;
     return true;

@@ -107,7 +107,7 @@ inline cudaError_t gemm_streamk_w4a16(
   const int32_t eff_total_work = (qkv_bal_5090 > 0) ? total_work_32 : total_work;
   const int32_t n_ctas         = (ctas_override > 0)
                                      ? std::min<int32_t>(ctas_override, eff_total_work)
-                                     : std::min<int32_t>(hw_sms * m1_sm_mult, eff_total_work);
+                                     : std::min<int32_t>(hw.effective_sms() * m1_sm_mult, eff_total_work);
   const bool l2_normal = (l2_policy != nullptr) && l2_policy->use_weight_l2_normal(is_prefetched_next_shard);
   const float out_scale_eff = out_scale * kW4A16Power2Restore;
 
@@ -244,7 +244,7 @@ inline cudaError_t fused_gate_up_swiglu_streamk_w4a16_m1(
   const int32_t sm_mult       = (hw.num_sms > 64) ? 4 : 2;
   const int32_t n_ctas        = (ctas_override > 0)
                                     ? std::min<int32_t>(ctas_override, n_inter_tiles)
-                                    : std::min<int32_t>(hw.num_sms * sm_mult, n_inter_tiles);
+                                    : std::min<int32_t>(hw.effective_sms() * sm_mult, n_inter_tiles);
   const bool l2_normal = (l2_policy != nullptr) && l2_policy->use_weight_l2_normal(is_prefetched_next_shard);
 
   auto launch = [&](auto p6_tag, auto l2n_tag) -> cudaError_t {
@@ -352,7 +352,7 @@ inline cudaError_t gemm_streamk_w4a4(
   const int32_t eff_total_work = use_5090_down_fine ? total_work_32 : total_work;
   const int32_t n_ctas         = (ctas_override > 0)
                                      ? std::min<int32_t>(ctas_override, eff_total_work)
-                                     : std::min<int32_t>(hw_sms * sm_mult, eff_total_work);
+                                     : std::min<int32_t>(hw.effective_sms() * sm_mult, eff_total_work);
   const bool l2_normal = (l2_policy != nullptr) && l2_policy->use_weight_l2_normal(is_prefetched_next_shard);
 
   if (l2_policy != nullptr) {

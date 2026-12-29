@@ -2267,25 +2267,34 @@ void k_sdl_hist_append_step_batch(
     CUDA_CHECK(cudaMemcpyAsync(d_step_pos, h_step_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
     // 2+3. Snapshot pre-verify state + execute M-token batched target forward pass (ALL inside 1 CUDA Graph in mode 0!)
-    const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
-        ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
+    // [NEW-P0-2] Resolve eff_loop_T ONCE before snapshot/rollback, grow scratch_cap_m >= M, and pass explicit loop_T_override!
+    int32_t eff_loop_T = resolve_single_loop_passes();
+    if (eff_loop_T >= 2 && M > loop_pack.scratch_cap_m) {
+      bool realloced = false;
+      if (!loop_pack.ensure_scratch_cap(M, stream, &realloced)) {
+        eff_loop_T = 1;
+      } else if (realloced) {
+        destroy_loop_graphs();
+      }
+    }
     l2_pin.pin_gdn_state(stream, d_gdn_S_slab, d_gdn_S_slab_bytes);
     const int32_t ver_s_lm_mode = can_use_fused_lm_plain(M) ? 6 : 0;
     if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() && M <= kMaxVerifyM &&
+        !hyperloop_cfg.enabled &&
         !loop_pack.adaptive_halt_active(eff_loop_T)) {
       if (eff_loop_T == 1) {
         if (!graph_captured[M]) {
           graph_captured[M] = true;
           (void)try_capture_and_instantiate_graph(stream, &decode_graphs[M], &decode_graph_execs[M], "single_verify", [&]() {
             cuda_snapshot_verify_state(1);
-            enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+            enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
           });
         }
         if (decode_graph_execs[M] != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[M], stream));
         } else {
           cuda_snapshot_verify_state(1);
-          enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+          enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
         }
       } else {
         const int32_t ep = eff_loop_T - 2;
@@ -2293,26 +2302,27 @@ void k_sdl_hist_append_step_batch(
           loop_graph_captured[ep][M] = true;
           (void)try_capture_and_instantiate_graph(stream, &loop_decode_graphs[ep][M], &loop_decode_graph_execs[ep][M], "single_loop_verify", [&]() {
             cuda_snapshot_verify_state(eff_loop_T);
-            enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+            enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
           });
         }
         if (loop_decode_graph_execs[ep][M] != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][M], stream));
         } else {
           cuda_snapshot_verify_state(eff_loop_T);
-          enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+          enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
         }
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() && M <= kMaxVerifyM &&
+               !hyperloop_cfg.enabled &&
                try_launch_loop_cond_halt_graph(
                    strata::LOOP_COND_KIND_SINGLE_VERIFY, eff_loop_T, M,
                    has_mtp ? 1u : 0u,
-                   ver_s_lm_mode, true, has_mtp, false, 1, 0, 0, 0,
+                   ver_s_lm_mode, true, has_mtp, false, 1, 0, 0, eff_loop_T,
                    [&]() { cuda_snapshot_verify_state(eff_loop_T); })) {
       // [GCPU Upgrade #1] Zero-CPU-sync conditional-IF adaptive halt verify graph launched!
     } else {
       cuda_snapshot_verify_state(eff_loop_T);
-      enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp);
+      enqueue_cuda_forward_batch(M, ver_s_lm_mode, true, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
     }
 
     CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -2485,23 +2495,24 @@ void k_sdl_hist_append_step_batch(
 
     l2_pin.pin_gdn_state(stream, d_gdn_S_slab, d_gdn_S_slab_bytes);
     const int32_t tree_lm_mode = can_use_fused_lm_plain(M) ? 6 : 0;
+    // [NEW-P0-2] cuda_verify_tree_round snapshots & rolls back T=1 only: force explicit loop_T_override = 1!
     if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() && M <= kMaxVerifyM) {
       if (!tree_decode_captured[M][tree_alt_start]) {
         tree_decode_captured[M][tree_alt_start] = true;
         (void)try_capture_and_instantiate_graph(stream, &tree_decode_graphs[M][tree_alt_start], &tree_decode_graph_execs[M][tree_alt_start], "single_tree_verify", [&]() {
-          cuda_snapshot_verify_state();
-          enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start);
+          cuda_snapshot_verify_state(1);
+          enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
         });
       }
       if (tree_decode_graph_execs[M][tree_alt_start] != nullptr) {
         CUDA_CHECK(cudaGraphLaunch(tree_decode_graph_execs[M][tree_alt_start], stream));
       } else {
-        cuda_snapshot_verify_state();
-        enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start);
+        cuda_snapshot_verify_state(1);
+        enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
       }
     } else {
-      cuda_snapshot_verify_state();
-      enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start);
+      cuda_snapshot_verify_state(1);
+      enqueue_cuda_forward_batch(M, tree_lm_mode, true, has_mtp, false, 1, tree_alt_start, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
     }
 
     CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -3406,6 +3417,8 @@ void k_sdl_hist_append_step_batch(
       }
     }
     slot_loop_passes.assign(static_cast<size_t>(cap), loop_pack.loaded ? loop_pack.default_passes : 1);
+    slot_last_top1_prob.assign(static_cast<size_t>(cap), 0.5f);
+    slot_last_margin.assign(static_cast<size_t>(cap), 1.0f);
     if (loop_pack.loaded) {
       init_loop_batch_state(cap);
     }
@@ -3421,6 +3434,7 @@ void k_sdl_hist_append_step_batch(
     }
     const int32_t klen = std::max<int32_t>(0, std::min<int32_t>(kv_len, cfg.max_context));
     set_slot_loop_passes(slot_id, cur_single_loop_passes);
+    update_slot_confidence(slot_id, single_last_top1_prob, single_last_margin);
     set_slot_loop_cd_omega(slot_id, cur_single_loop_cd_omega);
     set_slot_rope_delta(slot_id, single_rope_delta);
     if (!ensure_slot_kv_mapped(slot_id, klen + 64)) return -1;
@@ -3732,6 +3746,12 @@ void k_sdl_hist_append_step_batch(
     }
     const int32_t klen = std::max<int32_t>(0, std::min<int32_t>(kv_len, cfg.max_context));
     set_single_loop_passes(get_slot_loop_passes(slot_id));
+    if (static_cast<size_t>(slot_id) < slot_last_top1_prob.size()) {
+      single_last_top1_prob = slot_last_top1_prob[static_cast<size_t>(slot_id)];
+    }
+    if (static_cast<size_t>(slot_id) < slot_last_margin.size()) {
+      single_last_margin = slot_last_margin[static_cast<size_t>(slot_id)];
+    }
     set_single_loop_cd_omega(get_slot_loop_cd_omega(slot_id));
     set_single_rope_delta((static_cast<size_t>(slot_id) < slot_rope_deltas.size()) ? slot_rope_deltas[static_cast<size_t>(slot_id)] : 0);
     if (!ensure_single_kv_mapped(klen + 64)) return -1;
@@ -4109,6 +4129,7 @@ void k_sdl_hist_append_step_batch(
       enqueue_cuda_forward_batch(B, batch_lm_mode, false, false, true, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T);
       b8_prof_force_step = false;
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                !loop_pack.adaptive_halt_active(batch_T)) {
       if (batch_T == 1) {
         if (use_batch_lm6) {
@@ -4151,6 +4172,7 @@ void k_sdl_hist_append_step_batch(
         }
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                try_launch_loop_cond_halt_graph(
                    strata::LOOP_COND_KIND_BATCH_DECODE, batch_T, B,
                    0u,
@@ -4191,13 +4213,28 @@ void k_sdl_hist_append_step_batch(
           1, mtp_qsa_min_ctx, mtp_qsa_local_win);
     }
     CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    float h_batch_margins[kMaxBatchSlots]{};
+    const bool read_hl_batch_margins =
+        (hyperloop_cfg.enabled && batch_lm_mode == 6 && !hyperlmhead_cfg.enabled &&
+         lm_head.qtype == GGML_NVFP4 && d_flm_margin != nullptr && B <= kMaxBatchSlots);
+    if (read_hl_batch_margins) {
+      CUDA_CHECK(cudaMemcpyAsync(h_batch_margins, d_flm_margin,
+                                 static_cast<size_t>(B) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
     if (out_logits) {
       CUDA_CHECK(cudaMemcpyAsync(out_logits, d_logits, static_cast<size_t>(B) * cfg.vocab * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
     if (B >= 4 && ple_io_nvme) ple_nvme.keepalive_arm();
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (B >= 4 && ple_io_nvme) ple_nvme.keepalive_disarm();
-    for (int32_t b = 0; b < B; ++b) out_next_toks[b] = h_next_toks_pinned[b];
+    for (int32_t b = 0; b < B; ++b) {
+      out_next_toks[b] = h_next_toks_pinned[b];
+      if (read_hl_batch_margins && std::isfinite(h_batch_margins[b]) && h_batch_margins[b] >= 0.0f) {
+        const float m_clamped = std::min<float>(20.0f, h_batch_margins[b]);
+        const float p_est = 1.0f / (1.0f + std::exp(-m_clamped));
+        update_slot_confidence(slot_ids[b], p_est, h_batch_margins[b]);
+      }
+    }
     return B;
   }
 
@@ -4684,15 +4721,17 @@ void k_sdl_hist_append_step_batch(
       const char* ev = getenv("STRATA_DF2_NO_SUFFIX");
       return (ev && atoi(ev) != 0);
     }();
-    static const bool df2_full_vocab = []() {
+    static const int df2_full_vocab_env = []() {
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
-      if (ev && ev[0]) return atoi(ev) != 0;
-#ifndef STRATA_HIP_AMD
-      return strata_qwen_effective_num_sms() >= 80;
-#else
-      return false;
-#endif
+      return (ev && ev[0]) ? ((atoi(ev) != 0) ? 1 : 0) : -1;
     }();
+    const bool df2_full_vocab = (df2_full_vocab_env >= 0)
+        ? (df2_full_vocab_env != 0)
+#ifndef STRATA_HIP_AMD
+        : (strata_qwen_effective_num_sms() >= 80);
+#else
+        : false;
+#endif
     static const float df2_batch_pmin_env = []() {
       const char* ev = getenv("STRATA_DF2_BATCH_PMIN");
       return (ev && ev[0]) ? static_cast<float>(atof(ev)) : -1.0f;
@@ -5626,6 +5665,7 @@ void k_sdl_hist_append_step_batch(
       else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
       b8_prof_force_step = false;
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                !loop_pack.adaptive_halt_active(batch_T)) {
       // Unified graph cache key covering (batch_tree_alt_parent, ver_lm_mode, is_ragged, ver_half_mode, batch_T[1..8], B, batch_tree_alt_start, M_ver/S)
       const uint64_t rkey = (static_cast<uint64_t>(batch_tree_alt_parent & 0xF) << 33) |
@@ -5683,6 +5723,7 @@ void k_sdl_hist_append_step_batch(
         else           enqueue_cuda_forward_batch(M_eff, ver_lm_mode, true, want_mtp_rin, true, S, batch_tree_alt_raw, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, batch_T, nullptr, ver_half_mode);
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                ver_half_mode == 0 && loop_pack.adaptive_halt_active(batch_T)) {
       const uint32_t ver_flags =
           (static_cast<uint32_t>(B & 0xFF)) |
@@ -6117,6 +6158,17 @@ void k_sdl_hist_append_step_batch(
       }
       out_counts[b] = m_acc;
       h_b_m_acc_pinned[b] = m_acc;
+      if (hyperloop_cfg.enabled && kb > 0) {
+        // [NEW-P1-3(c)] Refresh per-slot Hyper-Loop confidence EMA from verified draft acceptance ratio (0 extra syncs!).
+        const int32_t sid_c = slot_ids[b];
+        const float acc_frac = std::max<float>(0.05f, std::min<float>(0.99f,
+            static_cast<float>(std::max<int32_t>(0, m_acc - 1)) / static_cast<float>(kb)));
+        const float prev_p = (sid_c >= 0 && static_cast<size_t>(sid_c) < slot_last_top1_prob.size())
+            ? slot_last_top1_prob[static_cast<size_t>(sid_c)] : 0.5f;
+        const float new_p = 0.65f * prev_p + 0.35f * acc_frac;
+        const float new_m = std::log(new_p / std::max<float>(1e-4f, 1.0f - new_p));
+        update_slot_confidence(sid_c, new_p, std::max<float>(0.0f, new_m));
+      }
       if (ver_half_mode == 1 && b == 0 && hv_cap_anchor_dst != nullptr && hv_cap_s0_dst != nullptr && m_acc > 0) {
         const size_t hc_dim_sz = static_cast<size_t>(cfg.hc_count) * cfg.hidden;
         const size_t row_bytes = hc_dim_sz * sizeof(float);
@@ -6676,6 +6728,7 @@ void k_sdl_hist_append_step_batch(
           CUDA_CHECK(cudaMemsetAsync(d_b_mtp_qsa_tail0 + sid, 0xFF, sizeof(int32_t), stream));
         }
         if (static_cast<size_t>(sid) < slot_rope_deltas.size()) slot_rope_deltas[static_cast<size_t>(sid)] = 0;
+        update_slot_confidence(sid, 0.5f, 1.0f);
         if (d_b_rope_delta && h_b_rope_delta_pinned && sid < batch_pool_cap) {
           h_b_rope_delta_pinned[sid] = 0;
           CUDA_CHECK(cudaMemcpyAsync(d_b_rope_delta + sid, h_b_rope_delta_pinned + sid, sizeof(int32_t), cudaMemcpyHostToDevice, stream));

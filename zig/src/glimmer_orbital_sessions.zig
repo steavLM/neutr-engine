@@ -1039,6 +1039,7 @@ pub const OrbitalSession = struct {
             max_vision_tokens,
             video_max_tokens,
             budget,
+            self.record_abs_end_tok.items,
         );
     }
 

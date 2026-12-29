@@ -197,6 +197,7 @@ GLIMMER_API int32_t glimmer_gpu_prefix_load(
   // Rebuild :8086 QSA-4M / QSA / NoPe-Gist metadata from restored global KV!
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (!h->is_tp()) {
+    h->hyperprefill_qsa_ws.reset_slot(slot_id);
     if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
       h->qsa4m.rebuild_slot(h->kv, slot_id, ps.seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
@@ -745,6 +746,7 @@ GLIMMER_API int32_t glimmer_host_prefix_load(
     }
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
     if (!h->is_tp()) {
+      h->hyperprefill_qsa_ws.reset_slot(slot_id);
       if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
         h->qsa4m.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
       } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
@@ -930,6 +932,50 @@ GLIMMER_API int32_t glimmer_gpu_mem_info(
     uint64_t* out_free_bytes,
     uint64_t* out_total_bytes) {
   if (!h || (!out_free_bytes && !out_total_bytes)) return GLIMMER_ERR_INVALID_ARG;
+  // NEW-P2-3: Save/restore caller's active CUDA device; on multi-GPU TP handles return
+  // the tightest `min(free_bytes)` and `min(total_bytes)` across all active TP ranks!
+  int prev_dev = -1;
+  const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!had_prev) (void)cudaGetLastError();
+  struct DevRestoreGuard {
+    int  dev;
+    bool active;
+    ~DevRestoreGuard() {
+      if (active) {
+        if (cudaSetDevice(dev) != cudaSuccess) (void)cudaGetLastError();
+      }
+    }
+  } restore_guard{prev_dev, had_prev};
+
+  if (h->is_tp() && h->tp != nullptr && h->tp->tp_size > 0) {
+    uint64_t min_free  = ~0ULL;
+    uint64_t min_total = ~0ULL;
+    for (int32_t r = 0; r < h->tp->tp_size; ++r) {
+      if (cudaSetDevice(h->tp->dev_ids[r]) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return GLIMMER_ERR_CUDA;
+      }
+      size_t fb = 0, tb = 0;
+      if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return GLIMMER_ERR_CUDA;
+      }
+      const uint64_t fb64 = static_cast<uint64_t>(fb);
+      const uint64_t tb64 = static_cast<uint64_t>(tb);
+      if (fb64 < min_free)  min_free  = fb64;
+      if (tb64 < min_total) min_total = tb64;
+    }
+    if (out_free_bytes)  *out_free_bytes  = min_free;
+    if (out_total_bytes) *out_total_bytes = min_total;
+    return GLIMMER_OK;
+  }
+
+  if (h->tp_dev0 >= 0) {
+    if (cudaSetDevice(h->tp_dev0) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return GLIMMER_ERR_CUDA;
+    }
+  }
   size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -1071,6 +1117,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
   if (kv_mode == GLIMMER_KV_QSA) {
     if (h->stream) (void)cudaStreamSynchronize(h->stream);
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->narmer_orbital.destroy();
     h->orbital_ring.destroy();
     h->nvme_pager.destroy();
@@ -1148,6 +1195,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     h->graph_kv_mode       = h->kv_mode;
 
     // Pre-map slot 0 and rebuild summaries for any already-prefilled slots
+    h->hyperprefill_qsa_ws.reset_all();
     (void)h->qsa4m.ensure_slot_capacity(0, std::max<int32_t>(16, h->slot_seq_len[0]), h->stream);
     for (int32_t s = 0; s < h->max_slots; ++s) {
       if (h->slot_seq_len[s] > 0) {
@@ -1164,6 +1212,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
   if (kv_mode == GLIMMER_KV_NARMER_NOPE) {
     if (h->stream) (void)cudaStreamSynchronize(h->stream);
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->narmer_orbital.destroy();
     h->orbital_ring.destroy();
     h->nvme_pager.destroy();
@@ -1236,6 +1285,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     // (e.g. from a previous ORBITAL_QSA / ORBITAL_KIVI2 session) are stale: always start fresh.
     // ORBITAL_KIVI2 never uses the NVMe slab pager (cold tier is Zig ORB1), so free it too.
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->nvme_pager.destroy();
     if (!want_qsa) {
       h->orbital_ring.destroy();
@@ -1308,6 +1358,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
   if (kv_mode == GLIMMER_KV_NARMER_ORBITAL) {
     if (h->stream) (void)cudaStreamSynchronize(h->stream);
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->kivi2_rt.destroy();
 
     const char* spill_dir = std::getenv("STRATA_GLIMMER_NVME_DIR");
@@ -2176,6 +2227,7 @@ GLIMMER_API int32_t glimmer_wave8_mmap_brain_load(void* h_raw, int32_t slot_id, 
 
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (!h->is_tp()) {
+    h->hyperprefill_qsa_ws.reset_slot(slot_id);
     if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
       h->qsa4m.rebuild_slot(h->kv, slot_id, seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {

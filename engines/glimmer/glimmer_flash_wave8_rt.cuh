@@ -94,7 +94,7 @@ static inline void prewarm_tma_optin_smem() {
 // =============================================================================
 
 static inline int32_t glimmer_device_sm_count() noexcept {
-  return glimmer_hw::glimmer_device_profile().num_sms;
+  return glimmer_hw::glimmer_device_profile().effective_sms();
 }
 
 static inline uint64_t resolve_default_wave8_flags() noexcept {

@@ -710,11 +710,11 @@ struct GlimmerDFlash2Engine {
     max_m_scratch = max_batch_slots * cfg.block_size;
     {
       const auto& hw_prof = glimmer_hw::glimmer_device_profile();
-      cached_sm_count = hw_prof.num_sms;
+      cached_sm_count = hw_prof.effective_sms();
       // On >=100-SM GPUs (RTX 5090 170 SMs), scale W2 CTAs up to 4*SM (cap 512 -> exact 2.000 tiles/CTA on W2-64K!)
       const int32_t w2_mult = (hw_prof.num_sms >= 100) ? 4 : 3;
       const int32_t n_v_tiles = std::max<int32_t>(1, (cfg.vocab_size + 63) >> 6);
-      w2_fused_ctas_cap = std::max<int32_t>(1, std::min<int32_t>({hw_prof.num_sms * w2_mult, kGlimmerW2MaxFusedCTAs, n_v_tiles}));
+      w2_fused_ctas_cap = std::max<int32_t>(1, std::min<int32_t>({hw_prof.effective_sms() * w2_mult, kGlimmerW2MaxFusedCTAs, n_v_tiles}));
       // Optional Split-K W4A16 mode (disabled by default on sm_120a/sm_121a)
       if (const char* ev = std::getenv("STRATA_DF2_DC_W4A16")) {
         dc_w4a16_turbo = (std::atoi(ev) != 0);

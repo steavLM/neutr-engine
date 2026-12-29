@@ -491,14 +491,18 @@ void k_hyperloop_latent_thin_topk(
     const int32_t* __restrict__ d_tok_bi) {    // optional [M]
   const int32_t m = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) +
                     static_cast<int32_t>(threadIdx.x);
-  if (m >= M || K <= 0 || K > MAX_K || keep_k >= K || keep_k < 1) return;
+  if (threadIdx.x >= 256u || m >= M || K <= 0 || K > MAX_K || keep_k >= K || keep_k < 1) return;
   if (d_tok_bi != nullptr && d_tok_bi[m] < 0) return;
 
   int32_t* row_ids = sel_ids + static_cast<size_t>(m) * static_cast<size_t>(K);
   float*   row_w   = sel_weights + static_cast<size_t>(m) * static_cast<size_t>(K);
 
-  int32_t ids[MAX_K];
-  float   w[MAX_K];
+  // [NEW-P0-3] Static SMEM scratch (8 KiB for MAX_K=8, 16 KiB for MAX_K=16):
+  // eliminates dynamic-index .local stack / AMDGPU private scratch spills (0 B spill!).
+  __shared__ int32_t s_ids[256][MAX_K];
+  __shared__ float   s_w[256][MAX_K];
+  int32_t* ids = s_ids[threadIdx.x];
+  float*   w   = s_w[threadIdx.x];
   float   orig_sum = 0.0f;
   int32_t n_valid = 0;
 

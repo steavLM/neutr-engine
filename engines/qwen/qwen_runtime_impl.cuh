@@ -824,17 +824,23 @@
 
     const bool do_b1_prof = (decode_profile_mode > 0 && decode_prof_b1_cnt == 3);
     if (decode_profile_mode > 0) ++decode_prof_b1_cnt;
-    const int32_t eff_loop_T = (loop_pack.loaded && hyperloop_cfg.enabled)
-        ? select_hyperloop_slot_passes(0, single_last_top1_prob, single_last_margin)
-        : ((loop_pack.loaded && cur_single_loop_passes > 1)
-               ? loop_pack.clamp_passes(cur_single_loop_passes) : 1);
+    // [NEW-P0-2] Resolve eff_loop_T explicitly, guarantee scratch_cap_m >= 1, and pass explicit loop_T_override!
+    int32_t eff_loop_T = resolve_single_loop_passes();
+    if (eff_loop_T >= 2 && loop_pack.scratch_cap_m < 1) {
+      bool realloced = false;
+      if (!loop_pack.ensure_scratch_cap(1, stream, &realloced)) {
+        eff_loop_T = 1;
+      } else if (realloced) {
+        destroy_loop_graphs();
+      }
+    }
     const bool use_b1_lm6 = (out_logits == nullptr && eff_loop_T == 1 && can_use_fused_lm_plain(1));
     const int32_t b1_lm_mode = use_b1_lm6 ? 6 : 0;
     // [M9-1A] Pin B=1 contiguous GDN recurrent state S in GB10 18 MiB persisting L2 BEFORE graph launch!
     pin_gdn_state_cached(-2, d_gdn_S_slab, d_gdn_S_slab_bytes);
     if (do_b1_prof) {
       b8_prof_force_step = true;
-      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp);
+      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
       b8_prof_force_step = false;
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
                !hyperloop_cfg.enabled &&
@@ -844,7 +850,7 @@
           if (!graph_b1_lm6_captured) {
             graph_b1_lm6_captured = true;
             if (try_capture_and_instantiate_graph(stream, &decode_graph_b1_lm6, &decode_graph_b1_lm6_exec, "b1_decode_lm6", [&]() {
-                  enqueue_cuda_forward_batch(1, 6, false, has_mtp);
+                  enqueue_cuda_forward_batch(1, 6, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
                 })) {
               stats.cuda_graph_captured = 1;
             }
@@ -852,13 +858,13 @@
           if (decode_graph_b1_lm6_exec != nullptr) {
             CUDA_CHECK(cudaGraphLaunch(decode_graph_b1_lm6_exec, stream));
           } else {
-            enqueue_cuda_forward_batch(1, 6, false, has_mtp);
+            enqueue_cuda_forward_batch(1, 6, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
           }
         } else {
           if (!graph_captured[1]) {
             graph_captured[1] = true;
             if (try_capture_and_instantiate_graph(stream, &decode_graphs[1], &decode_graph_execs[1], "b1_decode", [&]() {
-                  enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+                  enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
                 })) {
               stats.cuda_graph_captured = 1;
             }
@@ -866,7 +872,7 @@
           if (decode_graph_execs[1] != nullptr) {
             CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[1], stream));
           } else {
-            enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+            enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
           }
         }
       } else {
@@ -874,7 +880,7 @@
         if (!loop_graph_captured[ep][1]) {
           loop_graph_captured[ep][1] = true;
           if (try_capture_and_instantiate_graph(stream, &loop_decode_graphs[ep][1], &loop_decode_graph_execs[ep][1], "b1_loop_decode", [&]() {
-                enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+                enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
               })) {
             stats.cuda_graph_captured = 1;
           }
@@ -882,17 +888,18 @@
         if (loop_decode_graph_execs[ep][1] != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][1], stream));
         } else {
-          enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+          enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
         }
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                try_launch_loop_cond_halt_graph(
                    strata::LOOP_COND_KIND_SINGLE_DECODE, eff_loop_T, 1,
                    has_mtp ? 1u : 0u,
-                   0, false, has_mtp, false, 1, 0, 0, 0, []() {})) {
+                   0, false, has_mtp, false, 1, 0, 0, eff_loop_T, []() {})) {
       stats.cuda_graph_captured = 1;
     } else {
-      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp);
+      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
     }
 
     if (has_mtp && d_mtp_rin_hist && pos >= 0 && pos < cfg.max_context) {
@@ -1160,12 +1167,13 @@
       CUDA_CHECK(cudaMemcpyAsync(d_step_toks, h_step_toks_pinned, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaMemcpyAsync(d_step_pos, h_step_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-      const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
-          ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
+      // [NEW-P0-2] Resolve eff_loop_T explicitly, grow scratch_cap_m >= M BEFORE enqueue, and pass explicit loop_T_override!
+      int32_t eff_loop_T = resolve_single_loop_passes();
       if (eff_loop_T >= 2 && M > loop_pack.scratch_cap_m) {
         bool realloced = false;
         if (!loop_pack.ensure_scratch_cap(M, stream, &realloced)) {
-          fprintf(stderr, "[STRATA-LOOP] ERROR: failed to grow loop scratch to M=%d\n", M);
+          fprintf(stderr, "[STRATA-LOOP] ERROR: failed to grow loop scratch to M=%d; clamping eff_loop_T=1\n", M);
+          eff_loop_T = 1;
         } else if (realloced) {
           destroy_loop_graphs();
           for (auto& kv : prefill_graphs) {
@@ -1190,19 +1198,20 @@
           cudaGraph_t pg = nullptr;
           cudaGraphExec_t pe = nullptr;
           (void)try_capture_and_instantiate_graph(stream, &pg, &pe, "single_prefill", [&]() {
-            enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
+            enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off, nullptr, nullptr, nullptr, eff_loop_T);
           });
           it = prefill_graphs.emplace(gkey, std::make_pair(pg, pe)).first;
         }
         if (it != prefill_graphs.end() && it->second.second != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(it->second.second, stream));
         } else {
-          enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
+          enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off, nullptr, nullptr, nullptr, eff_loop_T);
         }
       } else {
         enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off, nullptr,
                                    use_defer_ple ? +finish_ple_and_kick_next : nullptr,
-                                   use_defer_ple ? &defer_ctx : nullptr);
+                                   use_defer_ple ? &defer_ctx : nullptr,
+                                   eff_loop_T);
       }
       if (ple_preloaded) std::swap(ple_cur_buf, ple_nxt_buf);
 
@@ -1342,15 +1351,16 @@
     if (n_vis > 0 && (!vis_embeds || !vis_tok_idx)) return -1;
     if (!ensure_single_kv_mapped(start_pos + n_toks + 64)) return -1;
 
-    const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes >= 2)
-                                   ? loop_pack.clamp_passes(cur_single_loop_passes)
-                                   : 1;
+    int32_t eff_loop_T = resolve_single_loop_passes();
     const int32_t chunk_sz = std::max<int32_t>(16, std::min<int32_t>(scratch_max_m, prefill_chunk_m));
     if (!ensure_vision_staging(std::min(chunk_sz, n_toks), std::max<int32_t>(1, n_vis))) return -1;
     if (eff_loop_T >= 2) {
       bool realloc_lp = false;
-      loop_pack.ensure_scratch_cap(std::min(chunk_sz, n_toks), stream, &realloc_lp);
-      if (realloc_lp) destroy_loop_graphs();
+      if (!loop_pack.ensure_scratch_cap(std::min(chunk_sz, n_toks), stream, &realloc_lp)) {
+        eff_loop_T = 1;
+      } else if (realloc_lp) {
+        destroy_loop_graphs();
+      }
     }
     if (df2.loaded && df2.enabled) {
       if (df2.ensure_feat_cap(std::min(chunk_sz, n_toks))) {

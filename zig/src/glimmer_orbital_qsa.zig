@@ -5368,23 +5368,24 @@ pub const OrbitalIndex = struct {
         pool: []const RetrievalHit,
         used: []bool,
         out_hits: []RetrievalHit,
+        record_abs_end_tok: ?[]const u64,
     ) void {
         for (out_hits) |*sel| {
-            const sel_rec = &self.records.items[sel.record_id];
+            const sel_pos = recordAbsStartPos(self.records.items, sel.record_id, record_abs_end_tok);
             var best_ci: ?usize = null;
-            var best_tok: u32 = sel_rec.start_tok;
+            var best_pos: u64 = sel_pos;
             var best_rid: u32 = sel.record_id;
             for (pool, 0..) |cand, ci| {
                 if (used[ci]) continue;
-                const cand_rec = &self.records.items[cand.record_id];
-                if (cand_rec.start_tok <= sel_rec.start_tok) continue;
+                const cand_pos = recordAbsStartPos(self.records.items, cand.record_id, record_abs_end_tok);
+                if (cand_pos <= sel_pos) continue;
                 if (cand.score < sel.score * 0.45) continue;
                 if (!self.isNearDuplicateUpdate(cand.record_id, sel.record_id)) continue;
-                if (best_ci == null or cand_rec.start_tok > best_tok or
-                    (cand_rec.start_tok == best_tok and cand.record_id > best_rid))
+                if (best_ci == null or cand_pos > best_pos or
+                    (cand_pos == best_pos and cand.record_id > best_rid))
                 {
                     best_ci = ci;
-                    best_tok = cand_rec.start_tok;
+                    best_pos = cand_pos;
                     best_rid = cand.record_id;
                 }
             }
@@ -5522,11 +5523,12 @@ pub const OrbitalIndex = struct {
         for (0..pool_len) |i| {
             const ri = &self.records.items[pool[i].record_id];
             if ((ri.flags & RecordFlags.HAS_UPDATE_CUE) == 0) continue;
+            const pos_i = recordAbsStartPos(self.records.items, pool[i].record_id, cfg.record_abs_end_tok);
             var best_old_score: f32 = 0.0;
             for (0..pool_len) |j| {
                 if (i == j) continue;
-                const rj = &self.records.items[pool[j].record_id];
-                if (ri.start_tok <= rj.start_tok) continue;
+                const pos_j = recordAbsStartPos(self.records.items, pool[j].record_id, cfg.record_abs_end_tok);
+                if (pos_i <= pos_j) continue;
                 if (self.recordsShareFactKey(pool[i].record_id, pool[j].record_id) or
                     self.sharesSelectiveEntity(pool[i].record_id, pool[j].record_id, 16))
                 {
@@ -5553,7 +5555,7 @@ pub const OrbitalIndex = struct {
         if (!cfg.enable_mmr or target_k <= 1) {
             @memcpy(out_hits[0..target_k], pool[0..target_k]);
             for (0..target_k) |i| used[i] = true;
-            self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..target_k]);
+            self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..target_k], cfg.record_abs_end_tok);
             return target_k;
         }
 
@@ -5596,7 +5598,7 @@ pub const OrbitalIndex = struct {
         }
 
         // Upgrade any selected older near-duplicate to its strictly newer unselected revision.
-        self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..selected]);
+        self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..selected], cfg.record_abs_end_tok);
         return selected;
     }
 
@@ -8520,4 +8522,63 @@ test "orbital_qsa: 3-version and 5-version varied-phrasing updates + GDPR forget
     try idx.supersedeRecord(v1, v5);
     try std.testing.expectEqual(v5, idx.followSupersedeToLatest(v1));
     try std.testing.expectEqual(v1, idx.followSupersedeUpTo(v1, 200_000));
+}
+
+test "orbital_qsa: 64-bit record_abs_end_tok recency boost and near-duplicate upgrade across 100M wrap seam" {
+    const alloc = std.testing.allocator;
+    var idx = try OrbitalIndex.init(alloc, .{
+        .write_gate = .{ .bypass_gate = true },
+        .max_tokens = MAX_100M_TOKENS,
+    });
+    defer idx.deinit();
+
+    // Older record sits at 99_900_000 (high u32 start_tok); newer update wraps around 100M to
+    // u32 start_tok = 200 while its true monotonic 64-bit abs_end_tok is 5_000_000_220 (> 5B).
+    const r_old = (try idx.ingestStatement(
+        .user,
+        1,
+        1,
+        "Project Helios lead architect is Alice Vance.",
+        99_900_000,
+        99_900_020,
+        tokToL1Blk(99_900_000),
+        5.0,
+    )).?;
+    const r_new = (try idx.ingestStatement(
+        .user,
+        2,
+        2,
+        "Update: Marcus Reid now leads Project Helios architecture.",
+        200,
+        220,
+        tokToL1Blk(200),
+        5.0,
+    )).?;
+
+    const abs_ends = [_]u64{ 99_900_020, 5_000_000_220 };
+    var scratch = QueryScratch.init(alloc);
+    defer scratch.deinit();
+    var hits: [4]RetrievalHit = undefined;
+
+    // With record_abs_end_tok supplied, top_k=1 MUST rank the wrapped 5B update (r_new) above r_old!
+    const n_latest = try idx.retrieveWithScratch(
+        "Who is the Project Helios lead architect?",
+        null,
+        .{ .top_k = 1, .record_abs_end_tok = &abs_ends },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n_latest);
+    try std.testing.expectEqual(r_new, hits[0].record_id);
+
+    // And historical as_of_tokens = 100_000_000 MUST return r_old and never leak r_new!
+    const n_hist = try idx.retrieveWithScratch(
+        "Who is the Project Helios lead architect?",
+        null,
+        .{ .top_k = 4, .as_of_tokens = 100_000_000, .record_abs_end_tok = &abs_ends },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n_hist);
+    try std.testing.expectEqual(r_old, hits[0].record_id);
 }

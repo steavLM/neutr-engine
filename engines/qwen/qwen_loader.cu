@@ -2669,24 +2669,35 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
   eng->hyperloop_cfg = strata::hyperloop::HyperLoopConfig::from_env();
   eng->hyperlmhead_cfg = strata::hyperlmhead::HyperLmHeadConfig::from_env();
 #ifdef STRATA_GPU
-  // [NeonXHigh P1-4] Enforce :8085 Lossless / STRATA_NO_HYPERDRIVE=1 fail-closed firewall on all
-  // non-lossless Qwen Hyper-* toggles BEFORE allocating HyperLmHeadRuntime VRAM!
-  if (!eng->is_orbital_superluminal_allowed() || strata::hyperdrive::hd_kill_switch_active()) {
-    const bool blocked_any =
-        (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled || eng->hyperlmhead_cfg.enabled);
-    if (blocked_any) {
-      fprintf(stderr,
-              "[qwen] [FIREWALL] Force-disabling non-lossless Hyper-* toggles "
-              "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperlmhead=%d->0) under lossless / STRATA_NO_HYPERDRIVE guard "
-              "(preset=%s, kill_switch=%d)\n",
-              static_cast<double>(eng->hypermoe_cfg.mass_eps),
-              eng->hyperloop_cfg.enabled ? 1 : 0,
-              eng->hyperlmhead_cfg.enabled ? 1 : 0,
-              strata::hyperdrive::hyperdrive_preset_name(eng->hd_spec_rt.cfg.preset_id),
-              eng->hd_spec_rt.cfg.kill_switched);
-      eng->hypermoe_cfg.mass_eps = 0.0f;
-      eng->hyperloop_cfg.enabled = false;
-      eng->hyperlmhead_cfg.enabled = false;
+  // [NeonXHigh P1-4 + NEW-P1-2] Enforce :8085 Lossless / STRATA_DETERMINISTIC=1 / STRATA_NO_HYPERDRIVE=1
+  // fail-closed firewall on all non-lossless Qwen Hyper-* toggles BEFORE allocating HyperLmHeadRuntime VRAM,
+  // while permitting opt-in flags cleanly on ROCm/HIP (gfx1151), ep_size > 1, and standalone strata-bench!
+  {
+    const char* raw_hd_preset = strata_env_str("STRATA_HYPERDRIVE_PRESET", nullptr);
+    const bool explicit_lossless_preset =
+        (raw_hd_preset != nullptr && raw_hd_preset[0] != '\0' &&
+         eng->hd_spec_rt.cfg.preset_id == strata::hyperdrive::kPresetLossless);
+    const bool deterministic_env = (strata_env_int("STRATA_DETERMINISTIC", 0, 0, 1) != 0);
+    if (!cfg.use_cuda || strata::hyperdrive::hd_kill_switch_active() ||
+        explicit_lossless_preset || deterministic_env) {
+      const bool blocked_any =
+          (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled || eng->hyperlmhead_cfg.enabled);
+      if (blocked_any) {
+        fprintf(stderr,
+                "[qwen] [FIREWALL] Force-disabling non-lossless Hyper-* toggles "
+                "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperlmhead=%d->0) under lossless / deterministic / STRATA_NO_HYPERDRIVE guard "
+                "(gpu=%d, preset=%s, deterministic=%d, kill_switch=%d)\n",
+                static_cast<double>(eng->hypermoe_cfg.mass_eps),
+                eng->hyperloop_cfg.enabled ? 1 : 0,
+                eng->hyperlmhead_cfg.enabled ? 1 : 0,
+                cfg.use_cuda ? 1 : 0,
+                strata::hyperdrive::hyperdrive_preset_name(eng->hd_spec_rt.cfg.preset_id),
+                deterministic_env ? 1 : 0,
+                eng->hd_spec_rt.cfg.kill_switched);
+        eng->hypermoe_cfg.mass_eps = 0.0f;
+        eng->hyperloop_cfg.enabled = false;
+        eng->hyperlmhead_cfg.enabled = false;
+      }
     }
   }
 #endif

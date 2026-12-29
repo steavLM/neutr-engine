@@ -4,7 +4,7 @@ static constexpr int32_t  kGb10SMs          = 48;  // Legacy fallback; live laun
 static constexpr uint64_t kL2EvictFirstHint = 0x12F0000000000000ull;
 
 inline int32_t glimmer_device_sm_count() noexcept {
-  return glimmer_hw::glimmer_device_profile().num_sms;
+  return glimmer_hw::glimmer_device_profile().effective_sms();
 }
 
 // Check if arch-accelerated sm_120a/sm_121a PTX is active in this compiler pass

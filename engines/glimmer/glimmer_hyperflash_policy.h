@@ -509,6 +509,31 @@ struct HyperFlashFrontier96 {
   }
 };
 
+// =============================================================================
+// 6. Non-Sticky SM-Quota Profile Policy (NEW-P2-4, Host-Testable Mirror)
+// =============================================================================
+
+struct SmQuotaProfileState {
+  int32_t num_sms           = 48;  // Immutable physical hardware SM count
+  int32_t effective_num_sms = 0;   // 0 => no active override (use full physical num_sms)
+
+  inline int32_t effective_sms() const noexcept {
+    return (effective_num_sms > 0 && effective_num_sms < num_sms) ? effective_num_sms : num_sms;
+  }
+
+  inline bool is_high_sm_tier() const noexcept {
+    return num_sms > 64;
+  }
+
+  inline void set_override(int32_t eff_sms) noexcept {
+    if (eff_sms <= 0 || eff_sms >= num_sms) {
+      effective_num_sms = 0;
+    } else {
+      effective_num_sms = eff_sms;
+    }
+  }
+};
+
 }  // namespace glimmer_hf_policy
 
 #endif  // STRATA_GLIMMER_HYPERFLASH_POLICY_H

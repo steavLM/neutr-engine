@@ -1078,6 +1078,143 @@ void test_hyperprefill_multiq32_and_qsa4m() {
   }
 }
 
+// =============================================================================
+// Test 7: NEW-P0-1 (`pos0 > 266,240` Fail-Closed Selector Bounds) +
+//         NEW-P1-1 (`HyperPrefillSealTracker` Multi-Turn Catch-Up & Reset) +
+//         NEW-P2-4 (Non-Sticky SM-Quota Override Preserving Physical `num_sms`)
+// =============================================================================
+void test_second_pass_audit_hardening() {
+  // 7a. NEW-P0-1: Certified QSA-4M selector bounds guard at & beyond 256K (4096 x 64)
+  {
+    constexpr int32_t kStride = 4096;  // 262,144 tokens
+    constexpr int32_t kCap    = glimmer_hyperprefill::kHyperPrefillQsa4MMaxSelBlk64;
+
+    // Exact 256K boundary (hist_end_tok == 262,144 -> 4096 blocks): VALID, zero OOB!
+    const auto b_ok = glimmer_hyperprefill::resolve_qsa4m_select_bounds(64, 262144, kStride, kCap);
+    TEST_CHECK(!b_ok.fail_closed);
+    TEST_CHECK(b_ok.total_blocks == 4096);
+    TEST_CHECK(b_ok.n_blocks     == 4096);
+    TEST_CHECK(b_ok.sink_blks    == 4);
+    TEST_CHECK(b_ok.loc_beg_b    == 4032);
+    TEST_CHECK(b_ok.n_mand       == 68);
+    TEST_CHECK(b_ok.eff_cap      == 256);
+    TEST_CHECK(b_ok.dist_budget  == 188);
+    TEST_CHECK(b_ok.dist_budget  <= kCap);
+
+    // Beyond 256K (`pos0 = 262,208`, `266,240`, `524,288`, `4,194,304`): MUST fail closed!
+    const int32_t oob_hist[] = {262208, 266240, 266304, 524288, 4194304};
+    for (int32_t h_end : oob_hist) {
+      const auto b_oob = glimmer_hyperprefill::resolve_qsa4m_select_bounds(64, h_end, kStride, kCap);
+      TEST_CHECK(b_oob.fail_closed);
+    }
+
+    // Excessive caller sel_cap > 256 MUST clamp `eff_cap` and `dist_budget` to <= 256!
+    const auto b_clamp = glimmer_hyperprefill::resolve_qsa4m_select_bounds(32, 65536, kStride, 1024);
+    TEST_CHECK(!b_clamp.fail_closed);
+    TEST_CHECK(b_clamp.eff_cap     == kCap);
+    TEST_CHECK(b_clamp.dist_budget == (kCap - b_clamp.n_mand));
+    TEST_CHECK(b_clamp.dist_budget <= kCap);
+
+    // History <= local window (4096) or cap < n_mand or n_q_sel <= 0 -> fail closed (exact dense)
+    TEST_CHECK(glimmer_hyperprefill::resolve_qsa4m_select_bounds(64, 4096, kStride, kCap).fail_closed);
+    TEST_CHECK(glimmer_hyperprefill::resolve_qsa4m_select_bounds(64, 65536, kStride, 32).fail_closed);
+    TEST_CHECK(glimmer_hyperprefill::resolve_qsa4m_select_bounds(0, 65536, kStride, kCap).fail_closed);
+    TEST_CHECK(glimmer_hyperprefill::resolve_qsa4m_select_bounds(64, 0, kStride, kCap).fail_closed);
+  }
+
+  // 7b. NEW-P1-1: Multi-turn prefill -> decode -> Turn 2 catch-up -> lifecycle resets
+  {
+    glimmer_hyperprefill::HyperPrefillSealTracker tr{};
+    tr.init(/*slots=*/2, /*blk64_cap=*/4096);
+
+    // Turn 1 chunked prefill 0..5000 across all 13 global layers on slot 0
+    for (int32_t g = 0; g < glimmer_hyperprefill::HyperPrefillSealTracker::kNumGlobLayers; ++g) {
+      tr.mark_sealed(0, g, 0,    1024);
+      tr.mark_sealed(0, g, 1024, 2048);
+      tr.mark_sealed(0, g, 2048, 3072);
+      tr.mark_sealed(0, g, 3072, 4096);
+      tr.mark_sealed(0, g, 4096, 5000);
+      // Partial trailing block 78 [4992..5000) MUST NOT be marked sealed!
+      TEST_CHECK(tr.get_sealed(0, g) == 4992);
+      // Slot 1 untouched at 0
+      TEST_CHECK(tr.get_sealed(1, g) == 0);
+    }
+
+    // Slot 1 prefill 0..8192
+    for (int32_t g = 0; g < glimmer_hyperprefill::HyperPrefillSealTracker::kNumGlobLayers; ++g) {
+      tr.mark_sealed(1, g, 0, 8192);
+      TEST_CHECK(tr.get_sealed(1, g) == 8192);
+    }
+
+    // Slot 0 decodes 312 tokens (5000 -> 5312) without sealing -> clamp floor at pos0=5000 keeps 4992
+    tr.clamp_slot_floor(0, 5000);
+    TEST_CHECK(tr.get_sealed(0, 0) == 4992);
+
+    // Turn 2 prefill arrives at pos0=5312, M=512:
+    //   1. `mark_sealed(0, 0, 5312, 5824)` MUST NOT jump over unsealed gap [4992..5312)!
+    tr.mark_sealed(0, 0, 5312, 5824);
+    TEST_CHECK(tr.get_sealed(0, 0) == 4992);
+
+    //   2. `plan_and_mark_catchup(0, 0, 5312)` catches up exact blocks [78..83) ([4992..5312))!
+    const auto cu1 = tr.plan_and_mark_catchup(0, 0, 5312);
+    TEST_CHECK(cu1.needed);
+    TEST_CHECK(cu1.blk_beg == 78);
+    TEST_CHECK(cu1.n_blks  == 5);
+    TEST_CHECK(cu1.target_toks == 5312);
+    TEST_CHECK(tr.get_sealed(0, 0) == 5312);
+
+    //   3. Immediate re-check is a 0-launch no-op
+    const auto cu2 = tr.plan_and_mark_catchup(0, 0, 5312);
+    TEST_CHECK(!cu2.needed);
+
+    // Lifecycle hook: `reset_slot(0)` (prefix_load / slot_reset / brain_load) clears ONLY slot 0
+    tr.reset_slot(0);
+    TEST_CHECK(tr.get_sealed(0, 0) == 0);
+    TEST_CHECK(tr.get_sealed(1, 0) == 8192);
+
+    // Next Turn prefill after prefix restore at pos0=40960 catches up [0..640) cleanly!
+    const auto cu_restored = tr.plan_and_mark_catchup(0, 0, 40960);
+    TEST_CHECK(cu_restored.needed);
+    TEST_CHECK(cu_restored.blk_beg == 0);
+    TEST_CHECK(cu_restored.n_blks  == 640);
+    TEST_CHECK(tr.get_sealed(0, 0) == 40960);
+
+    // Stage-3b / rollback floor clamp on slot 1 at pos0=2000 -> clamps to 2000 & ~63 = 1984
+    tr.clamp_slot_floor(1, 2000);
+    TEST_CHECK(tr.get_sealed(1, 0) == 1984);
+
+    // Global reset (glimmer_sleep / glimmer_set_kv_mode) clears ALL slots & layers
+    tr.reset_all();
+    TEST_CHECK(tr.get_sealed(0, 0) == 0);
+    TEST_CHECK(tr.get_sealed(1, 0) == 0);
+  }
+
+  // 7c. NEW-P2-4: Non-sticky SM-quota override preserves physical `num_sms` & chip-tier checks
+  {
+    glimmer_hf_policy::SmQuotaProfileState p{};
+    p.num_sms = 170;  // RTX 5090 physical SM count
+    TEST_CHECK(p.effective_sms() == 170);
+    TEST_CHECK(p.is_high_sm_tier());
+
+    // Apply 48-SM Green Context quota: persistent grids scale to 48 SMs, physical `num_sms` stays 170!
+    p.set_override(48);
+    TEST_CHECK(p.num_sms == 170);
+    TEST_CHECK(p.is_high_sm_tier());
+    TEST_CHECK(p.effective_sms() == 48);
+
+    // Teardown (`set_override(0)`): restores full 170 SMs cleanly (non-sticky across handle recreate!)
+    p.set_override(0);
+    TEST_CHECK(p.num_sms == 170);
+    TEST_CHECK(p.effective_num_sms == 0);
+    TEST_CHECK(p.effective_sms() == 170);
+
+    // Quota >= physical SMs clears override cleanly
+    p.set_override(256);
+    TEST_CHECK(p.effective_num_sms == 0);
+    TEST_CHECK(p.effective_sms() == 170);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1087,6 +1224,7 @@ int main() {
   test_hyperlmhead_tier_a_zero_mat_ze();
   test_hyperlmhead_tier_b_ancestral_guard();
   test_hyperprefill_multiq32_and_qsa4m();
+  test_second_pass_audit_hardening();
 
   std::printf("[test_glimmer_hyper_suite] checks=%d failed=%d\n", g_tests_run, g_tests_failed);
   return (g_tests_failed == 0) ? 0 : 1;

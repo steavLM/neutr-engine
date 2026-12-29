@@ -13,7 +13,8 @@ static inline int32_t choose_pdl_splitkv_splits(
   const int32_t eff_ctx = is_swa ? std::min<int32_t>(ctx_hint, glimmer_attn::kSwaWindow) : ctx_hint;
   const auto& hw = glimmer_hw::glimmer_device_profile();
   // Target 128 CTAs on 170-SM RTX 5090 (SplitKV-64 x 2 Hkv), 48 CTAs on 48-SM GB10 (1 full wave)
-  const int32_t target_ctas = (hw.num_sms >= 128) ? 128 : hw.num_sms;
+  const int32_t eff_sms     = hw.effective_sms();
+  const int32_t target_ctas = (eff_sms >= 128) ? 128 : eff_sms;
   const int32_t t_blocks    = (M == 1) ? 1 : ((M + 3) / 4);
   const int32_t base_ctas   = kHkv * t_blocks;
   int32_t ns = std::max<int32_t>(1, target_ctas / base_ctas);

@@ -171,7 +171,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     if (h->is_kivi2_mode()) {
       if (!h->kivi2_rt.prepare_batch_descs(
               n_active, slot_ids, h->stream, &h->attn_ws,
-              glimmer_hw::glimmer_device_profile().num_sms)) {
+              glimmer_hw::glimmer_device_profile().effective_sms())) {
         return GLIMMER_ERR_OOM;
       }
     }
@@ -200,6 +200,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
       for (int32_t b = 0; b < n_active; ++b) {
         h->qsa4m.update_layers(h->kv, 0, kNumGlobLayers, slot_ids[b], nullptr, h_pos[b], 1, 0, h->stream);
+        h->hyperprefill_qsa_ws.clamp_slot_sealed_floor(slot_ids[b], h_pos[b]);
       }
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
       for (int32_t b = 0; b < n_active; ++b) {
@@ -926,6 +927,9 @@ static int32_t run_spec_devloop_slot0(
   }
 
   h->slot_seq_len[0]     = res.new_pos0;
+  // NEW-P1-1: Clamp Hyper-Prefill QSA-4M sealed watermark to `pos0 & ~63` because speculative
+  // decode commits KV tokens >= pos0 without re-sealing block-64 boxes; next Turn prefill catches up!
+  h->hyperprefill_qsa_ws.clamp_slot_sealed_floor(0, pos0);
   if (h->is_kivi2_mode()) {
     h->check_graph_invalidation();
   }
@@ -1257,7 +1261,7 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
     }
     h_plan_local.num_seqs       = n_active;
     h_plan_local.force_n_splits = (h->deterministic || max_pos < 512) ? 1 : 0;
-    h_plan_local.reserved0      = glimmer_hw::glimmer_device_profile().num_sms;
+    h_plan_local.reserved0      = glimmer_hw::glimmer_device_profile().effective_sms();
     for (int32_t b = 0; b < n_active; ++b) {
       h_plan_local.seqs[b] = glimmer_mixed::make_verify_linear_seq(
           slot_ids[b], h_pos[b], B_stride, /*commit_swa=*/false, /*capture_tap=*/true);
@@ -1508,6 +1512,7 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
     if (!h->is_tp()) {
       if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
         h->qsa4m.update_layers(h->kv, 0, kNumGlobLayers, sid, nullptr, pos0, emit_n, 0, h->stream);
+        h->hyperprefill_qsa_ws.clamp_slot_sealed_floor(sid, pos0);
       } else if (qsa_on) {
         glimmer_qsa::launch_glimmer_qsa_update_all_layers(
             h->kv, h->qsa_cache, sid, nullptr, pos0, emit_n, h->stream);
@@ -1710,11 +1715,11 @@ GLIMMER_API void glimmer_sam_seed(
   }
   if (use_shared) {
     h->sam_shared_seeded = true;
-  } else {
-    // P2-8: Keep slot 0's host SAM length synchronized with exact ingested tokens so
-    // pre-decode anchor_tok ingestion (`slot_sam_len[0] == pos0`) never desyncs after prefix restore!
-    h->slot_sam_len[0] += done;
   }
+  // NEW-P2-1: Do NOT increment `h->slot_sam_len[0]` when `shared == 0`!
+  // `slot_sam_len[0]` tracks the exact KV `pos0` anchor-ingestion watermark checked at
+  // `run_spec_devloop_slot0` (`if (h->slot_sam_len[0] == pos0)`), whereas `glimmer_sam_seed`
+  // injects auxiliary draft hints without advancing KV `pos0`.
 }
 
 }  // extern "C"

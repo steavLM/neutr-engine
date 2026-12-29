@@ -3216,15 +3216,17 @@ void k_ple_conv_state_save(
 #endif
     strata_ws_rank_slot() = ep_rank;
     if (M > 16) l2_pin.pin_default(stream);  // [M9-1A] Prefill / large batch resets single-slot GDN L2 pin (graph-capture safe)
-    const int32_t eff_loop_T = (!loop_pack.loaded)
+    // [NEW-P0-2] Never silently upgrade eff_loop_T behind callers' backs when loop_T_override == 0;
+    // callers resolve Hyper-Loop T explicitly via resolve_single_loop_passes() / select_hyperloop_batch_passes(),
+    // ensure scratch_cap_m >= M, and pass loop_T_override explicitly. Enforce a hard defensive clamp here!
+    int32_t eff_loop_T = (!loop_pack.loaded)
         ? 1
         : ((loop_T_override > 0)
                ? loop_pack.clamp_passes(loop_T_override)
-               : (batch_seqs
-                      ? 1
-                      : (hyperloop_cfg.enabled
-                             ? select_hyperloop_slot_passes(0, single_last_top1_prob, single_last_margin)
-                             : loop_pack.clamp_passes(cur_single_loop_passes))));
+               : (batch_seqs ? 1 : loop_pack.clamp_passes(cur_single_loop_passes)));
+    if (eff_loop_T >= 2 && M > loop_pack.scratch_cap_m) {
+      eff_loop_T = 1;
+    }
     const int H = cfg.hidden, hc = cfg.hc_count, hc_dim = hc * H;
     const int Hk = cfg.gdn_key_heads, Hv = cfg.gdn_value_heads;
     const int dk = cfg.gdn_key_dim, dv = cfg.gdn_value_dim;
@@ -3430,6 +3432,7 @@ void k_ple_conv_state_save(
       bool run_mixer_before;
       bool force_no_fuse_next;
       bool is_final_core_pass;
+      bool use_anchored_reentry = false;  // [NEW-P1-3(b)] True ONLY on contracted U-Loop spans!
     };
     static constexpr int32_t kMaxLoopSchedSteps = 256;
     LoopStep loop_sched[kMaxLoopSchedSteps]{};
@@ -3646,6 +3649,7 @@ void k_ple_conv_state_save(
               (p >= 1 && loop_pack.has_mixer(il0)),
               no_fuse,
               is_last_p,
+              (p >= 1 && is_first_c && u_span.contracted),
           });
         }
       }
@@ -3871,14 +3875,15 @@ void k_ple_conv_state_save(
         if (loop_pass >= 2 && loop_vel_tau_env > 0.0f && M <= 256) {
           loop_pack.compute_residual_vel(M, stream);
         }
-        // [P1-1] Live U-Loop Anchored Re-Entry (arXiv:2612.41726 Eq. 5-6) when STRATA_HYPERLOOP=1
-        // && STRATA_HYPERLOOP_ULOOP=1: h_reentry = (1 - 1/T) * anchor + (1/T) * y_prev!
+        // [P1-1 + NEW-P1-3(b)] Live U-Loop Anchored Re-Entry (arXiv:2612.41726 Eq. 5-6) ONLY on
+        // genuinely contracted U-Loop spans (lstep.use_anchored_reentry == true); full uncontracted
+        // core passes preserve trained loop_pack.run_workspace_entry(...)!
         if (res_is_bf16 && d_res_hc_bf16 != nullptr) {
           const int64_t n_res = static_cast<int64_t>(M) * hc_dim;
           k_bf16_to_f32_vec<<<((n_res >> 2) + 255) / 256, 256, 0, stream>>>(d_res_hc_bf16, d_res_hc, n_res);
           res_is_bf16 = false;
         }
-        if (hyperloop_cfg.enabled && hyperloop_cfg.uloop_enabled &&
+        if (lstep.use_anchored_reentry && hyperloop_cfg.enabled && hyperloop_cfg.uloop_enabled &&
             loop_pack.d_anchor != nullptr && eff_loop_T >= 2 && loop_pass >= 1) {
           const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(hc_dim);
           const float eta = 1.0f / static_cast<float>(eff_loop_T);
@@ -4893,10 +4898,12 @@ void k_ple_conv_state_save(
         flush_pending_next_comb();
         loop_pack.save_anchor(d_res_hc, res_is_bf16 ? d_res_hc_bf16 : nullptr, M, stream);
       }
-      // [P1-1] Live Hyper-Loop Bellman mid-loop velocity early-exit gate (opt-in STRATA_HYPERLOOP=1):
-      // Strictly enforces P0-B1 hole-free multi-bank floor (loop_pass + 1 >= hole_free_min_loop_passes)
-      // and P0-B3 uniform lockstep halting on M > 1; never syncs inside CUDA Graph capture.
+      // [P1-1 + NEW-P1-3(a),(c)] Live Hyper-Loop Bellman mid-loop velocity early-exit gate (opt-in STRATA_HYPERLOOP=1):
+      // Strictly enforces P0-B1 hole-free multi-bank floor (loop_pass + 1 >= hole_free_min_loop_passes),
+      // P0-B3 uniform lockstep halting on M > 1, and DFlash2 feature-tap protection (!(df2.loaded && df2.enabled));
+      // never syncs inside CUDA Graph capture.
       if (lc_mode == 0 && hyperloop_cfg.enabled && loop_pack.loaded && !cd_active && loop_half_mode == 0 &&
+          !(df2.loaded && df2.enabled) &&
           eff_loop_T >= 2 && loop_pass >= 0 && loop_pass < eff_loop_T - 1 &&
           il == loop_pack.core_end - 1 && loop_pack.d_s_prev != nullptr && loop_pack.d_tok_vel != nullptr &&
           M > 0 && M <= 256) {
@@ -4912,7 +4919,44 @@ void k_ple_conv_state_save(
               d_res_hc, res_is_bf16 ? d_res_hc_bf16 : nullptr, loop_pack.d_s_prev, hc_dim, loop_pack.d_tok_vel);
           float h_vel_hl[256]{};
           float h_p1_hl[256]{};
-          for (int32_t m_i = 0; m_i < M; ++m_i) h_p1_hl[m_i] = single_last_top1_prob;
+          if (batch_seqs) {
+            float mean_batch_p1 = 0.5f;
+            if (!slot_last_top1_prob.empty() && h_b_slot_ids_pinned != nullptr && B_seqs > 0) {
+              double sum_p1 = 0.0;
+              int32_t cnt_p1 = 0;
+              for (int32_t bi = 0; bi < B_seqs; ++bi) {
+                const int32_t sid_b = (h_bp_slot_ids != nullptr) ? h_bp_slot_ids[bi] : h_b_slot_ids_pinned[bi];
+                if (sid_b >= 0 && static_cast<size_t>(sid_b) < slot_last_top1_prob.size()) {
+                  sum_p1 += static_cast<double>(slot_last_top1_prob[static_cast<size_t>(sid_b)]);
+                  ++cnt_p1;
+                }
+              }
+              if (cnt_p1 > 0) mean_batch_p1 = static_cast<float>(sum_p1 / static_cast<double>(cnt_p1));
+            }
+            for (int32_t m_i = 0; m_i < M; ++m_i) h_p1_hl[m_i] = mean_batch_p1;
+            if (h_bp_slot_ids != nullptr && h_bp_tok_off != nullptr && !slot_last_top1_prob.empty()) {
+              for (int32_t bi = 0; bi < B_seqs; ++bi) {
+                const int32_t sid_b = h_bp_slot_ids[bi];
+                const float p_b = (sid_b >= 0 && static_cast<size_t>(sid_b) < slot_last_top1_prob.size())
+                    ? slot_last_top1_prob[static_cast<size_t>(sid_b)] : mean_batch_p1;
+                const int32_t t0 = std::max<int32_t>(0, h_bp_tok_off[bi]);
+                const int32_t t1 = std::min<int32_t>(M, h_bp_tok_off[bi + 1]);
+                for (int32_t m_i = t0; m_i < t1; ++m_i) h_p1_hl[m_i] = p_b;
+              }
+            } else if (!use_ragged && seqs_S > 0 && h_b_slot_ids_pinned != nullptr && !slot_last_top1_prob.empty()) {
+              for (int32_t m_i = 0; m_i < M; ++m_i) {
+                const int32_t bi = m_i / seqs_S;
+                if (bi >= 0 && bi < B_seqs) {
+                  const int32_t sid_b = h_b_slot_ids_pinned[bi];
+                  if (sid_b >= 0 && static_cast<size_t>(sid_b) < slot_last_top1_prob.size()) {
+                    h_p1_hl[m_i] = slot_last_top1_prob[static_cast<size_t>(sid_b)];
+                  }
+                }
+              }
+            }
+          } else {
+            for (int32_t m_i = 0; m_i < M; ++m_i) h_p1_hl[m_i] = single_last_top1_prob;
+          }
           if (cudaMemcpyAsync(h_vel_hl, loop_pack.d_tok_vel, static_cast<size_t>(M) * sizeof(float),
                               cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
               cudaStreamSynchronize(stream) == cudaSuccess) {

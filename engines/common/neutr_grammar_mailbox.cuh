@@ -1329,8 +1329,12 @@ void k_neutr_grammar_wait_ready(
 //    Thread 0 reads uncached MappedHost header metadata once per CTA into shared
 //    memory, and lanes 0..7 coalesce the 8 mask words for the 256-vocab tile
 //    into shared memory (one 32-byte PCIe transaction per CTA).
-//    Per-lane fail-closed (`-2` or out-of-range mask/row) atomically latches
-//    `d_fail_closed[0]`, `hdr->gpu_last_fail_closed`, and optional `*d_force_stop`.
+//    `d_fail_closed` is strictly read-only epoch-wide status written by
+//    `k_neutr_grammar_wait_epoch`; per-row fail-closed (`-2`, OOB singleton,
+//    or out-of-range mask/row) masks ONLY that row and latches
+//    `hdr->gpu_last_fail_closed` and optional `*d_force_stop` without mutating
+//    `d_fail_closed[0]` so sibling CTAs and subsequent multi-chunk launches
+//    are never raced or poisoned.
 __global__ __launch_bounds__(256, 1)
 void k_neutr_grammar_apply_compact_masks_f32(
     float* __restrict__          logits,
@@ -1339,7 +1343,7 @@ void k_neutr_grammar_apply_compact_masks_f32(
     int32_t                      row_base,
     void* __restrict__           d_arena,
     const uint64_t* __restrict__ d_cur_epoch,
-    uint32_t* __restrict__       d_fail_closed,
+    const uint32_t* __restrict__ d_fail_closed,
     float                        neg_inf,
     int32_t* __restrict__        d_force_stop = nullptr) {
   if (logits == nullptr || d_arena == nullptr || d_cur_epoch == nullptr || vocab_size <= 0) {
@@ -1401,16 +1405,6 @@ void k_neutr_grammar_apply_compact_masks_f32(
     const int64_t forced_tok = -static_cast<int64_t>(mask_idx) - 3LL;
     if (forced_tok < 0 || forced_tok >= static_cast<int64_t>(vocab_size)) {
       if (blockIdx.x == 0u && tid == 0u) {
-        if (d_fail_closed != nullptr) {
-#if NEUTR_GM_IS_HIP
-#  if defined(__HIP_DEVICE_COMPILE__)
-          (void)__hip_atomic_fetch_or(
-              d_fail_closed, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-#  endif
-#else
-          (void)atomicOr(d_fail_closed, 1u);
-#endif
-        }
         detail::st_release_sys_u32(&hdr->gpu_last_fail_closed, 1u);
         if (d_force_stop != nullptr) {
 #if NEUTR_GM_IS_HIP
@@ -1438,16 +1432,6 @@ void k_neutr_grammar_apply_compact_masks_f32(
   const int32_t max_compact_rows = s_max_compact_rows;
   if (fc != 0u || mask_idx < -1 || mask_idx >= max_compact_rows) {
     if (blockIdx.x == 0u && tid == 0u) {
-      if (d_fail_closed != nullptr) {
-#if NEUTR_GM_IS_HIP
-#  if defined(__HIP_DEVICE_COMPILE__)
-        (void)__hip_atomic_fetch_or(
-            d_fail_closed, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-#  endif
-#else
-        (void)atomicOr(d_fail_closed, 1u);
-#endif
-      }
       detail::st_release_sys_u32(&hdr->gpu_last_fail_closed, 1u);
       if (d_force_stop != nullptr) {
 #if NEUTR_GM_IS_HIP

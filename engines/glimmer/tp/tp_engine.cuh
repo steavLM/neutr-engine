@@ -232,6 +232,10 @@ struct TpRankState {
 
     attn_ws.destroy();
     kv.destroy();
+    if (sm_quota.active) {
+      // NEW-P2-4: Clear non-sticky per-rank SM-quota override on teardown!
+      glimmer_hw::set_sm_quota_override(dev_id, 0);
+    }
     if (sm_quota.active && sm_quota.owns_stream) {
       stream      = nullptr;
       owns_stream = false;
@@ -480,7 +484,8 @@ struct GlimmerTpEngine {
       auto& rk = ranks[r];
       rk.rank           = r;
       rk.dev_id         = dev_ids[r];
-      rk.sm_count       = glimmer_hw::glimmer_device_profile(rk.dev_id).num_sms;
+      const int32_t phys_sms = glimmer_hw::glimmer_device_profile(rk.dev_id).num_sms;
+      rk.sm_count       = glimmer_hw::glimmer_device_profile(rk.dev_id).effective_sms();
       rk.hq_local       = GLIMMER_NUM_HEADS / tp_size;      // 16 / 8 / 4
       rk.kv_head_global = (r * GLIMMER_NUM_KV_HEADS) / tp_size;  // 0 or 1
       rk.q_dim_loc      = rk.hq_local * kTpHd;              // 2048 / 1024 / 512
@@ -496,9 +501,9 @@ struct GlimmerTpEngine {
         rk.stream      = r0_stream;
         rk.owns_stream = false;
       } else {
-        // P1-7: Bind non-rank-0 TP worker streams to Green Context SM quota when configured!
+        // P1-7 / NEW-P2-4: Bind non-rank-0 TP worker streams to Green Context SM quota when configured!
         if (rk.sm_quota.try_init_from_env(&rk.stream, rk.dev_id) && rk.sm_quota.active) {
-          rk.sm_count = rk.sm_quota.effective_sms(rk.sm_count);
+          rk.sm_count = rk.sm_quota.effective_sms(phys_sms);
           glimmer_hw::set_sm_quota_override(rk.dev_id, rk.sm_count);
           rk.owns_stream = true;
         } else {

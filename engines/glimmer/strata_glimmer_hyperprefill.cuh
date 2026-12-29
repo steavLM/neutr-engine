@@ -67,7 +67,158 @@ static constexpr int32_t kQsaBlockSize        = 64;    // 64-token sealed Global
 static constexpr int32_t kQsaSinkTokens       = 256;   // Exact anchor sinks [0..256)
 static constexpr int32_t kQsaLocalWindow      = 4096;  // Exact local window [pos0-4096..pos0+M)
 static constexpr int32_t kQsaMinContextPos0   = 32768; // Activation threshold for QSA-4M sparse prefill
+static constexpr int32_t kHyperPrefillQsa4MMaxSelBlk64 = 256; // Up to 256 x 64 = 16,384 selected historical tokens
 static constexpr float   kQsaDefaultEpsAttn   = 0.01f; // Provable tail-mass bound <= 0.01
+
+// =============================================================================
+// 0. Certified Selector Bounds (NEW-P0-1) & Multi-Turn Seal Tracker (NEW-P1-1)
+//    Shared single-source-of-truth compiled on BOTH GPU and plain host C++20!
+// =============================================================================
+
+struct Qsa4MSelectBoundsDecision {
+  int32_t total_blocks = 0;
+  int32_t n_blocks     = 0;
+  int32_t sink_blks    = 0;
+  int32_t loc_beg_b    = 0;
+  int32_t n_mand       = 0;
+  int32_t eff_cap      = 0;
+  int32_t dist_budget  = 0;
+  bool    fail_closed  = true;
+};
+
+// Strictly bounds-checks `hist_end_tok`, `meta_blk_stride`, and `sel_cap` so
+// `k_hyperprefill_select_qsa4m_certified` NEVER indexes `d_blk64_meta`, `s_top_u[256]`,
+// or `d_sel_blk64[256]` OOB even when `pos0 > 266,240` (`total_blocks > meta_blk_stride`)!
+GLIMMER_HPF_HD Qsa4MSelectBoundsDecision resolve_qsa4m_select_bounds(
+    int32_t n_q_sel,
+    int32_t hist_end_tok,
+    int32_t meta_blk_stride,
+    int32_t sel_cap) noexcept {
+  Qsa4MSelectBoundsDecision d{};
+  d.eff_cap = (sel_cap < kHyperPrefillQsa4MMaxSelBlk64) ? sel_cap : kHyperPrefillQsa4MMaxSelBlk64;
+  d.total_blocks = (hist_end_tok > 0) ? ((hist_end_tok + kQsaBlockSize - 1) >> 6) : 0;
+  if (n_q_sel <= 0 || hist_end_tok <= 0 || meta_blk_stride <= 0 || d.eff_cap <= 0 ||
+      d.total_blocks <= 0 || d.total_blocks > meta_blk_stride) {
+    d.fail_closed = true;
+    return d;
+  }
+  d.n_blocks  = d.total_blocks;
+  d.sink_blks = (kQsaSinkTokens + kQsaBlockSize - 1) >> 6;  // 4
+  if (d.sink_blks > d.n_blocks) d.sink_blks = d.n_blocks;
+  const int32_t raw_loc = (hist_end_tok - kQsaLocalWindow) >> 6;
+  d.loc_beg_b = (raw_loc < 0) ? 0 : ((raw_loc > d.n_blocks) ? d.n_blocks : raw_loc);
+  d.n_mand    = (d.loc_beg_b <= d.sink_blks)
+                    ? d.n_blocks
+                    : (d.sink_blks + (d.n_blocks - d.loc_beg_b));
+  if (d.n_mand >= d.n_blocks || d.n_mand > d.eff_cap) {
+    d.fail_closed = true;
+    return d;
+  }
+  int32_t db = d.eff_cap - d.n_mand;
+  if (db < 0) db = 0;
+  if (db > kHyperPrefillQsa4MMaxSelBlk64) db = kHyperPrefillQsa4MMaxSelBlk64;
+  d.dist_budget = db;
+  d.fail_closed = false;
+  return d;
+}
+
+// Host-side per-(slot, global_layer) contiguous 64-token-aligned seal watermark tracker.
+// Invariant: for every (slot, g_idx), ALL full 64-token blocks `b` in `[0 .. sealed_toks >> 6)`
+// have valid, up-to-date `Block64CentroidRadiusF32` entries in `d_blk64_meta`.
+struct HyperPrefillSealTracker {
+  static constexpr int32_t kNumGlobLayers = 13;
+
+  struct CatchupRange {
+    int32_t blk_beg = 0;
+    int32_t n_blks  = 0;
+    int32_t target_toks = 0;
+    bool    needed  = false;
+  };
+
+  int32_t              max_slots = 0;
+  int32_t              max_blk64 = 0;
+  std::vector<int32_t> sealed_toks;  // [max_slots * kNumGlobLayers], always multiple of 64
+
+  void init(int32_t slots, int32_t blk64_cap) {
+    max_slots = (slots > 0) ? slots : 0;
+    max_blk64 = (blk64_cap > 0) ? blk64_cap : 0;
+    sealed_toks.assign(
+        static_cast<size_t>(max_slots) * static_cast<size_t>(kNumGlobLayers), 0);
+  }
+
+  void destroy() noexcept {
+    max_slots = 0;
+    max_blk64 = 0;
+    sealed_toks.clear();
+  }
+
+  inline bool valid_idx(int32_t slot_id, int32_t g_idx) const noexcept {
+    return slot_id >= 0 && slot_id < max_slots &&
+           g_idx >= 0 && g_idx < kNumGlobLayers &&
+           !sealed_toks.empty();
+  }
+
+  inline int32_t get_sealed(int32_t slot_id, int32_t g_idx) const noexcept {
+    if (!valid_idx(slot_id, g_idx)) return 0;
+    return sealed_toks[static_cast<size_t>(slot_id) * static_cast<size_t>(kNumGlobLayers) +
+                       static_cast<size_t>(g_idx)];
+  }
+
+  void reset_slot(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= max_slots || sealed_toks.empty()) return;
+    const size_t base = static_cast<size_t>(slot_id) * static_cast<size_t>(kNumGlobLayers);
+    for (int32_t g = 0; g < kNumGlobLayers; ++g) sealed_toks[base + static_cast<size_t>(g)] = 0;
+  }
+
+  void reset_all() noexcept {
+    std::fill(sealed_toks.begin(), sealed_toks.end(), 0);
+  }
+
+  // Clamp sealed watermark down to `pos0_floor & ~63` whenever KV is mutated at `>= pos0_floor`
+  // (e.g. decode writes, tree compaction, or Stage-3b refresh) without sealing!
+  void clamp_slot_floor(int32_t slot_id, int32_t pos0_floor) noexcept {
+    if (slot_id < 0 || slot_id >= max_slots || sealed_toks.empty()) return;
+    const int32_t floor_aligned = std::max<int32_t>(0, pos0_floor & ~63);
+    const size_t base = static_cast<size_t>(slot_id) * static_cast<size_t>(kNumGlobLayers);
+    for (int32_t g = 0; g < kNumGlobLayers; ++g) {
+      int32_t& cur = sealed_toks[base + static_cast<size_t>(g)];
+      if (cur > floor_aligned) cur = floor_aligned;
+    }
+  }
+
+  // Advance watermark after sealing `[pos0_host .. total_valid_tokens)`.
+  // Only advances contiguously (never jumps over an unsealed gap caused by decode/prefix-load),
+  // and only counts full 64-token blocks (`& ~63`) so partial trailing blocks are always re-sealed!
+  void mark_sealed(int32_t slot_id, int32_t g_idx, int32_t pos0_host, int32_t total_valid_tokens) noexcept {
+    if (!valid_idx(slot_id, g_idx)) return;
+    int32_t& cur = sealed_toks[static_cast<size_t>(slot_id) * static_cast<size_t>(kNumGlobLayers) +
+                               static_cast<size_t>(g_idx)];
+    const int32_t pos_aligned = std::max<int32_t>(0, pos0_host & ~63);
+    if (pos_aligned > cur) return;  // Unsealed gap [cur .. pos_aligned) remains; catchup will seal it!
+    const int32_t cap_toks = max_blk64 << 6;
+    const int32_t full_end = std::min<int32_t>(std::max<int32_t>(0, total_valid_tokens), cap_toks) & ~63;
+    if (full_end > cur) cur = full_end;
+  }
+
+  // Compute the catch-up block range `[sealed & ~63 .. hist_end_tok)` needed right before
+  // `select_layer`, and advance watermark to `target_toks` when catch-up will be executed.
+  CatchupRange plan_and_mark_catchup(int32_t slot_id, int32_t g_idx, int32_t hist_end_tok) noexcept {
+    CatchupRange r{};
+    if (!valid_idx(slot_id, g_idx) || hist_end_tok <= 0) return r;
+    const int32_t cap_toks = max_blk64 << 6;
+    const int32_t target   = std::min<int32_t>(hist_end_tok & ~63, cap_toks);
+    int32_t& cur = sealed_toks[static_cast<size_t>(slot_id) * static_cast<size_t>(kNumGlobLayers) +
+                               static_cast<size_t>(g_idx)];
+    const int32_t cur_aligned = std::max<int32_t>(0, cur & ~63);
+    if (cur_aligned >= target) return r;
+    r.blk_beg     = cur_aligned >> 6;
+    r.n_blks      = (target >> 6) - r.blk_beg;
+    r.target_toks = target;
+    r.needed      = (r.n_blks > 0);
+    if (r.needed) cur = target;
+    return r;
+  }
+};
 
 // =============================================================================
 // 1. Sealed 64-Token Block Centroid-Radius Metadata & Certified Bounds
@@ -1284,7 +1435,7 @@ void k_tc_flash_prefill_global_qsa4m_certified(
 //   and fails closed (`d_cnt_blk64[h_kv] = -1` -> exact dense fallback!) if
 //   `sel_cap` is insufficient to certify `<= epsilon_attn`!
 // -----------------------------------------------------------------------------
-static constexpr int32_t kQsaGpuSelCap = 256;  // Up to 256 x 64 = 16,384 selected historical tokens
+static constexpr int32_t kQsaGpuSelCap = kHyperPrefillQsa4MMaxSelBlk64;  // Up to 256 x 64 = 16,384 selected historical tokens
 
 __global__ __launch_bounds__(256, 1)
 void k_hyperprefill_select_qsa4m_certified(
@@ -1302,21 +1453,21 @@ void k_hyperprefill_select_qsa4m_certified(
   const int32_t tid  = static_cast<int32_t>(threadIdx.x);
   if (h_kv >= kHkv) return;
 
-  const int32_t n_blocks = min(hist_end_tok >> 6, meta_blk_stride);
-  const int32_t eff_cap  = min(sel_cap, kQsaGpuSelCap);
-  if (n_q_sel <= 0 || n_blocks <= 0 || eff_cap <= 0) {
+  // NEW-P0-1: Fail closed (`-1` -> exact dense fallback) whenever `total_blocks > meta_blk_stride`
+  // (e.g. pos0 > 266,240), `n_blocks <= 0`, or mandatory blocks exceed `eff_cap`, and clamp
+  // `loc_beg_b` & `dist_budget <= kHyperPrefillQsa4MMaxSelBlk64` so SMEM/VRAM can NEVER go OOB!
+  const Qsa4MSelectBoundsDecision bnd =
+      resolve_qsa4m_select_bounds(n_q_sel, hist_end_tok, meta_blk_stride, sel_cap);
+  if (bnd.fail_closed) {
     if (tid == 0) d_cnt_blk64[h_kv] = -1;
     return;
   }
-
-  const int32_t sink_blks = (kQsaSinkTokens + kQsaBlockSize - 1) >> 6;  // 4
-  const int32_t loc_beg_b = max(0, (hist_end_tok - kQsaLocalWindow) >> 6);
-  const int32_t n_mand    = (loc_beg_b <= sink_blks) ? n_blocks : (sink_blks + (n_blocks - loc_beg_b));
-  if (n_mand >= n_blocks || n_mand > eff_cap) {
-    // History fits completely in mandatory sinks + local window (or exceeds cap) -> dense exact!
-    if (tid == 0) d_cnt_blk64[h_kv] = -1;
-    return;
-  }
+  const int32_t n_blocks  = bnd.n_blocks;
+  const int32_t eff_cap   = bnd.eff_cap;
+  const int32_t sink_blks = bnd.sink_blks;
+  const int32_t loc_beg_b = bnd.loc_beg_b;
+  const int32_t n_mand    = bnd.n_mand;
+  (void)n_mand;
 
   __shared__ float   s_mean_q[kHd];
   __shared__ float   s_red[8];
@@ -1417,9 +1568,9 @@ void k_hyperprefill_select_qsa4m_certified(
   }
   __syncthreads();
 
-  // 4. Select distant blocks up to `dist_budget = eff_cap - n_mand` using exact Cauchy-Schwarz
-  //    upper bound `u_c`; accumulate omitted mass upper bound relative to `mand_lb`!
-  const int32_t dist_budget = eff_cap - n_mand;
+  // 4. Select distant blocks up to `dist_budget` (clamped to `[0, kHyperPrefillQsa4MMaxSelBlk64]`)
+  //    using exact Cauchy-Schwarz upper bound `u_c`; accumulate omitted mass upper bound relative to `mand_lb`!
+  const int32_t dist_budget = bnd.dist_budget;
   if (tid == 0) {
     const float mand_lb = s_mand_lb;
     int32_t kept_dist   = 0;
@@ -1464,10 +1615,17 @@ void k_hyperprefill_select_qsa4m_certified(
     } else {
       int32_t* out_row = d_sel_blk64 + static_cast<size_t>(h_kv) * static_cast<size_t>(sel_cap);
       int32_t w = 0;
-      for (int32_t c = 0; c < sink_blks; ++c) out_row[w++] = c;
-      for (int32_t i = 0; i < kept_dist; ++i) out_row[w++] = s_top_id[i];
-      for (int32_t c = loc_beg_b; c < n_blocks; ++c) out_row[w++] = c;
-      s_n_sel = w;
+      bool overflow = false;
+      for (int32_t c = 0; c < sink_blks; ++c) {
+        if (w < eff_cap) out_row[w++] = c; else overflow = true;
+      }
+      for (int32_t i = 0; i < kept_dist; ++i) {
+        if (w < eff_cap) out_row[w++] = s_top_id[i]; else overflow = true;
+      }
+      for (int32_t c = loc_beg_b; c < n_blocks; ++c) {
+        if (w < eff_cap) out_row[w++] = c; else overflow = true;
+      }
+      s_n_sel = overflow ? -1 : w;
     }
     s_rem_mass = rem_mass;
     (void)s_rem_mass;
@@ -1488,6 +1646,7 @@ struct HyperPrefillQsa4MWorkspace {
   int32_t                   max_slots    = 0;
   int32_t                   max_blk64    = 0;
   bool                      ready        = false;
+  HyperPrefillSealTracker   seal_tracker{};
 
   bool init(int32_t slots, int32_t max_ctx) {
     destroy();
@@ -1505,6 +1664,7 @@ struct HyperPrefillQsa4MWorkspace {
       return false;
     }
     (void)cudaMemset(d_blk64_meta, 0, n_meta * sizeof(Block64CentroidRadiusF32));
+    seal_tracker.init(max_slots, max_blk64);
     ready = true;
     return true;
   }
@@ -1513,6 +1673,7 @@ struct HyperPrefillQsa4MWorkspace {
     if (d_blk64_meta) { (void)cudaFree(d_blk64_meta); d_blk64_meta = nullptr; }
     if (d_sel_blk64)  { (void)cudaFree(d_sel_blk64);  d_sel_blk64  = nullptr; }
     if (d_cnt_blk64)  { (void)cudaFree(d_cnt_blk64);  d_cnt_blk64  = nullptr; }
+    seal_tracker.destroy();
     max_slots = 0;
     max_blk64 = 0;
     ready     = false;
@@ -1522,6 +1683,18 @@ struct HyperPrefillQsa4MWorkspace {
   HyperPrefillQsa4MWorkspace() = default;
   HyperPrefillQsa4MWorkspace(const HyperPrefillQsa4MWorkspace&) = delete;
   HyperPrefillQsa4MWorkspace& operator=(const HyperPrefillQsa4MWorkspace&) = delete;
+
+  inline void reset_slot(int32_t slot_id) noexcept {
+    seal_tracker.reset_slot(slot_id);
+  }
+
+  inline void reset_all() noexcept {
+    seal_tracker.reset_all();
+  }
+
+  inline void clamp_slot_sealed_floor(int32_t slot_id, int32_t pos0_floor) noexcept {
+    seal_tracker.clamp_slot_floor(slot_id, pos0_floor);
+  }
 
   inline Block64CentroidRadiusF32* layer_meta_ptr(int32_t slot_id, int32_t g_idx) const noexcept {
     const size_t layer_stride = static_cast<size_t>(kHkv) * static_cast<size_t>(max_blk64);
@@ -1537,7 +1710,7 @@ struct HyperPrefillQsa4MWorkspace {
       int32_t pos0_host,
       int32_t append_len,
       int32_t total_valid_tokens,
-      cudaStream_t stream) const {
+      cudaStream_t stream) {
     if (!ready || nv_blks == nullptr || slot_id < 0 || slot_id >= max_slots ||
         g_idx < 0 || g_idx >= kNumGlobLayers || append_len <= 0) {
       return;
@@ -1549,6 +1722,27 @@ struct HyperPrefillQsa4MWorkspace {
     cuda_detail::k_hyperprefill_seal_block64_meta_nvfp4
         <<<dim3(static_cast<unsigned>(n_blks), static_cast<unsigned>(kHkv)), 128u, 0, stream>>>(
             nv_blks, blk_beg, n_blks, total_valid_tokens, max_blk64,
+            layer_meta_ptr(slot_id, g_idx));
+    seal_tracker.mark_sealed(slot_id, g_idx, pos0_host, total_valid_tokens);
+  }
+
+  // NEW-P1-1: Catch-up seal `[sealed_toks & ~63 .. hist_end_tok)` right before `select_layer`
+  // so Turn 2+ prefill after multi-turn decode or prefix/brain restore NEVER reads zeroed/stale boxes!
+  void catchup_seal_layer_nvfp4(
+      const glimmer_attn::NVFP4Block16KV* nv_blks,
+      int32_t slot_id,
+      int32_t g_idx,
+      int32_t hist_end_tok,
+      cudaStream_t stream) {
+    if (!ready || nv_blks == nullptr || slot_id < 0 || slot_id >= max_slots ||
+        g_idx < 0 || g_idx >= kNumGlobLayers || hist_end_tok <= 0) {
+      return;
+    }
+    const auto r = seal_tracker.plan_and_mark_catchup(slot_id, g_idx, hist_end_tok);
+    if (!r.needed || r.n_blks <= 0) return;
+    cuda_detail::k_hyperprefill_seal_block64_meta_nvfp4
+        <<<dim3(static_cast<unsigned>(r.n_blks), static_cast<unsigned>(kHkv)), 128u, 0, stream>>>(
+            nv_blks, r.blk_beg, r.n_blks, r.target_toks, max_blk64,
             layer_meta_ptr(slot_id, g_idx));
   }
 

@@ -225,20 +225,21 @@ static inline bool df2_sl12_enabled() {
 }
 
 static inline bool df2_overlap_draft_enabled() {
-  static const bool en = []() {
+  static const int env_ov = []() {
     const char* no_ovl = getenv("STRATA_NO_OVERLAP_DRAFT");
-    if (no_ovl && atoi(no_ovl) != 0) return false;
+    if (no_ovl && atoi(no_ovl) != 0) return 0;
     const char* no_df2_ovl = getenv("STRATA_NO_DF2_OVERLAP");
-    if (no_df2_ovl && atoi(no_df2_ovl) != 0) return false;
+    if (no_df2_ovl && atoi(no_df2_ovl) != 0) return 0;
     const char* ev = getenv("STRATA_OVERLAP_DRAFT");
-    if (ev && ev[0]) return atoi(ev) != 0;
-#ifndef STRATA_HIP_AMD
-    return strata_qwen_effective_num_sms() >= 80;
-#else
-    return false;
-#endif
+    if (ev && ev[0]) return (atoi(ev) != 0) ? 1 : 0;
+    return -1;
   }();
-  return en;
+  if (env_ov >= 0) return env_ov != 0;
+#ifndef STRATA_HIP_AMD
+  return strata_qwen_effective_num_sms() >= 80;
+#else
+  return false;
+#endif
 }
 
 static inline bool df2_lm_ef_enabled() {

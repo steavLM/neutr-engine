@@ -1656,59 +1656,70 @@ struct HyperLmHeadWorkspace {
     }
     const int32_t max_fb = std::max<int32_t>(1, std::min<int32_t>(cfg.max_compacted_fb, kTierBMaxCompactedFb));
 
-#if GLIMMER_LM0KL_HAS_COND_GRAPH
+    // NEW-P2-2: Check stream capture unconditionally BEFORE any eager sync path.
+    // While `stream` is actively capturing, NEVER fall through to eager `cudaStreamSynchronize(stream)`:
+    // either inject CUDA 13 Cond-IF nodes (when available) or invoke exact `full_fb_fn(stream)` directly!
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool is_capturing =
         (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
          cap_st == cudaStreamCaptureStatusActive);
-    if (is_capturing && cond_cap_stream != nullptr) {
-      cudaGraph_t root_g = cond_root_graph_opt;
-      if (root_g == nullptr) {
-        unsigned long long cap_id_tmp = 0;
-        const cudaGraphNode_t* deps_tmp = nullptr;
-        size_t nd_tmp = 0;
-        cudaError_t ce = glimmer_lmhead_0kl::detail::stream_get_capture_info_compat(
-            stream, &cap_st, &cap_id_tmp, &root_g, &deps_tmp, &nd_tmp);
-        if (ce != cudaSuccess || root_g == nullptr) {
-          return (ce != cudaSuccess) ? ce : cudaErrorStreamCaptureInvalidated;
+    if (is_capturing) {
+#if GLIMMER_LM0KL_HAS_COND_GRAPH
+      if (cond_cap_stream != nullptr) {
+        cudaGraph_t root_g = cond_root_graph_opt;
+        if (root_g == nullptr) {
+          unsigned long long cap_id_tmp = 0;
+          const cudaGraphNode_t* deps_tmp = nullptr;
+          size_t nd_tmp = 0;
+          cudaError_t ce = glimmer_lmhead_0kl::detail::stream_get_capture_info_compat(
+              stream, &cap_st, &cap_id_tmp, &root_g, &deps_tmp, &nd_tmp);
+          if (ce != cudaSuccess) root_g = nullptr;
+        }
+        if (root_g != nullptr) {
+          glimmer_lmhead_0kl::CondHandle_t h_comp = 0, h_full = 0;
+          cudaError_t ce = cudaGraphConditionalHandleCreate(&h_comp, root_g, 0u, 0u);
+          if (ce == cudaSuccess) {
+            ce = cudaGraphConditionalHandleCreate(&h_full, root_g, 0u, 0u);
+          }
+          if (ce == cudaSuccess) {
+            cuda_detail::k_hyperlm_tierb_ancestral_guard<<<1u, 32u, 0, stream>>>(
+                M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,
+                d_short_argmax, d_short_max1, d_short_max2, d_short_lse_opt,
+                cfg, d_out_argmax, d_out_maxval, d_fb_rows, d_fb_count, d_fb_run_full,
+                d_fb_cert_mask, d_fb_oov_mask, h_comp, h_full);
+            ce = cudaGetLastError();
+            if (ce == cudaSuccess) {
+              ce = glimmer_lmhead_0kl::detail::inject_cond_if_node(stream, cond_cap_stream, h_comp, [&](cudaStream_t cs) {
+                cuda_detail::k_hyperlm_tierb_pack_fb_rows<<<static_cast<unsigned>(max_fb), 256u, 0, cs>>>(
+                    d_x_bf16, d_fb_rows, d_fb_count, K, max_fb, d_fb_x_bf16);
+                compacted_fb_fn(d_fb_x_bf16, max_fb, d_fb_argmax, d_fb_maxval, cs);
+                cuda_detail::k_hyperlm_tierb_scatter_fb_argmax<<<1u, 32u, 0, cs>>>(
+                    d_fb_rows, d_fb_count, d_fb_argmax, d_fb_maxval, max_fb, d_out_argmax, d_out_maxval);
+                // P1-3: Re-walk tree with rescored argmax; if a previously uncertified child is now
+                // accepted, escalate h_full = 1u so the immediately following IF(h_full) runs exact fallback!
+                cuda_detail::k_hyperlm_tierb_post_rescore_guard<<<1u, 32u, 0, cs>>>(
+                    M, d_tree_tokens, d_tree_parent, d_out_argmax,
+                    d_short_max1, d_short_max2, d_short_lse_opt,
+                    d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, h_full);
+              });
+            }
+            if (ce == cudaSuccess) {
+              ce = glimmer_lmhead_0kl::detail::inject_cond_if_node(stream, cond_cap_stream, h_full, [&](cudaStream_t cs) {
+                full_fb_fn(cs);
+              });
+            }
+            if (ce == cudaSuccess) return cudaSuccess;
+          }
         }
       }
-      glimmer_lmhead_0kl::CondHandle_t h_comp = 0, h_full = 0;
-      cudaError_t ce = cudaGraphConditionalHandleCreate(&h_comp, root_g, 0u, 0u);
-      if (ce != cudaSuccess) return ce;
-      ce = cudaGraphConditionalHandleCreate(&h_full, root_g, 0u, 0u);
-      if (ce != cudaSuccess) return ce;
-
-      cuda_detail::k_hyperlm_tierb_ancestral_guard<<<1u, 32u, 0, stream>>>(
-          M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,
-          d_short_argmax, d_short_max1, d_short_max2, d_short_lse_opt,
-          cfg, d_out_argmax, d_out_maxval, d_fb_rows, d_fb_count, d_fb_run_full,
-          d_fb_cert_mask, d_fb_oov_mask, h_comp, h_full);
-      if ((ce = cudaGetLastError()) != cudaSuccess) return ce;
-
-      ce = glimmer_lmhead_0kl::detail::inject_cond_if_node(stream, cond_cap_stream, h_comp, [&](cudaStream_t cs) {
-        cuda_detail::k_hyperlm_tierb_pack_fb_rows<<<static_cast<unsigned>(max_fb), 256u, 0, cs>>>(
-            d_x_bf16, d_fb_rows, d_fb_count, K, max_fb, d_fb_x_bf16);
-        compacted_fb_fn(d_fb_x_bf16, max_fb, d_fb_argmax, d_fb_maxval, cs);
-        cuda_detail::k_hyperlm_tierb_scatter_fb_argmax<<<1u, 32u, 0, cs>>>(
-            d_fb_rows, d_fb_count, d_fb_argmax, d_fb_maxval, max_fb, d_out_argmax, d_out_maxval);
-        // P1-3: Re-walk tree with rescored argmax; if a previously uncertified child is now
-        // accepted, escalate h_full = 1u so the immediately following IF(h_full) runs exact fallback!
-        cuda_detail::k_hyperlm_tierb_post_rescore_guard<<<1u, 32u, 0, cs>>>(
-            M, d_tree_tokens, d_tree_parent, d_out_argmax,
-            d_short_max1, d_short_max2, d_short_lse_opt,
-            d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, h_full);
-      });
-      if (ce != cudaSuccess) return ce;
-
-      return glimmer_lmhead_0kl::detail::inject_cond_if_node(stream, cond_cap_stream, h_full, [&](cudaStream_t cs) {
-        full_fb_fn(cs);
-      });
-    }
 #else
-    (void)cond_root_graph_opt;
-    (void)cond_cap_stream;
+      (void)cond_root_graph_opt;
+      (void)cond_cap_stream;
 #endif
+      // Capture-safe fallback when cond_cap_stream is null or Cond-IF injection declines:
+      full_fb_fn(stream);
+      return cudaGetLastError();
+    }
 
     cuda_detail::k_hyperlm_tierb_ancestral_guard<<<1u, 32u, 0, stream>>>(
         M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,

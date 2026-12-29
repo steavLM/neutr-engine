@@ -1103,7 +1103,7 @@ struct GlimmerDynCtxShortlist {
       cudaStream_t stream,
       const DynCtxGuardOpts& opts = DynCtxGuardOpts{}) const {
     if (!active || M <= 0 || M > kMaxM) return;
-    const int32_t sms = glimmer_hw::glimmer_device_profile().num_sms;
+    const int32_t sms = glimmer_hw::glimmer_device_profile().effective_sms();
     const int32_t n_splits = std::max<int32_t>(1, std::min<int32_t>(kMaxShortSplits, (sms + M - 1) / M));
     const size_t smem_x = static_cast<size_t>(K) * sizeof(float);
     const dim3 grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(M));

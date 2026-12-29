@@ -133,16 +133,17 @@ static inline bool strata_hc_down_r32_b512_enabled() {
   // V15: R_CTA=32, SK=16 HC_DOWN (grid=(9, 16)=144 CTAs <= 170 SMs on RTX 5090).
   // Eliminates wave-4 spill, 4x x_h L2 amplification, d_cnt 32->8, and w_inj straggler tail.
   // Default ON on Blackwell (cc >= 120, >= 144 SMs) when SK==16; override STRATA_HC_DOWN_R32_B512=0|1.
-  static const bool v = []() {
+  // [NEW-P2-4] Read strata_qwen_effective_num_sms() dynamically across SM-quota / handle changes.
+  static const int env_ov = []() {
     const char* ev = getenv("STRATA_HC_DOWN_R32_B512");
-    if (ev && ev[0]) return atoi(ev) != 0;
-#ifndef STRATA_HIP_AMD
-    return strata_cuda_cc_major_minor() >= 120 && strata_qwen_effective_num_sms() >= 144;
-#else
-    return false;
-#endif
+    return (ev && ev[0]) ? ((atoi(ev) != 0) ? 1 : 0) : -1;
   }();
-  return v;
+  if (env_ov >= 0) return env_ov != 0;
+#ifndef STRATA_HIP_AMD
+  return strata_cuda_cc_major_minor() >= 120 && strata_qwen_effective_num_sms() >= 144;
+#else
+  return false;
+#endif
 }
 
 static inline bool strata_hc_up_d16_enabled() {
@@ -181,15 +182,16 @@ static inline bool strata_hc_v17_2k_enabled() {
   // V17.1: 2-Kernel PDL Register-Native MMA HC Q8_P (0 B weight SMEM, 1088 B/tile MMA layout).
   // Default ON on Blackwell (sm_120a/sm_121a) and sm_86+ high-SM GPUs (cc >= 86 && sms >= 80: RTX 3090/4090/5090);
   // override STRATA_HC_V17_2K=0|1. Note: USE_PDL is gated by strata_hc_down_splitk_pdl_enabled() (false on cc < 90).
+  // [NEW-P2-4] Evaluate strata_qwen_effective_num_sms() dynamically across SM-quota / handle changes.
 #ifndef STRATA_HIP_AMD
-  static const bool v = []() {
-    if (strata_no_hc_turbo()) return false;
+  if (strata_no_hc_turbo()) return false;
+  static const int env_ov = []() {
     const char* ev = getenv("STRATA_HC_V17_2K");
-    if (ev && ev[0]) return atoi(ev) != 0;
-    const int cc = strata_cuda_cc_major_minor();
-    return (cc >= 90) || (cc >= 86 && strata_qwen_effective_num_sms() >= 80);
+    return (ev && ev[0]) ? ((atoi(ev) != 0) ? 1 : 0) : -1;
   }();
-  return v;
+  if (env_ov >= 0) return env_ov != 0;
+  const int cc = strata_cuda_cc_major_minor();
+  return (cc >= 90) || (cc >= 86 && strata_qwen_effective_num_sms() >= 80);
 #else
   return false;
 #endif
@@ -309,32 +311,36 @@ static inline bool strata_no_m9_hc() {
   // Empirical GB10 (48 SMs, 24 MiB L2) ablation: M9_HC regressed M=8 prose/code acceptance (-13% AccRate)
   // -> keep default OFF on <80 SMs (GB10). Auto-enable on high-SM GPUs (sms >= 80: RTX 3090/4090/5090).
   // Override: STRATA_M9_HC=0|1 or STRATA_NO_M9_HC=1.
-  static const bool v = []() {
-    if (const char* no_ev = getenv("STRATA_NO_M9_HC"); no_ev && atoi(no_ev) != 0) return true;
-    if (const char* on_ev = getenv("STRATA_M9_HC"); on_ev && on_ev[0]) return atoi(on_ev) == 0;
-#ifndef STRATA_HIP_AMD
-    return !(strata_qwen_effective_num_sms() >= 80);
-#else
-    return true;
-#endif
+  // [NEW-P2-4] Evaluate strata_qwen_effective_num_sms() dynamically across SM-quota / handle changes.
+  static const int env_ov = []() {
+    if (const char* no_ev = getenv("STRATA_NO_M9_HC"); no_ev && atoi(no_ev) != 0) return 1;
+    if (const char* on_ev = getenv("STRATA_M9_HC"); on_ev && on_ev[0]) return (atoi(on_ev) == 0) ? 1 : 0;
+    return -1;
   }();
-  return v;
+  if (env_ov >= 0) return env_ov != 0;
+#ifndef STRATA_HIP_AMD
+  return !(strata_qwen_effective_num_sms() >= 80);
+#else
+  return true;
+#endif
 }
 
 static inline bool strata_use_m9_hc_bm1() {
   // Auto-enable M9_HC (v8.b32 + cp2 + L2::evict_first) strictly for BM==1 on large-L2 high-SM GPUs
   // (sms >= 80 && l2CacheSize >= 48 MiB); leaves GB10 (48 SMs, 24 MiB L2) and M > 1 untouched.
   // Override: STRATA_M9_HC=0|1 or STRATA_NO_M9_HC=1.
-  static const bool v = []() {
-    if (const char* no_ev = getenv("STRATA_NO_M9_HC"); no_ev && atoi(no_ev) != 0) return false;
-    if (const char* on_ev = getenv("STRATA_M9_HC"); on_ev && on_ev[0]) return atoi(on_ev) != 0;
-#ifndef STRATA_HIP_AMD
-    return strata_qwen_effective_num_sms() >= 80 && strata_cuda_l2_cache_bytes() >= (48 << 20);
-#else
-    return false;
-#endif
+  // [NEW-P2-4] Evaluate strata_qwen_effective_num_sms() dynamically across SM-quota / handle changes.
+  static const int env_ov = []() {
+    if (const char* no_ev = getenv("STRATA_NO_M9_HC"); no_ev && atoi(no_ev) != 0) return 0;
+    if (const char* on_ev = getenv("STRATA_M9_HC"); on_ev && on_ev[0]) return (atoi(on_ev) != 0) ? 1 : 0;
+    return -1;
   }();
-  return v;
+  if (env_ov >= 0) return env_ov != 0;
+#ifndef STRATA_HIP_AMD
+  return strata_qwen_effective_num_sms() >= 80 && strata_cuda_l2_cache_bytes() >= (48 << 20);
+#else
+  return false;
+#endif
 }
 
 static inline bool strata_no_l2_pin() {
@@ -7751,43 +7757,48 @@ void k_m9_hc_fused_down_up_r16_q8p(
 
 template <int BM, bool USE_PDL, bool WRITE_F32, int FUSE_COMB = 0>
 __host__ static inline int strata_hc_fused_down_up_r16_max_ctas() {
-  static const int s_max = []() -> int {
+  // [NEW-P2-4] Cache maximum per-SM occupancy (blocks/SM) once across carveouts (SM-count independent),
+  // then multiply by live strata_qwen_effective_num_sms() on every call!
+  static const int s_bps = []() -> int {
     auto fn = k_m9_hc_fused_down_up_r16_q8p<BM, USE_PDL, WRITE_F32, FUSE_COMB>;
-    const int sms = strata_qwen_effective_num_sms();
-    const int need = 272;
-    int best = 0;
+    int best_bps = 0;
     const int carves_8[4]  = {-1, 50, 75, 100};
     const int carves_16[3] = {50, 75, 100};
     const int* cs = (BM == 8) ? carves_8 : carves_16;
     const int  nc = (BM == 8) ? 4 : 3;
+    int best_carve = -1;
     for (int i = 0; i < nc; ++i) {
       if (cs[i] >= 0) {
         (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cs[i]);
       }
       int bps = 0;
       const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, fn, 256, 0);
-      const int tot = (err == cudaSuccess && bps > 0 && sms > 0) ? (bps * sms) : 0;
-      if (tot > best) best = tot;
-      if (tot >= need) return tot;
+      if (err == cudaSuccess && bps > best_bps) {
+        best_bps = bps;
+        best_carve = cs[i];
+      }
     }
-    fprintf(stderr, "[STRATA-HC-R16] BM=%d PDL=%d WF=%d FC=%d max_ctas=%d < %d (falling back to b=512)\n",
-            BM, USE_PDL ? 1 : 0, WRITE_F32 ? 1 : 0, FUSE_COMB, best, need);
-    return best;
+    if (best_carve >= 0) {
+      (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, best_carve);
+    }
+    return best_bps;
   }();
-  return s_max;
+  const int sms = strata_qwen_effective_num_sms();
+  return (s_bps > 0 && sms > 0) ? (s_bps * sms) : 0;
 }
 #endif  // !STRATA_HIP_AMD
 
 template <int BM, bool USE_PDL, bool WRITE_F32, bool WUP_AFTER_BAR = false, int FUSE_COMB = 0>
 __host__ static inline int strata_hc_fused_down_up_max_ctas() {
-  static const int s_max = []() -> int {
+  // [NEW-P2-4] Cache per-SM occupancy (blocks/SM) once, multiply by live strata_qwen_effective_num_sms().
+  static const int s_bps = []() -> int {
     int bps = 0;
     const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &bps, k_m9_hc_fused_down_up_q8p<BM, USE_PDL, WRITE_F32, WUP_AFTER_BAR, FUSE_COMB>, 512, 0);
-    const int sms = strata_qwen_effective_num_sms();
-    return (err == cudaSuccess && bps > 0 && sms > 0) ? (bps * sms) : 0;
+    return (err == cudaSuccess && bps > 0) ? bps : 0;
   }();
-  return s_max;
+  const int sms = strata_qwen_effective_num_sms();
+  return (s_bps > 0 && sms > 0) ? (s_bps * sms) : 0;
 }
 
 __host__ static inline bool strata_hc_v16_fuse_comb_can_launch(int32_t M, int32_t mode) {
@@ -9617,18 +9628,17 @@ void k_v17_hc_up_q8p_mma_reg(
 
 template <int BM, bool USE_PDL, int FUSE_COMB>
 __host__ static inline int strata_hc_v17_down_max_ctas(cudaStream_t stream = nullptr) {
-  static int s_cached = -1;
-  if (s_cached >= 0) return s_cached;
-  auto fn = k_v17_hc_down_q8p_mma_reg<BM, USE_PDL, FUSE_COMB>;
+  // [NEW-P2-4] Cache max per-SM occupancy (blocks/SM) once when !capturing (SM-count independent),
+  // then multiply by live strata_qwen_effective_num_sms() on every call!
+  static int s_cached_bps = -1;
   const int sms = strata_qwen_effective_num_sms();
-  const int need = 256;
+  if (s_cached_bps >= 0) {
+    return (s_cached_bps > 0 && sms > 0) ? (s_cached_bps * sms) : 0;
+  }
+  auto fn = k_v17_hc_down_q8p_mma_reg<BM, USE_PDL, FUSE_COMB>;
   int bps = 0;
   cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, fn, 128, 0);
-  int best = (err == cudaSuccess && bps > 0 && sms > 0) ? (bps * sms) : 0;
-  if (best >= need) {
-    s_cached = best;
-    return best;
-  }
+  int best_bps = (err == cudaSuccess && bps > 0) ? bps : 0;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   const bool capturing =
       (stream != nullptr) &&
@@ -9636,24 +9646,24 @@ __host__ static inline int strata_hc_v17_down_max_ctas(cudaStream_t stream = nul
       (cap_st != cudaStreamCaptureStatusNone);
   if (capturing) {
     // Do not invoke cudaFuncSetAttribute during CUDA Graph capture; leave uncached for next eager call.
-    return best;
+    return (best_bps > 0 && sms > 0) ? (best_bps * sms) : 0;
   }
   const int carves[3] = {50, 75, 100};
+  int best_carve = -1;
   for (int i = 0; i < 3; ++i) {
     (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carves[i]);
     bps = 0;
     err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, fn, 128, 0);
-    const int tot = (err == cudaSuccess && bps > 0 && sms > 0) ? (bps * sms) : 0;
-    if (tot > best) best = tot;
-    if (tot >= need) {
-      s_cached = best;
-      return best;
+    if (err == cudaSuccess && bps > best_bps) {
+      best_bps = bps;
+      best_carve = carves[i];
     }
   }
-  s_cached = best;
-  fprintf(stderr, "[qwen:hc] BM=%d PDL=%d FC=%d max_ctas=%d < %d (disabling V17 FUSE_COMB)\n",
-          BM, USE_PDL ? 1 : 0, FUSE_COMB, best, need);
-  return best;
+  if (best_carve >= 0) {
+    (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, best_carve);
+  }
+  s_cached_bps = best_bps;
+  return (best_bps > 0 && sms > 0) ? (best_bps * sms) : 0;
 }
 
 __host__ static inline bool strata_hc_v17_fuse_comb_occ_ok(

@@ -1055,12 +1055,13 @@ static inline int32_t choose_top_logprobs_splits(
   }
   if (num_rows <= 0 || vocab_size < 4096) return 1;
   const auto& prof = glimmer_hw::glimmer_device_profile();
-  const int32_t target_ctas = (num_rows == 1) ? prof.num_sms : (prof.num_sms * 2);
+  const int32_t sms = prof.effective_sms();
+  const int32_t target_ctas = (num_rows == 1) ? sms : (sms * 2);
   int32_t splits = (target_ctas + num_rows - 1) / num_rows;
   const int32_t max_useful = std::max<int32_t>(1, vocab_size / 2048);
   splits = std::min<int32_t>(splits, max_useful);
   splits = std::min<int32_t>(splits, kMaxSplitV);
-  if (num_rows >= prof.num_sms) splits = 1;
+  if (num_rows >= sms) splits = 1;
   return std::max<int32_t>(1, splits);
 }
 

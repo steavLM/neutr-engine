@@ -745,7 +745,7 @@ inline void GlimmerHandle::enqueue_base_layers(
         kivi2_rt.launch_global_qknorm_and_attn(
             slot_id, il, d_qkvg, d_q_rot, d_attn_out, attn_pre_f16,
             attn_ws, (M == 1 && d_pos0 != nullptr) ? d_pos0 : nullptr,
-            M, cfg.attn_scale, glimmer_hw::glimmer_device_profile().num_sms, s,
+            M, cfg.attn_scale, glimmer_hw::glimmer_device_profile().effective_sms(), s,
             defer_kivi2_commit,
             use_orbital_kivi2_qsa ? &ok_sel_hook : nullptr,
             kivi2_sealed_limit,
@@ -818,11 +818,14 @@ inline void GlimmerHandle::enqueue_base_layers(
       if (is_glob && want_qsa4m_update) {
         const int32_t qsa_tot_len = photon_refresh3b ? slot_seq_len[slot_id] : 0;
         qsa4m.update_layers(kv, glimmer_attn::global_layer_idx(il), 1, slot_id, d_pos0, pos0_host, M, qsa_tot_len, s);
-        if (want_hyperprefill_qsa4m && hyperprefill_qsa_ws.ready && d_pos0 == nullptr) {
-          const int32_t seal_tot = (qsa_tot_len > 0) ? qsa_tot_len : (pos0_host + M);
+        if (want_hyperprefill_qsa4m && hyperprefill_qsa_ws.ready && eff_d_pos0 == nullptr) {
+          if (photon_refresh3b) {
+            hyperprefill_qsa_ws.clamp_slot_sealed_floor(slot_id, eff_pos0_h);
+          }
+          const int32_t seal_tot = (qsa_tot_len > 0) ? qsa_tot_len : (eff_pos0_h + M);
           hyperprefill_qsa_ws.seal_layer_nvfp4(
               kv.global_nvfp4_ptr(slot_id, il), slot_id,
-              glimmer_attn::global_layer_idx(il), pos0_host, M, seal_tot, s);
+              glimmer_attn::global_layer_idx(il), eff_pos0_h, M, seal_tot, s);
         }
       } else if (is_glob && want_qsa_update) {
         glimmer_qsa::launch_glimmer_qsa_update_layer(
@@ -936,15 +939,23 @@ inline void GlimmerHandle::enqueue_base_layers(
                  (want_hyperprefill_qsa4m ||
                   ([]() { const char* e = std::getenv("STRATA_QSA4M_SPARSE_PREFILL"); return e == nullptr || std::atoi(e) != 0; }()))) {
         if (want_hyperprefill_qsa4m && hyperprefill_qsa_ws.ready && !full_prov_on &&
-            (eff_pos0_h & ~63) > glimmer_hyperprefill::kQsaLocalWindow) {
+            (eff_pos0_h & ~63) > glimmer_hyperprefill::kQsaLocalWindow &&
+            ((eff_pos0_h >> 6) <= static_cast<int64_t>(hyperprefill_qsa_ws.max_blk64))) {
           // Hyper-Prefill Path 2 (:8086 ONLY, GLIMMER_HYPERPREFILL_QSA4M=1):
           // Certified Cauchy-Schwarz 64-token centroid-radius selector (exact sinks [0..256)
           // + local 4096 + provable tail-mass <= 0.01; auto dense fallback if uncertifiable!).
+          // NEW-P0-1: >256K contexts (`eff_pos0_h >> 6 > max_blk64`) route cleanly to the 4M-capable
+          // `qsa4m` `else` branch below.
+          // NEW-P1-1: Catch-up seal `[sealed_toks & ~63 .. hist_end_tok64)` before `select_layer`
+          // so Turn 2+ prefill and prefix/brain-restored turns NEVER read zeroed/stale boxes!
           const int32_t hist_end_tok64 = eff_pos0_h & ~63;
+          const int32_t g_idx_hp       = glimmer_attn::global_layer_idx(il);
+          hyperprefill_qsa_ws.catchup_seal_layer_nvfp4(
+              kv.global_nvfp4_ptr(slot_id, il), slot_id, g_idx_hp, hist_end_tok64, s);
           const int32_t sel_m64        = std::min<int32_t>(M, 64);
           const __nv_bfloat16* q_sel64 = d_q_rot + static_cast<size_t>(M - sel_m64) * kQDim;
           hyperprefill_qsa_ws.select_layer(
-              q_sel64, sel_m64, slot_id, glimmer_attn::global_layer_idx(il),
+              q_sel64, sel_m64, slot_id, g_idx_hp,
               hist_end_tok64, cfg.attn_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn, s);
           glimmer_tc_prefill::launch_glimmer_tc_flash_prefill_hyper_qsa4m(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
@@ -1321,7 +1332,7 @@ inline void GlimmerHandle::enqueue_base_layers_batched(
   const bool  w8_hi_sm_b    = (w8_hw_b.num_sms > 64);
   const bool  w8_drop_ss_b  = w8_hi_sm_b || glimmer_pdl_attn::gb10_oproj_416_enabled(w8_hw_b);
   const glimmer_streamk::GlimmerL2InversionPolicy* w8_l2_b = (!w8_cap_b_on && use_w8_sk_b) ? &wave8_l2_policy : nullptr;
-  const int32_t sms         = glimmer_hw::glimmer_device_profile().num_sms;
+  const int32_t sms         = glimmer_hw::glimmer_device_profile().effective_sms();
   const int32_t ns          = deterministic ? 1 : std::min<int32_t>(glimmer_attn::kMaxSplits, std::max<int32_t>(16, sms / std::max<int32_t>(1, B)));
   __half* const pre_f16     = (B >= 1 && B <= 64 && tma_f16_ws.d_x_f16 != nullptr)
                                   ? tma_f16_ws.d_x_f16
@@ -2468,7 +2479,7 @@ inline int32_t GlimmerHandle::run_decode_m1_slot0(int32_t tok, float* out_logits
                                ? m1_prof.attn_m1_splits(pos0 + 1, glimmer_attn::kMaxSplits)
                                : std::min<int32_t>(
                                      glimmer_attn::kMaxSplits,
-                                     std::max<int32_t>(16, m1_prof.num_sms / 2)))));
+                                     std::max<int32_t>(16, m1_prof.effective_sms() / 2)))));
       const bool w8_skip_f16_lm_m1 =
           !m1_parity_strict &&
           env_5090_drop_f16_lm && (m1_prof.sm_arch_tag == 120) && (m1_prof.num_sms > 64) &&

@@ -841,16 +841,16 @@ static inline bool batch_gpu_suffix_enabled() {
 // Default ON (98304) on >=80-SM CUDA GPUs (override STRATA_DF2_SHORT_VOCAB=0 to disable);
 // activates E.lm_head_mtp_short + E.d_mtp_draft_vocab_map + DynCtx for BOTH greedy and sampled DF2!
 static inline bool df2_short_vocab_enabled() {
-  static const bool en = []() {
+  static const int env_ov = []() {
     const char* ev = getenv("STRATA_DF2_SHORT_VOCAB");
-    if (ev && ev[0]) return atoi(ev) > 0;
-#ifndef STRATA_HIP_AMD
-    return strata_qwen_effective_num_sms() >= 80;
-#else
-    return false;
-#endif
+    return (ev && ev[0]) ? ((atoi(ev) > 0) ? 1 : 0) : -1;
   }();
-  return en;
+  if (env_ov >= 0) return env_ov != 0;
+#ifndef STRATA_HIP_AMD
+  return strata_qwen_effective_num_sms() >= 80;
+#else
+  return false;
+#endif
 }
 
 static inline bool df2_short_vocab_explicit() {
@@ -7953,15 +7953,17 @@ struct StrataSpecDevLoop {
     const int32_t S = K + 1;
     const int32_t T = E.get_slot_loop_passes(slot_id);
 
-    static const bool df2_full_vocab = []() {
+    static const int df2_full_vocab_env = []() {
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
-      if (ev && ev[0]) return atoi(ev) != 0;
-#ifndef STRATA_HIP_AMD
-      return strata_qwen_effective_num_sms() >= 80;
-#else
-      return false;
-#endif
+      return (ev && ev[0]) ? ((atoi(ev) != 0) ? 1 : 0) : -1;
     }();
+    const bool df2_full_vocab = (df2_full_vocab_env >= 0)
+        ? (df2_full_vocab_env != 0)
+#ifndef STRATA_HIP_AMD
+        : (strata_qwen_effective_num_sms() >= 80);
+#else
+        : false;
+#endif
     static const bool df2_no_w2      = []() { const char* ev = getenv("STRATA_DF2_NO_W2"); return (ev && atoi(ev) != 0); }();
     static const bool no_devloop_tree = []() { const char* ev = getenv("STRATA_NO_SPEC_DEVLOOP_TREE"); return (ev && atoi(ev) != 0); }();
     static const bool no_sampled_tree = []() { const char* ev = getenv("STRATA_NO_SAMPLED_TREE"); return (ev && atoi(ev) != 0); }();
@@ -8458,15 +8460,17 @@ struct StrataSpecDevLoop {
       if (lp_realloc) { E.destroy_loop_graphs(); invalidate_graphs(); }
     }
 
-    static const bool df2_full_vocab = []() {
+    static const int df2_full_vocab_env = []() {
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
-      if (ev && ev[0]) return atoi(ev) != 0;
-#ifndef STRATA_HIP_AMD
-      return strata_qwen_effective_num_sms() >= 80;
-#else
-      return false;
-#endif
+      return (ev && ev[0]) ? ((atoi(ev) != 0) ? 1 : 0) : -1;
     }();
+    const bool df2_full_vocab = (df2_full_vocab_env >= 0)
+        ? (df2_full_vocab_env != 0)
+#ifndef STRATA_HIP_AMD
+        : (strata_qwen_effective_num_sms() >= 80);
+#else
+        : false;
+#endif
     static const bool df2_full_vocab_explicit_on = []() {
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
       return (ev && ev[0] && atoi(ev) != 0);

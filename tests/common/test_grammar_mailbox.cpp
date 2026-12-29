@@ -1192,6 +1192,44 @@ static void test_singleton_sentinel() {
       TEST_CHECK(float_bits(logits[static_cast<size_t>(v)]) == float_bits(neg_inf));
     }
   }
+
+  // (d) Multi-row & multi-chunk isolation: row 1 failing closed (-2 or OOB singleton)
+  //     must NEVER poison sibling row 0 (valid singleton) or a subsequent chunk (row 2)!
+  for (int32_t bad_mask : {NEUTR_GM_MASK_FAIL_CLOSED, NEUTR_GM_MASK_SINGLETON_BASE - V}) {
+    ri[0] = NEUTR_GM_MASK_SINGLETON_BASE - 17;  // valid singleton (tok 17)
+    ri[1] = bad_mask;                           // per-row fail-closed
+    ri[2] = NEUTR_GM_MASK_SINGLETON_BASE - 99;  // valid singleton in next chunk (tok 99)
+
+    // Pass 1 (rows 0..1 together in one batch) + Pass 2 (subsequent row_base=2 chunk)
+    // Epoch-wide fail_closed stays read-only 0 across both chunks!
+    const uint32_t epoch_fc = 0u;
+    std::vector<float> chunk0(static_cast<size_t>(2 * stride), pad_sentinel);
+    std::vector<float> chunk1(static_cast<size_t>(1 * stride), pad_sentinel);
+    for (int32_t v = 0; v < V; ++v) {
+      chunk0[static_cast<size_t>(0 * stride + v)] = 10.0f + static_cast<float>(v) * 0.5f;
+      chunk0[static_cast<size_t>(1 * stride + v)] = 20.0f + static_cast<float>(v) * 0.5f;
+      chunk1[static_cast<size_t>(0 * stride + v)] = 30.0f + static_cast<float>(v) * 0.5f;
+    }
+
+    uint32_t obs_fc0 = 0u, obs_fc1 = 0u;
+    TEST_CHECK(host_apply_compact_masks_f32(
+                   chunk0.data(), V, stride, 2, /*row_base=*/0, arena.ptr, epoch,
+                   epoch_fc, neg_inf, &obs_fc0) == 2);
+    TEST_CHECK(obs_fc0 == 1u);
+    TEST_CHECK(host_apply_compact_masks_f32(
+                   chunk1.data(), V, stride, 1, /*row_base=*/2, arena.ptr, epoch,
+                   epoch_fc, neg_inf, &obs_fc1) == 1);
+    TEST_CHECK(obs_fc1 == 0u);
+
+    // Row 0 keeps tok 17 exact; Row 1 is all -inf; Row 2 (chunk 1) keeps tok 99 exact!
+    for (int32_t v = 0; v < V; ++v) {
+      const float exp0 = (v == 17) ? (10.0f + static_cast<float>(v) * 0.5f) : neg_inf;
+      const float exp2 = (v == 99) ? (30.0f + static_cast<float>(v) * 0.5f) : neg_inf;
+      TEST_CHECK(float_bits(chunk0[static_cast<size_t>(0 * stride + v)]) == float_bits(exp0));
+      TEST_CHECK(float_bits(chunk0[static_cast<size_t>(1 * stride + v)]) == float_bits(neg_inf));
+      TEST_CHECK(float_bits(chunk1[static_cast<size_t>(0 * stride + v)]) == float_bits(exp2));
+    }
+  }
 }
 
 }  // namespace
