@@ -137,7 +137,7 @@ static inline bool strata_hc_down_r32_b512_enabled() {
     const char* ev = getenv("STRATA_HC_DOWN_R32_B512");
     if (ev && ev[0]) return atoi(ev) != 0;
 #ifndef STRATA_HIP_AMD
-    return strata_cuda_cc_major_minor() >= 120 && strata_cuda_num_sms() >= 144;
+    return strata_cuda_cc_major_minor() >= 120 && strata_qwen_effective_num_sms() >= 144;
 #else
     return false;
 #endif
@@ -187,7 +187,7 @@ static inline bool strata_hc_v17_2k_enabled() {
     const char* ev = getenv("STRATA_HC_V17_2K");
     if (ev && ev[0]) return atoi(ev) != 0;
     const int cc = strata_cuda_cc_major_minor();
-    return (cc >= 90) || (cc >= 86 && strata_cuda_num_sms() >= 80);
+    return (cc >= 90) || (cc >= 86 && strata_qwen_effective_num_sms() >= 80);
   }();
   return v;
 #else
@@ -313,7 +313,7 @@ static inline bool strata_no_m9_hc() {
     if (const char* no_ev = getenv("STRATA_NO_M9_HC"); no_ev && atoi(no_ev) != 0) return true;
     if (const char* on_ev = getenv("STRATA_M9_HC"); on_ev && on_ev[0]) return atoi(on_ev) == 0;
 #ifndef STRATA_HIP_AMD
-    return !(strata_cuda_num_sms() >= 80);
+    return !(strata_qwen_effective_num_sms() >= 80);
 #else
     return true;
 #endif
@@ -329,7 +329,7 @@ static inline bool strata_use_m9_hc_bm1() {
     if (const char* no_ev = getenv("STRATA_NO_M9_HC"); no_ev && atoi(no_ev) != 0) return false;
     if (const char* on_ev = getenv("STRATA_M9_HC"); on_ev && on_ev[0]) return atoi(on_ev) != 0;
 #ifndef STRATA_HIP_AMD
-    return strata_cuda_num_sms() >= 80 && strata_cuda_l2_cache_bytes() >= (48 << 20);
+    return strata_qwen_effective_num_sms() >= 80 && strata_cuda_l2_cache_bytes() >= (48 << 20);
 #else
     return false;
 #endif
@@ -7753,7 +7753,7 @@ template <int BM, bool USE_PDL, bool WRITE_F32, int FUSE_COMB = 0>
 __host__ static inline int strata_hc_fused_down_up_r16_max_ctas() {
   static const int s_max = []() -> int {
     auto fn = k_m9_hc_fused_down_up_r16_q8p<BM, USE_PDL, WRITE_F32, FUSE_COMB>;
-    const int sms = strata_cuda_num_sms();
+    const int sms = strata_qwen_effective_num_sms();
     const int need = 272;
     int best = 0;
     const int carves_8[4]  = {-1, 50, 75, 100};
@@ -7784,7 +7784,7 @@ __host__ static inline int strata_hc_fused_down_up_max_ctas() {
     int bps = 0;
     const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &bps, k_m9_hc_fused_down_up_q8p<BM, USE_PDL, WRITE_F32, WUP_AFTER_BAR, FUSE_COMB>, 512, 0);
-    const int sms = strata_cuda_num_sms();
+    const int sms = strata_qwen_effective_num_sms();
     return (err == cudaSuccess && bps > 0 && sms > 0) ? (bps * sms) : 0;
   }();
   return s_max;
@@ -7799,7 +7799,7 @@ __host__ static inline bool strata_hc_v16_fuse_comb_can_launch(int32_t M, int32_
          (mode == 1 || mode == 2) &&
          s_hc_down_1pass &&
          !strata_no_m9_hc() && !strata_no_hc_turbo() &&
-         strata_cuda_num_sms() >= 80 &&
+         strata_qwen_effective_num_sms() >= 80 &&
          strata_hc_down_splitk_enabled() &&
          (strata_hc_down_splitk_sk() == 16) &&
          strata_hc_down_r32_b512_enabled() &&
@@ -7813,7 +7813,7 @@ __host__ static inline bool strata_hc_v17_fuse_comb_can_launch(int32_t M, int32_
   return strata_hc_v17_fuse_comb_enabled() &&
          (mode == 1 || mode == 2) &&
          !strata_no_m9_hc() && !strata_no_hc_turbo() &&
-         strata_cuda_num_sms() >= 80 &&
+         strata_qwen_effective_num_sms() >= 80 &&
          M >= 2 && M <= 16;
 }
 
@@ -8146,7 +8146,7 @@ __host__ static inline dim3 strata_hc_v17_up_grid(int32_t hidden) {
   if (!strata_hc_v17_up_bal_enabled() || min_g <= 0) {
     return dim3(static_cast<uint32_t>(std::max<int32_t>(1, min_g)), 1u, 1u);
   }
-  const int32_t sms = strata_cuda_num_sms();
+  const int32_t sms = strata_qwen_effective_num_sms();
   if (sms <= 0) return dim3(static_cast<uint32_t>(min_g), 1u, 1u);
   const int32_t mult = (min_g + sms - 1) / sms;
   const int32_t g    = std::min<int32_t>(n_dt4, mult * sms);
@@ -9620,7 +9620,7 @@ __host__ static inline int strata_hc_v17_down_max_ctas(cudaStream_t stream = nul
   static int s_cached = -1;
   if (s_cached >= 0) return s_cached;
   auto fn = k_v17_hc_down_q8p_mma_reg<BM, USE_PDL, FUSE_COMB>;
-  const int sms = strata_cuda_num_sms();
+  const int sms = strata_qwen_effective_num_sms();
   const int need = 256;
   int bps = 0;
   cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, fn, 128, 0);

@@ -46,7 +46,8 @@
 #  define STRATA_HAS_CUDA_SWITCH_GRAPH 0
 #endif
 
-#if !STRATA_IS_HIP_AMD_ENABLED && defined(CUDART_VERSION) && (CUDART_VERSION >= 13050)
+#if defined(__CUDACC__) && !STRATA_IS_HIP_AMD_ENABLED && \
+    defined(CUDART_VERSION) && (CUDART_VERSION >= 13050)
 #  define STRATA_HAS_CUDA_135_GRAPH_APIS 1
 #else
 #  define STRATA_HAS_CUDA_135_GRAPH_APIS 0
@@ -155,7 +156,9 @@ static inline cudaError_t inject_if_into_capturing_stream(
     BodyFn&&         body_fn,
     cudaGraphNode_t* out_if_node = nullptr) {
   if (out_if_node) *out_if_node = nullptr;
-  if (cond_handle == 0 || cap_stream == nullptr) return cudaErrorInvalidValue;
+  if (cond_handle == 0 || cap_stream == nullptr || main_stream == cap_stream) {
+    return cudaErrorInvalidValue;
+  }
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
   unsigned long long cid = 0;
   cudaGraph_t cg = nullptr;
@@ -194,7 +197,9 @@ static inline cudaError_t inject_while_into_capturing_stream(
     BodyFn&&         body_fn,
     cudaGraphNode_t* out_while_node = nullptr) {
   if (out_while_node) *out_while_node = nullptr;
-  if (cond_handle == 0 || cap_stream == nullptr) return cudaErrorInvalidValue;
+  if (cond_handle == 0 || cap_stream == nullptr || main_stream == cap_stream) {
+    return cudaErrorInvalidValue;
+  }
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
   unsigned long long cid = 0;
   cudaGraph_t cg = nullptr;
@@ -239,7 +244,7 @@ static inline cudaError_t inject_switch_into_capturing_stream(
     cudaGraphNode_t* out_switch_node = nullptr) {
   if (out_switch_node) *out_switch_node = nullptr;
 #if STRATA_HAS_CUDA_SWITCH_GRAPH
-  if (cond_handle == 0 || cap_stream == nullptr || num_cases == 0u) {
+  if (cond_handle == 0 || cap_stream == nullptr || main_stream == cap_stream || num_cases == 0u) {
     return cudaErrorInvalidValue;
   }
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
@@ -314,37 +319,63 @@ static inline cudaError_t graph_add_memcpy_batch_1d_compat(
   if (dsts == nullptr || srcs == nullptr || bytes == nullptr) {
     return cudaErrorInvalidValue;
   }
+  // Pre-validate all non-zero-byte entries before mutating `graph`.
+  for (size_t i = 0u; i < count; ++i) {
+    if (bytes[i] == 0u) continue;
+    if (dsts[i] == nullptr || srcs[i] == nullptr) return cudaErrorInvalidValue;
+  }
 
 #if STRATA_HAS_CUDA_135_GRAPH_APIS
-  (void)kind;
-  cudaMemcpyAttributes attr{};
-  attr.srcAccessOrder  = cudaMemcpySrcAccessOrderStream;
-  attr.srcLocHint.type = cudaMemLocationTypeNone;
-  attr.dstLocHint.type = cudaMemLocationTypeNone;
-  attr.flags           = 0u;
-  size_t attr_idx      = 0u;
+  if (kind == cudaMemcpyDeviceToDevice) {
+    std::vector<void*>       nz_dsts;
+    std::vector<const void*> nz_srcs;
+    std::vector<size_t>      nz_bytes;
+    nz_dsts.reserve(count);
+    nz_srcs.reserve(count);
+    nz_bytes.reserve(count);
+    for (size_t i = 0u; i < count; ++i) {
+      if (bytes[i] == 0u) continue;
+      nz_dsts.push_back(dsts[i]);
+      nz_srcs.push_back(srcs[i]);
+      nz_bytes.push_back(bytes[i]);
+    }
+    if (nz_dsts.empty()) {
+      cudaGraphNode_t empty_join = nullptr;
+      cudaError_t ce = cudaGraphAddEmptyNode(&empty_join, graph, deps, num_deps);
+      if (ce != cudaSuccess) return ce;
+      if (out_join_node) *out_join_node = empty_join;
+      return cudaSuccess;
+    }
 
-  cudaGraphNodeParams np{};
-  np.type                  = cudaGraphNodeTypeMemcpyBatch;
-  np.memcpyBatch.dsts      = const_cast<void**>(dsts);
-  np.memcpyBatch.srcs      = const_cast<void**>(srcs);
-  np.memcpyBatch.sizes     = const_cast<size_t*>(bytes);
-  np.memcpyBatch.count     = count;
-  np.memcpyBatch.attrs     = &attr;
-  np.memcpyBatch.attrsIdxs = &attr_idx;
-  np.memcpyBatch.numAttrs  = 1u;
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder  = cudaMemcpySrcAccessOrderStream;
+    attr.srcLocHint.type = cudaMemLocationTypeNone;
+    attr.dstLocHint.type = cudaMemLocationTypeNone;
+    attr.flags           = 0u;
+    size_t attr_idx      = 0u;
 
-  cudaGraphNode_t batch_node = nullptr;
-  cudaError_t ce = graph_add_node_compat(&batch_node, graph, deps, num_deps, &np);
-  if (ce != cudaSuccess) return ce;
-  if (out_join_node) *out_join_node = batch_node;
-  return cudaSuccess;
-#else
+    cudaGraphNodeParams np{};
+    np.type                  = cudaGraphNodeTypeMemcpyBatch;
+    np.memcpyBatch.dsts      = nz_dsts.data();
+    np.memcpyBatch.srcs      = const_cast<void**>(reinterpret_cast<void* const*>(nz_srcs.data()));
+    np.memcpyBatch.sizes     = nz_bytes.data();
+    np.memcpyBatch.count     = nz_dsts.size();
+    np.memcpyBatch.attrs     = &attr;
+    np.memcpyBatch.attrsIdxs = &attr_idx;
+    np.memcpyBatch.numAttrs  = 1u;
+
+    cudaGraphNode_t batch_node = nullptr;
+    cudaError_t ce = graph_add_node_compat(&batch_node, graph, deps, num_deps, &np);
+    if (ce != cudaSuccess) return ce;
+    if (out_join_node) *out_join_node = batch_node;
+    return cudaSuccess;
+  }
+#endif
+
   std::vector<cudaGraphNode_t> copy_nodes;
   copy_nodes.reserve(count);
   for (size_t i = 0u; i < count; ++i) {
     if (bytes[i] == 0u) continue;
-    if (dsts[i] == nullptr || srcs[i] == nullptr) return cudaErrorInvalidValue;
     cudaGraphNode_t cn = nullptr;
     cudaError_t ce = cudaGraphAddMemcpyNode1D(
         &cn, graph, deps, num_deps, dsts[i], srcs[i], bytes[i], kind);
@@ -361,7 +392,6 @@ static inline cudaError_t graph_add_memcpy_batch_1d_compat(
   if (ce != cudaSuccess) return ce;
   if (out_join_node) *out_join_node = join_node;
   return cudaSuccess;
-#endif
 }
 #else
 using CondHandle_t = uint64_t;
@@ -551,7 +581,11 @@ struct ParameterizedOverlayGraphController {
       if (cudaGraphNodeGetType(cand, &ntype) != cudaSuccess) continue;
       if (ntype == cudaGraphNodeTypeKernel ||
           ntype == cudaGraphNodeTypeMemcpy ||
-          ntype == cudaGraphNodeTypeMemset) {
+          ntype == cudaGraphNodeTypeMemset
+#if STRATA_HAS_CUDA_135_GRAPH_APIS
+          || ntype == cudaGraphNodeTypeMemcpyBatch
+#endif
+      ) {
         add_node(cand, tag, initially_enabled);
       }
     }

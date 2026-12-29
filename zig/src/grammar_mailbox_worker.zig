@@ -58,7 +58,6 @@ pub const NEUTR_GM_MASK_SINGLETON_BASE: i32 = -3;
 
 pub const DEFAULT_HYPER_GRAMMAR_MAX_RUN: usize = 32;
 pub const MAX_HYPER_GRAMMAR_RUN: usize = 63;
-pub const MAX_VERIFY_BATCH_M: usize = 64;
 
 /// Encodes a deterministic forced token ID (`>= 0`) into a zero-byte mailbox
 /// singleton sentinel `-(3 + forced_tok_id)`. Returns `null` on invalid or
@@ -128,111 +127,6 @@ pub const ForcedRunResult = struct {
         return self.tokens[0..self.len];
     }
 };
-
-/// Planned `M <= 64` verify batch combining an anchor token, an interior forced-run
-/// prefix `[v*_0 .. v*_{r-1}]`, and speculative drafts from `v*_{r-1}`.
-/// Rows `0 .. forced_len - 1` have deterministically known next tokens (`skip_lm_head == true`),
-/// so `lm_head` only needs to run starting at `lm_head_start_row == forced_len`.
-pub const ForcedRunSplicePlan = struct {
-    verify_tokens: [MAX_VERIFY_BATCH_M]i32 = [_]i32{0} ** MAX_VERIFY_BATCH_M,
-    tree_parent: [MAX_VERIFY_BATCH_M]i8 = [_]i8{-1} ** MAX_VERIFY_BATCH_M,
-    skip_lm_head: [MAX_VERIFY_BATCH_M]bool = [_]bool{false} ** MAX_VERIFY_BATCH_M,
-    is_forced_token: [MAX_VERIFY_BATCH_M]bool = [_]bool{false} ** MAX_VERIFY_BATCH_M,
-    total_m: usize = 0,
-    forced_len: usize = 0,
-    draft_len: usize = 0,
-    lm_head_start_row: usize = 0,
-    lm_head_rows: usize = 0,
-    draft_anchor_tok: i32 = 0,
-    is_terminal_forced: bool = false,
-
-    pub fn tokensSlice(self: *const ForcedRunSplicePlan) []const i32 {
-        return self.verify_tokens[0..self.total_m];
-    }
-
-    pub fn parentsSlice(self: *const ForcedRunSplicePlan) []const i8 {
-        return self.tree_parent[0..self.total_m];
-    }
-};
-
-/// Splices an interior deterministic forced run `[v*_0 .. v*_{r-1}]` between `anchor_tok`
-/// and speculative `draft_tokens` (drafted from `v*_{r-1}` when `r > 0`, else `anchor_tok`)
-/// into a single `M <= 64` verify batch.
-///
-/// Exact 0-KL invariant:
-/// - When `forced_run.len == 0` (`allowed > 1`), emits `[anchor_tok, draft_tokens...]`
-///   with `lm_head_start_row == 0` and `skip_lm_head` all `false` (100% baseline identical).
-/// - When `forced_run.len == r > 0` and not terminal:
-///   * Row `0` carries `anchor_tok` (`skip_lm_head[0] = true`, next token guaranteed `v*_0`).
-///   * Rows `1..r-1` carry `v*_0..v*_{r-2}` (`skip_lm_head[i] = true`, `is_forced_token[i] = true`).
-///   * Row `r` carries `v*_{r-1}` (`skip_lm_head[r] = false`, `is_forced_token[r] = true` -> first `lm_head` row).
-///   * Rows `r+1..r+k` carry up to `K_rem = m_cap - 1 - r` speculative drafts with parent links shifted by `+r`.
-/// - When `forced_run.is_terminal` is true, appends no drafts and marks `is_terminal_forced = true`.
-pub fn spliceForcedRunPrefix(
-    anchor_tok: i32,
-    forced_run: ForcedRunResult,
-    draft_tokens: []const i32,
-    draft_tree_parents: ?[]const i8,
-    max_batch_m: usize,
-) ForcedRunSplicePlan {
-    var plan = ForcedRunSplicePlan{
-        .draft_anchor_tok = anchor_tok,
-        .is_terminal_forced = forced_run.is_terminal,
-    };
-    const m_cap = @min(@max(max_batch_m, 1), MAX_VERIFY_BATCH_M);
-
-    // Row 0: root anchor token
-    plan.verify_tokens[0] = anchor_tok;
-    plan.tree_parent[0] = -1;
-    plan.is_forced_token[0] = false;
-
-    const max_forced_fit = m_cap - 1;
-    const forced_take = @min(forced_run.len, max_forced_fit);
-    for (0..forced_take) |i| {
-        const row = i + 1;
-        plan.verify_tokens[row] = forced_run.tokens[i];
-        plan.tree_parent[row] = @intCast(i);
-        plan.is_forced_token[row] = true;
-        // Row `i` deterministically predicts `forced_run.tokens[i]`, so row `i` skips lm_head.
-        plan.skip_lm_head[i] = true;
-    }
-
-    if (forced_take > 0) {
-        plan.draft_anchor_tok = forced_run.tokens[forced_take - 1];
-    }
-
-    var total: usize = 1 + forced_take;
-    var draft_take: usize = 0;
-
-    if (!forced_run.is_terminal and total < m_cap) {
-        const rem_slots = m_cap - total;
-        draft_take = @min(draft_tokens.len, rem_slots);
-        for (0..draft_take) |j| {
-            const row = total + j;
-            plan.verify_tokens[row] = draft_tokens[j];
-            plan.is_forced_token[row] = false;
-            plan.skip_lm_head[row] = false;
-            if (draft_tree_parents) |parents| {
-                if (j < parents.len and parents[j] >= 0) {
-                    const shifted: usize = forced_take + @as(usize, @intCast(parents[j]));
-                    plan.tree_parent[row] = if (shifted < row) @intCast(shifted) else @intCast(row - 1);
-                } else {
-                    plan.tree_parent[row] = @intCast(forced_take);
-                }
-            } else {
-                plan.tree_parent[row] = @intCast(row - 1);
-            }
-        }
-        total += draft_take;
-    }
-
-    plan.total_m = total;
-    plan.forced_len = forced_take;
-    plan.draft_len = draft_take;
-    plan.lm_head_start_row = forced_take;
-    plan.lm_head_rows = total - forced_take;
-    return plan;
-}
 
 // Response status codes (exact match to `NeutrGmRespStatus` in neutr_grammar_mailbox.cuh)
 pub const NEUTR_GM_STATUS_OK: u32 = 0;
@@ -1252,11 +1146,9 @@ pub const AsyncGrammarWorker = struct {
 
     // Hyper-Grammar zero-byte singleton sentinel toggle (default OFF; opt-in via
     // `NEUTR_HYPER_GRAMMAR_SINGLETON=1` or `setSingletonSentinelEnabled(true)`)
-    // and lock-free telemetry counters.
+    // and authoritative mailbox singleton sentinel telemetry counter.
     singleton_sentinel_enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    hyper_grammar_forced_tokens: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     hyper_grammar_singleton_sentinels: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    hyper_grammar_terminal_emits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     // Thread lifecycle atomics
     stop_requested: bool = false,
@@ -1516,12 +1408,14 @@ pub const AsyncGrammarWorker = struct {
         return self.singleton_sentinel_enabled.load(.acquire);
     }
 
-    /// Lock-free snapshot of Hyper-Grammar forced-run and singleton sentinel telemetry.
+    /// Lock-free snapshot of worker mailbox singleton sentinel telemetry.
+    /// Forced-token and terminal-emit counters are owned exclusively by the
+    /// emitting server layer to prevent probe-only or duplicate counting.
     pub fn readHyperGrammarTelemetry(self: *const AsyncGrammarWorker) HyperGrammarTelemetry {
         return .{
-            .hyper_grammar_forced_tokens = self.hyper_grammar_forced_tokens.load(.monotonic),
+            .hyper_grammar_forced_tokens = 0,
             .hyper_grammar_singleton_sentinels = self.hyper_grammar_singleton_sentinels.load(.monotonic),
-            .hyper_grammar_terminal_emits = self.hyper_grammar_terminal_emits.load(.monotonic),
+            .hyper_grammar_terminal_emits = 0,
         };
     }
 
@@ -1845,13 +1739,9 @@ pub const AsyncGrammarWorker = struct {
                             if (self.scratch_mask.len >= bw) {
                                 if (entry.eval.unrollForcedRun(self.allocator, self.vocab, req.max_run, self.scratch_mask[0..bw])) |unrolled| {
                                     run_res = unrolled;
-                                    if (run_res.len > 0) {
-                                        _ = self.hyper_grammar_forced_tokens.fetchAdd(@intCast(run_res.len), .monotonic);
-                                    }
                                     if (req.commit_if_terminal and run_res.is_terminal and run_res.len > 0) {
                                         self.applyCommittedCarryover(entry, run_res.slice());
                                         entry.finished = true;
-                                        _ = self.hyper_grammar_terminal_emits.fetchAdd(1, .monotonic);
                                     }
                                     ok = true;
                                 } else |_| {}
@@ -3569,7 +3459,7 @@ test "Hyper-Grammar: singleton sentinel encoding/decoding, zero-byte mailbox fas
     worker.stop();
 }
 
-test "Hyper-Grammar: forced-run unroller, interior spliceForcedRunPrefix, and terminal suffix instant emit on JSON tool calls" {
+test "Hyper-Grammar: forced-run unroller and terminal suffix commit on JSON tool calls (0-KL parity when allowed > 1)" {
     const alloc = std.testing.allocator;
     const slices = [_][]const u8{
         "<|eot|>", // 0 (EOS)
@@ -3614,16 +3504,7 @@ test "Hyper-Grammar: forced-run unroller, interior spliceForcedRunPrefix, and te
     try std.testing.expect(!run_stoch.is_terminal);
     try std.testing.expectEqual(@as(usize, 2), run_stoch.next_allowed_count);
 
-    // Splice with empty forced run preserves 0-KL baseline batch (lm_head_start_row == 0, zero rows skipped)
-    const base_plan = spliceForcedRunPrefix(1, run_stoch, &[_]i32{ 2, 4, 5 }, null, 64);
-    try std.testing.expectEqual(@as(usize, 4), base_plan.total_m);
-    try std.testing.expectEqual(@as(usize, 0), base_plan.forced_len);
-    try std.testing.expectEqual(@as(usize, 3), base_plan.draft_len);
-    try std.testing.expectEqual(@as(usize, 0), base_plan.lm_head_start_row);
-    try std.testing.expectEqual(@as(usize, 4), base_plan.lm_head_rows);
-    for (0..base_plan.total_m) |r| try std.testing.expect(!base_plan.skip_lm_head[r]);
-
-    // 2. Commit tool name token 2 (`read_file`) -> interior forced run extracts `", "input": {` + `"path": "` (2 forced tokens)!
+    // 2. Commit tool name token 2 (`read_file`) -> interior forced run extracts `", "input": {` + `"path": "` (2 forced tokens)
     try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 2));
     const run_mid = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, false);
     try std.testing.expectEqual(@as(usize, 2), run_mid.len);
@@ -3631,37 +3512,25 @@ test "Hyper-Grammar: forced-run unroller, interior spliceForcedRunPrefix, and te
     try std.testing.expect(!run_mid.is_terminal);
     try std.testing.expectEqual(@as(usize, 2), run_mid.next_allowed_count);
 
-    // Splice interior forced run into M <= 64 verify batch with speculative drafts `[6 ("foo.zig"), 8 ("\"}")] `
-    const mid_plan = spliceForcedRunPrefix(2, run_mid, &[_]i32{ 6, 8 }, null, 64);
-    try std.testing.expectEqual(@as(usize, 5), mid_plan.total_m);
-    try std.testing.expectEqual(@as(usize, 2), mid_plan.forced_len);
-    try std.testing.expectEqual(@as(usize, 2), mid_plan.draft_len);
-    try std.testing.expectEqual(@as(i32, 5), mid_plan.draft_anchor_tok);
-    try std.testing.expectEqualSlices(i32, &[_]i32{ 2, 4, 5, 6, 8 }, mid_plan.tokensSlice());
-    try std.testing.expectEqualSlices(i8, &[_]i8{ -1, 0, 1, 2, 3 }, mid_plan.parentsSlice());
-    // Rows 0 and 1 skip lm_head (outputs guaranteed 4 and 5); lm_head starts at row 2 (`"path": "`)!
-    try std.testing.expect(mid_plan.skip_lm_head[0]);
-    try std.testing.expect(mid_plan.skip_lm_head[1]);
-    try std.testing.expect(!mid_plan.skip_lm_head[2]);
-    try std.testing.expect(!mid_plan.skip_lm_head[3]);
-    try std.testing.expect(!mid_plan.skip_lm_head[4]);
-    try std.testing.expectEqual(@as(usize, 2), mid_plan.lm_head_start_row);
-    try std.testing.expectEqual(@as(usize, 3), mid_plan.lm_head_rows);
-
     // 3. Advance through interior forced run + argument `foo.zig` -> terminal forced suffix `"}`, `}\n`, `<|eot|>`!
     try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 4));
     try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 5));
     try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 6));
+
+    // Probe with commit_if_terminal=false does not mutate state; commit_if_terminal=true commits terminal suffix
+    const run_term_peek = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, false);
+    try std.testing.expect(run_term_peek.is_terminal);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 8, 9, 0 }, run_term_peek.slice());
 
     const run_term = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, true);
     try std.testing.expect(run_term.is_terminal);
     try std.testing.expectEqualSlices(i32, &[_]i32{ 8, 9, 0 }, run_term.slice());
     try std.testing.expectEqual(@as(usize, 0), run_term.next_allowed_count);
 
-    // Telemetry accurately tracked all forced tokens (1 + 2 + 3 = 6) and 1 terminal instant emit
+    // Non-emitting probes must never inflate worker forced_tokens/terminal_emits counters
     const tel = worker.readHyperGrammarTelemetry();
-    try std.testing.expectEqual(@as(u64, 6), tel.hyper_grammar_forced_tokens);
-    try std.testing.expectEqual(@as(u64, 1), tel.hyper_grammar_terminal_emits);
+    try std.testing.expectEqual(@as(u64, 0), tel.hyper_grammar_forced_tokens);
+    try std.testing.expectEqual(@as(u64, 0), tel.hyper_grammar_terminal_emits);
 
     worker.stop();
 }

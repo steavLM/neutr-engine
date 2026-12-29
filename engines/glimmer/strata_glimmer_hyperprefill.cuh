@@ -585,7 +585,7 @@ __device__ __forceinline__ void load_nvfp4_bc64_256thr(
 //   - SMEM = 32 KiB (s_K[64][128] + s_V[64][128]), 100% register-resident Q, 0 B spills!
 // -----------------------------------------------------------------------------
 template <bool EVICT_L2_FIRST = true>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 1)
 void k_tc_flash_prefill_global_multiq32(
     const __nv_bfloat16*             __restrict__ q,
     const __nv_bfloat16*             __restrict__ gate,
@@ -983,7 +983,7 @@ void k_hyperprefill_seal_block64_meta_nvfp4(
 //   SMEM = 32 KiB, 0 B register spills!
 // -----------------------------------------------------------------------------
 template <bool EVICT_L2_FIRST = true>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 1)
 void k_tc_flash_prefill_global_qsa4m_certified(
     const __nv_bfloat16*             __restrict__ q,
     const __nv_bfloat16*             __restrict__ gate,
@@ -1274,7 +1274,299 @@ void k_tc_flash_prefill_global_qsa4m_certified(
   glimmer_attn::pdl_launch_dependents();
 }
 
+// -----------------------------------------------------------------------------
+// Path 2 Kernel (:8086 ONLY): Certified Centroid-Radius GPU Block Selector
+//   Grid: dim3(kHkv), Block: 256 (0 B register spills!).
+//   Always keeps Anchor Sinks `[0..256)` (blocks 0..3) + Local Window 4096
+//   (last 64 blocks of history `[0..hist_end_tok)`), ranks distant sealed
+//   64-token blocks by provable Cauchy-Schwarz upper bound `u_c`, selects up to
+//   `sel_cap` blocks stopping early once worst-case omitted tail mass <= eps,
+//   and fails closed (`d_cnt_blk64[h_kv] = -1` -> exact dense fallback!) if
+//   `sel_cap` is insufficient to certify `<= epsilon_attn`!
+// -----------------------------------------------------------------------------
+static constexpr int32_t kQsaGpuSelCap = 256;  // Up to 256 x 64 = 16,384 selected historical tokens
+
+__global__ __launch_bounds__(256, 1)
+void k_hyperprefill_select_qsa4m_certified(
+    const __nv_bfloat16*            __restrict__ q_sel,          // [n_q_sel, kHq, kHd]
+    int32_t                                      n_q_sel,        // <= 64
+    const Block64CentroidRadiusF32* __restrict__ blk_meta,       // [kHkv, meta_blk_stride]
+    int32_t                                      meta_blk_stride,
+    int32_t                                      hist_end_tok,   // pos0 & ~63
+    float                                        attn_scale,
+    float                                        epsilon_attn,
+    int32_t                                      sel_cap,        // <= kQsaGpuSelCap
+    int32_t*                        __restrict__ d_sel_blk64,    // [kHkv, sel_cap]
+    int32_t*                        __restrict__ d_cnt_blk64) {  // [kHkv]
+  const int32_t h_kv = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid  = static_cast<int32_t>(threadIdx.x);
+  if (h_kv >= kHkv) return;
+
+  const int32_t n_blocks = min(hist_end_tok >> 6, meta_blk_stride);
+  const int32_t eff_cap  = min(sel_cap, kQsaGpuSelCap);
+  if (n_q_sel <= 0 || n_blocks <= 0 || eff_cap <= 0) {
+    if (tid == 0) d_cnt_blk64[h_kv] = -1;
+    return;
+  }
+
+  const int32_t sink_blks = (kQsaSinkTokens + kQsaBlockSize - 1) >> 6;  // 4
+  const int32_t loc_beg_b = max(0, (hist_end_tok - kQsaLocalWindow) >> 6);
+  const int32_t n_mand    = (loc_beg_b <= sink_blks) ? n_blocks : (sink_blks + (n_blocks - loc_beg_b));
+  if (n_mand >= n_blocks || n_mand > eff_cap) {
+    // History fits completely in mandatory sinks + local window (or exceeds cap) -> dense exact!
+    if (tid == 0) d_cnt_blk64[h_kv] = -1;
+    return;
+  }
+
+  __shared__ float   s_mean_q[kHd];
+  __shared__ float   s_red[8];
+  __shared__ float   s_delta_q;
+  __shared__ float   s_rho_b;
+  __shared__ float   s_top_u[kQsaGpuSelCap];
+  __shared__ int32_t s_top_id[kQsaGpuSelCap];
+  __shared__ float   s_mand_lb;
+  __shared__ double  s_rem_mass;
+  __shared__ int32_t s_n_sel;
+
+  const int32_t wid  = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n_tot_q = n_q_sel * kGqaRatio;
+
+  // 1. Compute mean query vector \bar{q}_b across all (n_q_sel x kGqaRatio) queries for this h_kv
+  if (tid < kHd) {
+    float acc = 0.0f;
+    for (int32_t qi = 0; qi < n_q_sel; ++qi) {
+      for (int32_t g = 0; g < kGqaRatio; ++g) {
+        const int32_t hq = h_kv * kGqaRatio + g;
+        acc += __bfloat162float(__ldg(q_sel + (static_cast<size_t>(qi) * kHq + hq) * kHd + tid));
+      }
+    }
+    s_mean_q[tid] = acc / static_cast<float>(n_tot_q);
+  }
+  __syncthreads();
+
+  // 2. Compute exact delta_q = max ||q - \bar{q}_b||_2 and rho_b = max ||q||_2
+  float loc_dq = 0.0f;
+  float loc_rq = 0.0f;
+  for (int32_t idx = tid; idx < n_tot_q; idx += 256) {
+    const int32_t qi = idx / kGqaRatio;
+    const int32_t hq = h_kv * kGqaRatio + (idx % kGqaRatio);
+    const __nv_bfloat16* qr = q_sel + (static_cast<size_t>(qi) * kHq + hq) * kHd;
+    float d2 = 0.0f, q2 = 0.0f;
+    for (int32_t d = 0; d < kHd; ++d) {
+      const float qv = __bfloat162float(__ldg(qr + d));
+      const float dv = qv - s_mean_q[d];
+      d2 = fmaf(dv, dv, d2);
+      q2 = fmaf(qv, qv, q2);
+    }
+    if (d2 > loc_dq) loc_dq = d2;
+    if (q2 > loc_rq) loc_rq = q2;
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    loc_dq = fmaxf(loc_dq, __shfl_xor_sync(0xFFFFFFFFu, loc_dq, off));
+    loc_rq = fmaxf(loc_rq, __shfl_xor_sync(0xFFFFFFFFu, loc_rq, off));
+  }
+  if (lane == 0) s_red[wid] = loc_dq;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? s_red[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    if (lane == 0) s_delta_q = sqrtf(v);
+  }
+  __syncthreads();
+  if (lane == 0) s_red[wid] = loc_rq;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? s_red[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    if (lane == 0) s_rho_b = sqrtf(v);
+  }
+  __syncthreads();
+
+  const float delta_q = s_delta_q;
+  const float rho_b   = s_rho_b;
+  const Block64CentroidRadiusF32* meta_row =
+      blk_meta + static_cast<size_t>(h_kv) * static_cast<size_t>(meta_blk_stride);
+
+  // 3. Lower bound on mandatory denominator anchor logit:
+  //    min_{q, k in c} q^T k >= \bar{q}^T \bar{K}_c - delta_q * ||\bar{K}_c||_2 - rho_b * r_c
+  float my_mand_lb = -1.0e30f;
+  for (int32_t c = tid; c < n_blocks; c += 256) {
+    if (c < sink_blks || c >= loc_beg_b) {
+      const Block64CentroidRadiusF32& b = meta_row[c];
+      float dot = 0.0f;
+      for (int32_t d = 0; d < kHd; ++d) dot = fmaf(s_mean_q[d], b.centroid[d], dot);
+      const float lb = attn_scale * (dot - delta_q * b.centroid_norm - rho_b * b.radius);
+      if (lb > my_mand_lb) my_mand_lb = lb;
+    }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    my_mand_lb = fmaxf(my_mand_lb, __shfl_xor_sync(0xFFFFFFFFu, my_mand_lb, off));
+  }
+  if (lane == 0) s_red[wid] = my_mand_lb;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? s_red[lane] : -1.0e30f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    if (lane == 0) s_mand_lb = v;
+  }
+  __syncthreads();
+
+  // 4. Select distant blocks up to `dist_budget = eff_cap - n_mand` using exact Cauchy-Schwarz
+  //    upper bound `u_c`; accumulate omitted mass upper bound relative to `mand_lb`!
+  const int32_t dist_budget = eff_cap - n_mand;
+  if (tid == 0) {
+    const float mand_lb = s_mand_lb;
+    int32_t kept_dist   = 0;
+    double  rem_mass    = 0.0;
+    // Maintain a min-heap / sorted top-`dist_budget` buffer in SMEM for distant blocks [sink_blks .. loc_beg_b)
+    for (int32_t c = sink_blks; c < loc_beg_b; ++c) {
+      const Block64CentroidRadiusF32& b = meta_row[c];
+      float dot = 0.0f;
+      for (int32_t d = 0; d < kHd; ++d) dot = fmaf(s_mean_q[d], b.centroid[d], dot);
+      const float uc = attn_scale * (dot + delta_q * b.centroid_norm + rho_b * b.radius);
+      if (kept_dist < dist_budget) {
+        s_top_u[kept_dist]  = uc;
+        s_top_id[kept_dist] = c;
+        ++kept_dist;
+      } else if (dist_budget > 0) {
+        int32_t min_i = 0;
+        float   min_u = s_top_u[0];
+        for (int32_t i = 1; i < dist_budget; ++i) {
+          if (s_top_u[i] < min_u) { min_u = s_top_u[i]; min_i = i; }
+        }
+        if (uc > min_u) {
+          const double diff = static_cast<double>(min_u) - static_cast<double>(mand_lb);
+          rem_mass += (diff > -700.0) ? (static_cast<double>(kQsaBlockSize) * exp(min(diff, 80.0))) : 0.0;
+          s_top_u[min_i]  = uc;
+          s_top_id[min_i] = c;
+        } else {
+          const double diff = static_cast<double>(uc) - static_cast<double>(mand_lb);
+          rem_mass += (diff > -700.0) ? (static_cast<double>(kQsaBlockSize) * exp(min(diff, 80.0))) : 0.0;
+        }
+      } else {
+        const double diff = static_cast<double>(uc) - static_cast<double>(mand_lb);
+        rem_mass += (diff > -700.0) ? (static_cast<double>(kQsaBlockSize) * exp(min(diff, 80.0))) : 0.0;
+      }
+    }
+
+    // Worst-case denominator mass from mandatory blocks >= kQsaBlockSize * exp(mand_lb)
+    // => tail_ub = rem_mass / (kQsaBlockSize + rem_mass) <= epsilon_attn!
+    const double tail_ub = rem_mass / (static_cast<double>(kQsaBlockSize) + rem_mass);
+    if (tail_ub > static_cast<double>(epsilon_attn)) {
+      // Fail closed to exact dense prefill (`-1`) if `sel_cap` cannot certify `<= epsilon_attn`!
+      s_n_sel = -1;
+    } else {
+      int32_t* out_row = d_sel_blk64 + static_cast<size_t>(h_kv) * static_cast<size_t>(sel_cap);
+      int32_t w = 0;
+      for (int32_t c = 0; c < sink_blks; ++c) out_row[w++] = c;
+      for (int32_t i = 0; i < kept_dist; ++i) out_row[w++] = s_top_id[i];
+      for (int32_t c = loc_beg_b; c < n_blocks; ++c) out_row[w++] = c;
+      s_n_sel = w;
+    }
+    s_rem_mass = rem_mass;
+    (void)s_rem_mass;
+    d_cnt_blk64[h_kv] = s_n_sel;
+  }
+}
+
 }  // namespace cuda_detail
+
+// Pre-allocated opt-in workspace for Path 2 certified QSA-4M prefill (0 B VRAM when default OFF!)
+struct HyperPrefillQsa4MWorkspace {
+  static constexpr int32_t kNumGlobLayers = 13;
+  static constexpr int32_t kSel64Cap      = cuda_detail::kQsaGpuSelCap;
+
+  Block64CentroidRadiusF32* d_blk64_meta = nullptr;  // [max_slots, kNumGlobLayers, kHkv, max_blk64]
+  int32_t*                  d_sel_blk64  = nullptr;  // [kHkv, kSel64Cap]
+  int32_t*                  d_cnt_blk64  = nullptr;  // [kHkv]
+  int32_t                   max_slots    = 0;
+  int32_t                   max_blk64    = 0;
+  bool                      ready        = false;
+
+  bool init(int32_t slots, int32_t max_ctx) {
+    destroy();
+    if (slots <= 0 || max_ctx < kQsaBlockSize) return false;
+    max_slots = slots;
+    // Cap per-slot metadata table cleanly to <= 4096 blocks (262,144 tokens)
+    max_blk64 = std::min<int32_t>(4096, (max_ctx + kQsaBlockSize - 1) >> 6);
+    const size_t n_meta =
+        static_cast<size_t>(max_slots) * static_cast<size_t>(kNumGlobLayers) *
+        static_cast<size_t>(kHkv) * static_cast<size_t>(max_blk64);
+    if (cudaMalloc(&d_blk64_meta, n_meta * sizeof(Block64CentroidRadiusF32)) != cudaSuccess ||
+        cudaMalloc(&d_sel_blk64, static_cast<size_t>(kHkv) * static_cast<size_t>(kSel64Cap) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_cnt_blk64, static_cast<size_t>(kHkv) * sizeof(int32_t)) != cudaSuccess) {
+      destroy();
+      return false;
+    }
+    (void)cudaMemset(d_blk64_meta, 0, n_meta * sizeof(Block64CentroidRadiusF32));
+    ready = true;
+    return true;
+  }
+
+  void destroy() noexcept {
+    if (d_blk64_meta) { (void)cudaFree(d_blk64_meta); d_blk64_meta = nullptr; }
+    if (d_sel_blk64)  { (void)cudaFree(d_sel_blk64);  d_sel_blk64  = nullptr; }
+    if (d_cnt_blk64)  { (void)cudaFree(d_cnt_blk64);  d_cnt_blk64  = nullptr; }
+    max_slots = 0;
+    max_blk64 = 0;
+    ready     = false;
+  }
+
+  ~HyperPrefillQsa4MWorkspace() { destroy(); }
+  HyperPrefillQsa4MWorkspace() = default;
+  HyperPrefillQsa4MWorkspace(const HyperPrefillQsa4MWorkspace&) = delete;
+  HyperPrefillQsa4MWorkspace& operator=(const HyperPrefillQsa4MWorkspace&) = delete;
+
+  inline Block64CentroidRadiusF32* layer_meta_ptr(int32_t slot_id, int32_t g_idx) const noexcept {
+    const size_t layer_stride = static_cast<size_t>(kHkv) * static_cast<size_t>(max_blk64);
+    const size_t slot_stride  = static_cast<size_t>(kNumGlobLayers) * layer_stride;
+    return d_blk64_meta + static_cast<size_t>(slot_id) * slot_stride +
+           static_cast<size_t>(g_idx) * layer_stride;
+  }
+
+  void seal_layer_nvfp4(
+      const glimmer_attn::NVFP4Block16KV* nv_blks,
+      int32_t slot_id,
+      int32_t g_idx,
+      int32_t pos0_host,
+      int32_t append_len,
+      int32_t total_valid_tokens,
+      cudaStream_t stream) const {
+    if (!ready || nv_blks == nullptr || slot_id < 0 || slot_id >= max_slots ||
+        g_idx < 0 || g_idx >= kNumGlobLayers || append_len <= 0) {
+      return;
+    }
+    const int32_t blk_beg = std::max<int32_t>(0, pos0_host >> 6);
+    const int32_t blk_end = std::min<int32_t>(max_blk64, (total_valid_tokens + kQsaBlockSize - 1) >> 6);
+    const int32_t n_blks  = blk_end - blk_beg;
+    if (n_blks <= 0) return;
+    cuda_detail::k_hyperprefill_seal_block64_meta_nvfp4
+        <<<dim3(static_cast<unsigned>(n_blks), static_cast<unsigned>(kHkv)), 128u, 0, stream>>>(
+            nv_blks, blk_beg, n_blks, total_valid_tokens, max_blk64,
+            layer_meta_ptr(slot_id, g_idx));
+  }
+
+  void select_layer(
+      const __nv_bfloat16* d_q_sel,
+      int32_t n_q_sel,
+      int32_t slot_id,
+      int32_t g_idx,
+      int32_t hist_end_tok,
+      float attn_scale,
+      float epsilon_attn,
+      cudaStream_t stream) const {
+    if (!ready || slot_id < 0 || slot_id >= max_slots || g_idx < 0 || g_idx >= kNumGlobLayers) return;
+    cuda_detail::k_hyperprefill_select_qsa4m_certified<<<static_cast<unsigned>(kHkv), 256u, 0, stream>>>(
+        d_q_sel, n_q_sel, layer_meta_ptr(slot_id, g_idx), max_blk64,
+        hist_end_tok, attn_scale, epsilon_attn, kSel64Cap, d_sel_blk64, d_cnt_blk64);
+  }
+};
 
 static inline void launch_glimmer_tc_flash_prefill_global_multiq32(
     const __nv_bfloat16* q,

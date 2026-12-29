@@ -673,45 +673,58 @@ struct ULoopSchedule {
 
   ULoopPattern pattern() const {
     if (widths.empty()) return ULoopPattern::Backbone;
-    std::vector<int> full;
-    full.reserve(widths.size() + 1);
-    full.push_back(core_width());
-    for (int w : widths) full.push_back(w);
-    bool all_eq = true;
-    for (size_t i = 1; i < full.size(); ++i) {
-      if (full[i] != full[0]) all_eq = false;
+    const int cw = core_width();
+    bool all_core = true;
+    for (int w : widths) {
+      if (w != cw) {
+        all_core = false;
+        break;
+      }
     }
-    if (all_eq) return ULoopPattern::Uniform;
+    if (all_core) return ULoopPattern::Uniform;
+    if (widths.size() == 1) {
+      return (widths[0] < cw) ? ULoopPattern::Contracting : ULoopPattern::Expanding;
+    }
+    bool all_eq = true;
+    for (size_t i = 1; i < widths.size(); ++i) {
+      if (widths[i] != widths[0]) {
+        all_eq = false;
+        break;
+      }
+    }
+    if (all_eq) {
+      return (widths[0] < cw) ? ULoopPattern::Contracting : ULoopPattern::Expanding;
+    }
     bool non_inc = true, non_dec = true;
-    for (size_t i = 1; i < full.size(); ++i) {
-      if (full[i] > full[i - 1]) non_inc = false;
-      if (full[i] < full[i - 1]) non_dec = false;
+    for (size_t i = 1; i < widths.size(); ++i) {
+      if (widths[i] > widths[i - 1]) non_inc = false;
+      if (widths[i] < widths[i - 1]) non_dec = false;
     }
     if (non_inc) return ULoopPattern::Contracting;
     if (non_dec) return ULoopPattern::Expanding;
-    // Check single valley (contract-then-expand) vs single peak
+    // Check single valley (contract-then-expand) vs single peak (expand-then-contract)
     size_t min_idx = 0;
-    for (size_t i = 1; i < full.size(); ++i) {
-      if (full[i] < full[min_idx]) min_idx = i;
+    for (size_t i = 1; i < widths.size(); ++i) {
+      if (widths[i] < widths[min_idx]) min_idx = i;
     }
-    bool valley = (min_idx > 0 && min_idx + 1 < full.size());
+    bool valley = (min_idx > 0 && min_idx + 1 < widths.size());
     for (size_t i = 1; valley && i <= min_idx; ++i) {
-      if (full[i] > full[i - 1]) valley = false;
+      if (widths[i] > widths[i - 1]) valley = false;
     }
-    for (size_t i = min_idx + 1; valley && i < full.size(); ++i) {
-      if (full[i] < full[i - 1]) valley = false;
+    for (size_t i = min_idx + 1; valley && i < widths.size(); ++i) {
+      if (widths[i] < widths[i - 1]) valley = false;
     }
     if (valley) return ULoopPattern::ContractThenExpand;
     size_t max_idx = 0;
-    for (size_t i = 1; i < full.size(); ++i) {
-      if (full[i] > full[max_idx]) max_idx = i;
+    for (size_t i = 1; i < widths.size(); ++i) {
+      if (widths[i] > widths[max_idx]) max_idx = i;
     }
-    bool peak = (max_idx > 0 && max_idx + 1 < full.size());
+    bool peak = (max_idx > 0 && max_idx + 1 < widths.size());
     for (size_t i = 1; peak && i <= max_idx; ++i) {
-      if (full[i] < full[i - 1]) peak = false;
+      if (widths[i] < widths[i - 1]) peak = false;
     }
-    for (size_t i = max_idx + 1; peak && i < full.size(); ++i) {
-      if (full[i] > full[i - 1]) peak = false;
+    for (size_t i = max_idx + 1; peak && i < widths.size(); ++i) {
+      if (widths[i] > widths[i - 1]) peak = false;
     }
     if (peak) return ULoopPattern::ExpandThenContract;
     return ULoopPattern::NonMonotonic;
@@ -1747,10 +1760,17 @@ inline LoopKVPlan solve_loopkv_knapsack_dp(const LoopKVByteModel& model,
                                            double max_stored_kib = std::numeric_limits<double>::infinity()) {
   LoopKVPlan plan;
   plan.model = model;
+  plan.feasible = false;
+  if (model.num_loops < 1 || model.num_layers < 1 ||
+      model.n_kv_heads < 1 || model.head_dim < 1 || model.group_size < 1 ||
+      !std::isfinite(max_damage) || max_damage < 0.0 ||
+      std::isnan(max_stored_kib) || max_stored_kib < 0.0) {
+    return plan;
+  }
   plan.kivi4_stored_kib = model.uniform_kivi4_stored_kib();
   const int T = model.num_loops;
   const int L = model.num_layers;
-  const size_t total_cells = static_cast<size_t>(T * L);
+  const size_t total_cells = static_cast<size_t>(T) * static_cast<size_t>(L);
   plan.cell_modes.assign(total_cells, LoopKVMode::Int4);
 
   // Organize profiles by (loop, layer)
@@ -1862,10 +1882,10 @@ inline LoopKVPlan solve_loopkv_knapsack_dp(const LoopKVByteModel& model,
       const double free_dmg = dp_cur[n2 * stride + ns];
       if (!std::isfinite(free_dmg)) continue;
       const double tot_dmg = base_damage + free_dmg;
-      if (tot_dmg > max_damage + 1e-12) continue;
+      if (!(tot_dmg <= max_damage + 1e-12)) continue;
       const size_t n4 = N - n2 - ns;
       const double tot_stored = base_stored + static_cast<double>(n4) * s4 + static_cast<double>(n2) * s2;
-      if (tot_stored > max_stored_kib + 1e-9) continue;
+      if (!(tot_stored <= max_stored_kib + 1e-9)) continue;
       const double tot_read = base_read + static_cast<double>(n4 + ns) * r4 + static_cast<double>(n2) * r2;
 
       const bool better =
@@ -3205,9 +3225,12 @@ struct DraftPortAffineMapper {
       const Matrix& Z,
       const std::vector<double>& lambda_grid = {1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0},
       double val_fraction = 0.2) {
+    if (lambda_grid.empty()) {
+      return fit_ridge_fixed(X, Z, 1e-4);
+    }
     const size_t M = X.cols;
     const size_t n_val = std::max<size_t>(1, static_cast<size_t>(std::llround(M * val_fraction)));
-    if (M <= n_val + 1) return fit_ridge_fixed(X, Z, lambda_grid.empty() ? 1e-4 : lambda_grid[0]);
+    if (M <= n_val + 1) return fit_ridge_fixed(X, Z, lambda_grid.front());
     const size_t n_tr = M - n_val;
 
     Matrix X_tr(X.rows, n_tr, 0.0), Z_tr(Z.rows, n_tr, 0.0);

@@ -2,6 +2,7 @@
 // Included in order by engines/common/ggml_quant_kernels.cuh.
 #pragma once
 
+#include "../strata_arch_macros.h"
 #include "../strata_env.h"
 #if defined(__CUDACC__) && !STRATA_IS_HIP_AMD_ENABLED
 #include "../neutr_nvfp4_precision_kernels.cuh"
@@ -1523,8 +1524,11 @@ static inline void dispatch_gemm_q8_1_cuda(
   // Opt-in ResServe M-Ext decode precision recovery for raw GGML_NVFP4 (STRATA_RESSERVE_MEXT=1, default OFF).
   if (strata_resserve_mext_enabled() && m.qtype == GGML_NVFP4 && m.p6_dense_active == 0u &&
       M >= 1 && M <= 16 && (m.cols & 15) == 0 && m.cols >= 128 &&
-      x_f32 != nullptr && d_fp16_x != nullptr && !x_is_bf16 && !x_is_f16 && !out_f16 &&
-      (reinterpret_cast<uintptr_t>(m.ptr) & 7u) == 0u && (m.row_bytes & 7) == 0) {
+      x_f32 != nullptr && !skip_x_conv && d_fp16_x != nullptr &&
+      reinterpret_cast<const void*>(d_fp16_x) != reinterpret_cast<const void*>(x_f32) &&
+      !x_is_bf16 && !x_is_f16 && !out_f16 &&
+      (reinterpret_cast<uintptr_t>(m.ptr) & 7u) == 0u &&
+      (reinterpret_cast<uintptr_t>(d_fp16_x) & 7u) == 0u && (m.row_bytes & 7) == 0) {
     const size_t scratch_b = static_cast<size_t>(M) * static_cast<size_t>(m.cols) * sizeof(__half);
     if (neutr::nvfp4::cuda::launch_resserve_ggml_nvfp4_gemv(
             x_f32, m.ptr, m.row_bytes, m.uniform_s2, y,
@@ -1532,18 +1536,20 @@ static inline void dispatch_gemm_q8_1_cuda(
       return;
     }
   }
-  // Opt-in Blackwell 1-wave TMA 2-D Split-K BF16 decode GEMM (STRATA_TMA_SPLITK_REDUCE=1, default OFF, KL0-guarded).
+  // Opt-in 1-wave Split-K BF16 decode GEMM (STRATA_TMA_SPLITK_REDUCE=1 auto TMA/2-stage, =2 deterministic 2-stage; default OFF).
   if (m.qtype == GGML_BF16 && m.p5_bf16_active == 0u &&
       M >= 1 && M <= 16 && m.rows >= 64 && (m.rows & 3) == 0 && m.cols >= 512 &&
       m.row_bytes == m.cols * 2 && scale == 1.0f && !out_f16 && !x_is_f16 &&
       x_f32 != nullptr && (reinterpret_cast<uintptr_t>(y) & 15u) == 0u) {
     const auto pol = strata_tma_splitk_policy();
-    if (pol.resolve_mode(strata::blackwell_tma_splitk::device_supports_tma_reduce()) ==
-        strata::blackwell_tma_splitk::SplitKReduceMode::TMA_2D_REDUCE_ADD) {
+    if (pol.is_enabled_via_env()) {
+      const bool tma_hw = strata::blackwell_tma_splitk::device_supports_tma_reduce();
+      const auto mode   = pol.resolve_mode(tma_hw);
       const __nv_bfloat16* x_bf16 = nullptr;
       if (x_is_bf16) {
         x_bf16 = reinterpret_cast<const __nv_bfloat16*>(x_f32);
-      } else if (M <= 11 && m.rows < 65536 && d_fp16_x != nullptr &&
+      } else if (!skip_x_conv && M <= 11 && m.rows < 65536 && d_fp16_x != nullptr &&
+                 reinterpret_cast<const void*>(d_fp16_x) != reinterpret_cast<const void*>(x_f32) &&
                  (reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u &&
                  (reinterpret_cast<uintptr_t>(d_fp16_x) & 15u) == 0u) {
         auto* dst_bf16 = reinterpret_cast<__nv_bfloat16*>(d_fp16_x);
@@ -1553,11 +1559,32 @@ static inline void dispatch_gemm_q8_1_cuda(
             x_f32, dst_bf16, mk);
         x_bf16 = dst_bf16;
       }
-      if (x_bf16 != nullptr &&
-          strata::blackwell_tma_splitk::launch_splitk_gemm<__nv_bfloat16>(
-              x_bf16, reinterpret_cast<const __nv_bfloat16*>(m.ptr),
-              nullptr, y, nullptr, M, m.rows, m.cols, pol, stream) == cudaSuccess) {
-        return;
+      if (x_bf16 != nullptr) {
+        float* d_partials_ws = nullptr;
+        bool can_launch = (mode == strata::blackwell_tma_splitk::SplitKReduceMode::TMA_2D_REDUCE_ADD);
+        if (!can_launch) {
+          const int32_t sm_cnt  = strata::blackwell_tma_splitk::query_device_sm_count();
+          const int32_t split_k = strata::blackwell_tma_splitk::choose_1wave_split_k(M, m.rows, m.cols, sm_cnt);
+          const size_t  req_ws  = strata::blackwell_tma_splitk::required_workspace_bytes(
+              M, m.rows, split_k, strata::blackwell_tma_splitk::SplitKReduceMode::DETERMINISTIC_TWO_STAGE);
+          const size_t  max_ws  = static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols) * sizeof(__half);
+          if (req_ws == 0u) {
+            can_launch = true;
+          } else if (d_fp16_w != nullptr && req_ws <= max_ws &&
+                     d_fp16_w != d_fp16_x &&
+                     reinterpret_cast<const void*>(d_fp16_w) != reinterpret_cast<const void*>(x_f32) &&
+                     reinterpret_cast<const void*>(d_fp16_w) != reinterpret_cast<const void*>(m.ptr) &&
+                     reinterpret_cast<const void*>(d_fp16_w) != reinterpret_cast<const void*>(y)) {
+            d_partials_ws = reinterpret_cast<float*>(d_fp16_w);
+            can_launch = true;
+          }
+        }
+        if (can_launch &&
+            strata::blackwell_tma_splitk::launch_splitk_gemm<__nv_bfloat16>(
+                x_bf16, reinterpret_cast<const __nv_bfloat16*>(m.ptr),
+                nullptr, y, d_partials_ws, M, m.rows, m.cols, pol, stream) == cudaSuccess) {
+          return;
+        }
       }
     }
   }

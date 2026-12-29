@@ -454,6 +454,11 @@ GLIMMER_API int32_t glimmer_telemetry(
     const GlimmerHandle* h,
     GlimmerTelemetry* out);
 
+GLIMMER_API int32_t glimmer_gpu_mem_info(
+    const GlimmerHandle* h,
+    uint64_t* out_free_bytes,
+    uint64_t* out_total_bytes);
+
 GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h);
 
 /* ============================================================================

@@ -258,10 +258,10 @@ struct GlimmerDeviceProfile {
   }
 };
 
-inline const GlimmerDeviceProfile& glimmer_device_profile(int32_t dev_id = -1) noexcept {
-  static std::mutex          s_mu;
+inline GlimmerDeviceProfile& glimmer_device_profile_mutable(int32_t dev_id = -1) noexcept {
+  static std::mutex           s_mu;
   static GlimmerDeviceProfile s_cache[kMaxCachedDevices]{};
-  static std::atomic<bool>   s_ready[kMaxCachedDevices]{};
+  static std::atomic<bool>    s_ready[kMaxCachedDevices]{};
 
   int32_t d = dev_id;
   if (d < 0) {
@@ -325,6 +325,21 @@ inline const GlimmerDeviceProfile& glimmer_device_profile(int32_t dev_id = -1) n
   s_cache[d] = p;
   s_ready[d].store(true, std::memory_order_release);
   return s_cache[d];
+}
+
+inline const GlimmerDeviceProfile& glimmer_device_profile(int32_t dev_id = -1) noexcept {
+  return glimmer_device_profile_mutable(dev_id);
+}
+
+// P1-7: Clamp cached `num_sms` to the active Green Context / Locality Domain SM quota so
+// every Glimmer grid sizer (fused LM-head, 0-KL online/WarpPDA, Hyper-LMHead, DFlash-2,
+// Stream-K, PDL attention, mixed-batch, Wave9) respects `effective_sms` automatically.
+inline void set_sm_quota_override(int32_t dev_id, int32_t effective_sms) noexcept {
+  if (effective_sms <= 0) return;
+  GlimmerDeviceProfile& p = glimmer_device_profile_mutable(dev_id);
+  if (effective_sms < p.num_sms) {
+    p.num_sms = effective_sms;
+  }
 }
 
 }  // namespace glimmer_hw

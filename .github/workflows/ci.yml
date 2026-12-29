@@ -69,6 +69,7 @@ jobs:
           python3 tools/factorize_shared_basis_moe.py --self-test
           python3 tools/build_glimmer_photon_ghf1.py --self-test
           python3 tests/qwen/test_pack_qwen38_nvfp4.py
+          python3 -m unittest tests/qwen/test_moe_input_scales.py -v
 
       - name: Host C++20 conditional loop graph unit tests
         run: |

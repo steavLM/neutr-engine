@@ -751,8 +751,6 @@ pub const CliOptions = struct {
     moe_union_cap_per_req: i32 = 18,
     moe_union_cap_max: i32 = 64,
     vision_mode: eng_mod.VisionMode = .dynamic,
-    vision_budget: vision_mod.VisionBudget = .full,
-    vision_budget_set: bool = false,
     vision_cache_mb: i32 = 0,
     vision_required: bool = false,
     vision_dir_override: []const u8 = "",
@@ -811,11 +809,6 @@ pub const CliOptions = struct {
             http_common.envStr("STRATA_VISION_MODE"),
             http_common.envStr("STRATA_VISION_DYNAMIC"),
         );
-        if (http_common.envStr("NEUTR_VISION_BUDGET")) |raw_vb| {
-            if (vision_mod.VisionBudget.parse(raw_vb)) |vb| {
-                opts.vision_budget = vb;
-            }
-        }
         opts.video_max_tokens = resolveDefaultVideoMaxTokens(http_common.envStr("STRATA_VIDEO_MAX_TOKENS"));
         const env_vcache_mb = http_common.envI32("NEUTR_VISION_CACHE_MB", 0);
         if (env_vcache_mb >= 0 and env_vcache_mb <= 16384) {
@@ -971,7 +964,6 @@ pub fn printHelp() void {
             "  --thinking-temp, --thinking-temperature <f64> | --phase-aware-sampling\n" ++
             "  --thinking-cool-after <n> | --think-converge | --no-think-converge\n" ++
             "  --vision | --no-vision | --vision-mode dynamic|resident|off | --vision-dir <dir>\n" ++
-            "  --vision-budget full|reflexive        Hyper-ViT post-adapter token budget (default: full = 0-bit diff, env: NEUTR_VISION_BUDGET)\n" ++
             "  --vision-cache-mb <0..16384>          Host-RAM SHA-256 VisionCache MiB (default: 0 = off, 0 B GPU VRAM)\n" ++
             "  --vision-max-pixels 4194304 | --video-max-tokens 12288 | --vision-allow-file-uri\n" ++
             "  --board-embed-url <url> [--board-embed-key-file <path>] [--board-embed-model bge-small-en-v1.5]\n\n" ++
@@ -1618,13 +1610,6 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
                     return error.InvalidArgument;
                 };
             if (opts.vision_mode == .off) opts.vision_required = false;
-        } else if (std.mem.eql(u8, a, "--vision-budget")) {
-            const raw_vb = try nextArgVal(args, &i);
-            opts.vision_budget = vision_mod.VisionBudget.parse(raw_vb) orelse {
-                if (!builtin.is_test) std.log.err("Invalid --vision-budget '{s}': expected full or reflexive", .{raw_vb});
-                return error.InvalidArgument;
-            };
-            opts.vision_budget_set = true;
         } else if (std.mem.eql(u8, a, "--vision")) {
             opts.vision_required = true;
             if (opts.vision_mode == .off) opts.vision_mode = .dynamic;
@@ -2743,36 +2728,6 @@ test "parseCliArgs parses and validates lossless KV codec & async grammar flags,
         var opts = CliOptions.init(alloc);
         defer opts.deinit();
         const argv = [_][]const u8{ "strata-openai-server", "--async-grammar", bad_ag };
-        try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
-    }
-}
-
-test "parseCliArgs parses and validates --vision-budget (Hyper-ViT full|reflexive)" {
-    const alloc = std.testing.allocator;
-    {
-        var opts = CliOptions.init(alloc);
-        defer opts.deinit();
-        // Default MUST be `.full` (0-bit diff baseline)
-        try std.testing.expectEqual(vision_mod.VisionBudget.full, opts.vision_budget);
-        try std.testing.expect(!opts.vision_budget_set);
-
-        const argv = [_][]const u8{ "strata-openai-server", "--vision-budget", "reflexive" };
-        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
-        try std.testing.expectEqual(vision_mod.VisionBudget.reflexive, opts.vision_budget);
-        try std.testing.expect(opts.vision_budget_set);
-    }
-    {
-        var opts = CliOptions.init(alloc);
-        defer opts.deinit();
-        const argv = [_][]const u8{ "strata-openai-server", "--vision-budget", "full" };
-        try std.testing.expect(try parseCliArgs(alloc, &argv, &opts));
-        try std.testing.expectEqual(vision_mod.VisionBudget.full, opts.vision_budget);
-        try std.testing.expect(opts.vision_budget_set);
-    }
-    for ([_][]const u8{ "", "auto", "fast", "lossy", "1" }) |bad_vb| {
-        var opts = CliOptions.init(alloc);
-        defer opts.deinit();
-        const argv = [_][]const u8{ "strata-openai-server", "--vision-budget", bad_vb };
         try std.testing.expectError(error.InvalidArgument, parseCliArgs(alloc, &argv, &opts));
     }
 }

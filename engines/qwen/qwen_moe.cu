@@ -2543,7 +2543,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         else if (M <= 24) launch_sh_h(std::integral_constant<int, 3>{}, 1);
         else if (M <= 32) launch_sh_h(std::integral_constant<int, 4>{}, 1);
         else if (M <= 40) launch_sh_h(std::integral_constant<int, 5>{}, 1);
-        else if (strata_cuda_num_sms() >= 80) launch_sh_h(std::integral_constant<int, 4>{}, (M + 31) / 32);
+        else if (strata_qwen_effective_num_sms() >= 80) launch_sh_h(std::integral_constant<int, 4>{}, (M + 31) / 32);
         else              launch_sh_h(std::integral_constant<int, 3>{}, (M + 23) / 24);
         if (fg) gate_fused = true;
         dispatch_multi_nvfp4_f16in_cuda(&L.ffn_down_shexp, d_shexp_out, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, act_h, M, 1.0f, s);
@@ -4613,7 +4613,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             } else if (!cuda_small_router_fused) {
               dispatch_gemm_q8_1_cuda(L.ffn_gate_inp, q_mix_u, d_mixed, M, d_router_logits, 1.0f, stream, cublas, d_fp16_w,
                                       ffn_mixed_is_bf16 ? reinterpret_cast<__half*>(d_mixed) : d_fp16_x,
-                                      skip_rt_x, nv_mix_u, nvfp4_mma_min_m);
+                                      skip_rt_x, nv_mix_u, nvfp4_mma_min_m, /*out_f16=*/false, /*x_is_bf16=*/ffn_mixed_is_bf16);
             }
           } else if (use_fast_router && !ffn_mixed_is_bf16 && L.ffn_gate_inp.qtype == GGML_BF16 &&
               L.ffn_gate_inp.p5_bf16_active == 0u &&
@@ -4626,7 +4626,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           } else {
             dispatch_gemm_q8_1_cuda(L.ffn_gate_inp, q_mix_u, d_mixed, M, d_router_logits, 1.0f, stream, cublas, d_fp16_w,
                                     ffn_mixed_is_bf16 ? reinterpret_cast<__half*>(d_mixed) : d_fp16_x,
-                                    skip_rt_x, nv_mix_u, nvfp4_mma_min_m);
+                                    skip_rt_x, nv_mix_u, nvfp4_mma_min_m, /*out_f16=*/false, /*x_is_bf16=*/ffn_mixed_is_bf16);
           }
         }
         if (layer_has_lora && cur_loras->has(LP_FFN_GATE_INP)) {
@@ -4660,7 +4660,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
       bool use_hd_union_cap = false;
       bool use_legacy_union_cap = false;
       bool any_union_cap = false;
-      bool any_dynamic_neg_sel_ids = ((cuda_m1_router_fused || hip_m1_router_fused) && prune_router_now);
+      bool any_dynamic_neg_sel_ids =
+          ((cuda_m1_router_fused || hip_m1_router_fused) && prune_router_now) || hyperloop_thin_pre;
       // [W14-E] Guardrail B: Adaptive high-batch MoE union budget safety floor for B >= 12 / M >= 48
       // Prevents STRATA_MOE_UNION_CAP=20,64,4 from starving 16-32 independent requests to 2-4 experts/user!
       // Set STRATA_MOE_UNION_STRICT=1 to preserve the exact hard cap for extreme pruning experiments.
@@ -4719,7 +4720,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
              d_union_cand_ids != nullptr && d_union_cand_p != nullptr && d_union_top10_sum != nullptr);
         const bool use_union_cap = use_hd_union_cap || use_legacy_union_cap;
         any_union_cap = use_union_cap;
-        any_dynamic_neg_sel_ids = (!use_union_cap && (hd_prune_now || hypermoe_mode_b_pre || prune_router_now));
+        any_dynamic_neg_sel_ids =
+            (!use_union_cap && (hd_prune_now || hypermoe_mode_b_pre || hyperloop_thin_pre || prune_router_now));
 #else
         constexpr bool hd_prune_now = false;
         use_legacy_union_cap =
@@ -4925,7 +4927,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
         hd_grp_ready = false;
         w3_grp_ready = false;
       }
-      if (!use_union_cap && hypermoe_mode_b_pre) {
+      // [P2-10] Skip Mode B depth-mass pruning on passes already thinned by LatentLoop early_top_k
+      // to avoid double-pruning the post-thinning renormalized router distribution!
+      if (!use_union_cap && hypermoe_mode_b_pre && !hyperloop_thin_pre) {
         strata::hypermoe::dispatch_hypermoe_depth_mass_prune(
             d_sel_ids, d_sel_weights, M, K_exp, seqs_S,
             r_tok_bi, r_tok_s, tree_alt_start, d_tree_alt_start,

@@ -211,17 +211,22 @@ files, strict `uid == geteuid()` ownership checks):
 <persist_dir>/
   <owner_hash_hex16>/
     <sanitized_session_id>/
-      meta.bin       # 176 B fixed LE header ("ORBM" v1) + pinned_ids[u32] + trailing IEEE CRC32
-                     # Stores owner_hash[32], total_tokens, record_count, last_access_ns,
-                     # orb1_bytes, orb1_crc32, orb2_bytes, orb2_crc32, orb2_frame_count,
-                     # orb2_tier_commit_hash. Written atomically via temp + fsync + rename.
-      records.orb1   # Append-only CRC32-framed ORB1 record & mutation log ("ORBP" v1):
-                     # FrameKind: record(1), tombstone(2), pin_flag(3), supersede_edge(4).
-      media.orb2     # ORB2 multimodal blob/tensor sidecar (glimmer_orbital_orb2.zig format):
-                     # 64 B "ORB2" file header + 80 B framed records + streaming rec_crc32.
-      dense.f16      # 64 B LE header ("ORBD" v1, dim, count, payload_bytes, payload_crc32,
-                     # header_crc32) + flat IEEE-754 FP16 [count * dim]f16 slab (zero-copy mmap!).
-      dense.ids      # 16 B LE header ("ORBI" v1 + CRC32) + [count]u32 record_id map.
+      meta.bin           # Fixed LE header ("ORBM" v1=176B, v2=216B, v3=256B) + pinned_ids[u32] + trailing IEEE CRC32
+                         # v3 stores owner_hash[32], total_tokens (u64), record_count, last_access_ns,
+                         # orb1_bytes/crc32, orb2_bytes/crc32/frame_count/tier_commit_hash,
+                         # rolling_window_tokens, rolling_segment_tokens, rolling_floor_tokens (u64),
+                         # and era_chronicle_count/bytes/crc32. Written atomically via temp + fsync + rename.
+      records.orb1       # Append-only CRC32-framed ORB1 record & mutation log ("ORBP" v2: u64 abs_end_tok +
+                         # ERA_CHRONICLE flag bit; legacy v1 frames remain readable):
+                         # FrameKind: record(1), tombstone(2), pin_flag(3), supersede_edge(4).
+      era_chronicle.orb1 # Append-only CRC32-framed Tier-3 Era Chronicle log sealed in meta.bin v3;
+                         # survives hot circular segment roll-off across 1T+ lifetime token spans.
+      ring/seg_*.orb1    # Bounded rolling circular hot-window segments (evicted & unlinked in O(1) on roll-off).
+      media.orb2         # ORB2 multimodal blob/tensor sidecar (glimmer_orbital_orb2.zig format):
+                         # 64 B "ORB2" file header + 80 B framed records + streaming rec_crc32.
+      dense.f16          # 64 B LE header ("ORBD" v1, dim, count, payload_bytes, payload_crc32,
+                         # header_crc32) + flat IEEE-754 FP16 [count * dim]f16 slab (zero-copy mmap!).
+      dense.ids          # 16 B LE header ("ORBI" v1 + CRC32) + [count]u32 record_id map.
 ```
 
 ### 4.2 Shutdown Survival, Fail-Closed Startup Reload & Explicit DELETE
@@ -262,36 +267,45 @@ files, strict `uid == geteuid()` ownership checks):
    cold disk without deleting their `.orb1`/`.orb2` files.
 4. **Delete ONLY on Explicit `DELETE` (`deleteSessionDir`):**
    Only an authenticated `DELETE /v1/orbital/sessions/{id}` verifies
-   `owner_hash`, unlinks `records.orb1`, `ring/seg_*.orb1`, `media.orb2`,
-   `dense.f16`, `dense.ids`, and `meta.bin`, and removes the session directory
-   cleanly.
+   `owner_hash`, unlinks `records.orb1`, `era_chronicle.orb1`, `ring/seg_*.orb1`,
+   `media.orb2`, `dense.f16`, `dense.ids`, and `meta.bin`, and removes the
+   session directory cleanly.
 
-### 4.3 Per-User Configurable Rolling Circular `ORB1` (up to `1T` Tokens) & Tier-3 Era Compaction
+### 4.3 Per-User Configurable Rolling Circular `ORB1` (`<= 100M` Hot Window over `1T+` Lifetime) & Tier-3 Era Compaction
 
-Each tenant session can independently configure a bounded circular rolling
-context window using full `u64` token timelines (from `1K` up to `1T` =
-`1,000,000,000,000` tokens per session, e.g., `20M`, `100M`, `1B`, or `1T`)
-alongside continuous background chat-log ingestion during batched GPU decode
-and non-destructive Tier-3 Era Compaction:
+Each tenant session can independently configure a bounded circular hot rolling
+window (`rolling_window_tokens <= 100M`) that rolls cleanly over `1T+` total
+lifetime tokens using full `u64` token timelines (including 64-bit
+`as_of_tokens` point-in-time travel) alongside continuous background chat-log
+ingestion during batched GPU decode and non-destructive Tier-3 Era Compaction:
 
 - **Create with per-user rolling config (`POST /v1/orbital/sessions`):**
-  Pass optional `"rolling_window_tokens"` (`1024..1000000000000`, `0` = legacy
-  unbounded), `"rolling_segment_tokens"` (`256..1000000000`, default `1000000`
-  ≈ `6.5 MiB`/segment), and `"live_auto_ingest"` (`true`/`false`).
+  Pass optional `"rolling_window_tokens"` (`1024..100000000` = `1K..100M` hot
+  window, `0` = legacy unbounded), `"rolling_segment_tokens"`
+  (`256..10000000` = `256..10M`, default `1000000` ≈ `6.5 MiB`/segment), and
+  `"live_auto_ingest"` (`true`/`false`).
 - **Live runtime resize (`PATCH /v1/orbital/sessions/{id}/config` or `POST .../config`):**
-  Owner-authenticated update of `rolling_window_tokens` (`20M <-> 100M <-> 1T`)
-  and `live_auto_ingest` at runtime; shrinking immediately advances
+  Owner-authenticated update of `rolling_window_tokens` (`1K..100M`) and
+  `live_auto_ingest` at runtime; shrinking immediately advances
   `rolling_floor_tokens = total_tokens -| rolling_window_tokens`, compacts
-  expiring segments into durable Tier-3 Era Chronicles (`era_chronicles`),
+  expiring segments into durable Tier-3 Era Chronicles (`era_chronicle.orb1`),
   evicts expired non-pinned hot records in amortized `O(1)`, and unlinks
   expired NVMe segments `<sdir>/ring/seg_XXXXXXXX.orb1` in `O(1)` (`~130 MiB`
   constant NVMe for a `20M` hot window, `~650 MiB` for `100M`, while preserving
-  distilled Era Chronicles across a `1T`-token session lifetime).
+  distilled Era Chronicles across a `1T+`-token session lifetime).
+- **Explicit Tier-3 Era Compaction & Inspection Routes:**
+  - `POST /v1/orbital/sessions/{id}/compact-era` — owner-authenticated manual
+    or on-demand compaction of eligible cold segments into CRC32-sealed
+    `era_chronicle.orb1` (`ORB1` `REC_VERSION=2` frames with `u64 abs_end_tok`
+    and `ERA_CHRONICLE` flag bit).
+  - `GET /v1/orbital/sessions/{id}/eras` — inspect compacted Tier-3 Era
+    Chronicles, token spans (`u64`), and persisted chronicle byte/CRC metadata.
 - **Pinned invariants & Era Chronicles survive roll-off:** Records marked via
   `/pin` and compacted Tier-3 Era Chronicles are exempt from circular eviction
-  and are persisted in non-evicting `records.orb1` so they survive both segment
-  roll-off and server restarts (sealed in `meta.bin` with strict fail-closed
-  IEEE CRC32 and full `u64` `total_tokens`/`rolling_floor_tokens` counters).
+  and are persisted in non-evicting `records.orb1` and `era_chronicle.orb1` so
+  they survive both segment roll-off and server restarts (sealed in `meta.bin`
+  v3 `256 B` header with strict fail-closed IEEE CRC32 and full `u64`
+  `total_tokens`/`rolling_floor_tokens`/`as_of_tokens` counters).
 - **Zero-stall batched-decode auto-ingest:** When `live_auto_ingest=true` (or
   `"orbital_auto_ingest": true` per request), completed streaming SSE and
   non-streaming `/v1/chat/completions` turns enqueue `(user, assistant)` text

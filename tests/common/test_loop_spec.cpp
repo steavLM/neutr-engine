@@ -69,7 +69,15 @@ static void test_uloop_and_ears() {
   // Verify W4[1,4] geometry, pattern, savings (37.5%), and Eq. (10) generation layer calls
   ULoopSchedule w4_1_4{40, 18, 21, {1, 4}};
   CHECK(w4_1_4.label() == "W4[1,4]", "Schedule label must be W4[1,4]");
-  CHECK(w4_1_4.pattern() == ULoopPattern::ContractThenExpand, "W4[1,4] must classify as contract_then_expand");
+  CHECK(w4_1_4.pattern() == ULoopPattern::Expanding, "W4[1,4] recurrent passes [1,4] must classify as expanding");
+  // Verify all 7 ULoopPattern classifications are cleanly reachable over recurrent pass widths
+  CHECK((ULoopSchedule{40, 18, 21, {}}).pattern() == ULoopPattern::Backbone, "Empty widths -> backbone");
+  CHECK((ULoopSchedule{40, 18, 21, {4, 4}}).pattern() == ULoopPattern::Uniform, "W4[4,4] -> uniform");
+  CHECK((ULoopSchedule{40, 18, 21, {3, 2, 1}}).pattern() == ULoopPattern::Contracting, "W4[3,2,1] -> contracting");
+  CHECK((ULoopSchedule{40, 18, 21, {1, 2, 4}}).pattern() == ULoopPattern::Expanding, "W4[1,2,4] -> expanding");
+  CHECK((ULoopSchedule{40, 18, 21, {3, 1, 4}}).pattern() == ULoopPattern::ContractThenExpand, "W4[3,1,4] -> contract_then_expand");
+  CHECK((ULoopSchedule{40, 18, 21, {1, 4, 2}}).pattern() == ULoopPattern::ExpandThenContract, "W4[1,4,2] -> expand_then_contract");
+  CHECK((ULoopSchedule{40, 18, 21, {1, 4, 1, 4}}).pattern() == ULoopPattern::NonMonotonic, "W4[1,4,1,4] -> non_monotonic");
   CHECK(w4_1_4.extra_layer_calls() == 5, "W4[1,4] B(pi) = 5");
   CHECK(w4_1_4.total_layer_calls() == 45, "W4[1,4] C(pi) = 45 on L=40");
   CHECK_NEAR(w4_1_4.savings_vs_uniform(), 0.375, 1e-12, "W4[1,4] saves exactly 37.5% extra calls");
@@ -1495,6 +1503,46 @@ static void test_edge_case_regressions() {
     } catch (const std::invalid_argument&) { caught_ro = true; }
     CHECK(caught_wy && caught_spine && caught_ro,
           "DSpine2 compact-WY, Token Spine, and Fused Readout enforce explicit shape assertions");
+  }
+
+  // LoopKV DP input validation & fail-closed NaN budgets + DraftPort empty lambda_grid guard
+  {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    LoopKVByteModel bad_loops{}; bad_loops.num_loops = 0; bad_loops.num_layers = 4;
+    CHECK(!solve_loopkv_knapsack_dp(bad_loops, {}, 1.0).feasible,
+          "LoopKV DP fails closed on num_loops=0");
+    LoopKVByteModel neg_loops{}; neg_loops.num_loops = -2; neg_loops.num_layers = 4;
+    CHECK(!solve_loopkv_knapsack_dp(neg_loops, {}, 1.0).feasible,
+          "LoopKV DP fails closed on negative num_loops");
+    LoopKVByteModel neg_layers{}; neg_layers.num_loops = 2; neg_layers.num_layers = -1;
+    CHECK(!solve_loopkv_knapsack_dp(neg_layers, {}, 1.0).feasible,
+          "LoopKV DP fails closed on negative num_layers");
+    LoopKVByteModel zero_grp{}; zero_grp.num_loops = 2; zero_grp.num_layers = 2; zero_grp.group_size = 0;
+    CHECK(!solve_loopkv_knapsack_dp(zero_grp, {}, 1.0).feasible,
+          "LoopKV DP fails closed on group_size=0 without div0");
+    LoopKVByteModel ok_m{}; ok_m.num_loops = 2; ok_m.num_layers = 2;
+    CHECK(!solve_loopkv_knapsack_dp(ok_m, {}, qnan).feasible,
+          "LoopKV DP fails closed on max_damage=NaN");
+    CHECK(!solve_loopkv_knapsack_dp(ok_m, {}, 1.0, qnan).feasible,
+          "LoopKV DP fails closed on max_stored_kib=NaN");
+    CHECK(!solve_loopkv_knapsack_dp(ok_m, {}, -0.01).feasible,
+          "LoopKV DP fails closed on negative max_damage");
+    CHECK(!solve_loopkv_knapsack_dp(ok_m, {}, 1.0, -1.0).feasible,
+          "LoopKV DP fails closed on negative max_stored_kib");
+
+    // DraftPort fit_ridge_cv with empty lambda_grid and M > n_val + 1 must not UB on front()
+    Matrix X_ok(4, 20, 0.0), Z_ok(4, 20, 0.0);
+    for (size_t c = 0; c < 20; ++c) {
+      for (size_t r = 0; r < 4; ++r) {
+        X_ok(r, c) = static_cast<double>((c + 1) * (r + 1)) * 0.1;
+        Z_ok(r, c) = 2.0 * X_ok(r, c) + 0.5;
+      }
+    }
+    const auto m_empty_grid = DraftPortAffineMapper::fit_ridge_cv(X_ok, Z_ok, {});
+    CHECK(std::isfinite(m_empty_grid.selected_lambda) && m_empty_grid.selected_lambda > 0.0,
+          "fit_ridge_cv handles empty lambda_grid safely");
+    CHECK(m_empty_grid.relative_error(X_ok, Z_ok) < 1e-3,
+          "fit_ridge_cv with empty lambda_grid still recovers linear map");
   }
 
   std::cout << "[PASS] Test 8: Numerical & Edge-Case Regressions\n";

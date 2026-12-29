@@ -71,6 +71,7 @@ static constexpr uint32_t NEUTR_GM_LANE_CONSTRAINED         = (1u << 0);
 static constexpr uint32_t NEUTR_GM_LANE_IS_TREE             = (1u << 1);
 static constexpr int32_t  NEUTR_GM_MASK_UNCONSTRAINED       = -1;
 static constexpr int32_t  NEUTR_GM_MASK_FAIL_CLOSED         = -2;
+static constexpr int32_t  NEUTR_GM_MASK_SINGLETON_BASE      = -3;  // -(3 + forced_tok_id) zero-byte singleton sentinel
 
 static constexpr uint64_t NEUTR_GM_DEFAULT_TIMEOUT_MS       = 500ULL;
 static constexpr uint64_t NEUTR_GM_FALLBACK_TIMEOUT_NS      = 500000000ULL;
@@ -522,6 +523,26 @@ inline int32_t host_apply_compact_masks_f32(
     }
 
     ++touched_rows;
+    if (fail_closed == 0u && mask_idx <= NEUTR_GM_MASK_SINGLETON_BASE) {
+      const int64_t forced_tok = -static_cast<int64_t>(mask_idx) - 3LL;
+      if (forced_tok < 0 || forced_tok >= static_cast<int64_t>(vocab_size)) {
+        if (out_fail_closed != nullptr) {
+          *out_fail_closed |= 1u;
+        }
+        for (int32_t v = 0; v < vocab_size; ++v) {
+          row_logits[v] = neg_inf;
+        }
+      } else {
+        const int32_t keep_v = static_cast<int32_t>(forced_tok);
+        for (int32_t v = 0; v < vocab_size; ++v) {
+          if (v != keep_v) {
+            row_logits[v] = neg_inf;
+          }
+        }
+      }
+      continue;
+    }
+
     if (fail_closed != 0u || mask_idx < -1 || mask_idx >= max_cmp) {
       if (out_fail_closed != nullptr) {
         *out_fail_closed |= 1u;
@@ -1355,7 +1376,9 @@ void k_neutr_grammar_apply_compact_masks_f32(
     s_frame    = frame;
     s_fc       = fc;
     s_mask_idx = mask_idx;
-    if (!(fc == 0u && mask_idx == NEUTR_GM_MASK_UNCONSTRAINED)) {
+    if (!(fc == 0u &&
+          (mask_idx == NEUTR_GM_MASK_UNCONSTRAINED ||
+           mask_idx <= NEUTR_GM_MASK_SINGLETON_BASE))) {
       s_max_compact_rows = hdr->max_compact_rows;
       s_mask_words       = hdr->mask_words;
       s_masks_offset     = hdr->masks_offset;
@@ -1370,6 +1393,48 @@ void k_neutr_grammar_apply_compact_masks_f32(
   if (fc == 0u && mask_idx == NEUTR_GM_MASK_UNCONSTRAINED) return;
 
   const int32_t v = cta_v0 + static_cast<int32_t>(tid);
+
+  // Zero-byte Hyper-Grammar singleton sentinel: row_idx = -(3 + forced_tok_id).
+  // Leaves logits[row, forced_tok] untouched and masks all v != forced_tok with
+  // zero bitmask DMA reads; out-of-range forced_tok fails closed identically to -2.
+  if (fc == 0u && mask_idx <= NEUTR_GM_MASK_SINGLETON_BASE) {
+    const int64_t forced_tok = -static_cast<int64_t>(mask_idx) - 3LL;
+    if (forced_tok < 0 || forced_tok >= static_cast<int64_t>(vocab_size)) {
+      if (blockIdx.x == 0u && tid == 0u) {
+        if (d_fail_closed != nullptr) {
+#if NEUTR_GM_IS_HIP
+#  if defined(__HIP_DEVICE_COMPILE__)
+          (void)__hip_atomic_fetch_or(
+              d_fail_closed, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#  endif
+#else
+          (void)atomicOr(d_fail_closed, 1u);
+#endif
+        }
+        detail::st_release_sys_u32(&hdr->gpu_last_fail_closed, 1u);
+        if (d_force_stop != nullptr) {
+#if NEUTR_GM_IS_HIP
+#  if defined(__HIP_DEVICE_COMPILE__)
+          __hip_atomic_store(d_force_stop, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#  endif
+#else
+          (void)atomicExch(reinterpret_cast<int*>(d_force_stop), 1);
+#endif
+        }
+      }
+      if (v < vocab_size) {
+        logits[static_cast<size_t>(blockIdx.y) * static_cast<size_t>(vocab_stride) +
+               static_cast<size_t>(v)] = neg_inf;
+      }
+      return;
+    }
+    if (v < vocab_size && v != static_cast<int32_t>(forced_tok)) {
+      logits[static_cast<size_t>(blockIdx.y) * static_cast<size_t>(vocab_stride) +
+             static_cast<size_t>(v)] = neg_inf;
+    }
+    return;
+  }
+
   const int32_t max_compact_rows = s_max_compact_rows;
   if (fc != 0u || mask_idx < -1 || mask_idx >= max_compact_rows) {
     if (blockIdx.x == 0u && tid == 0u) {

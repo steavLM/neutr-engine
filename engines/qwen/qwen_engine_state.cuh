@@ -7,6 +7,21 @@
 
 #ifdef QWEN_FLASH_SEC_STATE_DOMAIN_INCLUDES
 #ifdef STRATA_GPU
+// [P1-7] Green Context SM quota effective SM count override for Qwen grid sizers.
+// Defaults to 0 (uses full hardware strata_cuda_num_sms()); set via ProcessSmQuotaPartitioner::effective_sms().
+#define STRATA_QWEN_EFFECTIVE_NUM_SMS_DEFINED 1
+static inline std::atomic<int32_t>& strata_qwen_sm_quota_override_ref() noexcept {
+  static std::atomic<int32_t> g_override{0};
+  return g_override;
+}
+static inline void strata_qwen_set_sm_quota_override(int32_t sms) noexcept {
+  strata_qwen_sm_quota_override_ref().store(sms > 0 ? sms : 0, std::memory_order_relaxed);
+}
+static inline int32_t strata_qwen_effective_num_sms() noexcept {
+  const int32_t ov = strata_qwen_sm_quota_override_ref().load(std::memory_order_relaxed);
+  const int32_t hw = strata_cuda_num_sms();
+  return (ov > 0 && ov < hw) ? ov : hw;
+}
 #include "strata_scale_kernels.cuh"
 
 #ifdef STRATA_GPU
@@ -45,7 +60,7 @@ static inline int32_t strata_gqa8_nvfp4_splitk(int32_t M, int32_t Hkv = 0, bool 
   const int32_t m_eff = mshared_tc ? ((M + 3) >> 2) : M;
   const int32_t max_ns = (mshared_tc || M <= 2) ? kStrataSplitK : std::min<int32_t>(kStrataSplitK, 16);
 #ifndef STRATA_HIP_AMD
-  const int32_t sms = strata_cuda_num_sms();
+  const int32_t sms = strata_qwen_effective_num_sms();
   if (sms >= 80 && (Hkv > 0 ? (Hkv * m_eff * 4 < sms) : (m_eff <= 8))) {
     return max_ns;
   }
@@ -753,6 +768,12 @@ struct Qwen38Engine {
                 GGML_Q2_H  == strata::hypermoe::kHmQtypeQ2_H,
                 "Hyper-MoE qtype table must match GGML enum values");
 #endif
+  int32_t effective_num_sms = 0;       // [P1-7] Provisioned Green Context SM quota (0 = full device)
+  float single_last_top1_prob = 0.5f;  // [P1-1] Rolling single-decode confidence for Hyper-Loop Bellman
+  float single_last_margin    = 1.0f;
+  std::vector<float> slot_last_top1_prob;
+  std::vector<float> slot_last_margin;
+
   inline int32_t select_hyperloop_slot_passes(int32_t slot_id, float top1_prob, float margin) const {
 #ifdef STRATA_GPU
     const int32_t base_T = get_slot_loop_passes(slot_id);
@@ -762,12 +783,14 @@ struct Qwen38Engine {
     // Enforce hole-free minimum passes across persistent extra KV/GDN loop banks
     // (the engine does not clone p=0 KV/GDN into skipped extra banks on early exit).
     const int32_t min_T = strata::hyperloop::hole_free_min_loop_passes(avail_T, n_slots, /*has_bank_clone=*/false);
-    const strata::hyperloop::ULoopSafetyCaps u_caps{/*kv_gdn_hole_free_bank=*/(n_slots == 0),
-                                                    /*anchor_manifold_aligned=*/false};
-    return strata::hyperloop::select_bellman_loop_depth(
+    const strata::hyperloop::ULoopSafetyCaps u_caps{
+        /*kv_gdn_hole_free_bank=*/(n_slots == 0),
+        /*anchor_manifold_aligned=*/(hyperloop_cfg.uloop_enabled && loop_pack.loaded)};
+    const int32_t chosen = strata::hyperloop::select_bellman_loop_depth(
         top1_prob, margin, hyperloop_cfg, avail_T,
         loop_pack.core_start, loop_pack.core_end, cfg.n_experts_used,
         nullptr, min_T, n_slots, u_caps);
+    return loop_pack.clamp_passes(chosen);
 #else
     (void)slot_id; (void)top1_prob; (void)margin;
     return 1;
@@ -781,12 +804,14 @@ struct Qwen38Engine {
     const int32_t avail_T = std::max<int32_t>(base_T, loop_pack.max_passes);
     const int32_t n_slots = loop_pack.num_state_slots();
     const int32_t min_T = strata::hyperloop::hole_free_min_loop_passes(avail_T, n_slots, /*has_bank_clone=*/false);
-    const strata::hyperloop::ULoopSafetyCaps u_caps{/*kv_gdn_hole_free_bank=*/(n_slots == 0),
-                                                    /*anchor_manifold_aligned=*/false};
-    return strata::hyperloop::select_bellman_loop_depth_batch(
+    const strata::hyperloop::ULoopSafetyCaps u_caps{
+        /*kv_gdn_hole_free_bank=*/(n_slots == 0),
+        /*anchor_manifold_aligned=*/(hyperloop_cfg.uloop_enabled && loop_pack.loaded)};
+    const int32_t chosen = strata::hyperloop::select_bellman_loop_depth_batch(
         top1_probs, margins, M, hyperloop_cfg, avail_T,
         loop_pack.core_start, loop_pack.core_end, cfg.n_experts_used,
         min_T, n_slots, u_caps);
+    return loop_pack.clamp_passes(chosen);
 #else
     (void)slot_id; (void)top1_probs; (void)margins; (void)M;
     return 1;
@@ -1373,6 +1398,11 @@ struct Qwen38Engine {
       k_mtp_qsa_snapshot_single<<<1, 256, 0, stream>>>(
           nullptr, nullptr, nullptr, -1,
           d_mtp_qsa_sel_blks, d_mtp_qsa_n_sel, d_mtp_qsa_tail0);
+    }
+    // [P2-10] Also reset d_qsa_guide_n_sel to -1 (0xFF) so stale guide counts never leak across requests/chunks!
+    if (d_qsa_guide_n_sel && stream) {
+      CUDA_CHECK(cudaMemsetAsync(d_qsa_guide_n_sel, 0xFF,
+                                 static_cast<size_t>(kMaxBatchVerM) * sizeof(int32_t), stream));
     }
   }
   int32_t* h_step_toks_pinned = nullptr; // [kMaxPrefillChunk]

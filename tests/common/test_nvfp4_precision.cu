@@ -13,6 +13,7 @@
 //   nvcc -O3 -std=c++20 -arch=sm_121a -Iengines/common \
 //       tests/common/test_nvfp4_precision.cu -o /tmp/test_nvfp4_precision_cuda
 
+#define NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS 1
 #include "neutr_nvfp4_precision.hpp"
 #include "neutr_nvfp4_precision_kernels.cuh"
 

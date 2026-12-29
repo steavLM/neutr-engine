@@ -16,9 +16,8 @@
 //       - `resserve_compensated_gemv_ggml_nvfp4_kernel` (direct raw GGML_NVFP4
 //         row-stride M-Ext decode GEMV for zero-conversion live engine wiring)
 //   (b) FlipQuant (arXiv:2611.18769):
-//       - `flipquant_mixfp4_tile16x64_gemm_kernel` (per-16x64 MMA tile E2M1 /
-//         E0M3 GEMM reading sm_120a/sm_121a bit-7 UE4M3 tags with warp-uniform
-//         `__reduce_or_sync` and frequency-ordered dispatch)
+//       - `flipquant_mixfp4_tile16x64_gemm_kernel` (per-16x64/8x64 tile E2M1 /
+//         E0M3 GEMM reading per-block bit-7 UE4M3 tags on both X and W)
 //   (c) SpliceGEMM (arXiv:2611.04887):
 //       - `splice_gemm_kernel` (masked-bulk NVFP4 + decoupled unscaled BF16
 //         hot-channel fused epilogue)
@@ -52,11 +51,23 @@ __host__ __device__ __forceinline__ int pad_k16(int K) noexcept {
 }
 
 __host__ __device__ __forceinline__ bool hd_isnan(float x) noexcept {
-  return !(x == x);
+#if defined(__CUDA_ARCH__)
+  return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+#else
+  uint32_t bits = 0u;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return (bits & 0x7FFFFFFFu) > 0x7F800000u;
+#endif
 }
 
 __host__ __device__ __forceinline__ bool hd_isfinite(float x) noexcept {
-  return (x == x) && (fabsf(x) <= 3.402823466e+38f);
+#if defined(__CUDA_ARCH__)
+  return (__float_as_uint(x) & 0x7F800000u) != 0x7F800000u;
+#else
+  uint32_t bits = 0u;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return (bits & 0x7F800000u) != 0x7F800000u;
+#endif
 }
 
 // Register-only bit-exact UE4M3 decode (ignores bit-7 FlipQuant tag; zero LUT/cmem init).
@@ -146,10 +157,11 @@ __host__ __device__ __forceinline__ uint8_t hd_float_to_e0m3(float x) noexcept {
   return (mag == 0u) ? 0u : static_cast<uint8_t>(sign | mag);
 }
 
+#ifdef NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
 // ============================================================================
 // KERNEL 0: Plain NVFP4 W4A4 E2M1 GEMV / Small-M GEMM
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
+inline __global__ __launch_bounds__(128, 4)
 void plain_nvfp4_gemv_kernel(
     const uint8_t* __restrict__ X_codes,   // [M, padded_K/2] (8-byte row stride)
     const uint8_t* __restrict__ X_scales,  // [M, padded_K/16]
@@ -202,7 +214,7 @@ void plain_nvfp4_gemv_kernel(
 // KERNEL 1a & 1b: ResServe (arXiv:2611.08713) Fused Pack8 Base+Residue Quantizer
 //                 + M-Ext Single-Pass Weight Read & On-Chip FP32 Fold GEMV
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
+inline __global__ __launch_bounds__(128, 4)
 void resserve_fused_quantize_base_residue_kernel(
     const float* __restrict__ X,             // [M, K]
     uint8_t* __restrict__ X_base_codes,      // [M, padded_K/2]
@@ -288,10 +300,11 @@ void resserve_fused_quantize_base_residue_kernel(
     reinterpret_cast<uint32_t*>(X_res_codes + static_cast<size_t>(m) * row_code_bytes)[half_blk] = packed_res;
   }
 }
+#endif  // NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
 
 // CUDA-Graph-safe single-pass per-row ResServe quantizer (computes row alpha on GPU, zero host sync).
 // Launch: grid(M), block(128).
-__global__ __launch_bounds__(128, 4)
+inline __global__ __launch_bounds__(128, 4)
 void resserve_fused_quantize_per_row_kernel(
     const float* __restrict__ X,             // [M, K]
     uint8_t* __restrict__ X_base_codes,      // [M, padded_K/2]
@@ -395,7 +408,8 @@ void resserve_fused_quantize_per_row_kernel(
   }
 }
 
-__global__ __launch_bounds__(128, 4)
+#ifdef NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
+inline __global__ __launch_bounds__(128, 4)
 void resserve_compensated_gemv_kernel(
     const uint8_t* __restrict__ X_base_codes,   // [M, padded_K/2]
     const uint8_t* __restrict__ X_base_scales,  // [M, padded_K/16]
@@ -454,11 +468,12 @@ void resserve_compensated_gemv_kernel(
     Y[static_cast<size_t>(m) * N + n] = acc_folded * alpha_xw;
   }
 }
+#endif  // NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
 
 // Direct raw GGML_NVFP4 (qtype 40) row-stride M-Ext ResServe decode GEMV:
 // Each row of W_raw holds [0..K/2) E2M1 nibbles, [K/2..K/2+K/16) UE4M3 scales,
 // [align4(K/2+K/16)..) FP32 s2 (if uniform_s2 <= 0). Zero weight conversion.
-__global__ __launch_bounds__(128, 4)
+inline __global__ __launch_bounds__(128, 4)
 void resserve_compensated_gemv_ggml_nvfp4_kernel(
     const uint8_t* __restrict__ X_base_codes,   // [M, K/2]
     const uint8_t* __restrict__ X_base_scales,  // [M, K/16]
@@ -526,15 +541,16 @@ void resserve_compensated_gemv_ggml_nvfp4_kernel(
   }
 }
 
+#ifdef NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
 // ============================================================================
-// KERNEL 2: FlipQuant (arXiv:2611.18769) Per-(16 x 64) Tile MixFP4 GEMM
+// KERNEL 2: FlipQuant (arXiv:2611.18769) Per-Tile MixFP4 GEMM
 // ============================================================================
-__global__ __launch_bounds__(128)
+inline __global__ __launch_bounds__(128)
 void flipquant_mixfp4_tile16x64_gemm_kernel(
-    const uint8_t* __restrict__ X_codes,    // [M, padded_K/2] (E2M1)
-    const uint8_t* __restrict__ X_scales,   // [M, padded_K/16] (UE4M3)
+    const uint8_t* __restrict__ X_codes,    // [M, padded_K/2] (E2M1 or E0M3 via X_scales bit-7)
+    const uint8_t* __restrict__ X_scales,   // [M, padded_K/16] (UE4M3 + bit-7 format tag)
     const float* __restrict__ X_row_alphas, // [M]
-    const uint8_t* __restrict__ W_codes,    // [N, padded_K/2] (E2M1 or E0M3 per 16x64 tile)
+    const uint8_t* __restrict__ W_codes,    // [N, padded_K/2] (E2M1 or E0M3 per tile/block)
     const uint8_t* __restrict__ W_scales,   // [N, padded_K/16] (UE4M3 + bit-7 format tag)
     float* __restrict__ Y,                  // [M, N]
     int M, int N, int K,
@@ -580,13 +596,22 @@ void flipquant_mixfp4_tile16x64_gemm_kernel(
       const int k_off = load_grp * 4;
       const int blk = blk_base + (k_off >> 4);
       if (blk < num_blocks) {
-        const float sx = X_row_alphas[gm] * hd_ue4m3_to_float(X_scales[static_cast<size_t>(gm) * num_blocks + blk]);
+        const uint8_t x_sf_byte = X_scales[static_cast<size_t>(gm) * num_blocks + blk];
+        const float sx = X_row_alphas[gm] * hd_ue4m3_to_float(x_sf_byte);
+        const bool x_is_e0m3 = ((x_sf_byte & 0x80u) != 0u);
         const uint16_t packed4 = reinterpret_cast<const uint16_t*>(
             X_codes + static_cast<size_t>(gm) * row_code_bytes + static_cast<size_t>(blk) * 8)[(k_off & 15) >> 2];
-        smem_x[load_m][load_half][load_idx + 0] = sx * hd_e2m1_to_float((packed4 >> 0) & 0xFu);
-        smem_x[load_m][load_half][load_idx + 1] = sx * hd_e2m1_to_float((packed4 >> 4) & 0xFu);
-        smem_x[load_m][load_half][load_idx + 2] = sx * hd_e2m1_to_float((packed4 >> 8) & 0xFu);
-        smem_x[load_m][load_half][load_idx + 3] = sx * hd_e2m1_to_float((packed4 >> 12) & 0xFu);
+        if (!x_is_e0m3) {
+          smem_x[load_m][load_half][load_idx + 0] = sx * hd_e2m1_to_float((packed4 >> 0) & 0xFu);
+          smem_x[load_m][load_half][load_idx + 1] = sx * hd_e2m1_to_float((packed4 >> 4) & 0xFu);
+          smem_x[load_m][load_half][load_idx + 2] = sx * hd_e2m1_to_float((packed4 >> 8) & 0xFu);
+          smem_x[load_m][load_half][load_idx + 3] = sx * hd_e2m1_to_float((packed4 >> 12) & 0xFu);
+        } else {
+          smem_x[load_m][load_half][load_idx + 0] = sx * hd_e0m3_to_float((packed4 >> 0) & 0xFu);
+          smem_x[load_m][load_half][load_idx + 1] = sx * hd_e0m3_to_float((packed4 >> 4) & 0xFu);
+          smem_x[load_m][load_half][load_idx + 2] = sx * hd_e0m3_to_float((packed4 >> 8) & 0xFu);
+          smem_x[load_m][load_half][load_idx + 3] = sx * hd_e0m3_to_float((packed4 >> 12) & 0xFu);
+        }
       } else {
         smem_x[load_m][load_half][load_idx + 0] = 0.0f;
         smem_x[load_m][load_half][load_idx + 1] = 0.0f;
@@ -611,47 +636,28 @@ void flipquant_mixfp4_tile16x64_gemm_kernel(
           w1 = w_row64[b1];
         }
       }
-      const uint32_t lane_tag = static_cast<uint32_t>(((sf0_byte | sf1_byte) >> 7) & 1u);
-      const uint32_t tile_is_e0m3 = __reduce_or_sync(0xFFFFFFFFu, lane_tag);
-
+      const bool b0_is_e0m3 = ((sf0_byte & 0x80u) != 0u);
+      const bool b1_is_e0m3 = ((sf1_byte & 0x80u) != 0u);
       const float sw0 = hd_ue4m3_to_float(sf0_byte);
       const float sw1 = hd_ue4m3_to_float(sf1_byte);
 
-      if (tile_is_e0m3 == 0u) {
-        float wvals[32];
+      float wvals[32];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          wvals[i]      = sw0 * hd_e2m1_to_float(static_cast<uint32_t>((w0 >> (i * 4)) & 0xFull));
-          wvals[16 + i] = sw1 * hd_e2m1_to_float(static_cast<uint32_t>((w1 >> (i * 4)) & 0xFull));
-        }
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t c0 = static_cast<uint32_t>((w0 >> (i * 4)) & 0xFull);
+        const uint32_t c1 = static_cast<uint32_t>((w1 >> (i * 4)) & 0xFull);
+        wvals[i]      = sw0 * (b0_is_e0m3 ? hd_e0m3_to_float(c0) : hd_e2m1_to_float(c0));
+        wvals[16 + i] = sw1 * (b1_is_e0m3 ? hd_e0m3_to_float(c1) : hd_e2m1_to_float(c1));
+      }
 #pragma unroll
-        for (int tm = 0; tm < kFqTileM; ++tm) {
-          if (tm < m_valid) {
-            float s = acc[tm];
+      for (int tm = 0; tm < kFqTileM; ++tm) {
+        if (tm < m_valid) {
+          float s = acc[tm];
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-              s = fmaf(smem_x[tm][k_half][i], wvals[i], s);
-            }
-            acc[tm] = s;
+          for (int i = 0; i < 32; ++i) {
+            s = fmaf(smem_x[tm][k_half][i], wvals[i], s);
           }
-        }
-      } else {
-        float wvals[32];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          wvals[i]      = sw0 * hd_e0m3_to_float(static_cast<uint32_t>((w0 >> (i * 4)) & 0xFull));
-          wvals[16 + i] = sw1 * hd_e0m3_to_float(static_cast<uint32_t>((w1 >> (i * 4)) & 0xFull));
-        }
-#pragma unroll
-        for (int tm = 0; tm < kFqTileM; ++tm) {
-          if (tm < m_valid) {
-            float s = acc[tm];
-#pragma unroll
-            for (int i = 0; i < 32; ++i) {
-              s = fmaf(smem_x[tm][k_half][i], wvals[i], s);
-            }
-            acc[tm] = s;
-          }
+          acc[tm] = s;
         }
       }
     }
@@ -672,7 +678,7 @@ void flipquant_mixfp4_tile16x64_gemm_kernel(
 // ============================================================================
 // KERNEL 3: SpliceGEMM (arXiv:2611.04887) Bulk NVFP4 + Sparse BF16 Epilogue
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
+inline __global__ __launch_bounds__(128, 4)
 void splice_gemm_kernel(
     const uint8_t* __restrict__ X_bulk_codes,     // [M, padded_K/2]
     const uint8_t* __restrict__ X_bulk_scales,    // [M, padded_K/16]
@@ -735,7 +741,7 @@ void splice_gemm_kernel(
 }
 
 // ============================================================================
-// Fail-Closed Host Launch Wrappers
+// Fail-Closed Host Launch Wrappers (Standalone Bench/Test Kernels)
 // ============================================================================
 inline cudaError_t launch_plain_nvfp4_gemv(
     const uint8_t* X_codes, const uint8_t* X_scales,
@@ -743,6 +749,9 @@ inline cudaError_t launch_plain_nvfp4_gemv(
     float* Y, int M, int N, int K, float alpha_xw,
     bool strict_k16 = true, cudaStream_t stream = nullptr) noexcept {
   if (M <= 0 || N <= 0 || K <= 0 || !X_codes || !X_scales || !W_codes || !W_scales || !Y) {
+    return cudaErrorInvalidValue;
+  }
+  if (((reinterpret_cast<uintptr_t>(X_codes) | reinterpret_cast<uintptr_t>(W_codes)) & 7u) != 0u) {
     return cudaErrorInvalidValue;
   }
   if (strict_k16 && (K % 16 != 0)) return cudaErrorInvalidValue;
@@ -759,6 +768,9 @@ inline cudaError_t launch_resserve_quantize(
     int M, int K, float alpha_x,
     bool strict_k16 = true, cudaStream_t stream = nullptr) noexcept {
   if (M <= 0 || K <= 0 || !X || !X_base_codes || !X_base_scales || !X_res_codes || !X_res_scales) {
+    return cudaErrorInvalidValue;
+  }
+  if (((reinterpret_cast<uintptr_t>(X_base_codes) | reinterpret_cast<uintptr_t>(X_res_codes)) & 3u) != 0u) {
     return cudaErrorInvalidValue;
   }
   if (strict_k16 && (K % 16 != 0)) return cudaErrorInvalidValue;
@@ -781,6 +793,11 @@ inline cudaError_t launch_resserve_compensated_gemv(
       !X_res_codes || !X_res_scales || !W_codes || !W_scales || !Y) {
     return cudaErrorInvalidValue;
   }
+  if (((reinterpret_cast<uintptr_t>(X_base_codes) |
+        reinterpret_cast<uintptr_t>(X_res_codes) |
+        reinterpret_cast<uintptr_t>(W_codes)) & 7u) != 0u) {
+    return cudaErrorInvalidValue;
+  }
   if (strict_k16 && (K % 16 != 0)) return cudaErrorInvalidValue;
   dim3 grid((N + kGemvWarpsPerBlock - 1) / kGemvWarpsPerBlock, M);
   dim3 blk(32 * kGemvWarpsPerBlock);
@@ -788,6 +805,51 @@ inline cudaError_t launch_resserve_compensated_gemv(
       X_base_codes, X_base_scales, X_res_codes, X_res_scales, W_codes, W_scales, Y, M, N, K, alpha_xw);
   return cudaGetLastError();
 }
+
+inline cudaError_t launch_flipquant_mixfp4_gemm(
+    const uint8_t* X_codes, const uint8_t* X_scales, const float* X_row_alphas,
+    const uint8_t* W_codes, const uint8_t* W_scales,
+    float* Y, int M, int N, int K, float alpha_w,
+    bool strict_k64 = true, cudaStream_t stream = nullptr) noexcept {
+  if (M <= 0 || N <= 0 || K <= 0 || !X_codes || !X_scales || !X_row_alphas ||
+      !W_codes || !W_scales || !Y) {
+    return cudaErrorInvalidValue;
+  }
+  if ((reinterpret_cast<uintptr_t>(X_codes) & 1u) != 0u ||
+      (reinterpret_cast<uintptr_t>(W_codes) & 7u) != 0u) {
+    return cudaErrorInvalidValue;
+  }
+  if (strict_k64 && (K % 64 != 0)) return cudaErrorInvalidValue;
+  dim3 grid((N + 63) / 64, (M + kFqTileM - 1) / kFqTileM);
+  dim3 blk(32 * kFqWarpsPerCta);
+  flipquant_mixfp4_tile16x64_gemm_kernel<<<grid, blk, 0, stream>>>(
+      X_codes, X_scales, X_row_alphas, W_codes, W_scales, Y, M, N, K, alpha_w);
+  return cudaGetLastError();
+}
+
+inline cudaError_t launch_splice_gemm(
+    const uint8_t* X_bulk_codes, const uint8_t* X_bulk_scales,
+    const uint8_t* W_bulk_codes, const uint8_t* W_bulk_scales,
+    const __nv_bfloat16* X_hot_bf16, const __nv_bfloat16* W_hot_bf16,
+    float* Y, int M, int N, int K, int S, float alpha_xw,
+    bool strict_k16 = true, cudaStream_t stream = nullptr) noexcept {
+  if (M <= 0 || N <= 0 || K <= 0 || S < 0 || !X_bulk_codes || !X_bulk_scales ||
+      !W_bulk_codes || !W_bulk_scales || !Y) {
+    return cudaErrorInvalidValue;
+  }
+  if (((reinterpret_cast<uintptr_t>(X_bulk_codes) | reinterpret_cast<uintptr_t>(W_bulk_codes)) & 7u) != 0u) {
+    return cudaErrorInvalidValue;
+  }
+  if (S > 0 && (!X_hot_bf16 || !W_hot_bf16)) return cudaErrorInvalidValue;
+  if (strict_k16 && (K % 16 != 0)) return cudaErrorInvalidValue;
+  dim3 grid((N + kGemvWarpsPerBlock - 1) / kGemvWarpsPerBlock, M);
+  dim3 blk(32 * kGemvWarpsPerBlock);
+  splice_gemm_kernel<<<grid, blk, 0, stream>>>(
+      X_bulk_codes, X_bulk_scales, W_bulk_codes, W_bulk_scales,
+      X_hot_bf16, W_hot_bf16, Y, M, N, K, S, alpha_xw);
+  return cudaGetLastError();
+}
+#endif  // NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
 
 // Required scratch bytes for `launch_resserve_ggml_nvfp4_gemv` (16B aligned slices inside one buffer).
 inline size_t resserve_ggml_scratch_bytes(int M, int K) noexcept {
@@ -814,7 +876,9 @@ inline cudaError_t launch_resserve_ggml_nvfp4_gemv(
   if (M <= 0 || N <= 0 || K <= 0 || (K & 15) != 0 || !X || !W_raw || !Y || !scratch_ptr) {
     return cudaErrorInvalidValue;
   }
-  if ((reinterpret_cast<uintptr_t>(W_raw) & 7u) != 0u || (w_row_bytes & 7) != 0) {
+  if ((reinterpret_cast<uintptr_t>(W_raw) & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(scratch_ptr) & 7u) != 0u ||
+      (w_row_bytes & 7) != 0) {
     return cudaErrorInvalidValue;
   }
   const size_t need = resserve_ggml_scratch_bytes(M, K);
@@ -839,43 +903,6 @@ inline cudaError_t launch_resserve_ggml_nvfp4_gemv(
   dim3 blk(32 * kGemvWarpsPerBlock);
   resserve_compensated_gemv_ggml_nvfp4_kernel<<<grid, blk, 0, stream>>>(
       d_xb_c, d_xb_s, d_xr_c, d_xr_s, d_xa, W_raw, w_row_bytes, w_uniform_s2, Y, M, N, K, out_scale);
-  return cudaGetLastError();
-}
-
-inline cudaError_t launch_flipquant_mixfp4_gemm(
-    const uint8_t* X_codes, const uint8_t* X_scales, const float* X_row_alphas,
-    const uint8_t* W_codes, const uint8_t* W_scales,
-    float* Y, int M, int N, int K, float alpha_w,
-    bool strict_k64 = true, cudaStream_t stream = nullptr) noexcept {
-  if (M <= 0 || N <= 0 || K <= 0 || !X_codes || !X_scales || !X_row_alphas ||
-      !W_codes || !W_scales || !Y) {
-    return cudaErrorInvalidValue;
-  }
-  if (strict_k64 && (K % 64 != 0)) return cudaErrorInvalidValue;
-  dim3 grid((N + 63) / 64, (M + kFqTileM - 1) / kFqTileM);
-  dim3 blk(32 * kFqWarpsPerCta);
-  flipquant_mixfp4_tile16x64_gemm_kernel<<<grid, blk, 0, stream>>>(
-      X_codes, X_scales, X_row_alphas, W_codes, W_scales, Y, M, N, K, alpha_w);
-  return cudaGetLastError();
-}
-
-inline cudaError_t launch_splice_gemm(
-    const uint8_t* X_bulk_codes, const uint8_t* X_bulk_scales,
-    const uint8_t* W_bulk_codes, const uint8_t* W_bulk_scales,
-    const __nv_bfloat16* X_hot_bf16, const __nv_bfloat16* W_hot_bf16,
-    float* Y, int M, int N, int K, int S, float alpha_xw,
-    bool strict_k16 = true, cudaStream_t stream = nullptr) noexcept {
-  if (M <= 0 || N <= 0 || K <= 0 || S < 0 || !X_bulk_codes || !X_bulk_scales ||
-      !W_bulk_codes || !W_bulk_scales || !Y) {
-    return cudaErrorInvalidValue;
-  }
-  if (S > 0 && (!X_hot_bf16 || !W_hot_bf16)) return cudaErrorInvalidValue;
-  if (strict_k16 && (K % 16 != 0)) return cudaErrorInvalidValue;
-  dim3 grid((N + kGemvWarpsPerBlock - 1) / kGemvWarpsPerBlock, M);
-  dim3 blk(32 * kGemvWarpsPerBlock);
-  splice_gemm_kernel<<<grid, blk, 0, stream>>>(
-      X_bulk_codes, X_bulk_scales, W_bulk_codes, W_bulk_scales,
-      X_hot_bf16, W_hot_bf16, Y, M, N, K, S, alpha_xw);
   return cudaGetLastError();
 }
 

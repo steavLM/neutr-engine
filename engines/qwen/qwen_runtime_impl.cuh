@@ -824,8 +824,10 @@
 
     const bool do_b1_prof = (decode_profile_mode > 0 && decode_prof_b1_cnt == 3);
     if (decode_profile_mode > 0) ++decode_prof_b1_cnt;
-    const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
-        ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
+    const int32_t eff_loop_T = (loop_pack.loaded && hyperloop_cfg.enabled)
+        ? select_hyperloop_slot_passes(0, single_last_top1_prob, single_last_margin)
+        : ((loop_pack.loaded && cur_single_loop_passes > 1)
+               ? loop_pack.clamp_passes(cur_single_loop_passes) : 1);
     const bool use_b1_lm6 = (out_logits == nullptr && eff_loop_T == 1 && can_use_fused_lm_plain(1));
     const int32_t b1_lm_mode = use_b1_lm6 ? 6 : 0;
     // [M9-1A] Pin B=1 contiguous GDN recurrent state S in GB10 18 MiB persisting L2 BEFORE graph launch!
@@ -835,6 +837,7 @@
       enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp);
       b8_prof_force_step = false;
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                !loop_pack.adaptive_halt_active(eff_loop_T)) {
       if (eff_loop_T == 1) {
         if (use_b1_lm6) {
@@ -900,10 +903,22 @@
     }
 
     CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    float h_step_margin = single_last_margin;
+    const bool read_hl_margin =
+        (hyperloop_cfg.enabled && b1_lm_mode == 6 && !hyperlmhead_cfg.enabled &&
+         lm_head.qtype == GGML_NVFP4 && d_flm_margin != nullptr);
+    if (read_hl_margin) {
+      CUDA_CHECK(cudaMemcpyAsync(&h_step_margin, d_flm_margin, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
     if (out_logits) {
       CUDA_CHECK(cudaMemcpyAsync(out_logits, d_logits, static_cast<size_t>(cfg.vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (read_hl_margin && std::isfinite(h_step_margin) && h_step_margin >= 0.0f) {
+      single_last_margin = h_step_margin;
+      const float clamped_m = std::min<float>(20.0f, h_step_margin);
+      single_last_top1_prob = 1.0f / (1.0f + std::exp(-clamped_m));
+    }
     single_last_res_hc_valid = (d_single_last_res_hc != nullptr);
     single_last_argmax_tok = h_next_toks_pinned[0];
     return h_next_toks_pinned[0];
@@ -1160,7 +1175,12 @@
           prefill_graphs.clear();
         }
       }
-      if (use_graph_now && !loop_pack.adaptive_halt_active(eff_loop_T)) {
+      // [P2-10] Reset d_qsa_guide_n_sel to -1 before chunks where QSA guide will NOT populate it!
+      if ((qsa_sp || M >= 16) && d_qsa_guide_n_sel) {
+        CUDA_CHECK(cudaMemsetAsync(d_qsa_guide_n_sel, 0xFF,
+                                   static_cast<size_t>(kMaxBatchVerM) * sizeof(int32_t), stream));
+      }
+      if (use_graph_now && !hyperloop_cfg.enabled && !loop_pack.adaptive_halt_active(eff_loop_T)) {
         const uint64_t gkey = (static_cast<uint64_t>(eff_loop_T & 0xF) << 28) |
                               (static_cast<uint64_t>(w3_fp4_prefill_mode() & 3) << 24) |
                               (static_cast<uint64_t>(M) << 5) | (static_cast<uint64_t>(qsa_sp ? 1 : 0) << 4) |
@@ -1221,14 +1241,16 @@
           mtp_kv_len = start_pos + off + kv_cnt;
         }
         if (is_last && mtp_qsa_share_enabled && qsa_enabled && qsa_loaded && d_mtp_qsa_sel_blks) {
-          if (!qsa_sp && M < 16) {
+          // [P2-10] M==1 tail chunk already snapshotted d_mtp_qsa_sel_blks + d_qsa_guide_n_sel[0] directly
+          // inside qwen_attn_gdn.cu; only snapshot from guide for 2 <= M < 16!
+          if (!qsa_sp && M > 1 && M < 16) {
             const int32_t* src_blks = d_qsa_guide_sel_blks ? d_qsa_guide_sel_blks : d_qsa_sel_blks;
             const int32_t* src_nsel = d_qsa_guide_n_sel ? d_qsa_guide_n_sel : d_qsa_n_sel;
             k_mtp_qsa_snapshot_single<<<1, 256, 0, stream>>>(
                 src_blks, src_nsel, d_step_pos, M - 1,
                 d_mtp_qsa_sel_blks, d_mtp_qsa_n_sel, d_mtp_qsa_tail0,
                 1, mtp_qsa_min_ctx, mtp_qsa_local_win);
-          } else if (!qsa_sp) {
+          } else if (!qsa_sp && M >= 16) {
             invalidate_single_mtp_qsa();
           }
         }

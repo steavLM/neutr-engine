@@ -228,6 +228,29 @@ inline void GlimmerHandle::enqueue_base_layers(
       (!photon_any || photon_skip_kv || photon_refresh3b) &&
       (((photon_skip_kv || photon_refresh3b) ? pos0_host : (slot_seq_len[slot_id] + M)) +
            ((photon_skip_kv || photon_refresh3b) ? 0 : 512) >= qsa4m_threshold);
+  // P1-1 + P2-7: Opt-in GLIMMER_HYPERPREFILL_QSA4M=1 requires --superluminal + ORBITAL_QSA + !deterministic!
+  // Fail closed with a clear one-time stderr notice if requested without those prerequisites (never silent no-op!).
+  const bool want_hyperprefill_qsa4m =
+      (runtime_cfg.hyperprefill_qsa4m != 0) && superluminal &&
+      (kv_mode == GLIMMER_KV_ORBITAL_QSA) && !deterministic && is_nvfp4_kv;
+  if (runtime_cfg.hyperprefill_qsa4m != 0 && !want_hyperprefill_qsa4m && !warned_hyperprefill_qsa4m_guard) {
+    warned_hyperprefill_qsa4m_guard = true;
+    std::fprintf(stderr,
+                 "[glimmer] Notice: GLIMMER_HYPERPREFILL_QSA4M=1 ignored (fail-closed to exact prefill): "
+                 "requires :8086 --superluminal, kv_mode=ORBITAL_QSA, NVFP4 KV, and !deterministic "
+                 "(superluminal=%d, kv_mode=%d, nvfp4=%d, det=%d)\n",
+                 superluminal ? 1 : 0, static_cast<int>(kv_mode),
+                 is_nvfp4_kv ? 1 : 0, deterministic ? 1 : 0);
+  }
+  if (want_hyperprefill_qsa4m && !hyperprefill_qsa_ws.ready) {
+    if (!hyperprefill_qsa_ws.init(max_slots, max_ctx)) {
+      if (!warned_hyperprefill_qsa4m_guard) {
+        warned_hyperprefill_qsa4m_guard = true;
+        std::fprintf(stderr,
+                     "[glimmer] Warning: GLIMMER_HYPERPREFILL_QSA4M=1 workspace OOM; failing closed to exact prefill\n");
+      }
+    }
+  }
   const glimmer_qsa4m::Qsa4MConfig qsa4m_cfg = use_qsa4m_8086
                                                    ? make_qsa4m_config()
                                                    : glimmer_qsa4m::Qsa4MConfig::lossless_8085();
@@ -795,6 +818,12 @@ inline void GlimmerHandle::enqueue_base_layers(
       if (is_glob && want_qsa4m_update) {
         const int32_t qsa_tot_len = photon_refresh3b ? slot_seq_len[slot_id] : 0;
         qsa4m.update_layers(kv, glimmer_attn::global_layer_idx(il), 1, slot_id, d_pos0, pos0_host, M, qsa_tot_len, s);
+        if (want_hyperprefill_qsa4m && hyperprefill_qsa_ws.ready && d_pos0 == nullptr) {
+          const int32_t seal_tot = (qsa_tot_len > 0) ? qsa_tot_len : (pos0_host + M);
+          hyperprefill_qsa_ws.seal_layer_nvfp4(
+              kv.global_nvfp4_ptr(slot_id, il), slot_id,
+              glimmer_attn::global_layer_idx(il), pos0_host, M, seal_tot, s);
+        }
       } else if (is_glob && want_qsa_update) {
         glimmer_qsa::launch_glimmer_qsa_update_layer(
             kv, qsa_cache, il, slot_id, d_pos0, pos0_host, M, s);
@@ -902,35 +931,55 @@ inline void GlimmerHandle::enqueue_base_layers(
             d_attn_out, pre_f16, kv, il, slot_id, d_pos0, pos0_host, M,
             cfg.attn_scale, s);
         attn_wrote_pre_f16 = (pre_f16 != nullptr);
-      } else if (is_glob && is_nvfp4_kv && (use_qsa4m_8086 || (is_superluminal_tier() && runtime_cfg.hyperprefill_qsa4m != 0)) &&
-                 M > 64 && use_tc_flash_prefill &&
+      } else if (is_glob && is_nvfp4_kv && use_qsa4m_8086 && M > 64 && use_tc_flash_prefill &&
                  eff_pos0_h >= qsa4m_threshold && qsa4m.ready && qsa_ws.d_sel_blks != nullptr &&
-                 (runtime_cfg.hyperprefill_qsa4m != 0 ||
+                 (want_hyperprefill_qsa4m ||
                   ([]() { const char* e = std::getenv("STRATA_QSA4M_SPARSE_PREFILL"); return e == nullptr || std::atoi(e) != 0; }()))) {
-        // Block-sparse QSA-4M prefill (:8086 ONLY, opt-out via STRATA_QSA4M_SPARSE_PREFILL=0):
-        // score trailing <=64 queries of this chunk against all L3->L2->L1 blocks across [0, pos0 & ~31),
-        // attend to selected historical L1 blocks + exact causal intra-chunk [pos0 & ~31, pos0 + t]!
-        // Selector seq_len := sel_pos0 + sel_m == (pos0 & ~31) so sink/local_blks/top-K budget is
-        // spent ONLY on history the sparse kernel can use (it drops ids >= (pos0 & ~31) >> 5).
-        const int32_t hist_end_tok = eff_pos0_h & ~31;
-        const int32_t sel_m    = std::min<int32_t>(std::min<int32_t>(M, 64), std::max<int32_t>(1, hist_end_tok));
-        const int32_t sel_pos0 = std::max<int32_t>(0, hist_end_tok - sel_m);
-        const __nv_bfloat16* q_sel = d_q_rot + static_cast<size_t>(M - sel_m) * kQDim;
-        qsa4m.select_and_expand_layer(
-            q_sel, glimmer_attn::global_layer_idx(il), slot_id, nullptr, sel_pos0, sel_m,
-            qsa4m_cfg, orbital_ring.d_ring, orbital_ring.n_slots, qsa_ws, s);
-        glimmer_tc_prefill::launch_glimmer_tc_flash_prefill_nvfp4_sparse(
-            d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
-            d_attn_out, kv, il, slot_id, eff_d_pos0, eff_pos0_h, M,
-            qsa4m.d_sel_blks_32, qsa4m.d_sel_count_32,
-            glimmer_engine::GlimmerQsa4MRuntime::kSel32Cap,
-            cfg.attn_scale, s, attn_pre_f16,
-            w8_hw_prof.l2_cache_bytes >= (64ULL << 20),
-            full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
-            full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
-            full_prov_on ? full_prov_bias.n_tags : 0,
-            full_prov_on ? full_prov_bias.max_ctx : 0);
-        attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
+        if (want_hyperprefill_qsa4m && hyperprefill_qsa_ws.ready && !full_prov_on &&
+            (eff_pos0_h & ~63) > glimmer_hyperprefill::kQsaLocalWindow) {
+          // Hyper-Prefill Path 2 (:8086 ONLY, GLIMMER_HYPERPREFILL_QSA4M=1):
+          // Certified Cauchy-Schwarz 64-token centroid-radius selector (exact sinks [0..256)
+          // + local 4096 + provable tail-mass <= 0.01; auto dense fallback if uncertifiable!).
+          const int32_t hist_end_tok64 = eff_pos0_h & ~63;
+          const int32_t sel_m64        = std::min<int32_t>(M, 64);
+          const __nv_bfloat16* q_sel64 = d_q_rot + static_cast<size_t>(M - sel_m64) * kQDim;
+          hyperprefill_qsa_ws.select_layer(
+              q_sel64, sel_m64, slot_id, glimmer_attn::global_layer_idx(il),
+              hist_end_tok64, cfg.attn_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn, s);
+          glimmer_tc_prefill::launch_glimmer_tc_flash_prefill_hyper_qsa4m(
+              d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
+              d_attn_out, kv, il, slot_id, eff_d_pos0, eff_pos0_h, M,
+              hyperprefill_qsa_ws.d_sel_blk64, hyperprefill_qsa_ws.d_cnt_blk64,
+              glimmer_hyperprefill::HyperPrefillQsa4MWorkspace::kSel64Cap,
+              cfg.attn_scale, s, attn_pre_f16,
+              w8_hw_prof.l2_cache_bytes >= (64ULL << 20));
+          attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
+        } else {
+          // Block-sparse QSA-4M prefill (:8086 ONLY, opt-out via STRATA_QSA4M_SPARSE_PREFILL=0):
+          // score trailing <=64 queries of this chunk against all L3->L2->L1 blocks across [0, pos0 & ~31),
+          // attend to selected historical L1 blocks + exact causal intra-chunk [pos0 & ~31, pos0 + t]!
+          // Selector seq_len := sel_pos0 + sel_m == (pos0 & ~31) so sink/local_blks/top-K budget is
+          // spent ONLY on history the sparse kernel can use (it drops ids >= (pos0 & ~31) >> 5).
+          const int32_t hist_end_tok = eff_pos0_h & ~31;
+          const int32_t sel_m    = std::min<int32_t>(std::min<int32_t>(M, 64), std::max<int32_t>(1, hist_end_tok));
+          const int32_t sel_pos0 = std::max<int32_t>(0, hist_end_tok - sel_m);
+          const __nv_bfloat16* q_sel = d_q_rot + static_cast<size_t>(M - sel_m) * kQDim;
+          qsa4m.select_and_expand_layer(
+              q_sel, glimmer_attn::global_layer_idx(il), slot_id, nullptr, sel_pos0, sel_m,
+              qsa4m_cfg, orbital_ring.d_ring, orbital_ring.n_slots, qsa_ws, s);
+          glimmer_tc_prefill::launch_glimmer_tc_flash_prefill_nvfp4_sparse(
+              d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
+              d_attn_out, kv, il, slot_id, eff_d_pos0, eff_pos0_h, M,
+              qsa4m.d_sel_blks_32, qsa4m.d_sel_count_32,
+              glimmer_engine::GlimmerQsa4MRuntime::kSel32Cap,
+              cfg.attn_scale, s, attn_pre_f16,
+              w8_hw_prof.l2_cache_bytes >= (64ULL << 20),
+              full_prov_on ? full_prov_layer_bias_ptr(il) : nullptr,
+              full_prov_on ? full_prov_slot_tags_ptr(slot_id) : nullptr,
+              full_prov_on ? full_prov_bias.n_tags : 0,
+              full_prov_on ? full_prov_bias.max_ctx : 0);
+          attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
+        }
       } else if (M >= 32 && use_tc_flash_prefill && !full_prov_on) {
         // Wave 6-TcFlashPrefill: 87.6 TF Blackwell TC FlashAttention-2 (0B spills, strict 0.000000 KL!)
         // Handles SWA-2048 BF16 (+ staged commit) & Global-NoPE NVFP4_UNIT/BF16 + fused Sigmoid + pre_f16!
@@ -984,6 +1033,12 @@ inline void GlimmerHandle::enqueue_base_layers(
         if (kv_mode == GLIMMER_KV_ORBITAL_QSA && qsa4m.ready && !deterministic) {
           qsa4m.update_layers(kv, g_idx_sk, 1, slot_id, nullptr,
                               photon_ctx->win_base_pos, photon_ctx->win_tokens, 0, s);
+          if (want_hyperprefill_qsa4m && hyperprefill_qsa_ws.ready) {
+            hyperprefill_qsa_ws.seal_layer_nvfp4(
+                kv.global_nvfp4_ptr(slot_id, il), slot_id, g_idx_sk,
+                photon_ctx->win_base_pos, photon_ctx->win_tokens,
+                photon_ctx->win_base_pos + photon_ctx->win_tokens, s);
+          }
         }
       }
       }
@@ -1762,6 +1817,11 @@ inline void GlimmerHandle::enqueue_lm_head(
       ((w8_pda && mask_ptr == nullptr) || (mask_ptr != nullptr && !w8_pda && mask_words > 0));
 
   // STRICT :8085 ISOLATION: DynCtx is ONLY allowed when hyperdrive_mode >= TURBO!
+  if (runtime_cfg.hyperlmhead_tierb != 0 && !is_superluminal_tier() && !warned_hyperlm_tierb_8085) {
+    warned_hyperlm_tierb_8085 = true;
+    std::fprintf(stderr,
+                 "[glimmer] Notice: STRATA_HYPERLMHEAD_TIERB=1 is :8086-only and force-disabled on :8085 lossless tier\n");
+  }
   const bool use_dynctx_8086 =
       allow_hyperdrive_shortlist &&
       !must_mat &&
@@ -1894,8 +1954,9 @@ inline void GlimmerHandle::enqueue_lm_head(
     };
 
     // Tier B (:8086 opt-in STRATA_HYPERLMHEAD_TIERB=1): walk Tree-64 from root FIRST on
-    // Static + DynCtx, verify margin/OOV ONLY on accepted path (<= n_acc + 1), and rescore
-    // full 202K ONLY on compacted uncertain rows (`M_fb <= 2`) instead of all M_lm rows!
+    // Static + DynCtx, verify margin/OOV ONLY on accepted path (<= n_acc + 1), rescore
+    // compacted uncertain rows (`M_fb <= 2`) via 0-KL W4A16 MMA over V_full (~0.25 ms vs 64-row),
+    // and run post-rescore ancestral verification to escalate cleanly if an uncertified child unlocks!
     if (runtime_cfg.hyperlmhead_tierb != 0 && hyperlm_ws.initialized &&
         M_lm > 1 && M_lm <= glimmer_hyperlmhead::kMaxM &&
         d_draft_toks_opt != nullptr && ext_am != nullptr && ext_m1 != nullptr && ext_m2 != nullptr) {
@@ -1905,6 +1966,8 @@ inline void GlimmerHandle::enqueue_lm_head(
       merge_opts.check_oov_draft           = false;
       merge_opts.prefix_only               = false;
       merge_opts.apply_softcap             = false;
+      merge_opts.inputs_are_softcapped     = false;
+      merge_opts.apply_logit_scale         = true;    // P0-5: scale DynCtx OOV logits by 5.10x output_multiplier without tanh!
       dynctx.dispatch_score_merge_and_guard<glimmer_lm_cert::ActDtype::BF16>(
           slot_for_mask, d_final_h, M_lm, d_draft_toks_opt,
           ext_am, ext_m1, ext_m2,
@@ -1914,9 +1977,11 @@ inline void GlimmerHandle::enqueue_lm_head(
       glimmer_hyperlmhead::TierBTreeGuardConfig tb_cfg{};
       tb_cfg.margin_thresh    = opts.fallback_margin_thresh;
       tb_cfg.min_p1_active    = 0.0f;
+      tb_cfg.softcap          = opts.apply_softcap ? opts.softcap : 0.0f;
       tb_cfg.max_compacted_fb = glimmer_hyperlmhead::kTierBMaxCompactedFb;
       tb_cfg.max2_is_margin   = true;
 
+      // Exact full-vocab rescore over ONLY compacted uncertain rows (`M_fb <= 2`, ~0.25 ms)
       auto compacted_fallback = [&](const __nv_bfloat16* x_fb, int32_t m_fb,
                                     int32_t* fb_am, float* fb_av, cudaStream_t fb_s) {
         if (can_use_lm0kl_online) {
@@ -2942,7 +3007,14 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
   rcfg.enable_cascade_df2       = kv_allows_cascade && (rcfg.draft_k == 15);
   rcfg.hyperflash_max_hops      = std::max<int32_t>(1, std::min<int32_t>(hyperflash_max_hops, 4));
   rcfg.hyperflash_cfg.max_hops  = rcfg.hyperflash_max_hops;
-  rcfg.use_hyperlmhead_zero_mat = (runtime_cfg.hyperlmhead_zero_mat != 0);
+  // P0-4: Gate Tier A zero-mat ZE strictly on compatible single-GPU non-sm86-stride4 non-NeuTR-spline LM-head!
+  rcfg.use_hyperlmhead_zero_mat =
+      (runtime_cfg.hyperlmhead_zero_mat != 0) &&
+      hyperlm_ws.initialized && !is_tp() &&
+      (lm_head.is_sm86_stride4 == 0u) &&
+      ((lm_head.K & 127) == 0) &&
+      (lm_head.K == hyperlm_ws.K) &&
+      !(use_neutr_splines && spline_bank.is_initialized());
   if (!is_greedy_t && !is_ze_safe) {
     rcfg.cascade_cfg.t_ver16_ms        = 70.0f;
     rcfg.cascade_cfg.t_ver32_ms        = 105.0f;

@@ -184,10 +184,22 @@ void test_host_controller_and_env_logic() {
 
     ProcessSmQuotaPartitioner part;
     StreamHandle_t s = nullptr;
+    CHECK(alignof(detail::StrataCuDevResource) == 8u);
     CHECK(!part.try_init_from_env(&s, 0));
     CHECK(s == nullptr);
     CHECK(!part.init(0, 8));
     CHECK(!part.active);
+    CHECK(part.effective_sms(170) == 170);
+    CHECK(!part.create_aux_stream(nullptr));
+    CHECK(!part.create_aux_stream(&s));
+    CHECK(s == nullptr);
+    // Simulate active quota clamping behavior on host
+    part.active = true;
+    part.provisioned_sms = 32;
+    CHECK(part.effective_sms(170) == 32);
+    CHECK(part.effective_sms(16) == 16);
+    part.active = false;
+    part.provisioned_sms = 0;
   }
 #endif
 }

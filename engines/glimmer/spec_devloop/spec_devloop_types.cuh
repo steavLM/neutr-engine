@@ -641,6 +641,7 @@ struct GlimmerSpecDevLoopResult {
   int32_t  dflash_rounds     = 0;
   int32_t  stopped           = 0;
   uint64_t rng_state_out     = 0;
+  uint64_t drafts_offered    = 0;
   float    root_p1           = -1.0f;
 };
 
@@ -1045,6 +1046,7 @@ struct alignas(64) GlimmerSingleReadbackPacket {
   int32_t  wds_dflash_cnt;
   float    root_p1;
   uint64_t out_rng_state;
+  uint64_t stats_drafted;
   int32_t  inline_tokens[kSpecInlineReadbackToks];
 };
 
@@ -1061,7 +1063,8 @@ void k_glimmer_pack_single_readback(
     const glimmer_grace::GlimmerWhileDecideState*      __restrict__ d_wds,
     const int32_t*                                     __restrict__ d_out_tokens,
     int32_t                                                         copy_cap,
-    const float*                                       __restrict__ d_root_p1 = nullptr) {
+    const float*                                       __restrict__ d_root_p1 = nullptr,
+    const GlimmerSpecStats*                            __restrict__ d_stats   = nullptr) {
   const int tid = static_cast<int>(threadIdx.x);
   if (tid == 0) {
     pkt->out_count      = *d_out_count;
@@ -1075,6 +1078,7 @@ void k_glimmer_pack_single_readback(
     pkt->wds_bypass_cnt = (d_wds != nullptr) ? d_wds->grace_bypass_cnt : 0;
     pkt->wds_dflash_cnt = (d_wds != nullptr) ? d_wds->dflash_run_cnt   : 0;
     pkt->root_p1        = (d_root_p1 != nullptr) ? *d_root_p1 : -1.0f;
+    pkt->stats_drafted  = (d_stats   != nullptr) ? d_stats->drafted : 0ULL;
   }
   const int32_t n = *d_out_count;
   const int32_t lim = (n < copy_cap) ? n : copy_cap;
@@ -1251,6 +1255,8 @@ struct GlimmerSpecDevLoopState {
 
   // Wave 4/5/9 Low-Priority Overlapped Context KV Inject Stream (`s_ctx`) + Isolated Staging (M <= 64!)
   cudaStream_t    s_ctx           = nullptr;
+  const strata::locality_domain::ProcessSmQuotaPartitioner* sm_quota_partitioner = nullptr;
+  mutable uint64_t h_last_stats_drafted = 0ULL;
   cudaEvent_t     ev_tap49        = nullptr;
   cudaEvent_t     ev_ctx_done     = nullptr;
   float*          d_ctx_kv_stage  = nullptr;  // [5, 32, 2048] FP32
@@ -1490,6 +1496,11 @@ struct GlimmerSpecDevLoopState {
     return cudaSuccess;
   }
 
+  inline void set_sm_quota_partitioner(
+      const strata::locality_domain::ProcessSmQuotaPartitioner* part) noexcept {
+    sm_quota_partitioner = part;
+  }
+
   // Lazy initializer for low-priority overlapped Context KV Inject stream (`s_ctx`) + isolated staging (M <= 32!)
   cudaError_t init_async_ctx_stream(cudaStream_t check_stream = nullptr) {
     if (s_ctx != nullptr && d_ctx_kv_stage != nullptr &&
@@ -1506,9 +1517,16 @@ struct GlimmerSpecDevLoopState {
       return cudaErrorStreamCaptureUnsupported;
     }
     destroy_async_ctx_stream();
-    int low_p = 0, high_p = 0;
-    cudaDeviceGetStreamPriorityRange(&low_p, &high_p);
-    cudaError_t ce = cudaStreamCreateWithPriority(&s_ctx, cudaStreamNonBlocking, low_p);
+    cudaError_t ce = cudaSuccess;
+    if (sm_quota_partitioner != nullptr && sm_quota_partitioner->active) {
+      if (!sm_quota_partitioner->create_aux_stream(&s_ctx, cudaStreamNonBlocking)) {
+        ce = cudaErrorUnknown;
+      }
+    } else {
+      int low_p = 0, high_p = 0;
+      cudaDeviceGetStreamPriorityRange(&low_p, &high_p);
+      ce = cudaStreamCreateWithPriority(&s_ctx, cudaStreamNonBlocking, low_p);
+    }
     if (ce != cudaSuccess) { destroy_async_ctx_stream(); return ce; }
     ce = cudaEventCreateWithFlags(&ev_tap49, cudaEventDisableTiming);
     if (ce != cudaSuccess) { destroy_async_ctx_stream(); return ce; }
@@ -1608,6 +1626,7 @@ struct GlimmerSpecDevLoopState {
 
   cudaError_t reset_stats(cudaStream_t stream = 0) const {
     if (!d_stats) return cudaErrorInvalidValue;
+    h_last_stats_drafted = 0ULL;
     cudaError_t ce = cudaMemsetAsync(d_stats, 0, sizeof(GlimmerSpecStats), stream);
     if (ce != cudaSuccess) return ce;
     if (d_cascade_step_counts) {

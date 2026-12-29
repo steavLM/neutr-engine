@@ -24,8 +24,20 @@
 #endif
 #include "../common/cuda_cond_graph_compat.cuh"
 #include "strata_sampled_spec_turbo.cuh"
+#include "strata_qwen_hypermoe.cuh"
 
 namespace strata {
+
+#ifndef STRATA_QWEN_EFFECTIVE_NUM_SMS_DEFINED
+#define STRATA_QWEN_EFFECTIVE_NUM_SMS_DEFINED 1
+static inline int32_t strata_qwen_effective_num_sms() noexcept {
+  int dev = 0, sms = 48;
+  if (cudaGetDevice(&dev) == cudaSuccess) {
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  }
+  return (sms > 0) ? sms : 48;
+}
+#endif
 
 #ifdef STRATA_HIP_AMD
 // Lightweight HIP compatibility types for Galaxy G2.2 dynamic p_min (CUDA-only opt-in module)
@@ -833,7 +845,7 @@ static inline bool df2_short_vocab_enabled() {
     const char* ev = getenv("STRATA_DF2_SHORT_VOCAB");
     if (ev && ev[0]) return atoi(ev) > 0;
 #ifndef STRATA_HIP_AMD
-    return strata_cuda_num_sms() >= 80;
+    return strata_qwen_effective_num_sms() >= 80;
 #else
     return false;
 #endif
@@ -5063,6 +5075,7 @@ struct StrataSpecDevLoop {
   float   slot_z_ratio_ema[64]{};
   int32_t slot_use_small[64]{};
   int32_t slot_last_pos[64]{};
+  int32_t slot_last_k[64]{};  // [P1-4] Tracks previous round K for unbiased truncated EMA inversion
 
   // [M9-A3] Asynchronous CPU Suffix Automaton (Lane A2 Grace X925 256K SAM) hint injection hook!
   // Zero-overhead async H2D copy into per-slot device buffer; merged with GPU 4K ring inside k_sdl_gpu_suffix_extend!
@@ -5168,6 +5181,7 @@ struct StrataSpecDevLoop {
       slot_z_ratio_ema[i] = 1.0f;
       slot_use_small[i] = 0;
       slot_last_pos[i] = -1;
+      slot_last_k[i] = 15;
     }
     if (galaxy_dyn_pmin_enabled()) {
       if (dyn_pmin_state.init(kMaxBatchSlots + 1, kGalaxyPMinDefault,
@@ -7923,10 +7937,16 @@ struct StrataSpecDevLoop {
     const int32_t base_K = (sp.slot_max_k > 0) ? std::min<int32_t>(draft_k, sp.slot_max_k) : draft_k;
     int32_t K = base_K;
     if (E.hypermoe_cfg.tree_ctrl_enabled && base_K >= 3) {
-      // Hyper-MoE Mode A (0.000000 KL): Coupon-Collector Bellman verify width controller.
-      const float q_hat = strata::hypermoe::q_hat_from_ema_acc(init_ema);
+      // [P1-4] Hyper-MoE Mode A (0.000000 KL): Coupon-Collector Bellman verify width controller.
+      // Cold start probes at M* = min(base_K + 1, 16); continuing rounds invert right-truncated
+      // slot_ema_acc (which tracks obs_acc = m_acc - 1 <= prev_K) so high-q slots never deadlock at K=3!
       const int32_t m_cap = std::min<int32_t>(base_K + 1, strata::kGdnMaxPendS);
-      const int32_t m_star = E.hypermoe_select_verify_width(q_hat, m_cap);
+      int32_t m_star = std::min<int32_t>(m_cap, 16);
+      if (slot_cont && slot_id >= 0 && slot_id < 64) {
+        const int32_t prev_k = (slot_last_k[slot_id] >= 3) ? slot_last_k[slot_id] : base_K;
+        const float q_hat = strata::hypermoe::q_hat_from_truncated_ema_drafts(init_ema, prev_k);
+        m_star = E.hypermoe_select_verify_width(q_hat, m_cap);
+      }
       K = std::max<int32_t>(3, std::min<int32_t>(base_K, m_star - 1));
     }
     if (K < 3) return -1;
@@ -7937,7 +7957,7 @@ struct StrataSpecDevLoop {
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
       if (ev && ev[0]) return atoi(ev) != 0;
 #ifndef STRATA_HIP_AMD
-      return strata_cuda_num_sms() >= 80;
+      return strata_qwen_effective_num_sms() >= 80;
 #else
       return false;
 #endif
@@ -8361,6 +8381,7 @@ struct StrataSpecDevLoop {
       slot_z_ratio_ema[slot_id] = h_ctl->z_ratio_ema;
       if (adapt_mode == 1) slot_use_small[slot_id] = h_ctl->use_small_k;
       slot_last_pos[slot_id]    = h_ctl->final_pos;
+      slot_last_k[slot_id]      = K;
     }
     if (out_eos_guard_saves) *out_eos_guard_saves = h_ctl->eos_guard_saves;
     return n_gen;
@@ -8441,7 +8462,7 @@ struct StrataSpecDevLoop {
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
       if (ev && ev[0]) return atoi(ev) != 0;
 #ifndef STRATA_HIP_AMD
-      return strata_cuda_num_sms() >= 80;
+      return strata_qwen_effective_num_sms() >= 80;
 #else
       return false;
 #endif

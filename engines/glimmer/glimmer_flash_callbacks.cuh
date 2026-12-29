@@ -74,18 +74,50 @@ void GlimmerBaseVerifyCallback::operator()(
   if (cb_cap) h->wave8_capturing_verify = false;
 
   // Tier A (0.000000 KL): Zero-materialization Tree-64 online ZE epilogue (STRATA_HYPERLMHEAD_ZERO_MAT=1)
-  if (req.ze_online_zero_mat && !req.need_logits && h->hyperlm_ws.initialized &&
-      req.d_verify_argmax != nullptr && M >= 1 && M <= glimmer_hyperlmhead::kMaxM &&
-      h->lm_head.K == h->hyperlm_ws.K) {
-    const cudaError_t ze_err = h->hyperlm_ws.run_online_ze_unfiltered(
-        glimmer_lmhead_0kl::LmWeightView::from_nvfp4_matrix(h->lm_head),
-        h->d_x_norm, M,
-        req.d_tree_depth, req.d_pos0, /*pos0_imm=*/0,
-        req.d_ze_req_seeds, req.ze_req_seed_imm,
-        req.ze_temperature, req.d_verify_argmax, s,
-        static_cast<float>(h->cfg.output_multiplier), h->cfg.final_logit_softcapping);
-    if (ze_err == cudaSuccess) return;
-    (void)cudaGetLastError();
+  // P0-4: NEVER fall through silently to T=0 greedy argmax if run_online_ze_unfiltered fails!
+  if (req.ze_online_zero_mat && !req.need_logits) {
+    cudaError_t ze_err = cudaErrorNotSupported;
+    if (h->hyperlm_ws.initialized && req.d_verify_argmax != nullptr &&
+        M >= 1 && M <= glimmer_hyperlmhead::kMaxM &&
+        h->lm_head.K == h->hyperlm_ws.K && h->lm_head.is_sm86_stride4 == 0u &&
+        (h->lm_head.K & 127) == 0) {
+      ze_err = h->hyperlm_ws.run_online_ze_unfiltered(
+          glimmer_lmhead_0kl::LmWeightView::from_nvfp4_matrix(h->lm_head),
+          h->d_x_norm, M,
+          req.d_tree_depth, req.d_pos0, /*pos0_imm=*/0,
+          req.d_ze_req_seeds, req.ze_req_seed_imm,
+          req.ze_temperature, req.d_verify_argmax, s,
+          static_cast<float>(h->cfg.output_multiplier), h->cfg.final_logit_softcapping);
+      if (ze_err == cudaSuccess) return;
+      (void)cudaGetLastError();
+    }
+    // Fail-safe exact T>0 ZE fallback: materialize FP32 logits & draw via SplitMix64 Gumbel-Max!
+    const __half* pre_f16_fb = (M >= 2 && M <= 64) ? h->tma_f16_ws.d_x_f16 : nullptr;
+    if (req.d_verify_logits != nullptr && req.d_verify_argmax != nullptr) {
+      h->enqueue_lm_head(
+          h->d_x_norm, M, sid,
+          /*materialize_logits=*/true,
+          /*need_argmax=*/false,
+          s,
+          req.d_verify_logits,
+          nullptr,
+          /*allow_hyperdrive_shortlist=*/false,
+          pre_f16_fb,
+          /*d_draft_toks_opt=*/nullptr,
+          nullptr,
+          nullptr);
+      (void)glimmer_hyperlmhead::HyperLmHeadWorkspace::draw_materialized_ze_fallback(
+          req.d_verify_logits, M, h->cfg.vocab_size,
+          req.d_tree_depth, req.d_pos0, /*pos0_imm=*/0,
+          req.d_ze_req_seeds, req.ze_req_seed_imm,
+          req.ze_temperature, req.d_verify_argmax, s);
+      return;
+    }
+    std::fprintf(stderr,
+                 "[glimmer] Error: STRATA_HYPERLMHEAD_ZERO_MAT runtime fallback unavailable "
+                 "(err=%d, logits=%p); refusing silent T>0->T=0 greedy degradation\n",
+                 static_cast<int>(ze_err), static_cast<void*>(req.d_verify_logits));
+    return;
   }
 
   // Use :8086 DynCtx + Cond-IF ONLY on greedy argmax when hyperdrive_mode >= TURBO!

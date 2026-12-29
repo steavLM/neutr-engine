@@ -439,7 +439,7 @@ static constexpr int32_t kMaxFusedLmCtas = 768;  // Up to 4 CTAs/SM x 192 SMs (R
 static constexpr int32_t kFusedLmCtas = kMaxFusedLmCtas;  // Buffer stride ceiling; runtime grid uses strata_fused_lm_ctas()
 
 static inline int32_t strata_fused_lm_ctas(int32_t n_tiles) {
-  const int32_t sms = strata_cuda_num_sms();
+  const int32_t sms = strata_qwen_effective_num_sms();
   const int32_t sm_cap = (sms > 0) ? (4 * sms) : 192;
   const int32_t cap = (sm_cap < kMaxFusedLmCtas) ? sm_cap : kMaxFusedLmCtas;
   const int32_t n_ctas = (n_tiles < cap) ? n_tiles : cap;
@@ -1255,7 +1255,7 @@ static inline void dispatch_lm_head_nvfp4_f16in_fused_greedy(
     float* d_part_val2 = nullptr) {
   const int n_tiles = (lm_head.rows + 63) / 64;
   const int n_ctas = strata_fused_lm_ctas(n_tiles);
-  const int32_t sms = strata_cuda_num_sms();
+  const int32_t sms = strata_qwen_effective_num_sms();
   // [v16] Wave-balance fix for 170-SM GPUs (RTX 5090):
   //   R_CTA=128 (WARPS=8) at 340 CTAs has 1940 % 340 = 240 CTAs on wave 6 (29.4% idle tail).
   //   R_CTA=64  (WARPS=4, 3 CTAs/SM -> 510 CTAs for M<=24) distributes 3880 tiles across 510 CTAs
@@ -1958,7 +1958,7 @@ static inline void dispatch_lm_head_bf16_fused_greedy(
 
   const int n_tiles = (lm_head.rows + 63) / 64;
   int32_t n_ctas_eff = strata_fused_lm_ctas(n_tiles);
-  const int32_t sms = strata_cuda_num_sms();
+  const int32_t sms = strata_qwen_effective_num_sms();
   if (sms >= 120) {
     const int32_t w4_cap_raw = ((M <= 16) ? 3 : 2) * sms;
     const int32_t w4_cap = (w4_cap_raw < kMaxFusedLmCtas) ? w4_cap_raw : kMaxFusedLmCtas;
@@ -2925,7 +2925,7 @@ static inline bool dispatch_lm_head_nvfp4_f16in_fused_sampled_topk(
   }
   const int32_t eff_k_cta = (k_cta <= 32) ? 32 : 64;
   const int32_t n_tiles = (lm_head.rows + 127) / 128;
-  const int32_t sms = strata_cuda_num_sms();
+  const int32_t sms = strata_qwen_effective_num_sms();
   int32_t n_blks = (sms > 0) ? (3 * sms) : 192;
   if (n_blks > 512) n_blks = 512;
   if (n_blks > n_tiles) n_blks = n_tiles;

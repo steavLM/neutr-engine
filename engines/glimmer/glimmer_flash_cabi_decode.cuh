@@ -944,8 +944,11 @@ static int32_t run_spec_devloop_slot0(
     const int32_t active_verify_m = rcfg.enable_cascade_df2
         ? glimmer_hf_policy::hyperflash_target_m_for_hops(rcfg.hyperflash_max_hops)
         : ((rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? rcfg.tree64_m_budget : (rcfg.draft_k + 1));
+    // P2-9: Feed exact device-accumulated `res.drafts_offered` (from `d_stats->drafted`) so dynamic
+    // M16_1HOP / M32 / M48 / M64_SAM_EXTEND bursts report exact drafts_offered!
     h->drafts_offered    += glimmer_hf_policy::compute_burst_drafts_offered(
-                                res.rounds_executed, rcfg.draft_k, active_verify_m, res.n_accepted);
+                                res.rounds_executed, rcfg.draft_k, active_verify_m,
+                                res.n_accepted, res.drafts_offered);
   }
   h->drafts_accepted     += static_cast<uint64_t>(res.n_accepted);
   h->sam_hits            += static_cast<uint64_t>(res.sam_bypass_rounds);
@@ -1707,6 +1710,10 @@ GLIMMER_API void glimmer_sam_seed(
   }
   if (use_shared) {
     h->sam_shared_seeded = true;
+  } else {
+    // P2-8: Keep slot 0's host SAM length synchronized with exact ingested tokens so
+    // pre-decode anchor_tok ingestion (`slot_sam_len[0] == pos0`) never desyncs after prefix restore!
+    h->slot_sam_len[0] += done;
   }
 }
 

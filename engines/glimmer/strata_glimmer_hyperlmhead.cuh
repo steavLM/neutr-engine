@@ -53,7 +53,6 @@ namespace glimmer_hyperlmhead {
 
 static constexpr int32_t  kMaxM                 = 64;
 static constexpr int32_t  kCertTopK             = 64;
-static constexpr uint32_t kPhiloxTagHyperZe     = 0x484C4D5Au;  // "HLMZ"
 static constexpr float    kNegInfVal            = -3.402823466e+38f;
 static constexpr float    kTierBDefaultMargin   = 0.50f;
 static constexpr float    kTierBDefaultMinProb  = 0.15f;
@@ -155,66 +154,72 @@ GLIMMER_HLM_HD bool race_better_f64(
   return idx_a < idx_b;
 }
 
-GLIMMER_HLM_HD uint32_t mulhi_u32(uint32_t a, uint32_t b) noexcept {
+// Canonical Glimmer SplitMix64 Stateless PRNG & Gumbel(0, 1) — BIT-IDENTICAL to
+// `glimmer_cascade::{splitmix64, stateless_hash64, stateless_u01_f64, gumbel_noise_f64}`
+// (`strata_glimmer_cascade_df2.cuh:102-128`, `strata_glimmer_hyperflash.cuh:877`,
+// `okc_spec_tree_verifiers.cuh:130`) so Tier A `ZERO_MAT=1` preserves exact ZE
+// draft-target coupling and seed parity with `ZERO_MAT=0`!
+GLIMMER_HLM_HD uint64_t ze_splitmix64(uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+GLIMMER_HLM_HD uint64_t ze_stateless_hash64(
+    uint64_t req_seed, int32_t abs_pos, int32_t tok_id) noexcept {
+  const uint64_t h = ze_splitmix64(
+      req_seed ^ (static_cast<uint64_t>(static_cast<uint32_t>(abs_pos)) * 0x9e3779b97f4a7c15ULL));
+  return ze_splitmix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tok_id)) * 0xbf58476d1ce4e5b9ULL));
+}
+
+// Exact 52-bit uniform strictly in [2^-53, 1 - 2^-53] — exact in FP64, NEVER 1.0 (+inf)!
+GLIMMER_HLM_HD double ze_stateless_u01_f64(
+    uint64_t req_seed, int32_t abs_pos, int32_t tok_id) noexcept {
+  const uint64_t m52 = ze_stateless_hash64(req_seed, abs_pos, tok_id) >> 12;
+  return (static_cast<double>(m52) + 0.5) * 0x1.0p-52;
+}
+
+// Exact Gumbel(0, 1) noise: -log(-log(u)) in FP64 (max value = 53*ln(2) ~= 36.7368 < 38.0).
+GLIMMER_HLM_HD double ze_gumbel_noise_f64(
+    uint64_t req_seed, int32_t abs_pos, int32_t tok_id) noexcept {
+  const double u = ze_stateless_u01_f64(req_seed, abs_pos, tok_id);
+  return -::log(-::log(u));
+}
+
+GLIMMER_HLM_HD double ze_exp_race_score_f64(
+    float z_v, double inv_t,
+    uint64_t req_seed, int32_t abs_pos, int32_t tok_id) noexcept {
+  return static_cast<double>(z_v) * inv_t + ze_gumbel_noise_f64(req_seed, abs_pos, tok_id);
+}
+
+// Softcap helper matching Glimmer `softcap * tanh(val / softcap)` (no-op when softcap <= 0).
+GLIMMER_HLM_HD float apply_softcap_scalar_f32(float val, float softcap) noexcept {
+  if (!(softcap > 0.0f) || !is_finite_f32(val)) return val;
 #if defined(__CUDA_ARCH__)
-  return __umulhi(a, b);
+  return softcap * tanhf(val / softcap);
 #else
-  return static_cast<uint32_t>((static_cast<uint64_t>(a) * static_cast<uint64_t>(b)) >> 32);
+  return softcap * std::tanh(val / softcap);
 #endif
 }
 
-// Salmon et al. (SC'11) Philox-4x32-10 returning 64 uniform bits for `(req_seed, abs_pos, vocab_id, tag)`.
-GLIMMER_HLM_HD uint64_t philox_u64(
-    uint64_t req_seed, uint32_t abs_pos, uint32_t vocab_id, uint32_t stream_tag = kPhiloxTagHyperZe) noexcept {
-  constexpr uint32_t M0 = 0xD2511F53u;
-  constexpr uint32_t M1 = 0xCD9E8D57u;
-  constexpr uint32_t W0 = 0x9E3779B9u;
-  constexpr uint32_t W1 = 0xBB67AE85u;
-  uint32_t cx = vocab_id;
-  uint32_t cy = abs_pos;
-  uint32_t cz = stream_tag;
-  uint32_t cw = 0u;
-  uint32_t kx = static_cast<uint32_t>(req_seed & 0xFFFFFFFFULL);
-  uint32_t ky = static_cast<uint32_t>(req_seed >> 32);
-  for (int r = 0; r < 10; ++r) {
-    const uint32_t hi0 = mulhi_u32(M0, cx);
-    const uint32_t lo0 = M0 * cx;
-    const uint32_t hi1 = mulhi_u32(M1, cz);
-    const uint32_t lo1 = M1 * cz;
-    const uint32_t nx  = hi1 ^ cy ^ kx;
-    const uint32_t ny  = lo1;
-    const uint32_t nz  = hi0 ^ cw ^ ky;
-    const uint32_t nw  = lo0;
-    cx = nx; cy = ny; cz = nz; cw = nw;
-    if (r < 9) {
-      kx += W0;
-      ky += W1;
-    }
-  }
-  return (static_cast<uint64_t>(cy) << 32) | static_cast<uint64_t>(cx);
-}
+// Host-testable DynCtx score-mode resolution (mirrors `strata_glimmer_dynctx.cuh` P0-5 fix).
+struct TierBDynCtxScaleDecision {
+  bool  score_scale;
+  float sc_cap;
+  bool  apply_out_cap;
+};
 
-// Cancellation-free FP64 `-ln(E_v)` where `E_v = -ln(u_v) ~ Exp(1)`, i.e. exact Gumbel(0, 1).
-GLIMMER_HLM_HD double philox_exp_race_gumbel_f64(
-    uint64_t req_seed, uint32_t abs_pos, uint32_t vocab_id, uint32_t stream_tag = kPhiloxTagHyperZe) noexcept {
-  const uint64_t u64 = philox_u64(req_seed, abs_pos, vocab_id, stream_tag);
-  const uint64_t m53 = u64 >> 11;
-  double e_v = 1.0;
-  if (m53 < (1ULL << 52)) {
-    const double u_lo = (static_cast<double>(m53) + 0.5) * 0x1.0p-53;
-    e_v = -::log(u_lo);
-  } else {
-    const uint64_t rem = (1ULL << 53) - m53;
-    const double d = (static_cast<double>(rem) - 0.5) * 0x1.0p-53;
-    e_v = -::log1p(-d);
-  }
-  return -::log(e_v);
-}
-
-GLIMMER_HLM_HD double philox_exp_race_score_f64(
-    float z_v, double inv_t,
-    uint64_t req_seed, uint32_t abs_pos, uint32_t vocab_id, uint32_t stream_tag = kPhiloxTagHyperZe) noexcept {
-  return static_cast<double>(z_v) * inv_t + philox_exp_race_gumbel_f64(req_seed, abs_pos, vocab_id, stream_tag);
+GLIMMER_HLM_HD TierBDynCtxScaleDecision resolve_tierb_dynctx_scale(
+    bool  apply_softcap,
+    bool  inputs_are_softcapped,
+    bool  apply_logit_scale,
+    float softcap) noexcept {
+  TierBDynCtxScaleDecision d{};
+  d.score_scale   = apply_softcap || inputs_are_softcapped || apply_logit_scale;
+  d.sc_cap        = inputs_are_softcapped ? softcap : 0.0f;
+  d.apply_out_cap = apply_softcap && !inputs_are_softcapped;
+  return d;
 }
 
 GLIMMER_HLM_HD void lse_add_f64(double& max_s, double& sum_e, double scaled_val) noexcept {
@@ -283,8 +288,7 @@ GLIMMER_HLM_HD ZeCertRowResult certify_top64_and_draw(
     float            top_p,
     float            min_p,
     uint64_t         req_seed,
-    uint32_t         abs_pos,
-    uint32_t         stream_tag = kPhiloxTagHyperZe) noexcept {
+    uint32_t         abs_pos) noexcept {
   ZeCertRowResult res{};
   if (top == nullptr || cnt_top <= 0 || valid_cnt == 0u) {
     res.certified = true;
@@ -416,7 +420,7 @@ GLIMMER_HLM_HD ZeCertRowResult certify_top64_and_draw(
     const float   lg = top[i].val;
     const int32_t v  = top[i].idx;
     if (float_to_ord_u32(lg) < tau_final) break;
-    const double sc = philox_exp_race_score_f64(lg, inv_t, req_seed, abs_pos, static_cast<uint32_t>(v), stream_tag);
+    const double sc = ze_exp_race_score_f64(lg, inv_t, req_seed, static_cast<int32_t>(abs_pos), v);
     if (race_better_f64(v, sc, best_id, best_sc)) {
       best_sc = sc;
       best_id = v;
@@ -438,8 +442,7 @@ inline int32_t materialized_row_ze_draw_cpu(
     float        top_p,
     float        min_p,
     uint64_t     req_seed,
-    uint32_t     abs_pos,
-    uint32_t     stream_tag = kPhiloxTagHyperZe) {
+    uint32_t     abs_pos) {
   if (row_logits == nullptr || V <= 0) return 0;
   if (!(temperature > 0.0f)) {
     float   bv = kNegInfVal;
@@ -508,7 +511,7 @@ inline int32_t materialized_row_ze_draw_cpu(
     const float lg = row_logits[v];
     if (!is_finite_f32(lg)) continue;
     if (filtered && float_to_ord_u32(lg) < tau_k) continue;
-    const double sc = philox_exp_race_score_f64(lg, inv_t, req_seed, abs_pos, static_cast<uint32_t>(v), stream_tag);
+    const double sc = ze_exp_race_score_f64(lg, inv_t, req_seed, static_cast<int32_t>(abs_pos), v);
     if (race_better_f64(v, sc, best_id, best_sc)) {
       best_sc = sc;
       best_id = v;
@@ -543,8 +546,7 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
     uint64_t         req_seed,
     int32_t          pos0,
     ComputeLogitFn&& compute_logit_fn,
-    int32_t          tile_v = 256,
-    uint32_t         stream_tag = kPhiloxTagHyperZe) {
+    int32_t          tile_v = 256) {
   Tree64OnlineZeResult out{};
   for (int32_t i = 0; i < kMaxM; ++i) out.accepted_indices[i] = -1;
   if (M <= 0 || M > kMaxM || V <= 0) return out;
@@ -573,7 +575,7 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
           if (!is_finite_f32(lg)) continue;
           acc[m].valid_cnt += 1u;
           const double sc = (temperature > 0.0f)
-              ? philox_exp_race_score_f64(lg, inv_t, req_seed, abs_pos, static_cast<uint32_t>(v), stream_tag)
+              ? ze_exp_race_score_f64(lg, inv_t, req_seed, static_cast<int32_t>(abs_pos), v)
               : static_cast<double>(lg);
           lse_add_f64(acc[m].max_s, acc[m].sum_e, static_cast<double>(lg) * inv_t);
           if (race_better_f64(v, sc, acc[m].best_tok, acc[m].best_score)) {
@@ -623,7 +625,7 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
       const uint32_t abs_pos = static_cast<uint32_t>(pos0 + tree_depth[m]);
       const ZeCertRowResult cr = certify_top64_and_draw(
           top64[m], top_cnt[m], lse[m].valid_cnt, lse[m].max_s, lse[m].sum_e,
-          temperature, top_k, top_p, min_p, req_seed, abs_pos, stream_tag);
+          temperature, top_k, top_p, min_p, req_seed, abs_pos);
       row_tok[m]  = cr.sampled_tok;
       row_cert[m] = cr.certified;
     }
@@ -644,7 +646,7 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
       for (int32_t v = 0; v < V; ++v) single_row_buf[static_cast<size_t>(v)] = compute_logit_fn(cur, v);
       const uint32_t abs_pos = static_cast<uint32_t>(pos0 + tree_depth[cur]);
       row_tok[cur] = materialized_row_ze_draw_cpu(
-          single_row_buf.data(), V, temperature, top_k, top_p, min_p, req_seed, abs_pos, stream_tag);
+          single_row_buf.data(), V, temperature, top_k, top_p, min_p, req_seed, abs_pos);
       row_cert[cur] = true;
       out.fallback_rows_executed += 1;
     }
@@ -672,7 +674,7 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
         for (int32_t v = 0; v < V; ++v) single_row_buf[static_cast<size_t>(v)] = compute_logit_fn(cur, v);
         const uint32_t abs_pos = static_cast<uint32_t>(pos0 + tree_depth[cur]);
         row_tok[cur] = materialized_row_ze_draw_cpu(
-            single_row_buf.data(), V, temperature, top_k, top_p, min_p, req_seed, abs_pos, stream_tag);
+            single_row_buf.data(), V, temperature, top_k, top_p, min_p, req_seed, abs_pos);
         row_cert[cur] = true;
         out.fallback_rows_executed += 1;
       }
@@ -695,27 +697,65 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
 struct TierBTreeGuardConfig {
   float   margin_thresh     = kTierBDefaultMargin;   // 0.50f
   float   min_p1_active     = kTierBDefaultMinProb;  // 0.15f
+  float   softcap           = 0.0f;                  // >0: apply softcap when writing d_out_maxval
   int32_t max_compacted_fb  = kTierBMaxCompactedFb;  // 2
   bool    max2_is_margin    = false;                 // true when short_max2 holds precomputed (m1 - m2)
 };
 
-struct TierBTreeGuardResult {
-  int32_t path_len           = 0;
-  int32_t path_rows[kMaxM]{};
-  int32_t fb_count           = 0;
-  int32_t fb_rows[kMaxM]{};
-  bool    need_full_fallback = false;
+// Register-only summary POD (ZERO local arrays -> 0 B `.local` stack spill on GPU!)
+struct TierBTreeGuardSummary {
+  int32_t  path_len           = 0;
+  int32_t  fb_count           = 0;
+  int32_t  need_full_fallback = 0;
+  uint64_t visited_mask       = 0ULL;
+  uint64_t certified_mask     = 0ULL;
 };
 
-// Pure host/device ancestral Tree-64 walk guard:
-//   - Walks from root `0` along active-shortlist winners (`short_argmax[cur]`).
-//   - Checks margin (`max1 - max2 < margin_thresh`), active-softmax mass
-//     (`exp(max1 - lse_active) < min_p1_active`), and OOV-child flags ONLY on
-//     accepted-path + bonus rows (`<= n_acc + 1`).
-//   - Completely ignores all 40-55 off-path rejected sibling leaves!
-//   - Compacts uncertain path rows into `fb_rows[0..fb_count-1]` so complement
-//     scoring executes ONLY on `M_fb <= 2` rows instead of all `M = 64` rows.
-GLIMMER_HLM_HD TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
+struct TierBTreeGuardResult {
+  int32_t  path_len           = 0;
+  int32_t  path_rows[kMaxM]{};
+  int32_t  fb_count           = 0;
+  int32_t  fb_rows[kMaxM]{};
+  bool     need_full_fallback = false;
+  uint64_t certified_mask     = 0ULL;
+};
+
+GLIMMER_HLM_HD bool tierb_row_is_uncertain(
+    int32_t        row,
+    const int32_t* short_argmax,
+    const float*   short_max1,
+    const float*   short_max2,
+    const float*   short_lse_opt,
+    uint64_t       child_oov_mask,
+    const TierBTreeGuardConfig& cfg) noexcept {
+  const int32_t wid      = short_argmax[row];
+  const float   m1       = short_max1[row];
+  const float   m2       = (short_max2 != nullptr) ? short_max2[row] : kNegInfVal;
+  const bool    valid_m1 = (wid >= 0) && is_finite_f32(m1);
+  const bool    valid_m2 = is_finite_f32(m2) && (m2 > -1.0e20f);
+  const float   margin   = (valid_m1 && valid_m2) ? (cfg.max2_is_margin ? m2 : (m1 - m2)) : 0.0f;
+
+  bool uncertain = !valid_m1;
+  if (cfg.margin_thresh > 0.0f && (!valid_m2 || !(margin >= cfg.margin_thresh))) {
+    uncertain = true;
+  }
+  if (short_lse_opt != nullptr && cfg.min_p1_active > 0.0f) {
+    const float lse = short_lse_opt[row];
+    if (!is_finite_f32(lse) || !(::exp(static_cast<double>(m1) - static_cast<double>(lse)) >=
+                                 static_cast<double>(cfg.min_p1_active))) {
+      uncertain = true;
+    }
+  }
+  if (((child_oov_mask >> row) & 1ULL) != 0ULL) {
+    uncertain = true;
+  }
+  return uncertain;
+}
+
+// Zero-stack-array host/device ancestral Tree-64 walk guard (`0 B` `.local` spill on GPU!).
+// Writes uncertain row indices into caller-provided `out_fb_rows` (e.g. `__shared__` on GPU)
+// and tracks `certified_mask` (bit `m == 1` iff row `m` was certified OR queued for rescore).
+GLIMMER_HLM_HD TierBTreeGuardSummary tierb_ancestral_tree_walk_guard_inplace(
     int32_t        M,
     const int32_t* tree_tokens,         // [M]
     const int32_t* tree_parent,         // [M] (nullptr => linear chain parent[m]=m-1)
@@ -723,13 +763,15 @@ GLIMMER_HLM_HD TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
     const float*   short_max1,          // [M]
     const float*   short_max2,          // [M]
     const float*   short_lse_opt,       // optional [M] active-set logsumexp
-    const uint8_t* child_oov_row_opt,   // optional [M]: 1 if any child of row m is OOV from V_active
-    const TierBTreeGuardConfig& cfg) noexcept {
-  TierBTreeGuardResult res{};
+    uint64_t       child_oov_mask,      // bit m = 1 iff any child of row m is OOV from V_active
+    const TierBTreeGuardConfig& cfg,
+    int32_t*       out_fb_rows,         // optional [kMaxM]
+    int32_t*       out_path_rows_opt) noexcept {
+  TierBTreeGuardSummary sum{};
   if (M <= 0 || M > kMaxM || tree_tokens == nullptr || short_argmax == nullptr ||
       short_max1 == nullptr) {
-    res.need_full_fallback = true;
-    return res;
+    sum.need_full_fallback = 1;
+    return sum;
   }
 
   uint64_t visited = 0ULL;
@@ -737,38 +779,24 @@ GLIMMER_HLM_HD TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
   for (int32_t step = 0; step < M; ++step) {
     if (cur < 0 || cur >= M || ((visited >> cur) & 1ULL) != 0ULL) break;
     visited |= (1ULL << cur);
-    res.path_rows[res.path_len++] = cur;
+    if (out_path_rows_opt != nullptr) out_path_rows_opt[sum.path_len] = cur;
+    sum.path_len += 1;
+
+    const bool uncertain = tierb_row_is_uncertain(
+        cur, short_argmax, short_max1, short_max2, short_lse_opt, child_oov_mask, cfg);
+    if (uncertain) {
+      if (out_fb_rows != nullptr && sum.fb_count < kMaxM) {
+        out_fb_rows[sum.fb_count] = cur;
+      }
+      sum.fb_count += 1;
+      if (sum.fb_count > cfg.max_compacted_fb) {
+        sum.need_full_fallback = 1;
+      }
+    }
+    // Every visited node is either already certified OR included in compacted rescore (when !need_full_fallback).
+    sum.certified_mask |= (1ULL << cur);
 
     const int32_t wid = short_argmax[cur];
-    const float   m1  = short_max1[cur];
-    const float   m2  = (short_max2 != nullptr) ? short_max2[cur] : kNegInfVal;
-    const bool    valid_m1 = (wid >= 0) && is_finite_f32(m1);
-    const bool    valid_m2 = is_finite_f32(m2) && (m2 > -1.0e20f);
-    const float   margin   = (valid_m1 && valid_m2) ? (cfg.max2_is_margin ? m2 : (m1 - m2)) : 0.0f;
-
-    bool uncertain = !valid_m1;
-    if (cfg.margin_thresh > 0.0f && (!valid_m2 || !(margin >= cfg.margin_thresh))) {
-      uncertain = true;
-    }
-    if (short_lse_opt != nullptr && cfg.min_p1_active > 0.0f) {
-      const float lse = short_lse_opt[cur];
-      if (!is_finite_f32(lse) || !(::exp(static_cast<double>(m1) - static_cast<double>(lse)) >=
-                                   static_cast<double>(cfg.min_p1_active))) {
-        uncertain = true;
-      }
-    }
-    if (child_oov_row_opt != nullptr && child_oov_row_opt[cur] != 0u) {
-      uncertain = true;
-    }
-
-    if (uncertain) {
-      res.fb_rows[res.fb_count++] = cur;
-      if (res.fb_count > cfg.max_compacted_fb) {
-        res.need_full_fallback = true;
-      }
-    }
-
-    // Advance along active-shortlist winner child (tree or linear chain)
     int32_t next_node = -1;
     if (tree_parent == nullptr) {
       if (cur + 1 < M && tree_tokens[cur + 1] == wid) {
@@ -785,6 +813,85 @@ GLIMMER_HLM_HD TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
     if (next_node < 0) break;  // Bonus node reached (`path_len == n_acc + 1`)!
     cur = next_node;
   }
+  sum.visited_mask = visited;
+  return sum;
+}
+
+// Post-rescore ancestral walk check (P1-3): walks from root `0` using the UPDATED
+// `post_argmax` after compacted `M_fb <= 2` rescore. If any newly-accepted child `cur`
+// was NOT in `pre_certified_mask` AND fails the margin/LSE/OOV guard, returns true so
+// the caller escalates cleanly to exact full-vocab fallback! (0 stack arrays!)
+GLIMMER_HLM_HD bool tierb_post_rescore_needs_full_fallback(
+    int32_t        M,
+    const int32_t* tree_tokens,
+    const int32_t* tree_parent,
+    const int32_t* post_argmax,         // [M] updated argmax after compacted fallback scatter
+    const float*   short_max1,
+    const float*   short_max2,
+    const float*   short_lse_opt,
+    uint64_t       child_oov_mask,
+    uint64_t       pre_certified_mask,
+    const TierBTreeGuardConfig& cfg) noexcept {
+  if (M <= 0 || M > kMaxM || tree_tokens == nullptr || post_argmax == nullptr ||
+      short_max1 == nullptr) {
+    return true;
+  }
+  uint64_t visited = 0ULL;
+  int32_t  cur     = 0;
+  for (int32_t step = 0; step < M; ++step) {
+    if (cur < 0 || cur >= M || ((visited >> cur) & 1ULL) != 0ULL) break;
+    visited |= (1ULL << cur);
+    if (((pre_certified_mask >> cur) & 1ULL) == 0ULL) {
+      if (tierb_row_is_uncertain(
+              cur, post_argmax, short_max1, short_max2, short_lse_opt, child_oov_mask, cfg)) {
+        return true;
+      }
+    }
+    const int32_t wid = post_argmax[cur];
+    int32_t next_node = -1;
+    if (tree_parent == nullptr) {
+      if (cur + 1 < M && tree_tokens[cur + 1] == wid) {
+        next_node = cur + 1;
+      }
+    } else {
+      for (int32_t c = cur + 1; c < M; ++c) {
+        if (((visited >> c) & 1ULL) == 0ULL && tree_parent[c] == cur && tree_tokens[c] == wid) {
+          next_node = c;
+          break;
+        }
+      }
+    }
+    if (next_node < 0) break;
+    cur = next_node;
+  }
+  return false;
+}
+
+// Host convenience wrapper around `tierb_ancestral_tree_walk_guard_inplace`
+inline TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
+    int32_t        M,
+    const int32_t* tree_tokens,         // [M]
+    const int32_t* tree_parent,         // [M] (nullptr => linear chain parent[m]=m-1)
+    const int32_t* short_argmax,        // [M] merged 32K + 1K DynCtx argmax
+    const float*   short_max1,          // [M]
+    const float*   short_max2,          // [M]
+    const float*   short_lse_opt,       // optional [M] active-set logsumexp
+    const uint8_t* child_oov_row_opt,   // optional [M]: 1 if any child of row m is OOV from V_active
+    const TierBTreeGuardConfig& cfg) noexcept {
+  TierBTreeGuardResult res{};
+  uint64_t oov_mask = 0ULL;
+  if (child_oov_row_opt != nullptr && M > 0 && M <= kMaxM) {
+    for (int32_t m = 0; m < M; ++m) {
+      if (child_oov_row_opt[m] != 0u) oov_mask |= (1ULL << m);
+    }
+  }
+  const TierBTreeGuardSummary sum = tierb_ancestral_tree_walk_guard_inplace(
+      M, tree_tokens, tree_parent, short_argmax, short_max1, short_max2,
+      short_lse_opt, oov_mask, cfg, res.fb_rows, res.path_rows);
+  res.path_len           = sum.path_len;
+  res.fb_count           = sum.fb_count;
+  res.need_full_fallback = (sum.need_full_fallback != 0);
+  res.certified_mask     = sum.certified_mask;
   return res;
 }
 
@@ -1013,12 +1120,12 @@ void k_hyperlm_online_ze_unfiltered_stage1(
               const double scaled = static_cast<double>(lg) * inv_t;
               lse_add_f64(ms, se, scaled);
               const double cur_cut = (bsc > prev_win) ? bsc : prev_win;
-              // Max 53-bit Gumbel is ~37.43; 38.0 is a strictly sound upper bound (0.000000 KL!)
+              // Max 52-bit SplitMix64 Gumbel is 53*ln(2) ~= 36.7368; 38.0 is a strictly sound upper bound (0.000000 KL!)
               if (greedy) {
                 if (race_better_f64(v, scaled, btok, bsc)) { btok = v; bsc = scaled; }
               } else if (scaled + 38.0 >= cur_cut) {
-                const double er = philox_exp_race_score_f64(
-                    lg, inv_t, req_seed, abs_pos, static_cast<uint32_t>(v), kPhiloxTagHyperZe);
+                const double er = ze_exp_race_score_f64(
+                    lg, inv_t, req_seed, static_cast<int32_t>(abs_pos), v);
                 if (race_better_f64(v, er, btok, bsc)) { btok = v; bsc = er; }
               }
             };
@@ -1118,13 +1225,78 @@ void k_hyperlm_online_ze_unfiltered_stage2(
   glimmer_lmhead_0kl::detail::pdl_launch_dependents();
 }
 
+// Runtime fallback kernel for Tier A: draws exact SplitMix64 ZE tokens directly from
+// materialized FP32 logits `[M, V]` so `T > 0` can NEVER degrade silently to `T = 0` greedy!
+__global__ __launch_bounds__(256)
+void k_hyperlm_materialized_ze_draw(
+    const float*    __restrict__ d_logits,       // [M, V]
+    int32_t                      M,
+    int32_t                      V,
+    const int32_t*  __restrict__ d_tree_depth,   // optional [M]
+    const int32_t*  __restrict__ d_pos0,         // optional [1]
+    int32_t                      pos0_imm,
+    const uint64_t* __restrict__ d_req_seed,     // optional [1]
+    uint64_t                     req_seed_imm,
+    float                        temperature,
+    int32_t*        __restrict__ d_out_toks) {   // [M]
+  __shared__ double  s_bsc[8];
+  __shared__ int32_t s_btk[8];
+  const int32_t m    = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid  = static_cast<int32_t>(threadIdx.x);
+  const int32_t wid  = tid >> 5;
+  const int32_t lane = tid & 31;
+  if (m >= M) return;
+
+  const int32_t  pos0     = (d_pos0 != nullptr) ? __ldg(d_pos0) : pos0_imm;
+  const int32_t  dep      = (d_tree_depth != nullptr) ? __ldg(d_tree_depth + m) : m;
+  const int32_t  abs_pos  = pos0 + dep;
+  const uint64_t req_seed = (d_req_seed != nullptr) ? __ldg(d_req_seed) : req_seed_imm;
+  const bool     greedy   = !(temperature > 0.0f);
+  const double   inv_t    = greedy ? 1.0 : (1.0 / static_cast<double>(temperature > 1.0e-7f ? temperature : 1.0e-7f));
+  const float*   row      = d_logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+
+  double  bsc = -DBL_MAX;
+  int32_t btk = -1;
+  for (int32_t v = tid; v < V; v += 256) {
+    const float lg = __ldg(row + v);
+    if (!is_finite_f32(lg)) continue;
+    const double sc = greedy
+        ? static_cast<double>(lg)
+        : ze_exp_race_score_f64(lg, inv_t, req_seed, abs_pos, v);
+    if (race_better_f64(v, sc, btk, bsc)) {
+      btk = v;
+      bsc = sc;
+    }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const double  ob = __shfl_xor_sync(0xFFFFFFFFu, bsc, off);
+    const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, btk, off);
+    if (race_better_f64(oi, ob, btk, bsc)) { btk = oi; bsc = ob; }
+  }
+  if (lane == 0) { s_bsc[wid] = bsc; s_btk[wid] = btk; }
+  __syncthreads();
+  if (wid == 0) {
+    double  wb = (lane < 8) ? s_bsc[lane] : -DBL_MAX;
+    int32_t wi = (lane < 8) ? s_btk[lane] : -1;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      const double  ob = __shfl_xor_sync(0xFFFFFFFFu, wb, off);
+      const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+      if (race_better_f64(oi, ob, wi, wb)) { wi = oi; wb = ob; }
+    }
+    if (lane == 0) d_out_toks[m] = (wi >= 0) ? wi : 0;
+  }
+}
+
 // -----------------------------------------------------------------------------
-// Tier B Kernels: Ancestral Tree-Walk Guard + Compacted <=2-Row Complement Rescore
+// Tier B Kernels: Zero-Spill Ancestral Tree-Walk Guard + Compacted <=2-Row
+//                 Rescore + Post-Rescore Ancestral Verification (0 B `.local`!)
 // -----------------------------------------------------------------------------
 
 __global__ __launch_bounds__(32)
 void k_hyperlm_tierb_ancestral_guard(
-    int32_t                M,
+    int32_t                     M,
     const int32_t* __restrict__ d_tree_tokens,      // [M]
     const int32_t* __restrict__ d_tree_parent,      // [M] or nullptr
     const int32_t* __restrict__ d_full_to_short,    // [V_full]
@@ -1135,47 +1307,91 @@ void k_hyperlm_tierb_ancestral_guard(
     const float*   __restrict__ d_short_lse_opt,    // optional [M]
     TierBTreeGuardConfig        cfg,
     int32_t*       __restrict__ d_out_argmax,       // [M]
+    float*         __restrict__ d_out_maxval,       // optional [M]
     int32_t*       __restrict__ d_fb_rows,          // [kMaxM]
     int32_t*       __restrict__ d_fb_count,         // [1]
     int32_t*       __restrict__ d_run_full_flag,    // [1]
+    uint64_t*      __restrict__ d_cert_mask,        // [1]
+    uint64_t*      __restrict__ d_oov_mask,         // [1]
     CondHandle_t                h_compacted_fb = 0,
     CondHandle_t                h_full_fb      = 0) {
+  __shared__ int32_t s_fb_rows[kMaxM];
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
-  uint8_t child_oov[kMaxM];
+
+  // Register-only 64-bit bitmask (ZERO `.local` stack arrays -> 0 B spills!)
+  uint64_t child_oov_mask = 0ULL;
   const int32_t M_eff = (M > 0 && M <= kMaxM) ? M : 0;
-  for (int32_t m = 0; m < M_eff; ++m) child_oov[m] = 0u;
   if (d_full_to_short != nullptr && d_tree_tokens != nullptr) {
     for (int32_t c = 1; c < M_eff; ++c) {
       const int32_t par = (d_tree_parent != nullptr) ? __ldg(d_tree_parent + c) : (c - 1);
       if (par >= 0 && par < M_eff) {
         const int32_t tok = __ldg(d_tree_tokens + c);
         if (tok < 0 || tok >= V_full || __ldg(d_full_to_short + tok) < 0) {
-          child_oov[par] = 1u;
+          child_oov_mask |= (1ULL << par);
         }
       }
     }
   }
-  const TierBTreeGuardResult g = tierb_ancestral_tree_walk_guard(
+  const TierBTreeGuardSummary g = tierb_ancestral_tree_walk_guard_inplace(
       M_eff, d_tree_tokens, d_tree_parent, d_short_argmax, d_short_max1, d_short_max2,
-      d_short_lse_opt, (d_full_to_short != nullptr) ? child_oov : nullptr, cfg);
+      d_short_lse_opt, child_oov_mask, cfg, s_fb_rows, nullptr);
 
   for (int32_t m = 0; m < M_eff; ++m) {
     if (d_out_argmax != nullptr) d_out_argmax[m] = __ldg(d_short_argmax + m);
+    if (d_out_maxval != nullptr && d_short_max1 != nullptr) {
+      d_out_maxval[m] = apply_softcap_scalar_f32(__ldg(d_short_max1 + m), cfg.softcap);
+    }
   }
   if (d_fb_count != nullptr)      *d_fb_count      = g.fb_count;
-  if (d_run_full_flag != nullptr) *d_run_full_flag = g.need_full_fallback ? 1 : 0;
+  if (d_run_full_flag != nullptr) *d_run_full_flag = g.need_full_fallback;
+  if (d_cert_mask != nullptr)     *d_cert_mask     = g.certified_mask;
+  if (d_oov_mask != nullptr)      *d_oov_mask      = child_oov_mask;
   if (d_fb_rows != nullptr) {
-    for (int32_t i = 0; i < g.fb_count; ++i) d_fb_rows[i] = g.fb_rows[i];
+    for (int32_t i = 0; i < g.fb_count && i < kMaxM; ++i) d_fb_rows[i] = s_fb_rows[i];
   }
 #if GLIMMER_LM0KL_HAS_COND_GRAPH
-  const unsigned int run_full = g.need_full_fallback ? 1u : 0u;
-  const unsigned int run_comp = (!g.need_full_fallback && g.fb_count > 0) ? 1u : 0u;
+  const unsigned int run_full = (g.need_full_fallback != 0) ? 1u : 0u;
+  const unsigned int run_comp = (g.need_full_fallback == 0 && g.fb_count > 0) ? 1u : 0u;
   if (h_compacted_fb != 0) cudaGraphSetConditional(h_compacted_fb, run_comp);
   if (h_full_fb      != 0) cudaGraphSetConditional(h_full_fb,      run_full);
 #else
   (void)h_compacted_fb;
   (void)h_full_fb;
 #endif
+}
+
+// Post-rescore 1-warp guard (P1-3): re-walks Tree-64 using updated `d_out_argmax` after
+// compacted `M_fb <= 2` rescore; if a rescored node now accepts a previously unvisited
+// child whose row was not certified, escalates `d_run_full_flag = 1` & `h_full_fb = 1u`!
+__global__ __launch_bounds__(32)
+void k_hyperlm_tierb_post_rescore_guard(
+    int32_t                     M,
+    const int32_t* __restrict__ d_tree_tokens,
+    const int32_t* __restrict__ d_tree_parent,
+    const int32_t* __restrict__ d_out_argmax,
+    const float*   __restrict__ d_short_max1,
+    const float*   __restrict__ d_short_max2,
+    const float*   __restrict__ d_short_lse_opt,
+    const uint64_t* __restrict__ d_cert_mask,
+    const uint64_t* __restrict__ d_oov_mask,
+    TierBTreeGuardConfig        cfg,
+    int32_t*       __restrict__ d_run_full_flag,
+    CondHandle_t                h_full_fb = 0) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  const int32_t  M_eff     = (M > 0 && M <= kMaxM) ? M : 0;
+  const uint64_t cert_mask = (d_cert_mask != nullptr) ? *d_cert_mask : 0ULL;
+  const uint64_t oov_mask  = (d_oov_mask  != nullptr) ? *d_oov_mask  : 0ULL;
+  const bool escalate = tierb_post_rescore_needs_full_fallback(
+      M_eff, d_tree_tokens, d_tree_parent, d_out_argmax,
+      d_short_max1, d_short_max2, d_short_lse_opt, oov_mask, cert_mask, cfg);
+  if (escalate) {
+    if (d_run_full_flag != nullptr) *d_run_full_flag = 1;
+#if GLIMMER_LM0KL_HAS_COND_GRAPH
+    if (h_full_fb != 0) cudaGraphSetConditional(h_full_fb, 1u);
+#else
+    (void)h_full_fb;
+#endif
+  }
 }
 
 __global__ __launch_bounds__(32)
@@ -1242,6 +1458,8 @@ struct HyperLmHeadWorkspace {
   int32_t*         d_fb_run_full    = nullptr;  // [1]
   int32_t*         d_fb_argmax      = nullptr;  // [kTierBMaxCompactedFb]
   float*           d_fb_maxval      = nullptr;  // [kTierBMaxCompactedFb]
+  uint64_t*        d_fb_cert_mask   = nullptr;  // [1] pre-rescore certified row bitmask
+  uint64_t*        d_fb_oov_mask    = nullptr;  // [1] pre-rescore child OOV bitmask
   int32_t*         d_fb_meta_pair   = nullptr;  // [2] {fb_count, run_full}
   int32_t*         h_fb_meta_pinned = nullptr;  // [2] pinned host readback for eager mode
   int32_t          K                = 0;
@@ -1263,6 +1481,8 @@ struct HyperLmHeadWorkspace {
     if ((ce = cudaMalloc(&d_fb_run_full,    sizeof(int32_t))) != cudaSuccess) { destroy(); return ce; }
     if ((ce = cudaMalloc(&d_fb_argmax,      static_cast<size_t>(kTierBMaxCompactedFb) * sizeof(int32_t))) != cudaSuccess) { destroy(); return ce; }
     if ((ce = cudaMalloc(&d_fb_maxval,      static_cast<size_t>(kTierBMaxCompactedFb) * sizeof(float))) != cudaSuccess) { destroy(); return ce; }
+    if ((ce = cudaMalloc(&d_fb_cert_mask,   sizeof(uint64_t))) != cudaSuccess) { destroy(); return ce; }
+    if ((ce = cudaMalloc(&d_fb_oov_mask,    sizeof(uint64_t))) != cudaSuccess) { destroy(); return ce; }
     if ((ce = cudaMalloc(&d_fb_meta_pair,   2u * sizeof(int32_t))) != cudaSuccess) { destroy(); return ce; }
     if ((ce = cudaHostAlloc(&h_fb_meta_pinned, 2u * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess) {
       h_fb_meta_pinned = nullptr;
@@ -1285,6 +1505,8 @@ struct HyperLmHeadWorkspace {
     freep(d_fb_run_full);
     freep(d_fb_argmax);
     freep(d_fb_maxval);
+    freep(d_fb_cert_mask);
+    freep(d_fb_oov_mask);
     freep(d_fb_meta_pair);
     if (h_fb_meta_pinned) { cudaFreeHost(h_fb_meta_pinned); h_fb_meta_pinned = nullptr; }
     K           = 0;
@@ -1314,6 +1536,10 @@ struct HyperLmHeadWorkspace {
       float                softcap           = glimmer_lmhead_0kl::kGlimmerLogitSoftcap) const {
     if (!initialized || M <= 0 || M > kMaxM || w.K != K || d_out_sampled_tok == nullptr) {
       return cudaErrorInvalidValue;
+    }
+    // P0-4: Reject sm_86 stride-4 swizzled weights & unaligned K (kernel assumes Planar-P6/8/RowMajor K%128==0)
+    if (w.is_sm86_stride4 != 0u || (w.K & 127) != 0) {
+      return cudaErrorNotSupported;
     }
     const int32_t num_ctas   = std::max<int32_t>(1, std::min<int32_t>(max_ctas, (w.n_row_tiles + 3) / 4));
     const float   scale_mult = w.scale_2 * output_multiplier;
@@ -1378,6 +1604,29 @@ struct HyperLmHeadWorkspace {
         d_ze_partials, M, num_ctas, d_out_sampled_tok);
   }
 
+  // Exact SplitMix64 ZE draw from materialized logits `[M, V]` (used ONLY on runtime fallback
+  // if `run_online_ze_unfiltered` fails so `T > 0` NEVER degrades silently to `T = 0` greedy!).
+  static cudaError_t draw_materialized_ze_fallback(
+      const float*    d_logits,
+      int32_t         M,
+      int32_t         V,
+      const int32_t*  d_tree_depth,
+      const int32_t*  d_pos0,
+      int32_t         pos0_imm,
+      const uint64_t* d_req_seed,
+      uint64_t        req_seed_imm,
+      float           temperature,
+      int32_t*        d_out_sampled_tok,
+      cudaStream_t    stream) {
+    if (d_logits == nullptr || d_out_sampled_tok == nullptr || M <= 0 || V <= 0) {
+      return cudaErrorInvalidValue;
+    }
+    cuda_detail::k_hyperlm_materialized_ze_draw<<<static_cast<unsigned>(M), 256u, 0, stream>>>(
+        d_logits, M, V, d_tree_depth, d_pos0, pos0_imm, d_req_seed, req_seed_imm,
+        temperature, d_out_sampled_tok);
+    return cudaGetLastError();
+  }
+
   // Tier B (:8086 Fast Mode): Ancestral Tree-64 Guard + Compacted M_fb <= 2 Rescore!
   // Walks from root 0 along active-shortlist argmax, ignores all off-path rejected leaves,
   // scores ONLY `M_fb <= 2` uncertain accepted-path rows via `compacted_fb_fn`, and falls
@@ -1433,7 +1682,8 @@ struct HyperLmHeadWorkspace {
       cuda_detail::k_hyperlm_tierb_ancestral_guard<<<1u, 32u, 0, stream>>>(
           M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,
           d_short_argmax, d_short_max1, d_short_max2, d_short_lse_opt,
-          cfg, d_out_argmax, d_fb_rows, d_fb_count, d_fb_run_full, h_comp, h_full);
+          cfg, d_out_argmax, d_out_maxval, d_fb_rows, d_fb_count, d_fb_run_full,
+          d_fb_cert_mask, d_fb_oov_mask, h_comp, h_full);
       if ((ce = cudaGetLastError()) != cudaSuccess) return ce;
 
       ce = glimmer_lmhead_0kl::detail::inject_cond_if_node(stream, cond_cap_stream, h_comp, [&](cudaStream_t cs) {
@@ -1442,6 +1692,12 @@ struct HyperLmHeadWorkspace {
         compacted_fb_fn(d_fb_x_bf16, max_fb, d_fb_argmax, d_fb_maxval, cs);
         cuda_detail::k_hyperlm_tierb_scatter_fb_argmax<<<1u, 32u, 0, cs>>>(
             d_fb_rows, d_fb_count, d_fb_argmax, d_fb_maxval, max_fb, d_out_argmax, d_out_maxval);
+        // P1-3: Re-walk tree with rescored argmax; if a previously uncertified child is now
+        // accepted, escalate h_full = 1u so the immediately following IF(h_full) runs exact fallback!
+        cuda_detail::k_hyperlm_tierb_post_rescore_guard<<<1u, 32u, 0, cs>>>(
+            M, d_tree_tokens, d_tree_parent, d_out_argmax,
+            d_short_max1, d_short_max2, d_short_lse_opt,
+            d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, h_full);
       });
       if (ce != cudaSuccess) return ce;
 
@@ -1457,7 +1713,8 @@ struct HyperLmHeadWorkspace {
     cuda_detail::k_hyperlm_tierb_ancestral_guard<<<1u, 32u, 0, stream>>>(
         M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,
         d_short_argmax, d_short_max1, d_short_max2, d_short_lse_opt,
-        cfg, d_out_argmax, d_fb_rows, d_fb_count, d_fb_run_full, 0, 0);
+        cfg, d_out_argmax, d_out_maxval, d_fb_rows, d_fb_count, d_fb_run_full,
+        d_fb_cert_mask, d_fb_oov_mask, 0, 0);
     cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) return ce;
     cuda_detail::k_hyperlm_tierb_pack_meta_pair<<<1u, 32u, 0, stream>>>(
@@ -1480,6 +1737,18 @@ struct HyperLmHeadWorkspace {
       compacted_fb_fn(d_fb_x_bf16, eff_fb, d_fb_argmax, d_fb_maxval, stream);
       cuda_detail::k_hyperlm_tierb_scatter_fb_argmax<<<1u, 32u, 0, stream>>>(
           d_fb_rows, d_fb_count, d_fb_argmax, d_fb_maxval, eff_fb, d_out_argmax, d_out_maxval);
+      // P1-3: Post-rescore ancestral walk verification in eager path too!
+      cuda_detail::k_hyperlm_tierb_post_rescore_guard<<<1u, 32u, 0, stream>>>(
+          M, d_tree_tokens, d_tree_parent, d_out_argmax,
+          d_short_max1, d_short_max2, d_short_lse_opt,
+          d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, 0);
+      if ((ce = cudaGetLastError()) != cudaSuccess) return ce;
+      if ((ce = cudaMemcpyAsync(&h_fb_meta_pinned[1], d_fb_run_full, sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream)) != cudaSuccess) return ce;
+      if ((ce = cudaStreamSynchronize(stream)) != cudaSuccess) return ce;
+      if (h_fb_meta_pinned[1] != 0) {
+        full_fb_fn(stream);
+      }
       return cudaGetLastError();
     }
     return cudaSuccess;

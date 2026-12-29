@@ -45,6 +45,7 @@ struct DynCtxGuardOpts {
   bool    prefix_only               = false;  // true = M=16 spec-verify prefix-only guard
   bool    apply_softcap             = true;   // output softcapped max1 (Glimmer 20*tanh(u/20))
   bool    inputs_are_softcapped     = false;  // false = compare & guard in pre-softcap scaled logit space (immune to tanh saturation!); true = when merging with external softcapped shortlist max1
+  bool    apply_logit_scale         = false;  // P0-5: scale dynamic logits by logit_scale even when apply_softcap==false && inputs_are_softcapped==false (Tier B pre-softcap scaled merge!)
   float   logit_scale               = kGlimmerOutputMultiplier;
   float   softcap                   = kGlimmerLogitSoftcap;
 };
@@ -1157,10 +1158,12 @@ struct GlimmerDynCtxShortlist {
     const uint8_t* dq_ptr  = d_dyn_q_tiles + static_cast<size_t>(pslot) * dyn_q_slot_bytes;
     const uint8_t* ds_ptr  = d_dyn_s_tiles + static_cast<size_t>(pslot) * dyn_s_slot_bytes;
     const int32_t* ids_ptr = d_dyn_ids + static_cast<size_t>(slot) * kMaxDynCtx;
-    // D7: When inputs_are_softcapped == true, ALWAYS apply the identical softcap to d_dyn_partials
+    // D7 + P0-5: When inputs_are_softcapped == true, ALWAYS apply the identical softcap to d_dyn_partials
     //     so dynamic logits compare in the exact same space as external softcapped max1/max2!
+    //     When apply_logit_scale == true (Tier B pre-softcap merge), multiply dynamic logits by
+    //     opts.logit_scale (5.10x output_multiplier) WITHOUT tanh softcap (sc_cap == 0.0f)!
     const float sc_cap      = opts.inputs_are_softcapped ? opts.softcap : 0.0f;
-    const bool  score_scale = opts.apply_softcap || opts.inputs_are_softcapped;
+    const bool  score_scale = opts.apply_softcap || opts.inputs_are_softcapped || opts.apply_logit_scale;
 
     if (is_p6) {
       detail::k_dynctx_score_packed_splits<true, DTYPE><<<grid, 256, smem_x, stream>>>(

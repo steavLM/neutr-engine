@@ -3075,7 +3075,8 @@ struct TargetLmHeadShortlist {
 #endif
       , int32_t*         out_corr_tok        = nullptr,
       const typename hd_non_deduced<SlotParamsT>::type* slot_params = nullptr,
-      int32_t            S_uniform           = 1
+      int32_t            S_uniform           = 1,
+      float*             out_short_only_log_z = nullptr
   ) const {
     if (!active || M <= 0) return;
     const bool has_dyn =
@@ -3094,6 +3095,14 @@ struct TargetLmHeadShortlist {
           , fallback_cond_handle
 #endif
           , out_corr_tok, slot_params, S_uniform, ptop1_thresh_ov);
+      if (out_short_only_log_z != nullptr) {
+        float* lz_src = out_log_z ? out_log_z : (compute_lse ? d_log_z_short : nullptr);
+        if (lz_src != nullptr) {
+          (void)cudaMemcpyAsync(out_short_only_log_z, lz_src,
+                                static_cast<size_t>(M) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream);
+        }
+      }
       return;
     }
 
@@ -3125,6 +3134,14 @@ struct TargetLmHeadShortlist {
           draft_l_ptr, nullptr, out_accepted, row_fb_ptr, any_fb_ptr,
           out_corr_tok, d_fallback_count, slot_params, S_uniform,
           0.0f, d_noeos_logit, d_any_dyn_hit, nullptr);
+    }
+
+    if (out_short_only_log_z != nullptr && log_z_ptr != nullptr && (compute_lse || log_z_ptr != nullptr)) {
+      // [P1-5] Snapshot pure V_short LSE BEFORE dyn_ctx merges V_dyn \ V_short so complement scoring
+      // over V \ V_short combines strictly disjoint partitions (0 +ln(2) double-count!).
+      (void)cudaMemcpyAsync(out_short_only_log_z, log_z_ptr,
+                            static_cast<size_t>(M) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream);
     }
 
     // Step 2 + 3: Dynamic context scoring + exact online LSE/draft merge + fallback detection + graph cond!

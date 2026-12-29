@@ -248,6 +248,15 @@ void test_wave9_and_hyperflash_policy() {
         /*rounds=*/1, /*draft_k=*/15, /*active_m=*/16, /*n_accepted=*/40);
     TEST_CHECK(off_clamp == 40ULL);
     TEST_CHECK(40ULL <= off_clamp);
+
+    // P2-9: Exact device `d_stats->drafted` overrides static worst-case `active_m - 1`
+    // (e.g. dynamic M16_1HOP round under max_hops=4 reports exact 15 offered instead of 63!)
+    const uint64_t off_exact_m16 = glimmer_hf_policy::compute_burst_drafts_offered(
+        /*rounds=*/1, /*draft_k=*/15, /*active_m=*/64, /*n_accepted=*/11, /*exact_dev_offered=*/15ULL);
+    TEST_CHECK(off_exact_m16 == 15ULL);
+    const uint64_t off_exact_mixed = glimmer_hf_policy::compute_burst_drafts_offered(
+        /*rounds=*/2, /*draft_k=*/15, /*active_m=*/64, /*n_accepted=*/50, /*exact_dev_offered=*/78ULL);
+    TEST_CHECK(off_exact_mixed == 78ULL);
   }
 
   // 1g. Critical Fix: kMaxFront == 96 Popped-Slot Recycling + Min-Priority Eviction!
@@ -347,6 +356,19 @@ void test_wave9_and_hyperflash_policy() {
 // Test 2: Shared-SAM `-1` Boundary Sentinel & 131,072 Ring Capacity
 // =============================================================================
 void test_shared_sam_sentinel_and_capacity() {
+  // P2-8: Verify packed atomic (tag32 << 32) | pos32 lossless round-trip
+  {
+    const uint32_t tags[] = {1u, 0x12345678u, 0xFFFFFFFFu};
+    const uint32_t poss[] = {0u, 131071u, 0xFFFFFFFFu};
+    for (uint32_t t : tags) {
+      for (uint32_t p : poss) {
+        const uint64_t ent = glimmer_hf_policy::sam_ng_pack(t, p);
+        TEST_CHECK(glimmer_hf_policy::sam_ng_unpack_tag(ent) == t);
+        TEST_CHECK(glimmer_hf_policy::sam_ng_unpack_pos(ent) == p);
+      }
+    }
+  }
+
   glimmer_hf_policy::SharedSamHostModel sh;
   TEST_CHECK(!sh.enable_sam);
   TEST_CHECK(sh.ring_cap == 131072u);
@@ -561,6 +583,37 @@ static glimmer_hyperlmhead::Tree64OnlineZeResult run_materialized_ref_tree64(
 //         + Single-Row Accepted-Path Fallback Isolation
 // =============================================================================
 void test_hyperlmhead_tier_a_zero_mat_ze() {
+  // P1-2: Verify bit-exact SplitMix64 Gumbel(0, 1) parity with canonical
+  // `glimmer_cascade::{splitmix64, stateless_hash64, stateless_u01_f64, gumbel_noise_f64}`!
+  {
+    auto ref_splitmix64 = [](uint64_t x) -> uint64_t {
+      x += 0x9e3779b97f4a7c15ULL;
+      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+      return x ^ (x >> 31);
+    };
+    auto ref_gumbel = [&](uint64_t seed, int32_t abs_pos, int32_t tok_id) -> double {
+      const uint64_t h0 = ref_splitmix64(
+          seed ^ (static_cast<uint64_t>(static_cast<uint32_t>(abs_pos)) * 0x9e3779b97f4a7c15ULL));
+      const uint64_t h1 = ref_splitmix64(
+          h0 ^ (static_cast<uint64_t>(static_cast<uint32_t>(tok_id)) * 0xbf58476d1ce4e5b9ULL));
+      const double u = (static_cast<double>(h1 >> 12) + 0.5) * 0x1.0p-52;
+      return -std::log(-std::log(u));
+    };
+    const uint64_t seeds[] = {0ULL, 0x20261229BEEFCAFEULL, 0xDEADBEEFCAFEBABEULL};
+    for (uint64_t sd : seeds) {
+      for (int32_t pos = 0; pos < 16; ++pos) {
+        for (int32_t tok = 0; tok < 128; tok += 17) {
+          const double g_hlm = glimmer_hyperlmhead::ze_gumbel_noise_f64(sd, pos, tok);
+          const double g_ref = ref_gumbel(sd, pos, tok);
+          TEST_CHECK(std::memcmp(&g_hlm, &g_ref, sizeof(double)) == 0);
+          // Verify upper bound < 38.0 (sound pruning invariant)
+          TEST_CHECK(g_hlm < 38.0);
+        }
+      }
+    }
+  }
+
   uint64_t rng = 0xA1B2C3D4E5F60718ULL;
   constexpr int32_t V = 2048;
   const uint64_t req_seed = 0x20261229BEEFCAFEULL;
@@ -770,6 +823,92 @@ void test_hyperlmhead_tier_b_ancestral_guard() {
     TEST_CHECK(g.path_len == 13);
     TEST_CHECK(g.fb_count == 3);
     TEST_CHECK(g.need_full_fallback);
+  }
+
+  // Case D (P0-5): Verify DynCtx 5.10x logit-scale resolution for Tier B pre-softcap scaled merge!
+  {
+    // Tier B sets apply_softcap=false, inputs_are_softcapped=false, apply_logit_scale=true ->
+    // dynamic OOV logits MUST be scaled by 5.10x output_multiplier (`score_scale == true`)
+    // WITHOUT applying tanh softcap (`sc_cap == 0.0f`, `apply_out_cap == false`)!
+    const auto d_tb = glimmer_hyperlmhead::resolve_tierb_dynctx_scale(
+        /*apply_softcap=*/false, /*inputs_are_softcapped=*/false, /*apply_logit_scale=*/true, 20.0f);
+    TEST_CHECK(d_tb.score_scale);
+    TEST_CHECK(d_tb.sc_cap == 0.0f);
+    TEST_CHECK(!d_tb.apply_out_cap);
+
+    // Baseline non-Tier-B softcap mode still scales & softcaps output
+    const auto d_base = glimmer_hyperlmhead::resolve_tierb_dynctx_scale(
+        /*apply_softcap=*/true, /*inputs_are_softcapped=*/false, /*apply_logit_scale=*/false, 20.0f);
+    TEST_CHECK(d_base.score_scale);
+    TEST_CHECK(d_base.sc_cap == 0.0f);
+    TEST_CHECK(d_base.apply_out_cap);
+
+    // Verify softcap output helper for `d_out_maxval`
+    const float sc20 = glimmer_hyperlmhead::apply_softcap_scalar_f32(10.0f, 20.0f);
+    TEST_CHECK(std::fabs(sc20 - 20.0f * std::tanh(0.5f)) < 1e-6f);
+    TEST_CHECK(std::fabs(glimmer_hyperlmhead::apply_softcap_scalar_f32(10.0f, 0.0f) - 10.0f) < 1e-6f);
+  }
+
+  // Case E (P0-2 + P1-3): Zero-stack-array inplace guard + Post-Rescore Ancestral Escalation!
+  {
+    // Restore row 7 LSE so Case B has exactly 2 uncertain rows (4 & 12), zero full fallback pre-rescore
+    short_lse[7] = 10.1f;
+    // Construct two explicit off-path sibling children of row 4:
+    //   - row 20: UNCERTAIN (margin = 0.01 < 0.50)
+    //   - row 21: CERTAIN   (margin = 3.0 >= 0.50, good LSE, not OOV, rejects its own children)
+    t_par[20]      = 4;
+    t_tok[20]      = 44444;
+    short_m1[20]   = 5.00f;
+    short_m2[20]   = 4.99f;
+    short_lse[20]  = 5.10f;
+    child_oov[20]  = 0u;
+
+    t_par[21]      = 4;
+    t_tok[21]      = 44445;
+    short_am[21]   = 88888;  // no child matches -> bonus stop at row 21
+    short_m1[21]   = 11.0f;
+    short_m2[21]   = 7.5f;   // margin = 3.5 >= 0.50
+    short_lse[21]  = 11.1f;  // exp(-0.1) ~= 0.90 >= 0.15
+    child_oov[21]  = 0u;
+
+    uint64_t oov_mask = 0ULL;
+    for (int32_t m = 0; m < M; ++m) {
+      if (child_oov[static_cast<size_t>(m)] != 0u) oov_mask |= (1ULL << m);
+    }
+    int32_t fb_rows_in[glimmer_hyperlmhead::kMaxM]{};
+    const auto sum = glimmer_hyperlmhead::tierb_ancestral_tree_walk_guard_inplace(
+        M, t_tok.data(), t_par.data(),
+        short_am.data(), short_m1.data(), short_m2.data(), short_lse.data(),
+        oov_mask, cfg, fb_rows_in, nullptr);
+    TEST_CHECK(sum.path_len == 13);
+    TEST_CHECK(sum.fb_count == 2);
+    TEST_CHECK(sum.need_full_fallback == 0);
+    TEST_CHECK(fb_rows_in[0] == 4 && fb_rows_in[1] == 12);
+    // Rows 20 and 21 were off-path -> NOT in pre-rescore certified_mask!
+    TEST_CHECK(((sum.certified_mask >> 20) & 1ULL) == 0ULL);
+    TEST_CHECK(((sum.certified_mask >> 21) & 1ULL) == 0ULL);
+
+    // Subcase E1: Rescored row 4 keeps accepting spine child 5 (already certified) -> NO escalation!
+    TEST_CHECK(!glimmer_hyperlmhead::tierb_post_rescore_needs_full_fallback(
+        M, t_tok.data(), t_par.data(), short_am.data(),
+        short_m1.data(), short_m2.data(), short_lse.data(),
+        oov_mask, sum.certified_mask, cfg));
+
+    // Subcase E2: Rescored row 4 now accepts previously off-path UNCERTAIN sibling 20 -> MUST escalate!
+    std::vector<int32_t> post_am_bad = short_am;
+    post_am_bad[4] = t_tok[20];
+    TEST_CHECK(glimmer_hyperlmhead::tierb_post_rescore_needs_full_fallback(
+        M, t_tok.data(), t_par.data(), post_am_bad.data(),
+        short_m1.data(), short_m2.data(), short_lse.data(),
+        oov_mask, sum.certified_mask, cfg));
+
+    // Subcase E3: Rescored row 4 now accepts previously off-path CERTAIN sibling 21 -> NO escalation!
+    std::vector<int32_t> post_am_good = short_am;
+    post_am_good[4] = t_tok[21];
+    TEST_CHECK(!glimmer_hyperlmhead::tierb_post_rescore_needs_full_fallback(
+        M, t_tok.data(), t_par.data(), post_am_good.data(),
+        short_m1.data(), short_m2.data(), short_lse.data(),
+        oov_mask, sum.certified_mask, cfg));
   }
 }
 

@@ -119,6 +119,12 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         delete h;
         return nullptr;
       }
+    } else if (h->sm_quota_partitioner.active) {
+      // P1-7: Clamp cached device num_sms to active Green Context SM quota so all
+      // Glimmer grid sizers (LM-head, DFlash-2, Stream-K, PDL attn, Wave9) respect it!
+      const int32_t eff_sms = h->sm_quota_partitioner.effective_sms(
+          glimmer_hw::glimmer_device_profile(cur_dev).num_sms);
+      glimmer_hw::set_sm_quota_override(cur_dev, eff_sms);
     }
   }
 
@@ -511,9 +517,10 @@ GLIMMER_API GlimmerHandle* glimmer_create(
             5ull * sizeof(glimmer_lmhead_fused::ValIdx) +
         static_cast<size_t>(h->fused_lm_ws.max_M) * static_cast<size_t>(h->fused_lm_ws.max_K) * sizeof(__half);
 
+    const int32_t eff_sms_ws = h->sm_quota_partitioner.effective_sms(dev_prof.num_sms);
     // Strict 0.000000 KL LM-Head Workspaces (< 1 MiB combined; 0B idle target weight copy!)
     if (h->use_lm0kl_online) {
-      if (h->lm0kl_online.init(64, kHidden, dev_prof.num_sms) == cudaSuccess) {
+      if (h->lm0kl_online.init(64, kHidden, eff_sms_ws) == cudaSuccess) {
         h->scratch_vram_bytes +=
             glimmer_lmhead_0kl::kOnlineVerifyMaxBytes +
             static_cast<size_t>(h->lm0kl_online.max_M) * static_cast<size_t>(kHidden) * sizeof(__half) +
@@ -524,7 +531,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
       }
     }
     if (h->use_lm0kl_warppda) {
-      if (h->lm0kl_warppda.init(dev_prof.num_sms) == cudaSuccess) {
+      if (h->lm0kl_warppda.init(eff_sms_ws) == cudaSuccess) {
         h->scratch_vram_bytes += h->lm0kl_warppda.vram_bytes();
       } else {
         (void)cudaGetLastError();
@@ -532,7 +539,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
       }
     }
     if (h->runtime_cfg.hyperlmhead_zero_mat || h->runtime_cfg.hyperlmhead_tierb) {
-      if (h->hyperlm_ws.init(kHidden, dev_prof.num_sms) != cudaSuccess) {
+      if (h->hyperlm_ws.init(kHidden, eff_sms_ws) != cudaSuccess) {
         (void)cudaGetLastError();
         h->hyperlm_ws.destroy();
       }
@@ -554,6 +561,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
     scfg.min_hit_bypass = 6;
     scfg.min_match_len  = 4;
     if (h->sam_pool.init(h->max_slots + 1, scfg, h->stream, h->max_slots) == cudaSuccess) {
+      h->sam_pool.set_sm_quota_partitioner(&h->sm_quota_partitioner);
       h->sam_ready         = true;
       h->sam_shared_slot   = h->max_slots;
       h->sam_shared_seeded = false;
@@ -656,6 +664,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         delete h;
         return nullptr;
       }
+      h->spec_state.set_sm_quota_partitioner(&h->sm_quota_partitioner);
       for (int32_t s = 0; s < h->max_slots; ++s) {
         h->dflash.reset_kv(s, h->stream);
       }
@@ -985,6 +994,12 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
         delete h;
         return nullptr;
       }
+    } else if (h->sm_quota_partitioner.active) {
+      // P1-7: Clamp cached device num_sms to active Green Context SM quota so all
+      // Glimmer grid sizers (LM-head, DFlash-2, Stream-K, PDL attn, Wave9) respect it!
+      const int32_t eff_sms = h->sm_quota_partitioner.effective_sms(
+          glimmer_hw::glimmer_device_profile(cur_dev).num_sms);
+      glimmer_hw::set_sm_quota_override(cur_dev, eff_sms);
     }
   }
 
@@ -1098,6 +1113,7 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
     scfg.min_hit_bypass = 6;
     scfg.min_match_len  = 4;
     if (h->sam_pool.init(h->max_slots + 1, scfg, h->stream, h->max_slots) == cudaSuccess) {
+      h->sam_pool.set_sm_quota_partitioner(&h->sm_quota_partitioner);
       h->sam_ready         = true;
       h->sam_shared_slot   = h->max_slots;
       h->sam_shared_seeded = false;
@@ -1192,6 +1208,7 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
         delete h;
         return nullptr;
       }
+      h->spec_state.set_sm_quota_partitioner(&h->sm_quota_partitioner);
       for (int32_t s = 0; s < h->max_slots; ++s) {
         h->dflash.reset_kv(s, h->stream);
       }

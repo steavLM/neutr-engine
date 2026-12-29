@@ -5,8 +5,8 @@ Runtime `STRATA_*`, `NEUTR_*`, and `GLIMMER_*` environment variable inventory (e
 
 ## Summary
 
-- **Total documented runtime variables:** **806** (`651` `STRATA_*`, `143` `NEUTR_*`, `12` `GLIMMER_*`)
-- **Directly scanned by `tools/audit_env_vars.py`:** **790** unique variables (**1303** references across **286** source files)
+- **Total documented runtime variables:** **805** (`651` `STRATA_*`, `142` `NEUTR_*`, `12` `GLIMMER_*`)
+- **Directly scanned by `tools/audit_env_vars.py`:** **789** unique variables (**1304** references across **286** source files)
 - **Wrapper-only & indirect/table-driven keys:** **16** (11 local typed wrappers + 5 indirect/table-driven keys)
 - **Safety classes:** each entry is classified into one of four tiers:
   - `lossless`: preserves strict `0.000000 KL` / exact parity or configures server/path plumbing.
@@ -40,9 +40,9 @@ Per `AGENTS.md` Section 4, runtime configuration should be parsed **once** at en
 | [Additional Runtime Variables](#additional-runtime-variables-synced-with-auditenvvarspy---check-docs) | 131 | 112 | 10 | 9 |
 | [V16 Runtime Tuning Keys](#v16-runtime-tuning-keys-lossless-0000000-kl) | 22 | 22 | 0 | 0 |
 | [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 49 | 37 | 11 | 1 |
-| [V17 Hyper Subsystem Runtime Keys](#v17-hyper-subsystem-runtime-keys) | 23 | 16 | 5 | 2 |
+| [V17 Hyper Subsystem Runtime Keys](#v17-hyper-subsystem-runtime-keys) | 22 | 16 | 4 | 2 |
 | [Indirect / Table-Driven Keys](#indirect-table-driven-keys-not-literal-in-getenv) | 5 | 5 | 0 | 0 |
-| **Total** | **806** | **651** | **143** | **12** |
+| **Total** | **805** | **651** | **142** | **12** |
 
 ## Loader/Quant
 
@@ -897,7 +897,7 @@ Total: **49** variable(s).
 | `NEUTR_ASYNC_GRAMMAR` | `auto` (`off\|auto\|on`) | `lossless` | 2 | `zig/src/cli_config.zig:837` | Async mid-graph `MappedHost` grammar delivery mode at full `W > 1` (`auto` = arbitrary regex/CFG/Lark/GBNF/JSON-Schema and Glimmer complex-schema fallback; `on` = also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through mailbox; `off` = disabled; overridden by `--async-grammar`) |
 | `NEUTR_GRAMMAR_TIMEOUT_MS` | `500` (`10..30000`) | `lossless` | 2 | `engines/qwen/qwen_config.h:322` | GPU watchdog timeout in milliseconds for async `MappedHost` grammar mailbox response before fail-closed stop |
 | `NEUTR_GRAMMAR_MAX_COMPACT_ROWS` | `128` (`16..512`) | `lossless` | 2 | `engines/qwen/qwen_config.h:323` | Maximum deduplicated compact bitmask rows per staging frame in the async `MappedHost` grammar mailbox |
-| `STRATA_TMA_SPLITK_REDUCE` | `0 (off)` | `perf-tuning` | 1 | `engines/common/strata_blackwell_tma_splitk.cuh:86` | Opt-in Blackwell `sm_120a`/`sm_121a` 1-wave 2-D TMA atomic FP32 reduce-add Split-K BF16 decode GEMM (always disabled when `STRATA_DETERMINISTIC=1`) |
+| `STRATA_TMA_SPLITK_REDUCE` | `0 (off)` (`0\|1\|2`) | `perf-tuning` | 2 | `engines/common/strata_blackwell_tma_splitk.cuh:87` | Opt-in 1-wave Split-K BF16 decode GEMM in Qwen dispatch (`1` = Blackwell `sm_120a`/`sm_121a` hardware 2-D TMA reduce with deterministic two-stage fallback on `sm_86`/`sm_89` or when `STRATA_DETERMINISTIC=1`; `2` = explicit deterministic two-stage Split-K) |
 | `STRATA_SM_QUOTA_COUNT` | `0 (off)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:336` | Explicit hardware SM quota count for CUDA 12.4+/13.5 Green Context / Locality Domain process stream partitioning |
 | `STRATA_SM_QUOTA_PCT` | `0.0 (off)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:337` | Percentage `(0..100]` of GPU SMs for hardware Green Context process stream partitioning (overridden by `STRATA_SM_QUOTA_COUNT`) |
 | `STRATA_LOCALITY_DOMAIN_ID` | `-1 (unset)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:338` | Target CUDA 13.5+ Locality Domain ID (`0..15`) for hardware SM partition affinity |
@@ -908,7 +908,7 @@ Total: **49** variable(s).
 
 ## V17 Hyper Subsystem Runtime Keys
 
-Total: **23** variable(s). All opt-in (`default OFF` unless enabled via parent master toggle); strictly isolated between `:8085` lossless (`0.000000 KL`) and `:8086` experimental tiers.
+Total: **22** variable(s). All opt-in (`default OFF` unless enabled via parent master toggle); strictly isolated between `:8085` lossless (`0.000000 KL`) and `:8086` experimental tiers.
 
 | Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
 |---|---|---|---:|---|---|
@@ -916,7 +916,6 @@ Total: **23** variable(s). All opt-in (`default OFF` unless enabled via parent m
 | `NEUTR_HYPER_GRAMMAR_MAX_RUN` | `32` (`1..63`) | `lossless` | 1 | `zig/src/glimmer_server.zig:244` | Maximum deterministic forced-run token length spliced per speculative step when `NEUTR_HYPER_GRAMMAR=1` |
 | `NEUTR_HYPER_GRAMMAR_SINGLETON` | `0 (off)` | `lossless` | 2 | `zig/src/glimmer_server.zig:237` | Enables zero-byte `MappedHost` mailbox singleton sentinel `-(3 + forced_tok_id)` skipping 25-31 KiB 1-hot bitmask DMA when `allowed == 1` |
 | `NEUTR_HYPER_PREFIX_PREFETCH` | `0 (off)` | `lossless` | 2 | `zig/src/glimmer_server.zig:251` | Enables `0.000000 KL` Value-of-Information (VoI)-gated tool-turn `O_DIRECT` NVMe prefix prefetch + background `NTLK` staging (`1.25x` VMM headroom guard) |
-| `NEUTR_VISION_BUDGET` | `full` (`full\|reflexive`) | `experimental` | 1 | `zig/src/cli_config.zig:814` | Hyper-ViT post-adapter token budget mode (`full` = bit-exact baseline; `reflexive` = dual-gate pixel-grad + cosine `4->1` macro-tile merge preserving bit-exact OCR; overridden by `--vision-budget`) |
 | `STRATA_HYPERMOE_TREE_CTRL` | `0 (off)` | `lossless` | 2 | `engines/qwen/qwen_config.h:399` | Qwen4 Hyper-MoE Mode A (`0.000000 KL`): Coupon-Collector Bellman speculative tree-width controller (`M* in {4, 8, 16, 24, 32}`) paired with `kGdnMaxPendS=32` |
 | `STRATA_HYPERMOE_DRAM_BW_GBPS` | `240.0` (`40.0..4000.0`) | `perf-tuning` | 2 | `engines/qwen/qwen_config.h:400` | Sustained DRAM bandwidth (GB/s) parameter for the Hyper-MoE Mode A Coupon-Collector Bellman cost model |
 | `STRATA_HYPERMOE_MASS_EPS` | `0.0` (`0.0..0.40`) | `experimental` | 2 | `engines/qwen/qwen_config.h:401` | Qwen4 Hyper-MoE Mode B (`> 0.0` enables): depth-aware router-mass expert pruning epsilon restricted to the 24 audited safe middle GDN layers (`k_l(m) in [min_k, 8]`) |
@@ -924,7 +923,7 @@ Total: **23** variable(s). All opt-in (`default OFF` unless enabled via parent m
 | `STRATA_HYPERMOE_MIN_K` | `2` (`2..8`) | `experimental` | 2 | `engines/qwen/qwen_config.h:403` | Hyper-MoE Mode B minimum retained routed experts per token on eligible safe middle GDN layers |
 | `STRATA_HYPERLOOP` | `0 (off)` | `experimental` | 2 | `engines/qwen/qwen_config.h:404` | Qwen4 Hyper-Loop master toggle enabling Bellman reflexive loop depth, lockstep batch halting, hole-free multi-bank floor, U-Loop suffix spans, and LatentLoop early-pass thinning |
 | `STRATA_HYPERLOOP_MAX_T` | `4` (`1..8`) | `experimental` | 2 | `engines/qwen/qwen_config.h:405` | Maximum reflexive loop depth `T_max` when `STRATA_HYPERLOOP=1` |
-| `STRATA_HYPERLOOP_COST_LAMBDA` | `0.15` (`0.0..2.0`) | `experimental` | 2 | `engines/qwen/qwen_config.h:406` | Bellman marginal per-pass compute cost penalty (`lambda`) controlling reflexive loop depth selection and mid-loop velocity halting |
+| `STRATA_HYPERLOOP_COST_LAMBDA` | `0.15` (`0.0..10.0`) | `experimental` | 2 | `engines/qwen/qwen_config.h:406` | Bellman marginal per-pass compute cost penalty (`lambda`) controlling reflexive loop depth selection and mid-loop velocity halting |
 | `STRATA_HYPERLOOP_ULOOP` | `1 (on when HYPERLOOP=1)` | `experimental` | 2 | `engines/qwen/qwen_config.h:407` | Enables U-Loop non-uniform intermediate suffix spans with anchored re-entry (`arXiv:2612.41726`), strictly gated on hole-free KV/GDN bank and anchor-manifold safety invariants |
 | `STRATA_HYPERLOOP_EARLY_TOPK` | `4` (`2..8`) | `experimental` | 2 | `engines/qwen/qwen_config.h:408` | LatentLoop early-visit MoE routed expert count on non-final passes (final pass always executes full `K=8`) |
 | `STRATA_HYPERLMHEAD_SHORTLIST` | `0 (off)` | `experimental` | 2 | `engines/qwen/qwen_config.h:409` | Qwen4 Hyper-LMHead Tier B (`:8086` fast mode): Ancestral Tree-Walk `32K + 1K DynCtx` shortlist guard with row-compacted complement fallback |
@@ -950,6 +949,6 @@ These 5 variables appear as string constants/tables passed indirectly to `getenv
 
 ## Build-Script & Non-Prefixed Env Vars (Out of Primary Count)
 
-For reference, the following build-time and toolchain variables are excluded from the 806-variable runtime count above:
+For reference, the following build-time and toolchain variables are excluded from the 805-variable runtime count above:
 
 - **Build scripts (`build_cuda.sh`, `build_glimmer_cuda.sh`, `build_hip.sh`):** `STRATA_CUDA_ARCH`, `STRATA_HIP_ARCH`, `STRATA_SPILL_AUDIT`, `STRATA_SPILL_AUDIT_MAX_SPILLS`, `STRATA_SPILL_BASELINE`, `STRATA_REQUIRE_CABI_EXPORTS`, `NVCC`, `HIPCC`, `ROCM_PATH`, `ROCM_LIB`, `CLANG_OFFLOAD_BUNDLER`, `LLVM_READOBJ`, `LLVM_OBJDUMP`.

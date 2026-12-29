@@ -4183,6 +4183,8 @@ void k_hv_stash_prefix_ver_rows(
   }
 }
 
+static constexpr int32_t kGdnMaxPendS = 32;  // Hyper-MoE Mode A: covers M=16/24/32 verify bursts with 0 GDN rollback launches
+
 __global__ __launch_bounds__(128, 4)
 void k_gdn_recurrence_batch_seqs(
     const float* __restrict__ qkv_act, const float* __restrict__ beta_raw, const float* __restrict__ alpha_raw,
@@ -4237,7 +4239,7 @@ void k_gdn_recurrence_batch_seqs(
   }
   const int m0 = d_tok_off ? d_tok_off[bi] : (bi * S);
   const int sb = d_tok_off ? (d_tok_off[bi + 1] - m0) : S;
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   const float q_scale = rsqrtf(static_cast<float>(dv));
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
@@ -4295,8 +4297,6 @@ void k_gdn_recurrence_batch_seqs(
     S_write[(r0 + r) * dv] = __float2bfloat16_rn(s_reg[r]);
   }
 }
-
-static constexpr int32_t kGdnMaxPendS = 32;  // Hyper-MoE Mode A: covers M=16/24/32 verify bursts with 0 GDN rollback launches
 
 __global__ __launch_bounds__(128)
 void k_gdn_recurrence_rollback_batch_seqs(
@@ -4435,7 +4435,7 @@ void k_gdn_recurrence_batch_seqs_v4(
   }
   const int m0 = d_tok_off ? d_tok_off[bi] : (bi * S);
   const int sb = d_tok_off ? (d_tok_off[bi + 1] - m0) : S;
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   constexpr float q_scale = 0.08838834764831845f;  // rsqrtf(128.0f)
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
@@ -8303,7 +8303,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
             return (ev && ev[0]) ? (atoi(ev) != 0) : true;
           }();
           gdn_w16c_2w_en = gdn_w16c_2w_h;
-          const int32_t gdn_sms_h = strata_cuda_num_sms();
+          const int32_t gdn_sms_h = strata_qwen_effective_num_sms();
           const bool w16c_ok_h =
               (r_tok_off == nullptr)
                   ? (seqs_S >= 1 && seqs_S <= kMaxVerifyM)
@@ -8861,7 +8861,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
               const char* ev = getenv("STRATA_GDN_VSPLIT");
               return (ev && ev[0]) ? atoi(ev) : 0;
             }();
-            const int32_t gdn_sms = strata_cuda_num_sms();
+            const int32_t gdn_sms = strata_qwen_effective_num_sms();
             const int32_t eff_gdn_vsplit =
                 (gdn_vsplit_env == 2 || gdn_vsplit_env == 4)
                     ? gdn_vsplit_env
@@ -10361,7 +10361,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 for (int32_t mo = 0; mo < M; mo += tile_step) {
                   const int32_t m_cur = std::min(tile_step, M - mo);
                   const int32_t gx = (m_cur + 59) / 60;
-                  const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                  const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                   k_qsa_score_prefill_tc_fp16_q64<true><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                       d_qsa_qrot, blk_sl, d_qsa_scores_u, d_b_pos, m_cur, sc_stride, mo, photon_C);
                   k_qsa_topk_grp_from_u16_fp16<10, true><<<dim3((m_cur + 9) / 10, 1), 256, kQsaTopkSmemBytes, stream>>>(
@@ -10409,11 +10409,11 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                     const int32_t m_cur = std::min(tile_m, M - mo);
                     if (use_q64_c) {
                       const int32_t gx = (m_cur + 63) / 64;
-                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                       k_qsa_score_prefill_tc_fp16_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                           d_qsa_qrot, blk_sl, d_qsa_scores_u, d_b_pos, m_cur, sc_stride, mo, photon_C);
                     } else {
-                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + m_cur - 1) / m_cur));
+                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + m_cur - 1) / m_cur));
                       k_photon_coarse_qsa_score<<<dim3(n_sp, m_cur), 256, 0, stream>>>(
                           d_qsa_qrot + static_cast<size_t>(mo) * 512, blk_sl, d_qsa_scores_u,
                           base_pos + mo * photon_C, m_cur, sc_stride, photon_C);
@@ -10666,7 +10666,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                     const int32_t m_cur = std::min(tile_step, len_b - mo);
                     if (use_fused_g10) {
                       const int32_t gx = (m_cur + 59) / 60;
-                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
 #ifndef STRATA_HIP_AMD
                       if (qsa_fp8_blkk && blk_f8_sl != nullptr) {  // [LANE-D]
                         k_qsa_score_prefill_tc_fp8_q64<true><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
@@ -10683,14 +10683,14 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
 #ifndef STRATA_HIP_AMD
                       if (qsa_fp8_blkk && blk_f8_sl != nullptr && use_q64) {  // [LANE-D]
                         const int32_t gx = (m_cur + 63) / 64;
-                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                         k_qsa_score_prefill_tc_fp8_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                             qrot_qsa_b, blk_f8_sl, d_qsa_scores_u, d_b_pos + bi, m_cur, max_blks, mo);
                       } else
 #endif
                       if (use_q64 && m_cur >= 32) {
                         const int32_t gx = (m_cur + 63) / 64;
-                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                         k_qsa_score_prefill_tc_fp16_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                             qrot_qsa_b, blk_sl, d_qsa_scores_u, d_b_pos + bi, m_cur, max_blks, mo);
                       } else {
@@ -11087,7 +11087,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                     const int32_t m_cur = std::min(tile_step, len_b - mo);
                     if (use_fused_g10) {
                       const int32_t gx = (m_cur + 59) / 60;
-                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
 #ifndef STRATA_HIP_AMD
                       if (qsa_fp8_blkk && blk_f8_sl != nullptr) {  // [LANE-D]
                         k_qsa_score_prefill_tc_fp8_q64<true><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
@@ -11104,14 +11104,14 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
 #ifndef STRATA_HIP_AMD
                       if (qsa_fp8_blkk && blk_f8_sl != nullptr && use_q64) {  // [LANE-D]
                         const int32_t gx = (m_cur + 63) / 64;
-                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                         k_qsa_score_prefill_tc_fp8_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                             qrot_qsa_b, blk_f8_sl, d_qsa_scores_u, d_b_pos + bi, m_cur, max_blks, mo);
                       } else
 #endif
                       if (use_q64 && m_cur >= 32) {
                         const int32_t gx = (m_cur + 63) / 64;
-                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                        const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                         k_qsa_score_prefill_tc_fp16_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                             qrot_qsa_b, blk_sl, d_qsa_scores_u, d_b_pos + bi, m_cur, max_blks, mo);
                       } else {
@@ -11443,14 +11443,14 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
 #ifndef STRATA_HIP_AMD
                     if (qsa_fp8_blkk && blk_f8_sl != nullptr && use_q64) {  // [LANE-D]
                       const int32_t gx = (m_cur + 63) / 64;
-                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                       k_qsa_score_prefill_tc_fp8_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                           qrot_qsa_b, blk_f8_sl, d_qsa_scores_u, d_b_pos + bi, m_cur, max_blks, mo);
                     } else
 #endif
                     if (use_q64 && m_cur >= 32) {
                       const int32_t gx = (m_cur + 63) / 64;
-                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                      const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                       k_qsa_score_prefill_tc_fp16_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                           qrot_qsa_b, blk_sl, d_qsa_scores_u, d_b_pos + bi, m_cur, max_blks, mo);
                     } else {
@@ -11734,6 +11734,16 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                       d_qsa_sel_blks, d_qsa_n_sel, d_step_pos, 0,
                       d_mtp_qsa_sel_blks, d_mtp_qsa_n_sel, d_mtp_qsa_tail0,
                       1, mtp_qsa_min_ctx, mtp_qsa_local_win);
+                  // [P2-10] Keep d_qsa_guide_n_sel[0] fresh on M==1 tail chunks so subsequent callers
+                  // reading d_qsa_guide_n_sel never observe stale block counts from an earlier chunk!
+                  if (d_qsa_guide_sel_blks && d_qsa_guide_n_sel) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_qsa_guide_sel_blks, d_qsa_sel_blks,
+                                               static_cast<size_t>(kQsaTopkBlks) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_qsa_guide_n_sel, d_qsa_n_sel,
+                                               sizeof(int32_t),
+                                               cudaMemcpyDeviceToDevice, stream));
+                  }
                 } else if (M <= kMaxBatchVerM && d_qsa_guide_sel_blks && d_qsa_guide_n_sel) {
                   CUDA_CHECK(cudaMemcpyAsync(d_qsa_guide_sel_blks, d_qsa_sel_blks,
                                              static_cast<size_t>(M) * kQsaTopkBlks * sizeof(int32_t),
@@ -11799,7 +11809,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 const int32_t m_cur = std::min(tile_step, M - m_off);
                 if (use_fused_g10_sp) {
                   const int32_t gx = (m_cur + 59) / 60;
-                  const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                  const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                   k_qsa_score_prefill_tc_fp16_q64<true><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                       d_qsa_qrot, blk_k_l, d_qsa_scores_u, d_step_pos, m_cur, sc_stride_sp, m_off);
                   prof_mark(p_qsa_sc);
@@ -11818,7 +11828,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 } else {
                   if (use_q64 && m_cur >= 32) {
                     const int32_t gx = (m_cur + 63) / 64;
-                    const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_cuda_num_sms() + gx - 1) / gx));
+                    const int32_t n_sp = std::max<int32_t>(4, std::min<int32_t>(16, (strata_qwen_effective_num_sms() + gx - 1) / gx));
                     k_qsa_score_prefill_tc_fp16_q64<false><<<dim3(gx, n_sp), 256, kQsaScore64SmemBytes, stream>>>(
                         d_qsa_qrot, blk_k_l, d_qsa_scores_u, d_step_pos, m_cur, max_blks, m_off);
                   } else {
@@ -13165,7 +13175,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                !ffn_hc_comb_fused && !fuse_ffn_inj && !want_ffn_e4m3_xn && !res_is_bf16 &&
                (ffn_fp16_only || m1_v17_fc1) && !ffn_fp8_only && bf16_ffn == nullptr &&
                !use_prefill_hc && (allow_batch_f16in || m1_v17_fc1) && !v125_hc_s8_mma && all_trunk_mixed_nvfp4 &&
-               H == 2048 && hc == 4 && M >= m_min_fc1 && M <= 16 && strata_cuda_num_sms() >= 80 &&
+               H == 2048 && hc == 4 && M >= m_min_fc1 && M <= 16 && strata_qwen_effective_num_sms() >= 80 &&
                cublas != nullptr && d_fp16_w != nullptr && d_fp16_x != nullptr && d_hc_gate != nullptr &&
                d_hc_down_tmp != nullptr && d_hc_down_cnt != nullptr &&
                (v17_ffn_ok || v16_ffn_ok) &&

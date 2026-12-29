@@ -54,7 +54,9 @@ pub const META_VERSION: u32 = 1;
 pub const META_VERSION_V2: u32 = 2;
 pub const META_VERSION_V3: u32 = 3;
 pub const REC_MAGIC: [4]u8 = .{ 'O', 'R', 'B', 'P' };
-pub const REC_VERSION: u8 = 1;
+pub const REC_VERSION_V1: u8 = 1;
+pub const REC_VERSION_V2: u8 = 2;
+pub const REC_VERSION: u8 = REC_VERSION_V2;
 pub const DENSE_MAGIC: [4]u8 = .{ 'O', 'R', 'B', 'D' };
 pub const DENSE_VERSION: u32 = 1;
 pub const DENSE_HEADER_SIZE: usize = 64;
@@ -105,6 +107,7 @@ pub const RecordFlag = struct {
     pub const PINNED: u32 = 1 << 0;
     pub const TOMBSTONED: u32 = 1 << 1;
     pub const SUPERSEDED: u32 = 1 << 2;
+    pub const ERA_CHRONICLE: u32 = 1 << 3;
 };
 
 pub const FrameKind = enum(u8) {
@@ -804,10 +807,21 @@ pub fn loadSessionMeta(
 //   [24..28)  superseded_by u32 (or target_id for supersede_edge)
 //   [28..32)  text_len u32 (0 for mutation frames)
 //   [32..36)  reserved u32 = 0
-//   [36..36+text_len)  text bytes
-//   [36+text_len..40+text_len) frame_crc32 u32 over [0..36+text_len)
+//   [36..44)  abs_end_tok u64 LE (REC_VERSION_V2 only; v1 ends header at byte 36)
+//   [hdr..hdr+text_len)  text bytes
+//   [hdr+text_len..hdr+text_len+4) frame_crc32 u32 over [0..hdr+text_len)
 
-const REC_FRAME_HDR_BYTES: usize = 36;
+const REC_FRAME_HDR_BYTES_V1: usize = 36;
+const REC_FRAME_HDR_BYTES_V2: usize = 44;
+const REC_FRAME_HDR_BYTES: usize = REC_FRAME_HDR_BYTES_V2;
+
+fn recFrameHeaderBytes(version: u8) ?usize {
+    return switch (version) {
+        REC_VERSION_V1 => REC_FRAME_HDR_BYTES_V1,
+        REC_VERSION_V2 => REC_FRAME_HDR_BYTES_V2,
+        else => null,
+    };
+}
 
 fn appendRecordFrameToPath(
     allocator: std.mem.Allocator,
@@ -820,16 +834,17 @@ fn appendRecordFrameToPath(
     tok_len: u32,
     flags: u32,
     superseded_by: u32,
+    abs_end_tok: u64,
     text: []const u8,
 ) !void {
     if (text.len > MAX_RECORD_TEXT_BYTES) return error.RecordTextTooLarge;
 
-    const total_len = REC_FRAME_HDR_BYTES + text.len + 4;
+    const total_len = REC_FRAME_HDR_BYTES_V2 + text.len + 4;
     const frame = try allocator.alloc(u8, total_len);
     defer allocator.free(frame);
 
     @memcpy(frame[0..4], &REC_MAGIC);
-    frame[4] = REC_VERSION;
+    frame[4] = REC_VERSION_V2;
     frame[5] = @intFromEnum(kind);
     frame[6] = role;
     frame[7] = prov_level;
@@ -840,10 +855,11 @@ fn appendRecordFrameToPath(
     std.mem.writeInt(u32, frame[24..28], superseded_by, .little);
     std.mem.writeInt(u32, frame[28..32], @intCast(text.len), .little);
     std.mem.writeInt(u32, frame[32..36], 0, .little);
-    if (text.len > 0) @memcpy(frame[36 .. 36 + text.len], text);
+    std.mem.writeInt(u64, frame[36..44], abs_end_tok, .little);
+    if (text.len > 0) @memcpy(frame[REC_FRAME_HDR_BYTES_V2 .. REC_FRAME_HDR_BYTES_V2 + text.len], text);
 
-    const crc = std.hash.Crc32.hash(frame[0 .. REC_FRAME_HDR_BYTES + text.len]);
-    std.mem.writeInt(u32, frame[REC_FRAME_HDR_BYTES + text.len ..][0..4], crc, .little);
+    const crc = std.hash.Crc32.hash(frame[0 .. REC_FRAME_HDR_BYTES_V2 + text.len]);
+    std.mem.writeInt(u32, frame[REC_FRAME_HDR_BYTES_V2 + text.len ..][0..4], crc, .little);
 
     const fd = try openHardenedFile(rec_path, true, true, false);
     defer std.posix.close(fd);
@@ -865,6 +881,7 @@ fn appendRecordFrame(
     tok_len: u32,
     flags: u32,
     superseded_by: u32,
+    abs_end_tok: u64,
     text: []const u8,
 ) !void {
     const sdir = try ensureSessionDir(allocator, persist_dir, owner_hash, session_id);
@@ -884,6 +901,7 @@ fn appendRecordFrame(
         tok_len,
         flags,
         superseded_by,
+        abs_end_tok,
         text,
     );
 }
@@ -899,9 +917,9 @@ fn parseRingSegmentIndex(name: []const u8) ?u64 {
     return std.fmt.parseInt(u64, mid, 10) catch null;
 }
 
-/// Appends one CRC32-framed ORB1 record into `<sdir>/ring/seg_XXXXXXXX.orb1` for
+/// Appends one CRC32-framed ORB1 v2 record into `<sdir>/ring/seg_XXXXXXXX.orb1` for
 /// per-user rolling circular ORB1 sessions (O(1) segment eviction via unlink).
-pub fn appendRecordToRingSegment(
+pub fn appendRecordToRingSegmentEx(
     allocator: std.mem.Allocator,
     persist_dir: []const u8,
     owner_hash: [32]u8,
@@ -914,6 +932,7 @@ pub fn appendRecordToRingSegment(
     flags: u32,
     superseded_by: u32,
     prov_level: u8,
+    abs_end_tok: u64,
     text: []const u8,
 ) !void {
     const sdir = try ensureSessionDir(allocator, persist_dir, owner_hash, session_id);
@@ -938,6 +957,40 @@ pub fn appendRecordToRingSegment(
         tok_len,
         flags,
         superseded_by,
+        abs_end_tok,
+        text,
+    );
+}
+
+pub fn appendRecordToRingSegment(
+    allocator: std.mem.Allocator,
+    persist_dir: []const u8,
+    owner_hash: [32]u8,
+    session_id: []const u8,
+    seg_idx: u64,
+    rec_id: u32,
+    role: u8,
+    start_tok: u32,
+    tok_len: u32,
+    flags: u32,
+    superseded_by: u32,
+    prov_level: u8,
+    text: []const u8,
+) !void {
+    try appendRecordToRingSegmentEx(
+        allocator,
+        persist_dir,
+        owner_hash,
+        session_id,
+        seg_idx,
+        rec_id,
+        role,
+        start_tok,
+        tok_len,
+        flags,
+        superseded_by,
+        prov_level,
+        0,
         text,
     );
 }
@@ -999,9 +1052,9 @@ pub fn unlinkExpiredRingSegmentsUpTo(
     return unlinked;
 }
 
-/// Appends one CRC32-framed Tier-3 Era Chronicle record into `<sdir>/era_chronicle.orb1`
+/// Appends one CRC32-framed ORB1 v2 Tier-3 Era Chronicle record into `<sdir>/era_chronicle.orb1`
 /// (permanently exempt from circular ring eviction; survives 100M -> 1T+ across restarts!).
-pub fn appendEraChronicleRecord(
+pub fn appendEraChronicleRecordEx(
     allocator: std.mem.Allocator,
     persist_dir: []const u8,
     owner_hash: [32]u8,
@@ -1012,6 +1065,7 @@ pub fn appendEraChronicleRecord(
     tok_len: u32,
     flags: u32,
     prov_level: u8,
+    abs_end_tok: u64,
     text: []const u8,
 ) !void {
     const sdir = try ensureSessionDir(allocator, persist_dir, owner_hash, session_id);
@@ -1027,8 +1081,38 @@ pub fn appendEraChronicleRecord(
         rec_id,
         start_tok,
         tok_len,
-        flags,
+        flags | RecordFlag.ERA_CHRONICLE,
         NO_SUPERSEDE,
+        abs_end_tok,
+        text,
+    );
+}
+
+pub fn appendEraChronicleRecord(
+    allocator: std.mem.Allocator,
+    persist_dir: []const u8,
+    owner_hash: [32]u8,
+    session_id: []const u8,
+    rec_id: u32,
+    role: u8,
+    start_tok: u32,
+    tok_len: u32,
+    flags: u32,
+    prov_level: u8,
+    text: []const u8,
+) !void {
+    try appendEraChronicleRecordEx(
+        allocator,
+        persist_dir,
+        owner_hash,
+        session_id,
+        rec_id,
+        role,
+        start_tok,
+        tok_len,
+        flags,
+        prov_level,
+        0,
         text,
     );
 }
@@ -1081,7 +1165,7 @@ pub fn verifyRingSegmentsInSessionDir(allocator: std.mem.Allocator, session_dir:
     return segs.items.len;
 }
 
-pub fn appendRecord(
+pub fn appendRecordEx(
     allocator: std.mem.Allocator,
     persist_dir: []const u8,
     owner_hash: [32]u8,
@@ -1093,6 +1177,7 @@ pub fn appendRecord(
     flags: u32,
     superseded_by: u32,
     prov_level: u8,
+    abs_end_tok: u64,
     text: []const u8,
 ) !void {
     try appendRecordFrame(
@@ -1108,6 +1193,38 @@ pub fn appendRecord(
         tok_len,
         flags,
         superseded_by,
+        abs_end_tok,
+        text,
+    );
+}
+
+pub fn appendRecord(
+    allocator: std.mem.Allocator,
+    persist_dir: []const u8,
+    owner_hash: [32]u8,
+    session_id: []const u8,
+    rec_id: u32,
+    role: u8,
+    start_tok: u32,
+    tok_len: u32,
+    flags: u32,
+    superseded_by: u32,
+    prov_level: u8,
+    text: []const u8,
+) !void {
+    try appendRecordEx(
+        allocator,
+        persist_dir,
+        owner_hash,
+        session_id,
+        rec_id,
+        role,
+        start_tok,
+        tok_len,
+        flags,
+        superseded_by,
+        prov_level,
+        0,
         text,
     );
 }
@@ -1133,6 +1250,7 @@ pub fn writeTombstone(
         0,
         RecordFlag.TOMBSTONED,
         NO_SUPERSEDE,
+        0,
         &.{},
     );
 }
@@ -1159,6 +1277,7 @@ pub fn writePinFlag(
         0,
         if (pinned) RecordFlag.PINNED else 0,
         NO_SUPERSEDE,
+        0,
         &.{},
     );
 }
@@ -1185,6 +1304,7 @@ pub fn writeSupersedeEdge(
         0,
         RecordFlag.SUPERSEDED,
         new_rec_id,
+        0,
         &.{},
     );
 }
@@ -1225,22 +1345,30 @@ pub fn verifyOrb1File(
     var frame_count: u32 = 0;
 
     while (off < file_len) {
-        if (file_len - off < REC_FRAME_HDR_BYTES + 4) return error.CorruptRecordFrame;
-        var hdr: [REC_FRAME_HDR_BYTES]u8 = undefined;
-        if (!try preadExactFd(fd, &hdr, off)) return error.CorruptRecordFrame;
+        if (file_len - off < REC_FRAME_HDR_BYTES_V1 + 4) return error.CorruptRecordFrame;
+        var hdr_buf: [REC_FRAME_HDR_BYTES_V2]u8 = undefined;
+        if (!try preadExactFd(fd, hdr_buf[0..REC_FRAME_HDR_BYTES_V1], off)) return error.CorruptRecordFrame;
 
-        if (!std.mem.eql(u8, hdr[0..4], &REC_MAGIC) or hdr[4] != REC_VERSION) return error.CorruptRecordFrame;
+        if (!std.mem.eql(u8, hdr_buf[0..4], &REC_MAGIC)) return error.CorruptRecordFrame;
+        const hdr_bytes = recFrameHeaderBytes(hdr_buf[4]) orelse return error.CorruptRecordFrame;
+        if (file_len - off < @as(u64, hdr_bytes) + 4) return error.CorruptRecordFrame;
+        if (hdr_bytes > REC_FRAME_HDR_BYTES_V1) {
+            if (!try preadExactFd(fd, hdr_buf[REC_FRAME_HDR_BYTES_V1..hdr_bytes], off + REC_FRAME_HDR_BYTES_V1)) {
+                return error.CorruptRecordFrame;
+            }
+        }
+        const hdr = hdr_buf[0..hdr_bytes];
         if (!isValidFrameKind(hdr[5])) return error.CorruptRecordFrame;
         const text_len: usize = @intCast(std.mem.readInt(u32, hdr[28..32], .little));
         if (text_len > MAX_RECORD_TEXT_BYTES) return error.CorruptRecordFrame;
-        const frame_len: u64 = @as(u64, REC_FRAME_HDR_BYTES) + @as(u64, text_len) + 4;
+        const frame_len: u64 = @as(u64, hdr_bytes) + @as(u64, text_len) + 4;
         if (file_len - off < frame_len) return error.CorruptRecordFrame;
 
         var frame_crc = std.hash.Crc32.init();
-        frame_crc.update(&hdr);
-        file_crc.update(&hdr);
+        frame_crc.update(hdr);
+        file_crc.update(hdr);
         if (!prefix_crc_checked) {
-            const take: usize = @intCast(@min(prefix_rem, @as(u64, REC_FRAME_HDR_BYTES)));
+            const take: usize = @intCast(@min(prefix_rem, @as(u64, hdr_bytes)));
             prefix_crc.update(hdr[0..take]);
             prefix_rem -= take;
             if (prefix_rem == 0) {
@@ -1250,7 +1378,7 @@ pub fn verifyOrb1File(
         }
 
         var pay_rem: usize = text_len;
-        var pay_off: u64 = off + REC_FRAME_HDR_BYTES;
+        var pay_off: u64 = off + @as(u64, hdr_bytes);
         while (pay_rem > 0) {
             const want = @min(pay_rem, chunk_buf.len);
             if (!try preadExactFd(fd, chunk_buf[0..want], pay_off)) return error.CorruptRecordFrame;
@@ -1781,6 +1909,7 @@ fn replayOrb1FileInto(
     file_path: []const u8,
     seg_idx_opt: ?u64,
     seg_tokens: u64,
+    is_era_file: bool,
     meta: *SessionMeta,
     records: *std.ArrayList(PersistedRecord),
     id_to_idx: *std.AutoHashMap(u32, usize),
@@ -1792,16 +1921,18 @@ fn replayOrb1FileInto(
 
     var off: usize = 0;
     while (off < raw.len) {
-        if (off + REC_FRAME_HDR_BYTES + 4 > raw.len) return error.CorruptRecordFrame;
-        if (!std.mem.eql(u8, raw[off .. off + 4], &REC_MAGIC) or raw[off + 4] != REC_VERSION) {
+        if (off + REC_FRAME_HDR_BYTES_V1 + 4 > raw.len) return error.CorruptRecordFrame;
+        if (!std.mem.eql(u8, raw[off .. off + 4], &REC_MAGIC)) {
             return error.CorruptRecordFrame;
         }
+        const hdr_bytes = recFrameHeaderBytes(raw[off + 4]) orelse return error.CorruptRecordFrame;
+        if (off + hdr_bytes + 4 > raw.len) return error.CorruptRecordFrame;
         const text_len: usize = @intCast(std.mem.readInt(u32, raw[off + 28 ..][0..4], .little));
         if (text_len > MAX_RECORD_TEXT_BYTES) return error.CorruptRecordFrame;
-        const frame_len = REC_FRAME_HDR_BYTES + text_len + 4;
+        const frame_len = hdr_bytes + text_len + 4;
         if (off + frame_len > raw.len) return error.CorruptRecordFrame;
-        const stored_crc = std.mem.readInt(u32, raw[off + REC_FRAME_HDR_BYTES + text_len ..][0..4], .little);
-        const calc_crc = std.hash.Crc32.hash(raw[off .. off + REC_FRAME_HDR_BYTES + text_len]);
+        const stored_crc = std.mem.readInt(u32, raw[off + hdr_bytes + text_len ..][0..4], .little);
+        const calc_crc = std.hash.Crc32.hash(raw[off .. off + hdr_bytes + text_len]);
         if (stored_crc != calc_crc) return error.CorruptRecordFrame;
 
         const kind_raw = raw[off + 5];
@@ -1810,9 +1941,14 @@ fn replayOrb1FileInto(
         const rec_id = std.mem.readInt(u32, raw[off + 8 ..][0..4], .little);
         const start_tok = std.mem.readInt(u32, raw[off + 12 ..][0..4], .little);
         const tok_len = std.mem.readInt(u32, raw[off + 16 ..][0..4], .little);
-        const flags = std.mem.readInt(u32, raw[off + 20 ..][0..4], .little);
+        const raw_flags = std.mem.readInt(u32, raw[off + 20 ..][0..4], .little);
+        const flags: u32 = raw_flags | (if (is_era_file) RecordFlag.ERA_CHRONICLE else 0);
         const superseded_by = std.mem.readInt(u32, raw[off + 24 ..][0..4], .little);
-        const text_slice = raw[off + REC_FRAME_HDR_BYTES .. off + REC_FRAME_HDR_BYTES + text_len];
+        const frame_abs_end: u64 = if (hdr_bytes == REC_FRAME_HDR_BYTES_V2)
+            std.mem.readInt(u64, raw[off + 36 ..][0..8], .little)
+        else
+            0;
+        const text_slice = raw[off + hdr_bytes .. off + hdr_bytes + text_len];
 
         switch (kind_raw) {
             @intFromEnum(FrameKind.record) => {
@@ -1823,13 +1959,21 @@ fn replayOrb1FileInto(
                         records.items[existing_idx].text = try allocator.dupe(u8, text_slice);
                     }
                     records.items[existing_idx].flags |= flags;
+                    if (frame_abs_end > 0) {
+                        records.items[existing_idx].abs_end_tok = frame_abs_end;
+                    }
                     if ((flags & RecordFlag.PINNED) != 0) meta.addPinned(rec_id) catch {};
                 } else {
                     const dup = try allocator.dupe(u8, text_slice);
                     errdefer allocator.free(dup);
                     const idx = records.items.len;
-                    const eff_abs_end: u64 = if (parseEraSpanEnd(text_slice)) |era_end|
-                        era_end
+                    // Gate legacy v1 text-based span parsing strictly on trusted Era Chronicle flag/file
+                    // so untrusted user/assistant/tool text can NEVER spoof `abs_end_tok`.
+                    const is_trusted_era = is_era_file or ((flags & RecordFlag.ERA_CHRONICLE) != 0);
+                    const eff_abs_end: u64 = if (frame_abs_end > 0)
+                        frame_abs_end
+                    else if (is_trusted_era)
+                        (parseEraSpanEnd(text_slice) orelse (@as(u64, start_tok) + @as(u64, @max(tok_len, 1))))
                     else if (seg_idx_opt) |sidx| blk_seg: {
                         const seg_sz = @max(seg_tokens, MIN_ROLLING_SEGMENT_TOKENS);
                         const seg_lo = sidx *| seg_sz;
@@ -1947,13 +2091,13 @@ pub fn loadSessionFromDisk(
     for (segs.items) |seg| {
         const sp = try std.fs.path.join(allocator, &.{ sdir, RING_DIR_NAME, seg.name });
         defer allocator.free(sp);
-        try replayOrb1FileInto(allocator, sp, seg.seg_idx, meta.rolling_segment_tokens, &meta, &records, &id_to_idx);
+        try replayOrb1FileInto(allocator, sp, seg.seg_idx, meta.rolling_segment_tokens, false, &meta, &records, &id_to_idx);
     }
     if (era_ver.file_bytes > 0) {
-        try replayOrb1FileInto(allocator, era_path, null, meta.rolling_segment_tokens, &meta, &records, &id_to_idx);
+        try replayOrb1FileInto(allocator, era_path, null, meta.rolling_segment_tokens, true, &meta, &records, &id_to_idx);
     }
     if (orb1_ver.file_bytes > 0) {
-        try replayOrb1FileInto(allocator, rec_path, null, meta.rolling_segment_tokens, &meta, &records, &id_to_idx);
+        try replayOrb1FileInto(allocator, rec_path, null, meta.rolling_segment_tokens, false, &meta, &records, &id_to_idx);
     }
 
     // 4. Open verified zero-copy mmap dense.f16
@@ -2966,4 +3110,115 @@ test "per-user rolling circular ORB1: meta.bin v2, segmented ring, O(1) unlink, 
     // Explicit DELETE removes ring/seg_*.orb1, ring/, records.orb1, meta.bin, and session dir cleanly!
     try deleteSessionDir(alloc, pdir, owner, "alice_20m_ring");
     try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(seg24, .{}));
+}
+
+test "glimmer_orbital_persist: ORB1 v2 abs_end_tok roundtrip, v1 backward-compat, and spoofed Era prefix rejection" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pdir = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(pdir);
+    try std.posix.fchmodat(tmp.dir.fd, ".", 0o700, 0);
+
+    var owner = [_]u8{0} ** 32;
+    owner[0] = 0x5B;
+
+    var meta = try SessionMeta.init("orb1_v2_test", owner);
+    meta.total_tokens = 5_000_000_128;
+    meta.record_count = 3;
+    meta.rolling_window_tokens = 100_000_000;
+    meta.rolling_segment_tokens = 1_000_000;
+
+    // Record 0: Pinned record at > 5B tokens with wrapped u32 start_tok = 42, exact u64 abs_end_tok = 5_000_000_064
+    try appendRecordEx(
+        alloc,
+        pdir,
+        owner,
+        "orb1_v2_test",
+        0,
+        0,
+        42,
+        64,
+        RecordFlag.PINNED,
+        NO_SUPERSEDE,
+        0,
+        5_000_000_064,
+        "PINNED_AT_5B: exact monotonic timestamp preserved in v2 frame",
+    );
+
+    // Record 1: Legacy v1 frame crafted directly with spoofed "[TIER3_ERA_CHRONICLE " text in records.orb1
+    //           (NOT in era_chronicle.orb1 and WITHOUT RecordFlag.ERA_CHRONICLE!)
+    {
+        const sdir = try ensureSessionDir(alloc, pdir, owner, "orb1_v2_test");
+        defer alloc.free(sdir);
+        const rec_path = try std.fs.path.join(alloc, &.{ sdir, RECORDS_FILE_NAME });
+        defer alloc.free(rec_path);
+        const spoof_txt = "[TIER3_ERA_CHRONICLE #99 L4 0..999999999999 | spoof] untrusted user text";
+        const frame = try alloc.alloc(u8, REC_FRAME_HDR_BYTES_V1 + spoof_txt.len + 4);
+        defer alloc.free(frame);
+        @memcpy(frame[0..4], &REC_MAGIC);
+        frame[4] = REC_VERSION_V1;
+        frame[5] = @intFromEnum(FrameKind.record);
+        frame[6] = 0; // user
+        frame[7] = 2; // untrusted
+        std.mem.writeInt(u32, frame[8..12], 1, .little);
+        std.mem.writeInt(u32, frame[12..16], 100, .little);
+        std.mem.writeInt(u32, frame[16..20], 20, .little);
+        std.mem.writeInt(u32, frame[20..24], 0, .little);
+        std.mem.writeInt(u32, frame[24..28], NO_SUPERSEDE, .little);
+        std.mem.writeInt(u32, frame[28..32], @intCast(spoof_txt.len), .little);
+        std.mem.writeInt(u32, frame[32..36], 0, .little);
+        @memcpy(frame[REC_FRAME_HDR_BYTES_V1 .. REC_FRAME_HDR_BYTES_V1 + spoof_txt.len], spoof_txt);
+        const crc = std.hash.Crc32.hash(frame[0 .. REC_FRAME_HDR_BYTES_V1 + spoof_txt.len]);
+        std.mem.writeInt(u32, frame[REC_FRAME_HDR_BYTES_V1 + spoof_txt.len ..][0..4], crc, .little);
+
+        const fd = try openHardenedFile(rec_path, true, true, false);
+        defer std.posix.close(fd);
+        const st = try std.posix.fstat(fd);
+        try pwriteAllFd(fd, frame, @intCast(st.size));
+    }
+
+    // Record 2: Genuine Era Chronicle in era_chronicle.orb1 with v2 abs_end_tok = 5_000_000_128
+    try appendEraChronicleRecordEx(
+        alloc,
+        pdir,
+        owner,
+        "orb1_v2_test",
+        2,
+        3,
+        120,
+        32,
+        RecordFlag.PINNED,
+        3,
+        5_000_000_128,
+        "[TIER3_ERA_CHRONICLE #1 L2 0..5000000128 | RealEra] summary",
+    );
+
+    try flushAndKeepOnShutdown(alloc, pdir, &meta);
+
+    var loaded = try loadSessionFromDisk(alloc, pdir, owner, "orb1_v2_test");
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 3), loaded.records.items.len);
+
+    // Record 0 restored exact v2 u64 abs_end_tok (NOT wrapped 42+64=106!)
+    var found0 = false;
+    var found1 = false;
+    var found2 = false;
+    for (loaded.records.items) |r| {
+        if (r.rec_id == 0) {
+            found0 = true;
+            try std.testing.expectEqual(@as(u64, 5_000_000_064), r.abs_end_tok);
+            try std.testing.expect((r.flags & RecordFlag.ERA_CHRONICLE) == 0);
+        } else if (r.rec_id == 1) {
+            found1 = true;
+            // Legacy v1 untrusted record MUST NOT spoof 999999999999 and MUST NOT have ERA_CHRONICLE bit!
+            try std.testing.expectEqual(@as(u64, 120), r.abs_end_tok);
+            try std.testing.expect((r.flags & RecordFlag.ERA_CHRONICLE) == 0);
+        } else if (r.rec_id == 2) {
+            found2 = true;
+            try std.testing.expectEqual(@as(u64, 5_000_000_128), r.abs_end_tok);
+            try std.testing.expect((r.flags & RecordFlag.ERA_CHRONICLE) != 0);
+        }
+    }
+    try std.testing.expect(found0 and found1 and found2);
 }

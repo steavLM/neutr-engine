@@ -118,6 +118,87 @@ void test_hypermoe_mode_a_coupon_collector_and_bellman() {
   TEST_CHECK(q_hat_from_ema_acc(std::numeric_limits<float>::infinity()) == 0.05f);
   TEST_CHECK(q_hat_from_ema_acc(500.0f) == 0.99f);
 
+  // [P1-4] Unbiased inversion of right-truncated slot_ema_acc (obs_acc = m_acc - 1 <= K):
+  // Prove NO deadlock at M*=4 (K=3) and smooth convergence from cold start / K=3 -> M* >= 24 at q=0.95..0.97!
+  {
+    const double mu_k3_q90 = expected_accepted_drafts_truncated(0.90, 3);
+    const double mu_k3_q95 = expected_accepted_drafts_truncated(0.95, 3);
+    TEST_NEAR(q_hat_from_truncated_ema_drafts(static_cast<float>(mu_k3_q90), 3), 0.90, 1e-3);
+    TEST_NEAR(q_hat_from_truncated_ema_drafts(static_cast<float>(mu_k3_q95), 3), 0.95, 1e-3);
+
+    // Closed-loop simulation starting WORST-CASE trapped at K=3 (ema=2.1) with true q=0.96 -> MUST climb to M* >= 24!
+    float ema = 2.1f;
+    int32_t cur_k = 3;
+    int32_t last_m = 4;
+    for (int rd = 0; rd < 20; ++rd) {
+      const float obs = static_cast<float>(expected_accepted_drafts_truncated(0.96, cur_k));
+      ema = 0.80f * ema + 0.20f * obs;
+      const float q_est = q_hat_from_truncated_ema_drafts(ema, cur_k);
+      last_m = select_bellman_tree_width(q_est, bp, 32);
+      cur_k = std::max<int32_t>(3, last_m - 1);
+    }
+    TEST_CHECK(last_m >= 24);  // Escapes K=3 and converges to M* = 24..32!
+
+    // Closed-loop cold start (probe M*=16, K=15) with true q=0.96 -> converges to M* >= 24!
+    float ema_cold = 4.0f;
+    int32_t k_cold = 15;
+    int32_t m_cold = 16;
+    for (int rd = 0; rd < 15; ++rd) {
+      const float obs = static_cast<float>(expected_accepted_drafts_truncated(0.96, k_cold));
+      ema_cold = (rd == 0) ? obs : (0.80f * ema_cold + 0.20f * obs);
+      const float q_est = q_hat_from_truncated_ema_drafts(ema_cold, k_cold);
+      m_cold = select_bellman_tree_width(q_est, bp, 32);
+      k_cold = std::max<int32_t>(3, m_cold - 1);
+    }
+    TEST_CHECK(m_cold >= 24);
+
+    // Conversely, medium-entropy prose (q=0.55) from cold start contracts cleanly to M* == 4!
+    float ema_prose = 4.0f;
+    int32_t k_prose = 15;
+    int32_t m_prose_sim = 16;
+    for (int rd = 0; rd < 10; ++rd) {
+      const float obs = static_cast<float>(expected_accepted_drafts_truncated(0.55, k_prose));
+      ema_prose = (rd == 0) ? obs : (0.80f * ema_prose + 0.20f * obs);
+      const float q_est = q_hat_from_truncated_ema_drafts(ema_prose, k_prose);
+      m_prose_sim = select_bellman_tree_width(q_est, bp, 32);
+      k_prose = std::max<int32_t>(3, m_prose_sim - 1);
+    }
+    TEST_CHECK(m_prose_sim == 4);
+  }
+
+  // [P0-6] Exact 4-Nibble Sequoia `tas_raw` Unpack for 3-Branch and 4-Branch Trees
+  {
+    using strata::hyperlmhead::hl_pack_tas4;
+    using strata::hyperlmhead::hl_derive_parent_slot;
+
+    // 4-branch Sequoia tree: tas0=5 (tap0=0), tas1=6 (tap1=1), tas2=7 (tap2=2), sb=8
+    const int32_t tas4_a = hl_pack_tas4(5, 0, 6, 1, 7, 2);
+    const int32_t exp_par_a[8] = {-1, 0, 1, 2, 3, 0, 1, 2};
+    const int32_t exp_dep_a[8] = { 0, 1, 2, 3, 4, 1, 2, 3};
+    for (int32_t s = 0; s < 8; ++s) {
+      TEST_CHECK(hl_derive_parent_slot(s, 8, tas4_a) == exp_par_a[s]);
+      TEST_CHECK(hm_token_depth_slot(s, 8, tas4_a)   == exp_dep_a[s]);
+    }
+
+    // 4-branch Sequoia tree with 2-node alt0 branch: tas0=4 (tap0=0), tas1=6 (tap1=1), tas2=7 (tap2=2), sb=8
+    const int32_t tas4_b = hl_pack_tas4(4, 0, 6, 1, 7, 2);
+    const int32_t exp_par_b[8] = {-1, 0, 1, 2, 0, 4, 1, 2};
+    const int32_t exp_dep_b[8] = { 0, 1, 2, 3, 1, 2, 2, 3};
+    for (int32_t s = 0; s < 8; ++s) {
+      TEST_CHECK(hl_derive_parent_slot(s, 8, tas4_b) == exp_par_b[s]);
+      TEST_CHECK(hm_token_depth_slot(s, 8, tas4_b)   == exp_dep_b[s]);
+    }
+
+    // 3-branch Sequoia tree (tas2=0): tas0=4 (tap0=0), tas1=6 (tap1=1), sb=8
+    const int32_t tas3 = hl_pack_tas4(4, 0, 6, 1, 0, 0);
+    const int32_t exp_par_3[8] = {-1, 0, 1, 2, 0, 4, 1, 6};
+    const int32_t exp_dep_3[8] = { 0, 1, 2, 3, 1, 2, 2, 3};
+    for (int32_t s = 0; s < 8; ++s) {
+      TEST_CHECK(hl_derive_parent_slot(s, 8, tas3) == exp_par_3[s]);
+      TEST_CHECK(hm_token_depth_slot(s, 8, tas3)   == exp_dep_3[s]);
+    }
+  }
+
   // Default config must be OFF (0-bit diff baseline)
   const HyperMoeConfig def = HyperMoeConfig::defaults();
   TEST_CHECK(!def.tree_ctrl_enabled);
@@ -509,6 +590,65 @@ void test_hyperlmhead_ancestral_tree_walk_and_complement_isolation() {
     TEST_CHECK(res.fb_row_ids[0] == 1 && (res.fb_reasons[0] & kUncertainOovChild) != 0u);
     TEST_CHECK(res.fb_row_ids[1] == 2 && (res.fb_reasons[1] & kUncertainLowMargin) != 0u);
     TEST_CHECK(res.fb_row_ids[2] == 4 && (res.fb_reasons[2] & kUncertainOovChild) != 0u);
+  }
+
+  // [P1-3] Case D: Post-rescore 2nd-walk branch-switch escalation guard!
+  {
+    std::vector<AncestralNodeSummary> nodes_d(3);
+    // Root node 0 initially predicts 888 (not matching child 1 proposing 101) with tight margin -> rescored!
+    nodes_d[0].parent_idx = -1; nodes_d[0].proposed_tok = 100; nodes_d[0].active_argmax = 888;
+    nodes_d[0].max1 = 10.1f; nodes_d[0].max2 = 9.9f; nodes_d[0].log_z_active = 10.8f;
+    // Child node 1 proposes 101 and IS UNCERTAIN (margin 0.10 < 0.50); unvisited in Walk 1!
+    nodes_d[1].parent_idx = 0;  nodes_d[1].proposed_tok = 101; nodes_d[1].active_argmax = 202;
+    nodes_d[1].max1 = 9.10f; nodes_d[1].max2 = 9.00f; nodes_d[1].log_z_active = 10.0f;
+    // Sibling node 2 proposes 303 and IS CONFIDENT!
+    nodes_d[2].parent_idx = 0;  nodes_d[2].proposed_tok = 303; nodes_d[2].active_argmax = 404;
+    nodes_d[2].max1 = 14.0f; nodes_d[2].max2 = 9.0f; nodes_d[2].log_z_active = 14.1f;
+
+    const auto walk1 = ancestral_tree_walk_guard_host(nodes_d.data(), 3, cfg);
+    TEST_CHECK(walk1.path_len == 1 && walk1.m_fb == 1 && walk1.fb_row_ids[0] == 0);
+
+    // Rescoring node 0 switches argmax from 888 -> 101 (uncertain child 1!) -> MUST escalate!
+    nodes_d[0].active_argmax = 101;
+    nodes_d[0].max1 = 13.0f; nodes_d[0].max2 = 10.1f;
+    TEST_CHECK(post_rescore_needs_escalation_host(
+        nodes_d.data(), 3, walk1.fb_row_ids, walk1.m_fb, cfg));
+
+    // If rescoring node 0 instead switches argmax -> 303 (already confident child 2!) -> NO escalation needed!
+    nodes_d[0].active_argmax = 303;
+    TEST_CHECK(!post_rescore_needs_escalation_host(
+        nodes_d.data(), 3, walk1.fb_row_ids, walk1.m_fb, cfg));
+  }
+
+  // [P1-5] Case E: Exact log_z (ZERO +ln(2) V_dyn\V_short double-count) & +1 ULP second_logit tie guard!
+  {
+    // Full vocab has:
+    //   V_short: {id=10 -> 10.5f, id=20 -> 9.0f}
+    //   V_dyn \ V_short: {id=200500 -> 12.0f}
+    //   Other V \ V_short: {id=210000 -> 8.5f, id=220000 -> 10.0f}
+    auto lse2 = [](double a, double b) {
+      const double hi = std::max(a, b), lo = std::min(a, b);
+      return hi + std::log1p(std::exp(lo - hi));
+    };
+    const double lse_short_only = lse2(10.5, 9.0);
+    const double lse_active     = lse2(lse_short_only, 12.0);
+    const double lse_full_exact = lse2(lse2(lse_active, 8.5), 10.0);
+
+    AncestralNodeSummary row{};
+    row.active_argmax = 200500;
+    row.max1 = 12.0f;
+    row.max2 = 10.5f;
+    row.log_z_active = static_cast<float>(lse_active);
+
+    // Complement V \ V_short re-evaluates V_dyn winner id=200500 at +1 ULP (12.0f + 1e-5f) plus other rows!
+    const float comp_logits[3] = {12.00001f, 8.5f, 10.0f};
+    const int32_t comp_ids[3]  = {200500, 210000, 220000};
+    merge_complement_row_host(row, comp_logits, comp_ids, 3, static_cast<float>(lse_short_only));
+
+    TEST_CHECK(row.active_argmax == 200500);
+    TEST_NEAR(row.max1, 12.00001, 1e-5);
+    TEST_NEAR(row.max2, 10.5, 1e-5);  // MUST NOT be clobbered to 12.0f on +1 ULP tie!
+    TEST_NEAR(row.log_z_active, lse_full_exact, 1e-4);  // Exact full-vocab LSE (ZERO +ln(2) inflation!)
   }
 }
 

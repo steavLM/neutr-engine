@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <string>
 #include <vector>
@@ -126,30 +127,38 @@ int run_self_test() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2 || std::strcmp(argv[1], "--self-test") == 0) {
-    return run_self_test();
+  try {
+    if (argc < 2 || std::strcmp(argv[1], "--self-test") == 0) {
+      return run_self_test();
+    }
+    if (std::strcmp(argv[1], "uloop-plan") == 0) {
+      const int nl = (argc > 2) ? std::atoi(argv[2]) : 24;
+      const int cs = (argc > 3) ? std::atoi(argv[3]) : 4;
+      const int ce = (argc > 4) ? std::atoi(argv[4]) : 19;
+      const int ni = (argc > 5) ? std::atoi(argv[5]) : 3;
+      const int mx = (argc > 6) ? std::atoi(argv[6]) : 20;
+      return run_uloop_plan(nl, cs, ce, ni, mx);
+    }
+    if (std::strcmp(argv[1], "loopkv-plan") == 0) {
+      const int nl  = (argc > 2) ? std::atoi(argv[2]) : 4;
+      const int lay = (argc > 3) ? std::atoi(argv[3]) : 12;
+      const double dm = (argc > 4) ? std::atof(argv[4]) : 0.25;
+      return run_loopkv_plan(nl, lay, dm);
+    }
+    if (std::strcmp(argv[1], "nvfp4-eval") == 0) {
+      const size_t M = (argc > 2) ? static_cast<size_t>(std::strtoull(argv[2], nullptr, 10)) : 16u;
+      const size_t N = (argc > 3) ? static_cast<size_t>(std::strtoull(argv[3], nullptr, 10)) : 64u;
+      const size_t K = (argc > 4) ? static_cast<size_t>(std::strtoull(argv[4], nullptr, 10)) : 128u;
+      const size_t S = (argc > 5) ? static_cast<size_t>(std::strtoull(argv[5], nullptr, 10)) : 8u;
+      return run_nvfp4_eval(M, N, K, S);
+    }
+    std::fprintf(stderr, "Usage: %s [--self-test | uloop-plan | loopkv-plan | nvfp4-eval]\n", argv[0]);
+    return 2;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "error: unknown exception\n");
+    return 1;
   }
-  if (std::strcmp(argv[1], "uloop-plan") == 0) {
-    const int nl = (argc > 2) ? std::atoi(argv[2]) : 24;
-    const int cs = (argc > 3) ? std::atoi(argv[3]) : 4;
-    const int ce = (argc > 4) ? std::atoi(argv[4]) : 19;
-    const int ni = (argc > 5) ? std::atoi(argv[5]) : 3;
-    const int mx = (argc > 6) ? std::atoi(argv[6]) : 20;
-    return run_uloop_plan(nl, cs, ce, ni, mx);
-  }
-  if (std::strcmp(argv[1], "loopkv-plan") == 0) {
-    const int nl  = (argc > 2) ? std::atoi(argv[2]) : 4;
-    const int lay = (argc > 3) ? std::atoi(argv[3]) : 12;
-    const double dm = (argc > 4) ? std::atof(argv[4]) : 0.25;
-    return run_loopkv_plan(nl, lay, dm);
-  }
-  if (std::strcmp(argv[1], "nvfp4-eval") == 0) {
-    const size_t M = (argc > 2) ? static_cast<size_t>(std::strtoull(argv[2], nullptr, 10)) : 16u;
-    const size_t N = (argc > 3) ? static_cast<size_t>(std::strtoull(argv[3], nullptr, 10)) : 64u;
-    const size_t K = (argc > 4) ? static_cast<size_t>(std::strtoull(argv[4], nullptr, 10)) : 128u;
-    const size_t S = (argc > 5) ? static_cast<size_t>(std::strtoull(argv[5], nullptr, 10)) : 8u;
-    return run_nvfp4_eval(M, N, K, S);
-  }
-  std::fprintf(stderr, "Usage: %s [--self-test | uloop-plan | loopkv-plan | nvfp4-eval]\n", argv[0]);
-  return 2;
 }

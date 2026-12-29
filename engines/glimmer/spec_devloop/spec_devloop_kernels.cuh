@@ -461,8 +461,9 @@ void k_glimmer_cascade_gpu_sam_tail_probe(
     const uint32_t n     = static_cast<uint32_t>(st.min_ngram) + g;
     if (n >= min_n && n <= max_n) {
       const uint32_t idx = ((s_hash_lo[n] & st.ng_mask) + probe) & st.ng_mask;
-      if (st.ng_keys[idx] == s_tags[n]) {
-        const uint32_t cand_end = st.ng_pos[idx];
+      const uint64_t ent = st.ng_entries[idx];
+      if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
+        const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
         if (cand_end >= win_start + (n - 1u) &&
             cand_end + static_cast<uint32_t>(min_out) < cur_len) {
           bool eq = true;
@@ -757,8 +758,9 @@ void k_glimmer_hyperflash_gpu_sam_tail_probe(
       const uint32_t n     = static_cast<uint32_t>(cur.min_ngram) + g;
       if (n >= min_n && n <= max_n) {
         const uint32_t idx = ((s_hash_lo[n] & cur.ng_mask) + probe) & cur.ng_mask;
-        if (cur.ng_keys[idx] == s_tags[n]) {
-          const uint32_t cand_end = cur.ng_pos[idx];
+        const uint64_t ent = cur.ng_entries[idx];
+        if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
+          const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
           if (cand_end >= win_start + (n - 1u) &&
               cand_end + static_cast<uint32_t>(min_out) < cur_len) {
             bool eq = true;

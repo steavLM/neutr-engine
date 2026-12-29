@@ -181,22 +181,152 @@ inline AncestralWalkResult ancestral_tree_walk_guard_host(
   return res;
 }
 
-// Host helper simulating complement scoring (V \ V_active) strictly on compacted uncertain rows fb_row_ids[0..m_fb-1]
+// [P0-6] Exact 4-Nibble Sequoia StairCut `tas_raw` Pack/Unpack & Parent Lookup
+// Matches canonical `st_tree_pack_tas` / `st_tree_unpack_tas` (qwen_attn_gdn.cu):
+//   bits  0.. 3: tas0, bits 16..19: tap0
+//   bits  8..11: tas1, bits 24..27: tap1
+//   bits  4.. 7: tas2, bits 12..15: tap2
+#if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+int32_t hl_pack_tas4(int32_t tas0, int32_t tap0,
+                     int32_t tas1 = 0, int32_t tap1 = 0,
+                     int32_t tas2 = 0, int32_t tap2 = 0) noexcept {
+  if (tas0 <= 0 || tas0 > 15 || tap0 < 0 || tap0 >= tas0) return 0;
+  int32_t v = (tas0 & 0xF) | ((tap0 & 0xF) << 16);
+  if (tas1 > tas0 && tas1 <= 15 && tap1 >= tap0 && tap1 < tas0) {
+    v |= ((tas1 & 0xF) << 8) | ((tap1 & 0xF) << 24);
+    if (tas2 > tas1 && tas2 <= 15 && tap2 >= tap1 && tap2 < tas0) {
+      v |= ((tas2 & 0xF) << 4) | ((tap2 & 0xF) << 12);
+    }
+  }
+  return v;
+}
+
+#if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+void hl_unpack_tas4(int32_t tas_raw, int32_t sb,
+                    int32_t& t0_out, int32_t& p0_out,
+                    int32_t& t1_out, int32_t& p1_out,
+                    int32_t& t2_out, int32_t& p2_out) noexcept {
+  t0_out = 0; p0_out = 0;
+  t1_out = 0; p1_out = 0;
+  t2_out = 0; p2_out = 0;
+  const int32_t t0 = tas_raw & 0xF;
+  const int32_t p0 = (tas_raw >> 16) & 0xF;
+  if (t0 > 0 && t0 < sb && p0 < t0) {
+    t0_out = t0;
+    p0_out = p0;
+    const int32_t t1 = (tas_raw >> 8) & 0xF;
+    const int32_t p1 = (tas_raw >> 24) & 0xF;
+    if (t1 > t0 && t1 < sb && p1 >= p0 && p1 < t0) {
+      t1_out = t1;
+      p1_out = p1;
+      const int32_t t2 = (tas_raw >> 4) & 0xF;
+      const int32_t p2 = (tas_raw >> 12) & 0xF;
+      if (t2 > t1 && t2 < sb && p2 >= p1 && p2 < t0) {
+        t2_out = t2;
+        p2_out = p2;
+      }
+    }
+  }
+}
+
+#if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+int32_t hl_derive_parent_slot(int32_t s, int32_t sb, int32_t tas_raw) noexcept {
+  if (s <= 0) return -1;
+  if (tas_raw > 0) {
+    int32_t t0 = 0, p0 = 0, t1 = 0, p1 = 0, t2 = 0, p2 = 0;
+    hl_unpack_tas4(tas_raw, sb, t0, p0, t1, p1, t2, p2);
+    if (t2 > 0 && s == t2) return p2;
+    if (t1 > 0 && s == t1) return p1;
+    if (t0 > 0 && s == t0) return p0;
+  }
+  return s - 1;
+}
+
+// [P1-3] Post-rescore 2nd-walk check (host reference):
+// After compacted complement rescoring updates `nodes[fb_row_ids[0..m_fb-1]]`, re-walks the
+// speculative tree from root using updated `active_argmax`. Returns true (must escalate to
+// full 248K fallback) iff any node u on the NEW accepted path P' was NOT already rescored
+// AND fails the OOV/margin/p_top1 guard!
+inline bool post_rescore_needs_escalation_host(
+    const AncestralNodeSummary* nodes,
+    int32_t M,
+    const int32_t* rescored_rows,
+    int32_t n_rescored,
+    const HyperLmHeadConfig& cfg) noexcept {
+  if (nodes == nullptr || M <= 0) return false;
+  const int32_t n_nodes = (M > kHyperLmMaxTreeNodes) ? kHyperLmMaxTreeNodes : M;
+  int32_t cur = 0;
+  bool visited[kHyperLmMaxTreeNodes]{};
+  while (cur >= 0 && cur < n_nodes && !visited[cur]) {
+    visited[cur] = true;
+    bool already_rescored = false;
+    for (int32_t r = 0; r < n_rescored; ++r) {
+      if (rescored_rows != nullptr && rescored_rows[r] == cur) {
+        already_rescored = true;
+        break;
+      }
+    }
+    const AncestralNodeSummary& u = nodes[cur];
+    int32_t next_child = -1;
+    uint32_t reason = (u.row_oov_flag != 0u) ? kUncertainOovChild : kUncertainNone;
+    for (int32_t c = cur + 1; c < n_nodes; ++c) {
+      if (nodes[c].parent_idx != cur) continue;
+      if (!nodes[c].proposed_in_act) reason |= kUncertainOovChild;
+      if (next_child < 0 && u.active_argmax >= 0 && nodes[c].proposed_tok == u.active_argmax) {
+        next_child = c;
+      }
+    }
+    if (!already_rescored) {
+      const float margin = (u.max2 > -1e20f) ? (u.max1 - u.max2) : 100.0f;
+      if (cfg.margin_thresh > 0.0f && (!std::isfinite(margin) || margin < cfg.margin_thresh)) {
+        reason |= kUncertainLowMargin;
+      }
+      if (cfg.ptop1_thresh > 0.0f && std::isfinite(u.max1) && std::isfinite(u.log_z_active) && u.max1 > -1e29f) {
+        const float p_top1 = std::exp(std::min<float>(0.0f, u.max1 - u.log_z_active));
+        if (!std::isfinite(p_top1) || p_top1 < cfg.ptop1_thresh) {
+          reason |= kUncertainLowPTop1;
+        }
+      }
+      if (reason != kUncertainNone) return true;  // Branch switched onto an uncertified child!
+    }
+    if (next_child >= 0) cur = next_child;
+    else break;
+  }
+  return false;
+}
+
+// Host helper simulating complement scoring (V \ V_short) strictly on compacted uncertain rows.
+// When `log_z_short_only` > -1e29f is supplied (pure V_short LSE pre-V_dyn), combines strictly
+// disjoint partitions V_short U (V \ V_short) with ZERO +ln(2) double-counting of V_dyn \ V_short!
 inline void merge_complement_row_host(AncestralNodeSummary& row,
                                       const float* complement_logits,
                                       const int32_t* complement_ids,
-                                      int32_t n_comp) noexcept {
+                                      int32_t n_comp,
+                                      float log_z_short_only = -1e30f) noexcept {
   if (complement_logits == nullptr || complement_ids == nullptr || n_comp <= 0) return;
   float v1 = row.max1;
   float v2 = row.max2;
   int32_t i1 = row.active_argmax;
-  float lse = row.log_z_active;
+  float comp_lse = -1e30f;
 
   for (int32_t j = 0; j < n_comp; ++j) {
     const float lv = complement_logits[j];
     const int32_t vid = complement_ids[j];
     if (!std::isfinite(lv) || lv <= -1e29f || vid < 0) continue;
     if (vid == i1) {
+      // [P1-5] Exact +1 ULP tie guard: same token in V_dyn and complement must NEVER clobber v2!
       if (lv > v1) v1 = lv;
     } else if (lv > v1 || (lv == v1 && (i1 < 0 || vid < i1))) {
       v2 = v1;
@@ -205,18 +335,29 @@ inline void merge_complement_row_host(AncestralNodeSummary& row,
     } else if (lv > v2) {
       v2 = lv;
     }
-    if (lse <= -1e29f) {
-      lse = lv;
+    if (comp_lse <= -1e29f) {
+      comp_lse = lv;
     } else {
-      const float hi = std::max<float>(lse, lv);
-      const float lo = std::min<float>(lse, lv);
-      lse = hi + std::log1pf(std::exp(lo - hi));
+      const float hi = std::max<float>(comp_lse, lv);
+      const float lo = std::min<float>(comp_lse, lv);
+      comp_lse = hi + std::log1pf(std::exp(lo - hi));
+    }
+  }
+  const float base_lse = (log_z_short_only > -1e29f) ? log_z_short_only : row.log_z_active;
+  float merged_lse = base_lse;
+  if (comp_lse > -1e29f) {
+    if (base_lse <= -1e29f) {
+      merged_lse = comp_lse;
+    } else {
+      const float hi = std::max<float>(base_lse, comp_lse);
+      const float lo = std::min<float>(base_lse, comp_lse);
+      merged_lse = hi + std::log1pf(std::exp(lo - hi));
     }
   }
   row.max1          = v1;
   row.max2          = v2;
   row.active_argmax = i1;
-  row.log_z_active  = lse;
+  row.log_z_active  = merged_lse;
   row.row_oov_flag  = 0u;
 }
 
@@ -225,28 +366,27 @@ inline void merge_complement_row_host(AncestralNodeSummary& row,
 // -----------------------------------------------------------------------------
 #if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
 
-// Derive parent index for node m in a linear chain or Sequoia StairCut tree.
+// Derive parent index for node m in a linear chain or 2/3/4-branch Sequoia StairCut tree.
 __device__ __forceinline__ int32_t hl_derive_parent(
     int32_t m,
     int32_t S_uniform,
     int32_t tree_alt_start,
     const int32_t* __restrict__ d_tree_alt_start) {
-  const int32_t s = (S_uniform > 1) ? (m % S_uniform) : m;
-  if (s <= 0) return -1;
+  const int32_t sb = (S_uniform > 1) ? S_uniform : (m + 1);
+  const int32_t s  = (S_uniform > 1) ? (m % S_uniform) : m;
+  const int32_t base = m - s;
   const int32_t tas_raw = (d_tree_alt_start != nullptr) ? *d_tree_alt_start : tree_alt_start;
-  if (tas_raw > 0) {
-    const int32_t alt_s = tas_raw & 0xFFFF;
-    const int32_t alt_p = (tas_raw >> 16) & 0xFF;
-    if (alt_s > 0 && s == alt_s) return (m - s) + alt_p;
-  }
-  return m - 1;
+  const int32_t ps = hl_derive_parent_slot(s, sb, tas_raw);
+  return (ps >= 0) ? (base + ps) : -1;
 }
 
 // Single-warp device ancestral tree-walk guard (1 block, 32 threads, 0 dynamic alloc, CUDA-Graph safe).
 // Walks ONLY the accepted path P from root of each sequence (B=1 tree or uniform B*S chains),
 // ignores all rejected off-path leaves, compacts uncertain rows into `out_fb_rows[0..M_fb-1]`,
-// writes `*out_m_fb = M_fb`, `*out_any_fb = (M_fb > 0 ? 1 : 0)`, and optionally sets a
-// CUDA 12.4+ Conditional-IF handle!
+// writes `*out_m_fb = M_fb`, `*out_any_fb = (M_fb > 0 ? 1 : 0)`, and sets two CUDA 12.4+
+// Conditional-IF handles:
+//   - h_comp_fb: 1 iff 1 <= M_fb <= max_fb_rows (launches compacted complement NVFP4 kernel!)
+//   - h_full_fb: 1 iff M_fb > max_fb_rows (or M_fb > 0 when h_comp_fb == 0 -> full 248K fallback!)
 template <bool USE_COND_IF = false>
 __global__ __launch_bounds__(32)
 void k_hyperlmhead_ancestral_tree_walk(
@@ -266,11 +406,13 @@ void k_hyperlmhead_ancestral_tree_walk(
     float                       margin_thresh,
     float                       ptop1_thresh,
     int32_t                     max_fb_rows,
+    bool                        has_draft_toks,
     int32_t*       __restrict__ out_fb_rows,
     int32_t*       __restrict__ out_m_fb,
     int32_t*       __restrict__ out_any_fb
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-    , cudaGraphConditionalHandle cond_handle = 0
+    , cudaGraphConditionalHandle h_comp_fb = 0
+    , cudaGraphConditionalHandle h_full_fb = 0
 #endif
 ) {
   if (threadIdx.x != 0) return;
@@ -301,9 +443,9 @@ void k_hyperlmhead_ancestral_tree_walk(
         if (hl_derive_parent(c, eff_S, tree_alt_start, d_tree_alt_start) != cur) continue;
         const int32_t ctok = (d_step_toks != nullptr) ? d_step_toks[c] : -1;
         if (ctok >= 0 && ctok < V_full && d_full_to_short != nullptr && d_full_to_short[ctok] < 0) {
-          // Primary child (cur+1) already checked against V_short U V_dyn via rfb bit 0;
-          // any non-primary alt child outside V_short conservatively triggers OOV guard.
-          if (c != cur + 1 || (rfb & 1u) != 0u) reason |= kUncertainOovChild;
+          // [P1-6(c)] When has_draft_toks is false (e.g. lm_mode==6 with d_draft_toks==nullptr),
+          // rfb bit 0 never checked primary child (cur+1) against V_dyn; check ALL children!
+          if (!has_draft_toks || c != cur + 1 || (rfb & 1u) != 0u) reason |= kUncertainOovChild;
         }
         if (next_child < 0 && ctok >= 0 && ctok == am) {
           next_child = c;
@@ -339,11 +481,125 @@ void k_hyperlmhead_ancestral_tree_walk(
   if (out_m_fb != nullptr) *out_m_fb = m_fb;
   const int32_t any_fb = (m_fb > 0) ? 1 : 0;
   if (out_any_fb != nullptr) *out_any_fb = any_fb;
-  (void)max_fb_rows;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
   if constexpr (USE_COND_IF) {
-    if (cond_handle != 0) {
-      cudaGraphSetConditional(cond_handle, static_cast<unsigned int>(any_fb));
+    const int32_t eff_cap = (max_fb_rows > 0 && max_fb_rows <= kHyperLmMaxCompactedRows)
+                                ? max_fb_rows
+                                : kHyperLmMaxCompactedRows;
+    if (h_comp_fb != 0 && h_full_fb != 0) {
+      const unsigned int do_comp = (m_fb > 0 && m_fb <= eff_cap) ? 1u : 0u;
+      const unsigned int do_full = (m_fb > eff_cap) ? 1u : 0u;
+      cudaGraphSetConditional(h_comp_fb, do_comp);
+      cudaGraphSetConditional(h_full_fb, do_full);
+    } else if (h_full_fb != 0) {
+      cudaGraphSetConditional(h_full_fb, static_cast<unsigned int>(any_fb));
+    } else if (h_comp_fb != 0) {
+      cudaGraphSetConditional(h_comp_fb, static_cast<unsigned int>(any_fb));
+    }
+  }
+#else
+  (void)max_fb_rows;
+#endif
+}
+
+// [P1-3] Single-warp post-rescore 2nd-walk guard (1 block, 32 threads, <1 us, CUDA-Graph safe):
+// Runs immediately after compacted complement scoring updates `fb_rows[0..m_fb-1]`.
+// Re-walks the tree along the NEW accepted path P'; if any newly accepted node u was NOT
+// already rescored and fails the OOV/margin/p_top1 guard, flags `*out_post_escalate = 1`
+// and escalates `h_full_fb` to full 248K fallback!
+template <bool USE_COND_IF = false>
+__global__ __launch_bounds__(32)
+void k_hyperlmhead_post_rescore_check(
+    int32_t                     M,
+    int32_t                     S_uniform,
+    const int32_t* __restrict__ d_tok_bi,
+    const int32_t* __restrict__ d_step_toks,
+    const int32_t* __restrict__ d_full_to_short,
+    int32_t                     V_full,
+    int32_t                     tree_alt_start,
+    const int32_t* __restrict__ d_tree_alt_start,
+    const float*   __restrict__ d_max1,
+    const float*   __restrict__ d_max2,
+    const float*   __restrict__ d_log_z,
+    const int32_t* __restrict__ d_argmax,
+    const int32_t* __restrict__ d_row_fb_flags,
+    float                       margin_thresh,
+    float                       ptop1_thresh,
+    bool                        has_draft_toks,
+    const int32_t* __restrict__ fb_rows,
+    const int32_t* __restrict__ d_m_fb,
+    int32_t*       __restrict__ out_post_escalate
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+    , cudaGraphConditionalHandle h_full_fb = 0
+#endif
+) {
+  if (threadIdx.x != 0) return;
+  const int32_t m_fb = (d_m_fb != nullptr) ? *d_m_fb : 0;
+  const int32_t n_res = (m_fb < kHyperLmMaxCompactedRows) ? m_fb : kHyperLmMaxCompactedRows;
+  const int32_t n_nodes = (M < kHyperLmMaxTreeNodes) ? M : kHyperLmMaxTreeNodes;
+  const int32_t eff_S   = (S_uniform > 0 && S_uniform <= n_nodes) ? S_uniform : n_nodes;
+  const int32_t n_seqs  = (eff_S > 0) ? ((n_nodes + eff_S - 1) / eff_S) : 1;
+
+  int32_t escalate = 0;
+  for (int32_t seq = 0; seq < n_seqs && escalate == 0; ++seq) {
+    const int32_t base = seq * eff_S;
+    const int32_t end  = (base + eff_S < n_nodes) ? (base + eff_S) : n_nodes;
+    if (base >= end) continue;
+    if (d_tok_bi != nullptr && d_tok_bi[base] < 0) continue;
+
+    int32_t cur = base;
+    for (int32_t step = 0; step < eff_S && cur >= base && cur < end; ++step) {
+      bool already_rescored = false;
+      for (int32_t r = 0; r < n_res; ++r) {
+        if (fb_rows != nullptr && fb_rows[r] == cur) {
+          already_rescored = true;
+          break;
+        }
+      }
+      const float   v1  = d_max1[cur];
+      const float   v2  = (d_max2 != nullptr) ? d_max2[cur] : -1e30f;
+      const float   lz  = (d_log_z != nullptr) ? d_log_z[cur] : v1;
+      const int32_t am  = d_argmax[cur];
+      const uint32_t rfb = (d_row_fb_flags != nullptr) ? static_cast<uint32_t>(d_row_fb_flags[cur]) : 0u;
+
+      int32_t next_child = -1;
+      uint32_t reason = ((rfb & 1u) != 0u) ? kUncertainOovChild : kUncertainNone;
+      for (int32_t c = cur + 1; c < end; ++c) {
+        if (hl_derive_parent(c, eff_S, tree_alt_start, d_tree_alt_start) != cur) continue;
+        const int32_t ctok = (d_step_toks != nullptr) ? d_step_toks[c] : -1;
+        if (ctok >= 0 && ctok < V_full && d_full_to_short != nullptr && d_full_to_short[ctok] < 0) {
+          if (!has_draft_toks || c != cur + 1 || (rfb & 1u) != 0u) reason |= kUncertainOovChild;
+        }
+        if (next_child < 0 && ctok >= 0 && ctok == am) {
+          next_child = c;
+        }
+      }
+      if (!already_rescored) {
+        const float margin = (v2 > -1e20f) ? (v1 - v2) : 100.0f;
+        if (margin_thresh > 0.0f && (!isfinite(margin) || margin < margin_thresh)) {
+          reason |= kUncertainLowMargin;
+        }
+        if (ptop1_thresh > 0.0f && isfinite(v1) && isfinite(lz) && v1 > -1e29f) {
+          const float p1 = __expf(fminf(0.0f, v1 - lz));
+          if (!isfinite(p1) || p1 < ptop1_thresh) {
+            reason |= kUncertainLowPTop1;
+          }
+        }
+        if (reason != kUncertainNone) {
+          escalate = 1;
+          break;
+        }
+      }
+      if (next_child >= 0) cur = next_child;
+      else break;
+    }
+  }
+
+  if (out_post_escalate != nullptr) *out_post_escalate = escalate;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+  if constexpr (USE_COND_IF) {
+    if (escalate != 0 && h_full_fb != 0) {
+      cudaGraphSetConditional(h_full_fb, 1u);
     }
   }
 #endif
@@ -368,62 +624,6 @@ void k_hyperlmhead_gather_fb_rows_f16(
     dst_h[static_cast<size_t>(r) * static_cast<size_t>(H) + static_cast<size_t>(col)] =
         src_h[static_cast<size_t>(src_m) * static_cast<size_t>(H) + static_cast<size_t>(col)];
   }
-}
-
-// Compact ONLY the M_fb uncertain accepted-path FP32 hidden vectors into d_h_fb_f32[0..M_fb-1, H]
-__global__ __launch_bounds__(256)
-void k_hyperlmhead_gather_fb_rows_f32(
-    const float*   __restrict__ src_f32,
-    const int32_t* __restrict__ fb_rows,
-    const int32_t* __restrict__ d_m_fb,
-    int32_t                     max_fb_rows,
-    int32_t                     H,
-    float*         __restrict__ dst_f32) {
-  const int32_t r = static_cast<int32_t>(blockIdx.y);
-  const int32_t m_fb = *d_m_fb;
-  if (r >= m_fb || r >= max_fb_rows) return;
-  const int32_t src_m = fb_rows[r];
-  if (src_m < 0) return;
-  const int32_t col = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
-  if (col < H) {
-    dst_f32[static_cast<size_t>(r) * static_cast<size_t>(H) + static_cast<size_t>(col)] =
-        src_f32[static_cast<size_t>(src_m) * static_cast<size_t>(H) + static_cast<size_t>(col)];
-  }
-}
-
-// Scatter merged full-vocab argmax/corr/noeos/accepted back from compacted rows [0..M_fb-1]
-// into their original verify row slots `fb_rows[0..M_fb-1]`.
-__global__ __launch_bounds__(32)
-void k_hyperlmhead_scatter_fb_results(
-    const int32_t* __restrict__ fb_rows,
-    const int32_t* __restrict__ d_m_fb,
-    int32_t                     max_fb_rows,
-    const int32_t* __restrict__ src_argmax,
-    const int32_t* __restrict__ src_corr,
-    const int32_t* __restrict__ src_noeos,
-    const int32_t* __restrict__ src_accepted,
-    const float*   __restrict__ src_max_l,
-    const float*   __restrict__ src_log_z,
-    const float*   __restrict__ src_draft_l,
-    int32_t*       __restrict__ dst_argmax,
-    int32_t*       __restrict__ dst_corr,
-    int32_t*       __restrict__ dst_noeos,
-    int32_t*       __restrict__ dst_accepted,
-    float*         __restrict__ dst_max_l,
-    float*         __restrict__ dst_log_z,
-    float*         __restrict__ dst_draft_l) {
-  const int32_t r = static_cast<int32_t>(threadIdx.x);
-  const int32_t m_fb = *d_m_fb;
-  if (r >= m_fb || r >= max_fb_rows) return;
-  const int32_t dst_m = fb_rows[r];
-  if (dst_m < 0) return;
-  if (dst_argmax && src_argmax)     dst_argmax[dst_m]   = src_argmax[r];
-  if (dst_corr && src_corr)         dst_corr[dst_m]     = src_corr[r];
-  if (dst_noeos && src_noeos)       dst_noeos[dst_m]    = src_noeos[r];
-  if (dst_accepted && src_accepted) dst_accepted[dst_m] = src_accepted[r];
-  if (dst_max_l && src_max_l)       dst_max_l[dst_m]    = src_max_l[r];
-  if (dst_log_z && src_log_z)       dst_log_z[dst_m]    = src_log_z[r];
-  if (dst_draft_l && src_draft_l)   dst_draft_l[dst_m]  = src_draft_l[r];
 }
 
 // Partial reduction record for scoring complement V \ V_short on a compacted uncertain row
@@ -607,6 +807,7 @@ void k_hyperlmhead_complement_merge(
     const int32_t*            __restrict__ d_m_fb,
     int32_t                                max_fb_rows,
     const int32_t*            __restrict__ d_draft_toks,
+    const float*              __restrict__ d_log_z_short_only,  // [P1-5] Pure V_short LSE pre-V_dyn (0 +ln(2) double-count!)
     float*                    __restrict__ io_max_logit,
     float*                    __restrict__ io_second_logit,
     float*                    __restrict__ io_noeos_logit,
@@ -661,10 +862,13 @@ void k_hyperlmhead_complement_merge(
     const bool short_valid = (sv1 > -1e29f);
 
     if (ci1 >= 0) {
-      if (!short_valid || cv1 > sv1 || (cv1 == sv1 && (si1 < 0 || ci1 < si1))) {
+      // [P1-5] Check ci1 == si1 FIRST (before cv1 > sv1!) so a +1 ULP tie on a V_dyn winner
+      // NEVER clobbers second_logit!
+      if (short_valid && ci1 == si1) {
+        sv1 = fmaxf(sv1, cv1);
+        sv2 = fmaxf(sv2, cv2);
+      } else if (!short_valid || cv1 > sv1 || (cv1 == sv1 && (si1 < 0 || ci1 < si1))) {
         sv2 = fmaxf(sv1, cv2); sv1 = cv1; si1 = ci1;
-      } else if (ci1 == si1) {
-        sv2 = fmaxf(sv2, cv2);  // Same token appeared in V_dyn and complement: preserve second_logit
       } else {
         sv2 = fmaxf(sv2, fmaxf(cv1, cv2));
       }
@@ -675,12 +879,13 @@ void k_hyperlmhead_complement_merge(
 
     if (io_log_z != nullptr && cls > 0.0f) {
       const float comp_lz = clm + logf(fmaxf(cls, 1e-30f));
-      if (!short_valid) {
+      // Combine pure V_short LSE (pre-V_dyn) with disjoint V \ V_short complement LSE!
+      const float base_lz = (d_log_z_short_only != nullptr) ? d_log_z_short_only[m] : io_log_z[m];
+      if (!short_valid || base_lz <= -1e29f) {
         io_log_z[m] = comp_lz;
       } else {
-        const float slz = io_log_z[m];
-        const float hi = fmaxf(slz, comp_lz);
-        const float lo = fminf(slz, comp_lz);
+        const float hi = fmaxf(base_lz, comp_lz);
+        const float lo = fminf(base_lz, comp_lz);
         io_log_z[m] = hi + log1pf(expf(lo - hi));
       }
     }
@@ -705,19 +910,13 @@ void k_hyperlmhead_complement_merge(
 // Persistent fixed-address workspace for Tier B Ancestral Tree-Walk + Row Compaction (0 B VRAM when disabled!)
 struct HyperLmHeadRuntime {
   HyperLmHeadConfig cfg{};
-  bool     initialized  = false;
-  int32_t  hidden       = 0;
-  int32_t* d_fb_rows    = nullptr;  // [kHyperLmMaxCompactedRows]
-  int32_t* d_m_fb       = nullptr;  // [1]
-  __half*  d_h_fb_f16   = nullptr;  // [kHyperLmMaxCompactedRows * H]
-  float*   d_h_fb_f32   = nullptr;  // [kHyperLmMaxCompactedRows * H]
-  int32_t* d_fb_argmax  = nullptr;  // [kHyperLmMaxCompactedRows]
-  int32_t* d_fb_corr    = nullptr;  // [kHyperLmMaxCompactedRows]
-  int32_t* d_fb_noeos   = nullptr;  // [kHyperLmMaxCompactedRows]
-  int32_t* d_fb_acc     = nullptr;  // [kHyperLmMaxCompactedRows]
-  float*   d_fb_max_l   = nullptr;  // [kHyperLmMaxCompactedRows]
-  float*   d_fb_log_z   = nullptr;  // [kHyperLmMaxCompactedRows]
-  float*   d_fb_draft_l = nullptr;  // [kHyperLmMaxCompactedRows]
+  bool     initialized          = false;
+  int32_t  hidden               = 0;
+  int32_t* d_fb_rows            = nullptr;  // [kHyperLmMaxCompactedRows]
+  int32_t* d_m_fb               = nullptr;  // [1]
+  int32_t* d_post_escalate      = nullptr;  // [1] Post-rescore 2nd-walk escalation flag
+  __half*  d_h_fb_f16           = nullptr;  // [kHyperLmMaxCompactedRows * H]
+  float*   d_log_z_short_only   = nullptr;  // [kHyperLmMaxTreeNodes] Pure V_short LSE pre-V_dyn
   HyperLmCompPartial* d_comp_partials = nullptr;  // [kHyperLmMaxCompactedRows * kHyperLmCompSplits]
 
   void destroy() {
@@ -726,15 +925,9 @@ struct HyperLmHeadRuntime {
     };
     df(d_fb_rows);
     df(d_m_fb);
+    df(d_post_escalate);
     df(d_h_fb_f16);
-    df(d_h_fb_f32);
-    df(d_fb_argmax);
-    df(d_fb_corr);
-    df(d_fb_noeos);
-    df(d_fb_acc);
-    df(d_fb_max_l);
-    df(d_fb_log_z);
-    df(d_fb_draft_l);
+    df(d_log_z_short_only);
     df(d_comp_partials);
     initialized = false;
     hidden = 0;
@@ -750,20 +943,15 @@ struct HyperLmHeadRuntime {
     const size_t n_fb = static_cast<size_t>(kHyperLmMaxCompactedRows);
     if (cudaMalloc(&d_fb_rows, n_fb * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&d_m_fb, sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_post_escalate, sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&d_h_fb_f16, n_fb * static_cast<size_t>(H) * sizeof(__half)) != cudaSuccess ||
-        cudaMalloc(&d_h_fb_f32, n_fb * static_cast<size_t>(H) * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_fb_argmax, n_fb * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_fb_corr, n_fb * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_fb_noeos, n_fb * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_fb_acc, n_fb * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_fb_max_l, n_fb * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_fb_log_z, n_fb * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_fb_draft_l, n_fb * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_log_z_short_only, static_cast<size_t>(kHyperLmMaxTreeNodes) * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_comp_partials, n_fb * static_cast<size_t>(kHyperLmCompSplits) * sizeof(HyperLmCompPartial)) != cudaSuccess) {
       destroy();
       return false;
     }
     (void)cudaMemset(d_m_fb, 0, sizeof(int32_t));
+    (void)cudaMemset(d_post_escalate, 0, sizeof(int32_t));
     initialized = true;
     return true;
   }

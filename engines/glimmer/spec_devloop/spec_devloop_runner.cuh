@@ -529,8 +529,15 @@ struct GlimmerSpecDevLoopRunner {
       return cudaSuccess;
     }
     if (fallback_stream == nullptr) {
-      cudaError_t ce = cudaStreamCreateWithFlags(&fallback_stream, cudaStreamNonBlocking);
-      if (ce != cudaSuccess) return ce;
+      if (state != nullptr && state->sm_quota_partitioner != nullptr &&
+          state->sm_quota_partitioner->active) {
+        if (!state->sm_quota_partitioner->create_aux_stream(&fallback_stream, cudaStreamNonBlocking)) {
+          return cudaErrorUnknown;
+        }
+      } else {
+        cudaError_t ce = cudaStreamCreateWithFlags(&fallback_stream, cudaStreamNonBlocking);
+        if (ce != cudaSuccess) return ce;
+      }
     }
     out_stream = fallback_stream;
     return cudaSuccess;
@@ -3045,7 +3052,8 @@ struct GlimmerSpecDevLoopRunner {
         state->d_out_count, state->d_total_accepted, state->d_anchor_tok, state->d_pos0,
         state->d_stop_flag, state->d_bypass_flag, state->d_rng_state,
         read_grace_wds ? state->d_while_decide_state : nullptr,
-        state->d_out_tokens, inline_cap, state->omni_tree64.view.d_root_p1);
+        state->d_out_tokens, inline_cap, state->omni_tree64.view.d_root_p1,
+        state->d_stats);
     cudaError_t ce = cudaMemcpyAsync(
         &hm->single_pkt, state->d_single_pkt, sizeof(GlimmerSingleReadbackPacket),
         cudaMemcpyDeviceToHost, s);
@@ -3053,6 +3061,10 @@ struct GlimmerSpecDevLoopRunner {
     if ((ce = cudaStreamSynchronize(s)) != cudaSuccess) return ce;
 
     const auto& pkt = hm->single_pkt;
+    const uint64_t prev_drafted  = state->h_last_stats_drafted;
+    const uint64_t cur_drafted   = pkt.stats_drafted;
+    const uint64_t burst_drafted = (cur_drafted >= prev_drafted) ? (cur_drafted - prev_drafted) : cur_drafted;
+    state->h_last_stats_drafted  = cur_drafted;
     const int32_t n_emit = pkt.out_count;
     if (h_out_tokens != nullptr && max_out_tokens > 0 && n_emit > 0) {
       const int32_t copy_n = (n_emit < max_out_tokens) ? n_emit : max_out_tokens;
@@ -3069,13 +3081,14 @@ struct GlimmerSpecDevLoopRunner {
     }
 
     if (out_res != nullptr) {
-      out_res->n_emitted     = n_emit;
-      out_res->n_accepted    = pkt.total_accepted;
-      out_res->last_tok      = pkt.out_anchor;
-      out_res->new_pos0      = pkt.out_pos0;
-      out_res->stopped       = pkt.stop_flag;
-      out_res->rng_state_out = pkt.out_rng_state;
-      out_res->root_p1       = pkt.root_p1;
+      out_res->n_emitted      = n_emit;
+      out_res->n_accepted     = pkt.total_accepted;
+      out_res->last_tok       = pkt.out_anchor;
+      out_res->new_pos0       = pkt.out_pos0;
+      out_res->stopped        = pkt.stop_flag;
+      out_res->rng_state_out  = pkt.out_rng_state;
+      out_res->drafts_offered = burst_drafted;
+      out_res->root_p1        = pkt.root_p1;
       if (read_grace_wds) {
         out_res->rounds_executed   = pkt.wds_steps;
         out_res->sam_bypass_rounds = pkt.wds_bypass_cnt;

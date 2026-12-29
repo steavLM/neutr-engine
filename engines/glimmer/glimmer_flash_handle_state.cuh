@@ -81,6 +81,9 @@ struct GlimmerHandle {
   bool                                      sam_seed_ring_armed[glimmer_hf_policy::kSamSeedPinnedRingSlots]{};
   uint32_t                                  sam_seed_ring_cursor = 0u;
   glimmer_hyperlmhead::HyperLmHeadWorkspace hyperlm_ws{};                    // Opt-in Tier A / Tier B Hyper-LMHead (0 B when off)
+  glimmer_hyperprefill::HyperPrefillQsa4MWorkspace hyperprefill_qsa_ws{};    // Opt-in Path 2 certified QSA-4M prefill (0 B when off)
+  mutable bool                              warned_hyperlm_tierb_8085 = false;
+  mutable bool                              warned_hyperprefill_qsa4m_guard = false;
 
   // Wave 4-N5 Grace 20-Core NVLink-C2C / PCIe Coherent Mailbox + 0-us Cancel Mask Arena
   glimmer_grace::GlimmerGraceCoherentArena  grace_arena;
@@ -602,6 +605,7 @@ struct GlimmerHandle {
     }
     sam_seed_ring_cursor = 0u;
     hyperlm_ws.destroy();
+    hyperprefill_qsa_ws.destroy();
 
     glimmer_tc::free_nvfp4_act(&act_h_nv);
     glimmer_tc::free_nvfp4_act(&act_i_nv);
@@ -808,7 +812,11 @@ struct GlimmerHandle {
       if (dynctx.init_from_ranked_ids(
               lm_weight_view(), ranked_ids.data(), v_short, max_slots, max_slots, stream)) {
         if (!dynctx_cap_stream) {
-          (void)cudaStreamCreateWithFlags(&dynctx_cap_stream, cudaStreamNonBlocking);
+          if (sm_quota_partitioner.active) {
+            (void)sm_quota_partitioner.create_aux_stream(&dynctx_cap_stream, cudaStreamNonBlocking);
+          } else {
+            (void)cudaStreamCreateWithFlags(&dynctx_cap_stream, cudaStreamNonBlocking);
+          }
         }
         weight_vram_bytes += dynctx.vram_bytes;
         const auto lmv = lm_weight_view();
@@ -2135,6 +2143,12 @@ struct GlimmerHandle {
     const int32_t eff_total_max_out = std::min<int32_t>({
         max_out_tokens, rem_ctx, glimmer_warppda_graph::kMaxMultiOut
     });
+    // Fixed M=16 WarpPdaGraphRunner CUDA Graph capture vs M<=64 WarpPdaSparseLmWorkspace (P2-9):
+    // WarpPdaGraphRunner captures fixed M=16 single-hop DFlash-2 (K=15) plans matching the
+    // 128-byte WarpPdaCommitPacket ABI, while WarpPdaSparseLmWorkspace (kWarpPdaMaxM=64)
+    // handles eager / Hyper-Flash Tree-32/48/64 sparse grammar LM-head rounds.
+    static_assert(glimmer_warppda_graph::kGraphVerifyM <= glimmer_lmhead_0kl::kWarpPdaMaxM,
+                  "WarpPDA graph capture M must fit within WarpPdaSparseLmWorkspace kWarpPdaMaxM=64");
     const int32_t eff_m_cap = std::min<int32_t>({
         glimmer_warppda_graph::kGraphVerifyM, eff_total_max_out, rem_ctx
     });

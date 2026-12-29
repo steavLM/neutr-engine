@@ -2663,7 +2663,7 @@ void k_sdl_hist_append_step_batch(
     if (const char* ev = getenv("STRATA_DF2_NO_SUFFIX")) df2_no_suffix = (atoi(ev) != 0);
     bool df2_full_vocab =
 #ifndef STRATA_HIP_AMD
-        (strata_cuda_num_sms() >= 80);
+        (strata_qwen_effective_num_sms() >= 80);
 #else
         false;
 #endif
@@ -2894,6 +2894,10 @@ void k_sdl_hist_append_step_batch(
                                      static_cast<size_t>(K_want) * sizeof(float),
                                      cudaMemcpyDeviceToHost, stream));
           CUDA_CHECK(cudaStreamSynchronize(stream));
+          if (K_want > 0) {
+            const float p0 = h_top1_prob_pinned[0];
+            if (std::isfinite(p0) && p0 > 0.0f && p0 <= 1.0f) single_last_top1_prob = p0;
+          }
           float cum_p = 1.0f;
           const bool use_cum = (min_p < 0.0f);
           const float thresh = use_cum ? (-min_p) : min_p;
@@ -4023,10 +4027,21 @@ void k_sdl_hist_append_step_batch(
       if (slot_ids[b] > max_sid) max_sid = slot_ids[b];
     }
     if (max_sid >= batch_pool_cap) return 0;
-    const int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
+    int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
     bool same_loop_T = true;
     for (int32_t b = 1; b < B; ++b) {
       if (get_slot_loop_passes(slot_ids[b]) != batch_T) { same_loop_T = false; break; }
+    }
+    if (same_loop_T && hyperloop_cfg.enabled && loop_pack.loaded) {
+      // [P1-1 + P0-B3] Live lockstep Hyper-Loop Bellman batch depth selection across B active slots.
+      float b_p1[kMaxBatchSlots]{};
+      float b_mrg[kMaxBatchSlots]{};
+      for (int32_t b = 0; b < B; ++b) {
+        const size_t si = static_cast<size_t>(slot_ids[b]);
+        b_p1[b]  = (si < slot_last_top1_prob.size()) ? slot_last_top1_prob[si] : 0.5f;
+        b_mrg[b] = (si < slot_last_margin.size())    ? slot_last_margin[si]    : 1.0f;
+      }
+      batch_T = select_hyperloop_batch_passes(slot_ids[0], b_p1, b_mrg, B);
     }
     if (!same_loop_T) {
       int32_t done_b = 0;
@@ -4463,10 +4478,21 @@ void k_sdl_hist_append_step_batch(
     }
     // Mixed-T batch split: if active slots have different loop_passes, dispatch per-slot B=1 cleanly
     // so every slot preserves full DFlash2/MTP speculative decoding + exact d_logits verification!
-    const int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
+    int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
     bool same_loop_T = true;
     for (int32_t b = 1; b < B; ++b) {
       if (get_slot_loop_passes(slot_ids[b]) != batch_T) { same_loop_T = false; break; }
+    }
+    if (same_loop_T && hyperloop_cfg.enabled && loop_pack.loaded) {
+      // [P1-1 + P0-B3] Live lockstep Hyper-Loop Bellman batch depth selection across B active slots.
+      float b_p1[kMaxBatchSlots]{};
+      float b_mrg[kMaxBatchSlots]{};
+      for (int32_t b = 0; b < B; ++b) {
+        const size_t si = static_cast<size_t>(slot_ids[b]);
+        b_p1[b]  = (si < slot_last_top1_prob.size()) ? slot_last_top1_prob[si] : 0.5f;
+        b_mrg[b] = (si < slot_last_margin.size())    ? slot_last_margin[si]    : 1.0f;
+      }
+      batch_T = select_hyperloop_batch_passes(slot_ids[0], b_p1, b_mrg, B);
     }
     if (!same_loop_T && B > 1) {
       int32_t noeos_saved[kMaxBatchSlots]{};
@@ -4662,7 +4688,7 @@ void k_sdl_hist_append_step_batch(
       const char* ev = getenv("STRATA_DF2_FULL_VOCAB");
       if (ev && ev[0]) return atoi(ev) != 0;
 #ifndef STRATA_HIP_AMD
-      return strata_cuda_num_sms() >= 80;
+      return strata_qwen_effective_num_sms() >= 80;
 #else
       return false;
 #endif
@@ -6513,10 +6539,21 @@ void k_sdl_hist_append_step_batch(
       }
       return 1;
     }
-    const int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
+    int32_t batch_T = get_slot_loop_passes(slot_ids[0]);
     bool same_loop_T = true;
     for (int32_t b = 1; b < B; ++b) {
       if (get_slot_loop_passes(slot_ids[b]) != batch_T) { same_loop_T = false; break; }
+    }
+    if (same_loop_T && hyperloop_cfg.enabled && loop_pack.loaded) {
+      // [P1-1 + P0-B3] Live lockstep Hyper-Loop Bellman batch depth selection across B active slots.
+      float b_p1[kMaxBatchSlots]{};
+      float b_mrg[kMaxBatchSlots]{};
+      for (int32_t b = 0; b < B; ++b) {
+        const size_t si = static_cast<size_t>(slot_ids[b]);
+        b_p1[b]  = (si < slot_last_top1_prob.size()) ? slot_last_top1_prob[si] : 0.5f;
+        b_mrg[b] = (si < slot_last_margin.size())    ? slot_last_margin[si]    : 1.0f;
+      }
+      batch_T = select_hyperloop_batch_passes(slot_ids[0], b_p1, b_mrg, B);
     }
     if (!same_loop_T) {
       int32_t done_b = 0;

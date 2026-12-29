@@ -121,6 +121,7 @@ pub const DirectReadMode = enum(u8) {
 };
 
 const DIRECT_STRIPE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIRECT_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB upper sanity cap when max_bytes == 0
 
 const DirectOpenedFile = struct {
     file: std.fs.File,
@@ -1275,6 +1276,15 @@ pub const NvmePrefixCache = struct {
         const dir_fd = try openSecureCacheDir(self.dir_path, false);
         defer std.posix.close(dir_fd);
 
+        // 0. Stat regular file BEFORE any payload allocation to bound untrusted header sizes
+        const file_size: u64 = blk_st: {
+            var sf = try openRegularFileInDir(dir_fd, file_name);
+            defer sf.close();
+            const st = try std.posix.fstat(sf.handle);
+            if (st.size < HEADER_SIZE) return error.TruncatedHeader;
+            break :blk_st @intCast(st.size);
+        };
+
         // 1. Read 4096-byte page-aligned header using direct / no-double-buffer path
         const hdr_read = try readRangeDirectNoDoubleBuffer(
             self.allocator,
@@ -1293,6 +1303,12 @@ pub const NvmePrefixCache = struct {
         if (hdr.yarn_tier != yarn_tier or hdr.loop_passes != loop_passes or hdr.loop_cd_key != loop_cd_key) return error.MetadataMismatch;
         if (!std.mem.eql(u8, &hdr.tokens_blake3, expected_tb3)) return error.TokensDigestMismatch;
         if (!std.mem.eql(u8, &hdr.vision_hash, expected_vh)) return error.VisionHashMismatch;
+
+        // Fail closed before allocating if header payload bounds exceed quota or actual file size
+        const max_bytes_cap: u64 = if (self.max_bytes > 0) self.max_bytes else MAX_DIRECT_PAYLOAD_BYTES;
+        if (hdr.payload_bytes > max_bytes_cap) return error.PayloadTooLarge;
+        const payload_end = std.math.add(u64, hdr.payload_offset, hdr.payload_bytes) catch return error.TruncatedPayload;
+        if (payload_end > file_size) return error.TruncatedPayload;
 
         // 2. Read payload directly from `payload_offset` (guaranteed 4096B aligned)
         const payload_len: usize = @intCast(hdr.payload_bytes);
@@ -1415,6 +1431,51 @@ pub const NvmePrefixCache = struct {
             .salt_copy = salt_copy,
             .fingerprint = self.fingerprint,
         };
+    }
+
+    /// Non-blocking metadata-only longest catalog prefix length query (zero disk I/O, zero alloc).
+    /// Used before consuming staged prefetches so a shorter staged entry never shadows a longer
+    /// on-disk `.ntrpck` checkpoint.
+    pub fn longestCatalogPrefixLenVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        allow_exact: bool,
+        min_len_gt: usize,
+    ) usize {
+        if (tokens.len == 0 or (!allow_exact and tokens.len < 2)) return 0;
+        var query_xxh64: ?u64 = null;
+
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        var best_len: usize = min_len_gt;
+        var found = false;
+        for (self.entries.items) |e| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            const klen = e.tokens.len;
+            if (allow_exact) {
+                if (klen > tokens.len) continue;
+            } else {
+                if (klen >= tokens.len) continue;
+            }
+            if (klen == 0 or klen <= best_len) continue;
+            if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
+            const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (klen == tokens.len) {
+                if (query_xxh64 == null) query_xxh64 = hashTokensXxh64(tokens);
+                if (e.exact_tok_xxh64 != query_xxh64.?) continue;
+            }
+            if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
+                best_len = klen;
+                found = true;
+            }
+        }
+        return if (found) best_len else 0;
     }
 
     fn purgeCorruptEntryByName(self: *NvmePrefixCache, file_name: []const u8, is_fingerprint: bool) void {
@@ -1996,6 +2057,22 @@ const StagedPrefetch = struct {
     staged_clock: u64,
 };
 
+const PrefetchCompositeKey = struct {
+    tokens_blake3: [32]u8 = [_]u8{0} ** 32,
+    vision_hash: [32]u8 = [_]u8{0} ** 32,
+    yarn_tier: u16 = 0,
+    loop_passes: u8 = 0,
+    loop_cd_key: u16 = 0,
+
+    fn eql(a: PrefetchCompositeKey, b: PrefetchCompositeKey) bool {
+        return a.yarn_tier == b.yarn_tier and
+            a.loop_passes == b.loop_passes and
+            a.loop_cd_key == b.loop_cd_key and
+            std.mem.eql(u8, &a.tokens_blake3, &b.tokens_blake3) and
+            std.mem.eql(u8, &a.vision_hash, &b.vision_hash);
+    }
+};
+
 pub const HyperPrefixPrefetcher = struct {
     allocator: std.mem.Allocator,
     cache: *NvmePrefixCache,
@@ -2013,7 +2090,7 @@ pub const HyperPrefixPrefetcher = struct {
     q_done_cond: std.Thread.Condition = .{},
     q_stop: bool = false,
     q_in_flight: bool = false,
-    q_in_flight_b3: [32]u8 = [_]u8{0} ** 32,
+    q_in_flight_key: PrefetchCompositeKey = .{},
     q_jobs: std.ArrayList(NvmePrefixCache.CatalogMatch),
     worker_thread: ?std.Thread = null,
 
@@ -2127,8 +2204,16 @@ pub const HyperPrefixPrefetcher = struct {
         const is_ntlk = (match.header_flags & HEADER_FLAG_COMPRESSED_NTLK) != 0;
         const est_raw_bytes: u64 = raw_bytes_override orelse blk_raw: {
             if (is_ntlk) {
-                const fac = @max(1.0, self.cfg.ntlk_raw_expansion_factor);
-                break :blk_raw @intFromFloat(@ceil(@as(f64, @floatFromInt(match.payload_bytes)) * fac));
+                const fac = if (std.math.isFinite(self.cfg.ntlk_raw_expansion_factor) and self.cfg.ntlk_raw_expansion_factor >= 1.0)
+                    self.cfg.ntlk_raw_expansion_factor
+                else
+                    2.0;
+                const est_f = @ceil(@as(f64, @floatFromInt(match.payload_bytes)) * fac);
+                const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64));
+                break :blk_raw if (!std.math.isFinite(est_f) or est_f >= max_u64_f)
+                    std.math.maxInt(u64)
+                else
+                    @intFromFloat(est_f);
             }
             break :blk_raw match.payload_bytes;
         };
@@ -2172,7 +2257,14 @@ pub const HyperPrefixPrefetcher = struct {
             }
         }
 
-        // Enqueue non-blocking onto background worker
+        // Enqueue non-blocking onto background worker using full composite cache key dedup
+        const match_key = PrefetchCompositeKey{
+            .tokens_blake3 = match.tokens_blake3,
+            .vision_hash = match.vision_hash,
+            .yarn_tier = yarn_tier,
+            .loop_passes = loop_passes,
+            .loop_cd_key = loop_cd_key,
+        };
         {
             self.q_mu.lock();
             defer self.q_mu.unlock();
@@ -2180,17 +2272,20 @@ pub const HyperPrefixPrefetcher = struct {
                 match.deinit(self.allocator);
                 return .disabled;
             }
-            if (self.q_in_flight and std.mem.eql(u8, &self.q_in_flight_b3, &match.tokens_blake3)) {
+            if (self.q_in_flight and self.q_in_flight_key.eql(match_key)) {
                 match.deinit(self.allocator);
                 _ = self.dedup_skips.fetchAdd(1, .monotonic);
                 return .already_staged_or_queued;
             }
             for (self.q_jobs.items) |j| {
-                if (std.mem.eql(u8, &j.tokens_blake3, &match.tokens_blake3) and
-                    j.yarn_tier == yarn_tier and
-                    j.loop_passes == loop_passes and
-                    j.loop_cd_key == loop_cd_key)
-                {
+                const j_key = PrefetchCompositeKey{
+                    .tokens_blake3 = j.tokens_blake3,
+                    .vision_hash = j.vision_hash,
+                    .yarn_tier = j.yarn_tier,
+                    .loop_passes = j.loop_passes,
+                    .loop_cd_key = j.loop_cd_key,
+                };
+                if (j_key.eql(match_key)) {
                     match.deinit(self.allocator);
                     _ = self.dedup_skips.fetchAdd(1, .monotonic);
                     return .already_staged_or_queued;
@@ -2375,7 +2470,13 @@ pub const HyperPrefixPrefetcher = struct {
             if (self.q_jobs.items.len > 0) {
                 job_opt = self.q_jobs.orderedRemove(0);
                 self.q_in_flight = true;
-                self.q_in_flight_b3 = job_opt.?.tokens_blake3;
+                self.q_in_flight_key = .{
+                    .tokens_blake3 = job_opt.?.tokens_blake3,
+                    .vision_hash = job_opt.?.vision_hash,
+                    .yarn_tier = job_opt.?.yarn_tier,
+                    .loop_passes = job_opt.?.loop_passes,
+                    .loop_cd_key = job_opt.?.loop_cd_key,
+                };
             }
             self.q_mu.unlock();
         }
@@ -2385,7 +2486,7 @@ pub const HyperPrefixPrefetcher = struct {
         {
             self.q_mu.lock();
             self.q_in_flight = false;
-            @memset(&self.q_in_flight_b3, 0);
+            self.q_in_flight_key = .{};
             if (self.q_jobs.items.len == 0) self.q_done_cond.broadcast();
             self.q_mu.unlock();
         }
@@ -2400,13 +2501,24 @@ pub const HyperPrefixPrefetcher = struct {
                 while (self.q_jobs.items.len == 0 and !self.q_stop) {
                     self.q_cond.wait(&self.q_mu);
                 }
-                if (self.q_jobs.items.len == 0 and self.q_stop) {
+                // Check q_stop BEFORE popping so deinit() never stalls draining queued NVMe reads
+                if (self.q_stop) {
                     self.q_mu.unlock();
                     break;
                 }
+                if (self.q_jobs.items.len == 0) {
+                    self.q_mu.unlock();
+                    continue;
+                }
                 job_opt = self.q_jobs.orderedRemove(0);
                 self.q_in_flight = true;
-                self.q_in_flight_b3 = job_opt.?.tokens_blake3;
+                self.q_in_flight_key = .{
+                    .tokens_blake3 = job_opt.?.tokens_blake3,
+                    .vision_hash = job_opt.?.vision_hash,
+                    .yarn_tier = job_opt.?.yarn_tier,
+                    .loop_passes = job_opt.?.loop_passes,
+                    .loop_cd_key = job_opt.?.loop_cd_key,
+                };
                 self.q_mu.unlock();
             }
 
@@ -2417,7 +2529,7 @@ pub const HyperPrefixPrefetcher = struct {
 
             self.q_mu.lock();
             self.q_in_flight = false;
-            @memset(&self.q_in_flight_b3, 0);
+            self.q_in_flight_key = .{};
             if (self.q_jobs.items.len == 0) {
                 self.q_done_cond.broadcast();
             }
@@ -3232,4 +3344,68 @@ test "Hyper-Prefix: async O_DIRECT/DONTNEED/F_NOCACHE prefetcher stages bit-exac
     prefetcher.flushPending();
     try std.testing.expect(prefetcher.takeStagedLongestPrefix(&toks_a, 1, 1, 0, true) == null);
     try std.testing.expectEqual(@as(u64, 2), prefetcher.stats().corrupt_rejects);
+
+    // 6. Composite key dedup (P2-4): identical tokens with distinct yarn_tier / loop_passes MUST both schedule!
+    var toks_c: [64]i32 = undefined;
+    for (&toks_c, 0..) |*t, i| t.* = @intCast(500 + i);
+    var pay_c: [4096]u8 = undefined;
+    for (&pay_c, 0..) |*b, i| b.* = @truncate((i *% 23) ^ 0x2D);
+    try std.testing.expect(try cache.saveSync(&toks_c, &pay_c, 0, 1, 0));
+    try std.testing.expect(try cache.saveSync(&toks_c, &pay_c, 1, 1, 0));
+
+    // Pause background reads by spawning a non-worker prefetcher so both jobs sit in q_jobs simultaneously!
+    const pf_q = try HyperPrefixPrefetcher.init(alloc, cache, .{
+        .enabled = true,
+        .spawn_worker_thread = false,
+    });
+    defer pf_q.deinit();
+    try std.testing.expectEqual(
+        ScheduleOutcome.enqueued,
+        pf_q.schedulePrefetch(&toks_c, 0, 1, 0, .tool_calls, 0.0, 1024 * 1024),
+    );
+    // Exact duplicate composite key is deduped
+    try std.testing.expectEqual(
+        ScheduleOutcome.already_staged_or_queued,
+        pf_q.schedulePrefetch(&toks_c, 0, 1, 0, .tool_calls, 0.0, 1024 * 1024),
+    );
+    // Different yarn_tier (1 vs 0) with identical tokens MUST NOT be deduped!
+    try std.testing.expectEqual(
+        ScheduleOutcome.enqueued,
+        pf_q.schedulePrefetch(&toks_c, 1, 1, 0, .tool_calls, 0.0, 1024 * 1024),
+    );
+
+    // 7. P2-2: Header claiming payload_bytes > max_bytes_cap OR > actual fstat file size MUST fail closed BEFORE allocation!
+    {
+        const c_b3 = hashTokensBlake3(&toks_c);
+        const zero_vh = [_]u8{0} ** 32;
+        const c_name = try NvmePrefixCache.makeFileName(alloc, &c_b3, &zero_vh, 0, 1, 0, toks_c.len);
+        defer alloc.free(c_name);
+
+        var f = try tmp_dir.dir.openFile(c_name, .{ .mode = .read_write });
+        defer f.close();
+        var hdr_bytes: [HEADER_SIZE]u8 = undefined;
+        _ = try f.preadAll(&hdr_bytes, 0);
+        const orig_hdr = try CheckpointHeader.deserializeAndVerify(&hdr_bytes);
+        const exp_fp = orig_hdr.model_fingerprint_hash;
+
+        // (a) Claiming payload_bytes > max_bytes_cap (10 GiB > 1 GiB) -> PayloadTooLarge before alignedAlloc
+        var bad_cap_hdr = orig_hdr;
+        bad_cap_hdr.payload_bytes = 10 * 1024 * 1024 * 1024;
+        bad_cap_hdr.serialize(&hdr_bytes);
+        try f.pwriteAll(&hdr_bytes, 0);
+        try std.testing.expectError(
+            error.PayloadTooLarge,
+            cache.readAndVerifyFileDirect(c_name, &id, &exp_fp, toks_c.len, &c_b3, &zero_vh, 0, 1, 0, true),
+        );
+
+        // (b) Claiming payload_bytes within max_bytes_cap (128 KiB) but larger than ~8 KiB file -> TruncatedPayload before alignedAlloc
+        var bad_sz_hdr = orig_hdr;
+        bad_sz_hdr.payload_bytes = 128 * 1024;
+        bad_sz_hdr.serialize(&hdr_bytes);
+        try f.pwriteAll(&hdr_bytes, 0);
+        try std.testing.expectError(
+            error.TruncatedPayload,
+            cache.readAndVerifyFileDirect(c_name, &id, &exp_fp, toks_c.len, &c_b3, &zero_vh, 0, 1, 0, true),
+        );
+    }
 }

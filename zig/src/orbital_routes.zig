@@ -454,7 +454,7 @@ pub fn resolveRecalledMedia(
     allocator: std.mem.Allocator,
     sess: *orbital_sessions.OrbitalSession,
     recalled: []const orbital_sessions.RecalledRecordRef,
-    as_of_tokens: ?u32,
+    as_of_tokens: ?u64,
     env: MediaRecallEnv,
     max_media: usize,
 ) !ResolvedMedia {
@@ -1102,10 +1102,7 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         qvecs_slice_opt = qvec_views[0..n_mv];
     }
 
-    const as_of_tok: ?u32 = if (findOrbitalOpt(obj, "orbital_as_of_tokens")) |av|
-        (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, orbital.MAX_100M_TOKENS)) else null)
-    else
-        null;
+    const as_of_tok: ?u64 = parseU64Flexible(findOrbitalOpt(obj, "orbital_as_of_tokens"));
     const max_hops: u8 = if (findOrbitalOpt(obj, "orbital_max_hops")) |hv|
         (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
     else
@@ -1511,7 +1508,7 @@ pub fn parseRollingConfigJson(
 
 pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats) !void {
     try w.print(
-        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d},\"era_chronicle_count\":{d},\"era_compacted_tokens\":{d},\"active_window_tokens\":{d},\"lifetime_scale_ratio\":{d:.4}",
+        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d},\"era_chronicle_count\":{d},\"era_compacted_tokens\":{d},\"active_window_tokens\":{d},\"lifetime_scale_ratio\":{d:.4},\"persist_errors\":{d}",
         .{
             ss.rolling_window_tokens,
             ss.rolling_segment_tokens,
@@ -1526,6 +1523,7 @@ pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats
             ss.era_compacted_tokens,
             ss.active_window_tokens,
             ss.lifetime_scale_ratio,
+            ss.persist_errors,
         },
     );
 }
@@ -1573,7 +1571,7 @@ fn sendErrorJsonMaybeHead(
     try sendJsonMaybeHead(writer, status, body.items, is_head);
 }
 
-fn parseU64Flexible(val_opt: ?std.json.Value) ?u64 {
+pub fn parseU64Flexible(val_opt: ?std.json.Value) ?u64 {
     const v = val_opt orelse return null;
     return switch (v) {
         .integer => |iv| if (iv >= 0) @intCast(iv) else null,
@@ -1706,6 +1704,7 @@ pub fn handleMemoryOpsSubroute(
         const era_level_u64: u64 = parseU64Flexible(obj.get("era_level")) orelse 0;
         const era_level: u8 = @intCast(@min(era_level_u64, 4));
         const pin_chronicle: bool = if (obj.get("pin_chronicle")) |pv| (if (pv == .bool) pv.bool else true) else true;
+        const owner_verified: bool = if (obj.get("owner_verified")) |ov| (ov == .bool and ov.bool) else false;
         const auto_embed: bool = if (obj.get("auto_embed")) |aev| (if (aev == .bool) aev.bool else true) else true;
 
         const cres = sess.compactEra(.{
@@ -1714,6 +1713,7 @@ pub fn handleMemoryOpsSubroute(
             .advance_tokens = advance_tokens,
             .era_level = era_level,
             .pin_chronicle = pin_chronicle,
+            .owner_verified = owner_verified,
             .auto_embed = auto_embed,
         }) catch |err| {
             const code: u16 = switch (err) {
@@ -2345,10 +2345,7 @@ pub fn handleOrb2Subroute(
             };
             try ids.append(bid);
         }
-        const as_of_tok: ?u32 = if (parseU64Flexible(obj.get("as_of_tokens"))) |v|
-            @intCast(@min(v, orbital.MAX_100M_TOKENS))
-        else
-            null;
+        const as_of_tok: ?u64 = parseU64Flexible(obj.get("as_of_tokens"));
         const active_vit_hash = parseU64Flexible(obj.get("active_vit_hash")) orelse 0;
         const max_vis: u32 = @intCast(@min(parseU64Flexible(obj.get("max_vision_tokens")) orelse 4096, 1_000_000));
         const max_vid: u32 = @intCast(@min(parseU64Flexible(obj.get("video_max_tokens")) orelse 8192, 1_000_000));
@@ -2741,10 +2738,7 @@ pub fn handleOrbitalSessionRequestForOwner(
             for (0..n_mv) |i| qvec_views[i] = qm[i];
             qvecs_slice_opt = qvec_views[0..n_mv];
         }
-        const as_of_tok: ?u32 = if (obj.get("as_of_tokens")) |av|
-            (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, orbital.MAX_100M_TOKENS)) else null)
-        else
-            null;
+        const as_of_tok: ?u64 = parseU64Flexible(obj.get("as_of_tokens"));
         const max_hops: u8 = if (obj.get("max_hops")) |hv|
             (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
         else

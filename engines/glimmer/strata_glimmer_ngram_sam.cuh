@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include "../common/strata_locality_domain_compat.cuh"
 
 #if defined(__CUDACC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
 #define GLIMMER_HAS_COND_GRAPH 1
@@ -139,8 +140,7 @@ struct alignas(64) GlimmerNgramSamSlotHeader {
 struct GlimmerNgramSamSlotState {
   GlimmerNgramSamSlotHeader* hdr          = nullptr;
   int32_t*                   ring_toks    = nullptr;
-  uint32_t*                  ng_keys      = nullptr;
-  uint32_t*                  ng_pos       = nullptr;
+  uint64_t*                  ng_entries   = nullptr;  // Packed atomic (tag32 << 32) | pos32 (P2-8: zero tag/pos tear!)
   int32_t*                   sam_len      = nullptr;
   int32_t*                   sam_link     = nullptr;
   uint32_t*                  sam_endpos   = nullptr;
@@ -164,7 +164,7 @@ struct GlimmerNgramSamSlotState {
   int32_t  enable_sam           = 1;
 
   __host__ __device__ __forceinline__ bool valid() const noexcept {
-    return hdr != nullptr && ring_toks != nullptr && ng_keys != nullptr && ng_pos != nullptr &&
+    return hdr != nullptr && ring_toks != nullptr && ng_entries != nullptr &&
            ring_cap >= 16u && (ring_cap & (ring_cap - 1u)) == 0u;
   }
 };
@@ -192,6 +192,18 @@ __host__ __device__ __forceinline__ uint64_t ng_hash_final(uint64_t acc, uint32_
 __host__ __device__ __forceinline__ uint32_t ng_tag(uint64_t h, uint32_t len) noexcept {
   uint32_t t = static_cast<uint32_t>((h >> 32) ^ (len * 0x27d4eb2du));
   return (t == 0u) ? 1u : t;
+}
+
+__host__ __device__ __forceinline__ uint64_t ng_pack(uint32_t tag, uint32_t pos) noexcept {
+  return (static_cast<uint64_t>(tag) << 32) | static_cast<uint64_t>(pos);
+}
+
+__host__ __device__ __forceinline__ uint32_t ng_unpack_tag(uint64_t entry) noexcept {
+  return static_cast<uint32_t>(entry >> 32);
+}
+
+__host__ __device__ __forceinline__ uint32_t ng_unpack_pos(uint64_t entry) noexcept {
+  return static_cast<uint32_t>(entry & 0xFFFFFFFFULL);
 }
 
 __host__ __device__ __forceinline__ uint64_t sam_edge_key(int32_t st, int32_t tok) noexcept {
@@ -392,19 +404,19 @@ __device__ __forceinline__ void ingest_one_token(
       uint32_t oldest    = 0xFFFFFFFFu;
       for (uint32_t p = 0u; p < kNgramSamNgProbes; ++p) {
         const uint32_t idx = (b0 + p) & st.ng_mask;
-        const uint32_t k = st.ng_keys[idx];
+        const uint64_t ent = st.ng_entries[idx];
+        const uint32_t k   = ng_unpack_tag(ent);
         if (k == 0u || k == tag) {
           dst_idx = idx;
           break;
         }
-        const uint32_t ep = st.ng_pos[idx];
+        const uint32_t ep = ng_unpack_pos(ent);
         if (ep < oldest) {
           oldest  = ep;
           dst_idx = idx;
         }
       }
-      st.ng_keys[dst_idx] = tag;
-      st.ng_pos[dst_idx]  = pos;
+      st.ng_entries[dst_idx] = ng_pack(tag, pos);
     }
   }
 
@@ -493,8 +505,7 @@ void k_glimmer_ngram_sam_reset(GlimmerNgramSamSlotState st) {
   const uint32_t n   = blockDim.x;
   const uint32_t ng_sz = st.ng_mask + 1u;
   for (uint32_t i = tid; i < ng_sz; i += n) {
-    st.ng_keys[i] = 0u;
-    st.ng_pos[i]  = 0u;
+    st.ng_entries[i] = 0ULL;
   }
   if (st.sam_htab != nullptr) {
     const uint32_t ht_sz = st.sam_hash_mask + 1u;
@@ -595,29 +606,49 @@ void k_glimmer_ngram_shared_index_parallel(
       if (t < 0) break;
       acc = ngram_sam_detail::ng_hash_step(acc, t);
       if (len >= min_n) {
-        const uint64_t h   = ngram_sam_detail::ng_hash_final(acc, len);
-        const uint32_t b0  = static_cast<uint32_t>(h) & st.ng_mask;
-        const uint32_t tag = ngram_sam_detail::ng_tag(h, len);
+        const uint64_t h       = ngram_sam_detail::ng_hash_final(acc, len);
+        const uint32_t b0      = static_cast<uint32_t>(h) & st.ng_mask;
+        const uint32_t tag     = ngram_sam_detail::ng_tag(h, len);
+        const uint64_t new_ent = ngram_sam_detail::ng_pack(tag, pos);
+        // P2-8: Single 64-bit atomicCAS over packed `(tag32 << 32) | pos32` — ZERO tag/pos tearing!
         bool placed = false;
         uint32_t oldest_idx = b0;
+        uint64_t oldest_ent = 0xFFFFFFFFFFFFFFFFULL;
         uint32_t oldest_pos = 0xFFFFFFFFu;
         for (uint32_t p = 0u; p < kNgramSamNgProbes; ++p) {
           const uint32_t idx = (b0 + p) & st.ng_mask;
-          const uint32_t prev = atomicCAS(&st.ng_keys[idx], 0u, tag);
-          if (prev == 0u || prev == tag) {
-            atomicMax(&st.ng_pos[idx], pos);
-            placed = true;
+          unsigned long long* slot_ptr = reinterpret_cast<unsigned long long*>(&st.ng_entries[idx]);
+          uint64_t cur = static_cast<uint64_t>(*slot_ptr);
+          for (int retry = 0; retry < 4; ++retry) {
+            const uint32_t cur_tag = ngram_sam_detail::ng_unpack_tag(cur);
+            const uint32_t cur_pos = ngram_sam_detail::ng_unpack_pos(cur);
+            if (cur_tag == 0u) {
+              const uint64_t prev = static_cast<uint64_t>(atomicCAS(slot_ptr, 0ULL, static_cast<unsigned long long>(new_ent)));
+              if (prev == 0ULL) { placed = true; break; }
+              cur = prev;
+              continue;
+            }
+            if (cur_tag == tag) {
+              if (pos <= cur_pos) { placed = true; break; }
+              const uint64_t prev = static_cast<uint64_t>(
+                  atomicCAS(slot_ptr, static_cast<unsigned long long>(cur), static_cast<unsigned long long>(new_ent)));
+              if (prev == cur) { placed = true; break; }
+              cur = prev;
+              continue;
+            }
+            if (cur_pos < oldest_pos) {
+              oldest_pos = cur_pos;
+              oldest_idx = idx;
+              oldest_ent = cur;
+            }
             break;
           }
-          const uint32_t ep = st.ng_pos[idx];
-          if (ep < oldest_pos) {
-            oldest_pos = ep;
-            oldest_idx = idx;
-          }
+          if (placed) break;
         }
-        if (!placed) {
-          st.ng_keys[oldest_idx] = tag;
-          atomicMax(&st.ng_pos[oldest_idx], pos);
+        if (!placed && oldest_pos < pos) {
+          unsigned long long* slot_ptr = reinterpret_cast<unsigned long long*>(&st.ng_entries[oldest_idx]);
+          (void)atomicCAS(slot_ptr, static_cast<unsigned long long>(oldest_ent),
+                          static_cast<unsigned long long>(new_ent));
         }
       }
     }
@@ -750,8 +781,9 @@ void k_glimmer_ngram_sam_propose(
       const uint32_t n     = min_n + g;
       if (n <= max_n) {
         const uint32_t idx = ((s_hash_lo[n] & st.ng_mask) + probe) & st.ng_mask;
-        if (st.ng_keys[idx] == s_tags[n]) {
-          const uint32_t cand_end = st.ng_pos[idx];
+        const uint64_t ent = st.ng_entries[idx];
+        if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
+          const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
           if (cand_end >= win_start && cand_end < q_end) {
             const uint32_t avail = q_end - cand_end;
             const uint32_t ext = ngram_sam_detail::exact_backward_match_len(
@@ -828,8 +860,9 @@ void k_glimmer_ngram_sam_propose(
           const uint32_t n     = min_n + g;
           if (n <= max_n) {
             const uint32_t idx = ((s_hash_lo[n] & sh_copy.ng_mask) + probe) & sh_copy.ng_mask;
-            if (sh_copy.ng_keys[idx] == s_tags[n]) {
-              const uint32_t cand_end = sh_copy.ng_pos[idx];
+            const uint64_t ent = sh_copy.ng_entries[idx];
+            if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
+              const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
               if (cand_end >= sh_win_start && cand_end < sh_last &&
                   (sh_last - cand_end) >= static_cast<uint32_t>(min_hit)) {
                 const uint32_t ext = ngram_sam_detail::exact_backward_match_len_cross(
@@ -1006,8 +1039,9 @@ void k_glimmer_ngram_sam_propose_batch(
       const uint32_t n     = min_n + g;
       if (n <= max_n) {
         const uint32_t idx = ((s_hash_lo[n] & st.ng_mask) + probe) & st.ng_mask;
-        if (st.ng_keys[idx] == s_tags[n]) {
-          const uint32_t cand_end = st.ng_pos[idx];
+        const uint64_t ent = st.ng_entries[idx];
+        if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
+          const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
           if (cand_end >= win_start && cand_end < q_end) {
             const uint32_t avail = q_end - cand_end;
             const uint32_t ext = ngram_sam_detail::exact_backward_match_len(
@@ -1080,8 +1114,9 @@ void k_glimmer_ngram_sam_propose_batch(
           const uint32_t n     = min_n + g;
           if (n <= max_n) {
             const uint32_t idx = ((s_hash_lo[n] & sh_copy.ng_mask) + probe) & sh_copy.ng_mask;
-            if (sh_copy.ng_keys[idx] == s_tags[n]) {
-              const uint32_t cand_end = sh_copy.ng_pos[idx];
+            const uint64_t ent = sh_copy.ng_entries[idx];
+            if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
+              const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
               if (cand_end >= sh_win_start && cand_end < sh_last &&
                   (sh_last - cand_end) >= static_cast<uint32_t>(min_hit)) {
                 const uint32_t ext = ngram_sam_detail::exact_backward_match_len_cross(
@@ -1178,6 +1213,7 @@ struct GlimmerNgramSamPool {
   static constexpr int32_t kAsyncSlotCap   = 4096;  // 4 * 4096 * 4 B = 64 KiB staging ring
 
   mutable cudaStream_t sam_async_stream                      = nullptr;
+  const strata::locality_domain::ProcessSmQuotaPartitioner* sm_quota_partitioner = nullptr;
   mutable int32_t*     d_async_tok_ring                      = nullptr;
   mutable cudaEvent_t  ev_stage_ready[kAsyncRingSlots]{};
   mutable cudaEvent_t  ev_buf_done[kAsyncRingSlots]{};
@@ -1204,16 +1240,28 @@ struct GlimmerNgramSamPool {
     return (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone);
   }
 
+  inline void set_sm_quota_partitioner(
+      const strata::locality_domain::ProcessSmQuotaPartitioner* part) noexcept {
+    sm_quota_partitioner = part;
+  }
+
   inline bool ensure_async_initialized() const noexcept {
     if (async_ready) return true;
     if (async_failed || num_slots <= 0 || num_slots > kAsyncMaxSlots) return false;
-    int least_prio = 0, greatest_prio = 0;
-    cudaError_t ce = cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
-    if (ce == cudaSuccess) {
-      ce = cudaStreamCreateWithPriority(&sam_async_stream, cudaStreamNonBlocking, least_prio);
+    cudaError_t ce = cudaSuccess;
+    if (sm_quota_partitioner != nullptr && sm_quota_partitioner->active) {
+      if (!sm_quota_partitioner->create_aux_stream(&sam_async_stream, cudaStreamNonBlocking)) {
+        ce = cudaErrorUnknown;
+      }
     } else {
-      (void)cudaGetLastError();
-      ce = cudaStreamCreateWithFlags(&sam_async_stream, cudaStreamNonBlocking);
+      int least_prio = 0, greatest_prio = 0;
+      ce = cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+      if (ce == cudaSuccess) {
+        ce = cudaStreamCreateWithPriority(&sam_async_stream, cudaStreamNonBlocking, least_prio);
+      } else {
+        (void)cudaGetLastError();
+        ce = cudaStreamCreateWithFlags(&sam_async_stream, cudaStreamNonBlocking);
+      }
     }
     if (ce != cudaSuccess || sam_async_stream == nullptr) {
       (void)cudaGetLastError();
@@ -1387,8 +1435,7 @@ struct GlimmerNgramSamPool {
     size_t off = 0;
     off += align128(sizeof(GlimmerNgramSamSlotHeader));
     off += align128(static_cast<size_t>(c.ring_capacity) * sizeof(int32_t));
-    off += align128(static_cast<size_t>(c.ng_table_size) * sizeof(uint32_t));
-    off += align128(static_cast<size_t>(c.ng_table_size) * sizeof(uint32_t));
+    off += align128(static_cast<size_t>(c.ng_table_size) * sizeof(uint64_t));
     if (c.enable_sam) {
       off += align128(static_cast<size_t>(c.sam_max_states) * sizeof(int32_t));  // len
       off += align128(static_cast<size_t>(c.sam_max_states) * sizeof(int32_t));  // link
@@ -1409,12 +1456,10 @@ struct GlimmerNgramSamPool {
     size_t off = 0;
     st.hdr       = reinterpret_cast<GlimmerNgramSamSlotHeader*>(p + off);
     off += align128(sizeof(GlimmerNgramSamSlotHeader));
-    st.ring_toks = reinterpret_cast<int32_t*>(p + off);
+    st.ring_toks  = reinterpret_cast<int32_t*>(p + off);
     off += align128(static_cast<size_t>(sc.ring_capacity) * sizeof(int32_t));
-    st.ng_keys   = reinterpret_cast<uint32_t*>(p + off);
-    off += align128(static_cast<size_t>(sc.ng_table_size) * sizeof(uint32_t));
-    st.ng_pos    = reinterpret_cast<uint32_t*>(p + off);
-    off += align128(static_cast<size_t>(sc.ng_table_size) * sizeof(uint32_t));
+    st.ng_entries = reinterpret_cast<uint64_t*>(p + off);
+    off += align128(static_cast<size_t>(sc.ng_table_size) * sizeof(uint64_t));
     if (sc.enable_sam) {
       st.sam_len     = reinterpret_cast<int32_t*>(p + off);
       off += align128(static_cast<size_t>(sc.sam_max_states) * sizeof(int32_t));

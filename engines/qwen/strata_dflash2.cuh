@@ -233,7 +233,7 @@ static inline bool df2_overlap_draft_enabled() {
     const char* ev = getenv("STRATA_OVERLAP_DRAFT");
     if (ev && ev[0]) return atoi(ev) != 0;
 #ifndef STRATA_HIP_AMD
-    return strata_cuda_num_sms() >= 80;
+    return strata_qwen_effective_num_sms() >= 80;
 #else
     return false;
 #endif
@@ -11311,7 +11311,7 @@ struct DFlash2State {
         if (use_fuse_topk) {
           const int32_t eff_kstep = (M <= 16 && lm_k4) ? 4 : 2;
           const int32_t ctas_pref = df2_lm_fuse_ctas_pref();
-          const int32_t n_sms = strata_cuda_num_sms();
+          const int32_t n_sms = strata_qwen_effective_num_sms();
           int32_t n_blks = (ctas_pref > 0)
               ? ctas_pref
               : ((n_sms > 0) ? ((eff_kstep == 4 ? 2 : 3) * n_sms) : 256);

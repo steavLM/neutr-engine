@@ -774,7 +774,7 @@ pub const Orb2Sidecar = struct {
         self: *const Orb2Sidecar,
         allocator: std.mem.Allocator,
         requested_blob_ids: []const u64,
-        as_of_tokens: ?u32,
+        as_of_tokens: ?u64,
         active_vit_hash: u64,
         max_vision_tokens: u32,
         video_max_tokens: u32,
@@ -794,7 +794,7 @@ pub const Orb2Sidecar = struct {
         self: *const Orb2Sidecar,
         allocator: std.mem.Allocator,
         requested_blob_ids: []const u64,
-        as_of_tokens: ?u32,
+        as_of_tokens: ?u64,
         active_vit_hash: u64,
         max_vision_tokens: u32,
         video_max_tokens: u32,
@@ -827,7 +827,7 @@ pub const Orb2Sidecar = struct {
             const entry = self.index.get(bid) orelse continue;
             const m = entry.meta;
             if (as_of_tokens) |lim| {
-                if (m.start_tok >= lim) {
+                if (@as(u64, m.start_tok) >= lim) {
                     skipped_as_of += 1;
                     continue;
                 }
@@ -854,7 +854,7 @@ pub const Orb2Sidecar = struct {
                 if (m.record_id != NO_RECORD_ID) {
                     if (self.compressed_by_record.get(m.record_id)) |cbid| {
                         if (self.index.get(cbid)) |ce| {
-                            const in_as_of = if (as_of_tokens) |lim| ce.meta.start_tok < lim else true;
+                            const in_as_of = if (as_of_tokens) |lim| @as(u64, ce.meta.start_tok) < lim else true;
                             if (in_as_of and ce.meta.modality == m.modality and ce.meta.isVideo() == m.isVideo()) {
                                 resolution = .fallback_compressed;
                                 payload_bid = cbid;

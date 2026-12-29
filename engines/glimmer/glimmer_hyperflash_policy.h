@@ -230,8 +230,21 @@ GLIMMER_HF_HD uint32_t sam_ng_tag(uint64_t h, uint32_t len) noexcept {
   return (t == 0u) ? 1u : t;
 }
 
+GLIMMER_HF_HD uint64_t sam_ng_pack(uint32_t tag, uint32_t pos) noexcept {
+  return (static_cast<uint64_t>(tag) << 32) | static_cast<uint64_t>(pos);
+}
+
+GLIMMER_HF_HD uint32_t sam_ng_unpack_tag(uint64_t ent) noexcept {
+  return static_cast<uint32_t>(ent >> 32);
+}
+
+GLIMMER_HF_HD uint32_t sam_ng_unpack_pos(uint64_t ent) noexcept {
+  return static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+}
+
 // Pure-host mirror of `sam_shared_slot` (`enable_sam = false`, `ring_cap = 131072`,
-// `-1` boundary sentinel between consecutive seeds, zero cross-hint 3..8-grams).
+// `-1` boundary sentinel between consecutive seeds, packed atomic `(tag32, pos32)` table,
+// zero cross-hint 3..8-grams).
 struct SharedSamHostModel {
   uint32_t              ring_cap   = static_cast<uint32_t>(kSharedSamRingCapacity);
   uint32_t              ring_mask  = static_cast<uint32_t>(kSharedSamRingCapacity - 1);
@@ -239,8 +252,7 @@ struct SharedSamHostModel {
   bool                  enable_sam = false;
   uint32_t              ring_len   = 0u;
   std::vector<int32_t>  ring_toks;
-  std::vector<uint32_t> ng_keys;
-  std::vector<uint32_t> ng_pos;
+  std::vector<uint64_t> ng_entries;
 
   SharedSamHostModel() { init(); }
 
@@ -252,8 +264,7 @@ struct SharedSamHostModel {
     enable_sam = false;
     ring_len   = 0u;
     ring_toks.assign(cap, kSamBoundarySentinel);
-    ng_keys.assign(ng_sz, 0u);
-    ng_pos.assign(ng_sz, 0u);
+    ng_entries.assign(ng_sz, 0ULL);
   }
 
   // Mirrors `glimmer_sam_seed(..., shared=1)` parallel copy + 3..8-gram index:
@@ -287,18 +298,19 @@ struct SharedSamHostModel {
           uint32_t oldest    = 0xFFFFFFFFu;
           for (uint32_t p = 0u; p < 4u; ++p) {
             const uint32_t idx = (b0 + p) & ng_mask;
-            const uint32_t k   = ng_keys[idx];
+            const uint64_t ent = ng_entries[idx];
+            const uint32_t k   = sam_ng_unpack_tag(ent);
             if (k == 0u || k == tag) {
               dst_idx = idx;
               break;
             }
-            if (ng_pos[idx] < oldest) {
-              oldest  = ng_pos[idx];
+            const uint32_t ep = sam_ng_unpack_pos(ent);
+            if (ep < oldest) {
+              oldest  = ep;
               dst_idx = idx;
             }
           }
-          ng_keys[dst_idx] = tag;
-          ng_pos[dst_idx]  = pos;
+          ng_entries[dst_idx] = sam_ng_pack(tag, pos);
         }
       }
     }
@@ -322,8 +334,9 @@ struct SharedSamHostModel {
     const uint32_t win_start = (ring_len > ring_cap) ? (ring_len - ring_cap) : 0u;
     for (uint32_t p = 0u; p < 4u; ++p) {
       const uint32_t idx = (b0 + p) & ng_mask;
-      if (ng_keys[idx] != tag) continue;
-      const uint32_t cand_end = ng_pos[idx];
+      const uint64_t ent = ng_entries[idx];
+      if (sam_ng_unpack_tag(ent) != tag) continue;
+      const uint32_t cand_end = sam_ng_unpack_pos(ent);
       if (cand_end < win_start || cand_end >= ring_len) continue;
       if (cand_end - win_start + 1u < static_cast<uint32_t>(n)) continue;
       bool match = true;
@@ -367,8 +380,9 @@ struct SharedSamHostModel {
         const uint32_t tag = sam_ng_tag(h, len);
         for (uint32_t p = 0u; p < 4u; ++p) {
           const uint32_t idx = (b0 + p) & ng_mask;
-          if (ng_keys[idx] != tag) continue;
-          const uint32_t cand_end = ng_pos[idx];
+          const uint64_t ent = ng_entries[idx];
+          if (sam_ng_unpack_tag(ent) != tag) continue;
+          const uint32_t cand_end = sam_ng_unpack_pos(ent);
           if (cand_end < win_start || cand_end >= ring_len - 1u) continue;
           uint32_t ext = 0u;
           const uint32_t max_ext = std::min<uint32_t>(

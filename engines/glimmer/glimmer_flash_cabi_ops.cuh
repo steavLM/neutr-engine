@@ -925,6 +925,21 @@ GLIMMER_API int32_t glimmer_telemetry(
   return GLIMMER_OK;
 }
 
+GLIMMER_API int32_t glimmer_gpu_mem_info(
+    const GlimmerHandle* h,
+    uint64_t* out_free_bytes,
+    uint64_t* out_total_bytes) {
+  if (!h || (!out_free_bytes && !out_total_bytes)) return GLIMMER_ERR_INVALID_ARG;
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return GLIMMER_ERR_CUDA;
+  }
+  if (out_free_bytes)  *out_free_bytes  = static_cast<uint64_t>(free_b);
+  if (out_total_bytes) *out_total_bytes = static_cast<uint64_t>(total_b);
+  return GLIMMER_OK;
+}
+
 GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h) {
   if (!h) return;
   h->prefill_ms_total            = 0.0;

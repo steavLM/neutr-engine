@@ -525,6 +525,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
       if (df2_proj_stream) { cudaStreamDestroy(df2_proj_stream); df2_proj_stream = nullptr; }
       if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
       sm_quota_partitioner.destroy();
+      strata_qwen_set_sm_quota_override(0);
     } else
 #endif
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_GREEN_CTX_ENABLED
@@ -961,6 +962,8 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     mtp_kv_len = 0;
     single_last_res_hc_valid = false;
     single_last_argmax_tok = -1;
+    single_last_top1_prob = 0.5f;
+    single_last_margin = 1.0f;
     set_single_yarn_factor(dynamic_yarn_enabled ? 1.0f : yarn_factor);
     set_single_rope_delta(0);
 #ifdef STRATA_GPU
@@ -2654,9 +2657,39 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     fprintf(stderr, "[STRATA-MOE-PRUNE] Router-mass dynamic top-K pruning active (thresh=%.3f, min_k=%d, max_k=%d, prune_all=%d)\n",
             eng->moe_prune_mass_thresh, eng->moe_prune_min_k, eng->moe_prune_max_k, eng->moe_prune_all_m ? 1 : 0);
   }
+#ifdef STRATA_GPU
+  eng->hd_sparsity = strata::hyperdrive::HyperdriveSparsityConfig::from_env(cfg.n_layers, cfg.n_experts_used);
+  eng->hd_spec_rt.cfg = strata::hyperdrive::resolve_hyperdrive_spec_config_from_env();
+  if (eng->hd_sparsity.disabled_killswitch) {
+    eng->moe_prune_mass_thresh = 0.0f;
+    eng->moe_union_cap_per_req = 0;
+  }
+#endif
   eng->hypermoe_cfg = strata::hypermoe::HyperMoeConfig::from_env(cfg.n_layers, cfg.n_experts, cfg.n_experts_used);
   eng->hyperloop_cfg = strata::hyperloop::HyperLoopConfig::from_env();
   eng->hyperlmhead_cfg = strata::hyperlmhead::HyperLmHeadConfig::from_env();
+#ifdef STRATA_GPU
+  // [NeonXHigh P1-4] Enforce :8085 Lossless / STRATA_NO_HYPERDRIVE=1 fail-closed firewall on all
+  // non-lossless Qwen Hyper-* toggles BEFORE allocating HyperLmHeadRuntime VRAM!
+  if (!eng->is_orbital_superluminal_allowed() || strata::hyperdrive::hd_kill_switch_active()) {
+    const bool blocked_any =
+        (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled || eng->hyperlmhead_cfg.enabled);
+    if (blocked_any) {
+      fprintf(stderr,
+              "[qwen] [FIREWALL] Force-disabling non-lossless Hyper-* toggles "
+              "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperlmhead=%d->0) under lossless / STRATA_NO_HYPERDRIVE guard "
+              "(preset=%s, kill_switch=%d)\n",
+              static_cast<double>(eng->hypermoe_cfg.mass_eps),
+              eng->hyperloop_cfg.enabled ? 1 : 0,
+              eng->hyperlmhead_cfg.enabled ? 1 : 0,
+              strata::hyperdrive::hyperdrive_preset_name(eng->hd_spec_rt.cfg.preset_id),
+              eng->hd_spec_rt.cfg.kill_switched);
+      eng->hypermoe_cfg.mass_eps = 0.0f;
+      eng->hyperloop_cfg.enabled = false;
+      eng->hyperlmhead_cfg.enabled = false;
+    }
+  }
+#endif
   if (eng->hypermoe_cfg.tree_ctrl_enabled || eng->hypermoe_cfg.mode_b_enabled()) {
     fprintf(stderr,
             "[qwen] Hyper-MoE enabled (tree_ctrl=%d, dram_bw=%.1f GB/s, gdn_max_pend=%d, mode_b_eps=%.3f, depth_gamma=%.2f, min_k=%d)\n",
@@ -2688,12 +2721,6 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
               static_cast<double>(eng->hyperlmhead_cfg.ptop1_thresh),
               eng->hyperlmhead_cfg.max_fb_rows);
     }
-  }
-  eng->hd_sparsity = strata::hyperdrive::HyperdriveSparsityConfig::from_env(cfg.n_layers, cfg.n_experts_used);
-  eng->hd_spec_rt.cfg = strata::hyperdrive::resolve_hyperdrive_spec_config_from_env();
-  if (eng->hd_sparsity.disabled_killswitch) {
-    eng->moe_prune_mass_thresh = 0.0f;
-    eng->moe_union_cap_per_req = 0;
   }
   if (eng->hd_sparsity.any_active()) {
     eng->hd_sparsity.log_summary(stderr);
@@ -3608,8 +3635,16 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
 #endif
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD)
     if (eng->sm_quota_partitioner.try_init_from_env(&eng->stream, cur_dev)) {
-      CUDA_CHECK(cudaStreamCreateWithFlags(&eng->copy_stream, cudaStreamNonBlocking));
-      CUDA_CHECK(cudaStreamCreateWithFlags(&eng->df2_proj_stream, cudaStreamNonBlocking));
+      // [P1-7] Bind copy_stream (overlapped Shared-Expert GEMMs) and df2_proj_stream inside the
+      // same hardware SM-quota Green Context, and clamp Qwen's effective SM count for grid sizers!
+      if (!eng->sm_quota_partitioner.create_aux_stream(&eng->copy_stream, cudaStreamNonBlocking)) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&eng->copy_stream, cudaStreamNonBlocking));
+      }
+      if (!eng->sm_quota_partitioner.create_aux_stream(&eng->df2_proj_stream, cudaStreamNonBlocking)) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&eng->df2_proj_stream, cudaStreamNonBlocking));
+      }
+      eng->effective_num_sms = eng->sm_quota_partitioner.effective_sms(strata_cuda_num_sms());
+      strata_qwen_set_sm_quota_override(eng->effective_num_sms);
     } else
 #endif
 #if defined(__CUDACC__) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_GREEN_CTX_ENABLED
@@ -4449,10 +4484,18 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
         cnt_us2(L.attn_q); cnt_us2(L.attn_k); cnt_us2(L.attn_v); cnt_us2(L.attn_o);
         cnt_us2(L.ffn_gate_shexp); cnt_us2(L.ffn_up_shexp); cnt_us2(L.ffn_down_shexp);
       }
-      const bool no_lm_p6 = (getenv("STRATA_NO_LM_P6") && atoi(getenv("STRATA_NO_LM_P6")) != 0);
+      // [P0-8(a)] Yield Planar-P6 repacking when opt-in STRATA_RESSERVE_MEXT=1 is set so ResServe
+      // runs live on default Qwen CUDA raw GGML_NVFP4 dense + lm_head weights (0-bit diff when OFF).
+      const bool resserve_mext_on = strata_env_bool("STRATA_RESSERVE_MEXT", false);
+      const bool no_lm_p6 =
+          (getenv("STRATA_NO_LM_P6") && atoi(getenv("STRATA_NO_LM_P6")) != 0) || resserve_mext_on;
       const bool no_dense_p6 =
           (getenv("STRATA_NO_DENSE_P6") && atoi(getenv("STRATA_NO_DENSE_P6")) != 0) ||
-          (getenv("STRATA_NO_NVFP4_P6") && atoi(getenv("STRATA_NO_NVFP4_P6")) != 0);
+          (getenv("STRATA_NO_NVFP4_P6") && atoi(getenv("STRATA_NO_NVFP4_P6")) != 0) ||
+          resserve_mext_on;
+      if (resserve_mext_on) {
+        fprintf(stderr, "[STRATA-RESSERVE] STRATA_RESSERVE_MEXT=1 active -> yielding dense & lm_head Planar-P6 packing\n");
+      }
       if (!no_lm_p6 && cfg.use_cuda &&
           eng->lm_head.qtype == GGML_NVFP4 && eng->lm_head.ptr != nullptr &&
           eng->lm_head.uniform_s2 > 0.0f &&
@@ -4785,7 +4828,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
       }();
       const int32_t hc_up_soa_env = strata_no_hc_turbo()
           ? 0
-          : ((hc_up_soa_expl >= 0) ? hc_up_soa_expl : ((strata_cuda_num_sms() >= 80) ? 1 : 0));
+          : ((hc_up_soa_expl >= 0) ? hc_up_soa_expl : ((strata_qwen_effective_num_sms() >= 80) ? 1 : 0));
       const bool skip_layer_hc_soa =
           (hc_up_soa_expl < 0) && strata_hc_v17_2k_enabled() &&
           cfg.hc_count == 4 && cfg.hidden == 2048 && cfg.hc_lowrank == 256;
@@ -6296,7 +6339,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
   if (df2_short_v < 0) {
 #ifndef STRATA_HIP_AMD
     const RawMatrixDesc& chk_lm = eng->lm_head_mtp_nvfp4.ptr ? eng->lm_head_mtp_nvfp4 : eng->lm_head;
-    df2_short_v = (cfg.use_cuda && strata_cuda_num_sms() >= 80 && chk_lm.rows >= 131072) ? 98304 : 0;
+    df2_short_v = (cfg.use_cuda && strata_qwen_effective_num_sms() >= 80 && chk_lm.rows >= 131072) ? 98304 : 0;
 #else
     df2_short_v = 0;
 #endif

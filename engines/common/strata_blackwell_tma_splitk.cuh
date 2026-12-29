@@ -37,6 +37,10 @@
 #ifndef STRATA_COMMON_BLACKWELL_TMA_SPLITK_CUH
 #define STRATA_COMMON_BLACKWELL_TMA_SPLITK_CUH
 
+#include "strata_arch_macros.h"
+
+#if defined(__CUDACC__) && !STRATA_IS_HIP_AMD_ENABLED
+
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -79,18 +83,30 @@ enum class SplitKReduceMode : int32_t {
 struct SplitKDispatchPolicy {
   bool kl0_deterministic    = true;
   bool allow_tma_reduce_env = false;  // Opt-in via STRATA_TMA_SPLITK_REDUCE=1 (default OFF)
+  bool force_two_stage_env  = false;  // Opt-in via STRATA_TMA_SPLITK_REDUCE=2 (deterministic two-stage)
+
+  inline bool is_enabled_via_env() const noexcept {
+    return allow_tma_reduce_env || force_two_stage_env;
+  }
 
   static inline SplitKDispatchPolicy from_env(bool kl0_det = true) noexcept {
     SplitKDispatchPolicy p{};
-    p.kl0_deterministic    = kl0_det;
-    p.allow_tma_reduce_env = strata_env_bool("STRATA_TMA_SPLITK_REDUCE", false);
+    p.kl0_deterministic = kl0_det;
+    const int32_t raw_i = strata_env_int("STRATA_TMA_SPLITK_REDUCE", -1, -1, 2);
+    if (raw_i == 2) {
+      p.force_two_stage_env  = true;
+      p.allow_tma_reduce_env = false;
+    } else {
+      p.allow_tma_reduce_env = strata_env_bool("STRATA_TMA_SPLITK_REDUCE", false);
+      p.force_two_stage_env  = false;
+    }
     return p;
   }
 
-  // Hard invariant: when kl0_deterministic is true, always return
-  // DETERMINISTIC_TWO_STAGE regardless of allow_tma_reduce_env or hardware.
+  // Hard invariant: when kl0_deterministic or force_two_stage_env is true,
+  // always return DETERMINISTIC_TWO_STAGE regardless of hardware.
   inline SplitKReduceMode resolve_mode(bool device_supports_tma = true) const noexcept {
-    if (kl0_deterministic) {
+    if (kl0_deterministic || force_two_stage_env) {
       return SplitKReduceMode::DETERMINISTIC_TWO_STAGE;
     }
     if (allow_tma_reduce_env && device_supports_tma) {
@@ -143,6 +159,9 @@ __device__ __forceinline__ void cp_reduce_async_bulk_tensor_2d_add(
       : "memory");
 #else
   (void)tmap; (void)col; (void)row; (void)smem_src;
+#if defined(__CUDA_ARCH__)
+  asm volatile("trap;\n");
+#endif
 #endif
 }
 
@@ -307,10 +326,30 @@ inline int32_t query_device_sm_count(int32_t device_id = -1) noexcept {
   return sm;
 }
 
+// Forward declaration for binaryVersion check in device_supports_tma_reduce().
+template <typename ElemT, bool K_ALIGNED8>
+__global__ __launch_bounds__(kThreads, 4)
+void k_splitk_gemm_tma_reduce(
+    const ElemT* __restrict__ d_x,
+    const ElemT* __restrict__ d_w,
+    const __grid_constant__ CUtensorMap tmap_out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t split_k);
+
 inline bool device_supports_tma_reduce(int32_t device_id = -1) noexcept {
   int32_t sm = 48, maj = 8, min = 0;
   detail::device_caps_cache().get(device_id, sm, maj, min);
-  return (maj >= 12) && (detail::resolve_cuTensorMapEncodeTiled() != nullptr);
+  if (maj < 12 || detail::resolve_cuTensorMapEncodeTiled() == nullptr) {
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, k_splitk_gemm_tma_reduce<__nv_bfloat16, true>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return (attr.binaryVersion >= 120);
 }
 
 // Build 2-D TMA descriptor for FP32 output matrix Y[M, N] (row-major).
@@ -978,4 +1017,5 @@ inline cudaError_t launch_splitk_gemm(
 }  // namespace blackwell_tma_splitk
 }  // namespace strata
 
+#endif  // defined(__CUDACC__) && !STRATA_IS_HIP_AMD_ENABLED
 #endif  // STRATA_COMMON_BLACKWELL_TMA_SPLITK_CUH

@@ -240,12 +240,47 @@ inline int32_t select_bellman_tree_width(float q_hat,
   return dec.best_m;
 }
 
-// Convert rolling EMA accepted tokens/round into per-step acceptance estimate q_hat in [0.05, 0.99]
+// Convert rolling EMA total accepted tokens/round (m_acc = 1 + drafts_acc) into q_hat in [0.05, 0.99]
 inline float q_hat_from_ema_acc(float ema_acc) noexcept {
   if (!std::isfinite(ema_acc) || ema_acc <= 1.05f) return 0.05f;
   // For geometric chain E[acc] ~ 1 / (1 - q) => q ~ 1 - 1 / E[acc]
   const float q = 1.0f - (1.0f / ema_acc);
   return std::max<float>(0.05f, std::min<float>(0.99f, q));
+}
+
+// Expected accepted draft tokens under right-truncation at K drafted tokens:
+//   E[min(G, K)] = sum_{j=1}^K q^j = q * (1 - q^K) / (1 - q)   (for q < 1), K (for q == 1)
+inline double expected_accepted_drafts_truncated(double q, int32_t K) noexcept {
+  if (K <= 0 || !std::isfinite(q) || q <= 0.0) return 0.0;
+  if (q >= 1.0 - 1e-7) return static_cast<double>(K);
+  const double qk = std::pow(q, static_cast<double>(K));
+  return q * (1.0 - qk) / (1.0 - q);
+}
+
+// [P1-4] Unbiased inversion of right-truncated `slot_ema_acc` (which tracks obs_acc = m_acc - 1 <= prev_K):
+// Solves E[min(G, prev_K)] == ema_drafts_acc by exact monotonic bisection on [0.05, 0.99], with
+// saturation probe boost when ema_drafts_acc >= 0.95 * prev_K so slots NEVER deadlock at M*=4 (K=3)!
+inline float q_hat_from_truncated_ema_drafts(float ema_drafts_acc, int32_t prev_K) noexcept {
+  if (!std::isfinite(ema_drafts_acc) || ema_drafts_acc <= 0.05f) return 0.05f;
+  if (prev_K <= 0) {
+    // Uncapped geometric draft count E[G] = q / (1 - q) => q = E[G] / (1 + E[G])
+    const float q = ema_drafts_acc / (1.0f + ema_drafts_acc);
+    return std::max<float>(0.05f, std::min<float>(0.99f, q));
+  }
+  const double target = static_cast<double>(ema_drafts_acc);
+  const double k_d = static_cast<double>(prev_K);
+  if (target >= 0.95 * k_d) return 0.985f;  // Saturated at ceiling prev_K: probe higher width!
+  double lo = 0.05;
+  double hi = 0.99;
+  for (int it = 0; it < 18; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    if (expected_accepted_drafts_truncated(mid, prev_K) < target) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return static_cast<float>(0.5 * (lo + hi));
 }
 
 // -----------------------------------------------------------------------------
@@ -407,6 +442,64 @@ inline HyperMoePruneResult prune_token_depth_mass_host(
 }
 
 // -----------------------------------------------------------------------------
+// [P0-6] Exact 4-Nibble Sequoia StairCut `tas_raw` Unpack & Tree Depth
+// Matches canonical `st_tree_unpack_tas` (qwen_attn_gdn.cu / strata_dflash2.cuh):
+//   bits  0.. 3: tas0 (alt0 start, 0 < t0 < sb)
+//   bits  4.. 7: tas2 (alt2 start, t1 < t2 < sb)
+//   bits  8..11: tas1 (alt1 start, t0 < t1 < sb)
+//   bits 12..15: tap2 (alt2 parent, p1 <= p2 < t0)
+//   bits 16..19: tap0 (alt0 parent, 0 <= p0 < t0)
+//   bits 24..27: tap1 (alt1 parent, p0 <= p1 < t0)
+// -----------------------------------------------------------------------------
+#if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+void hm_unpack_tas4(int32_t tas_raw, int32_t sb,
+                    int32_t& t0_out, int32_t& p0_out,
+                    int32_t& t1_out, int32_t& p1_out,
+                    int32_t& t2_out, int32_t& p2_out) noexcept {
+  t0_out = 0; p0_out = 0;
+  t1_out = 0; p1_out = 0;
+  t2_out = 0; p2_out = 0;
+  const int32_t t0 = tas_raw & 0xF;
+  const int32_t p0 = (tas_raw >> 16) & 0xF;
+  if (t0 > 0 && t0 < sb && p0 < t0) {
+    t0_out = t0;
+    p0_out = p0;
+    const int32_t t1 = (tas_raw >> 8) & 0xF;
+    const int32_t p1 = (tas_raw >> 24) & 0xF;
+    if (t1 > t0 && t1 < sb && p1 >= p0 && p1 < t0) {
+      t1_out = t1;
+      p1_out = p1;
+      const int32_t t2 = (tas_raw >> 4) & 0xF;
+      const int32_t p2 = (tas_raw >> 12) & 0xF;
+      if (t2 > t1 && t2 < sb && p2 >= p1 && p2 < t0) {
+        t2_out = t2;
+        p2_out = p2;
+      }
+    }
+  }
+}
+
+#if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+int32_t hm_token_depth_slot(int32_t s, int32_t sb, int32_t tas_raw) noexcept {
+  if (s <= 0) return 0;
+  if (tas_raw <= 0) return s;
+  int32_t t0 = 0, p0 = 0, t1 = 0, p1 = 0, t2 = 0, p2 = 0;
+  hm_unpack_tas4(tas_raw, sb, t0, p0, t1, p1, t2, p2);
+  if (t2 > 0 && s >= t2) return p2 + 1 + (s - t2);
+  if (t1 > 0 && s >= t1) return p1 + 1 + (s - t1);
+  if (t0 > 0 && s >= t0) return p0 + 1 + (s - t0);
+  return s;
+}
+
+// -----------------------------------------------------------------------------
 // Mode B: Zero-Spill CUDA/HIP Depth-Aware Router-Mass Pruning Kernel
 // -----------------------------------------------------------------------------
 #if defined(__CUDACC__) || defined(STRATA_HIP_AMD)
@@ -418,15 +511,9 @@ __device__ __forceinline__ int32_t hm_token_depth(
     int32_t tree_alt_start,
     const int32_t* __restrict__ d_tree_alt_start) {
   const int32_t s = (d_tok_s != nullptr) ? d_tok_s[m] : ((S_uniform > 1) ? (m % S_uniform) : m);
+  const int32_t sb = (S_uniform > 1) ? S_uniform : ((s >= 0) ? (s + 1) : 1);
   const int32_t tas_raw = (d_tree_alt_start != nullptr) ? *d_tree_alt_start : tree_alt_start;
-  if (tas_raw <= 0) return (s >= 0) ? s : 0;
-  // Unpack primary alt branch (alt_start = bits 0..15, alt_parent = bits 16..23)
-  const int32_t alt_s = tas_raw & 0xFFFF;
-  const int32_t alt_p = (tas_raw >> 16) & 0xFF;
-  if (alt_s > 0 && s >= alt_s) {
-    return alt_p + 1 + (s - alt_s);
-  }
-  return (s >= 0) ? s : 0;
+  return hm_token_depth_slot(s, sb, tas_raw);
 }
 
 template <int32_t MAX_K = 8>

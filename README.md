@@ -13,12 +13,13 @@ Drop-in compatible with OpenAI (`/v1/chat/completions`, `/v1/completions`,
 
 ---
 
-## What's New (`v1.3` → `v1.6`)
+## What's New (`v1.3` → `v1.7`)
 
 High-level release highlights — see [CHANGELOG.md](CHANGELOG.md) for full details and benchmarks.
 
 | Release | Highlights |
 | --- | --- |
+| **`v1.7.0`** | Reflexive Multi-Hop Hyper-Flash (`1x..4x` Tree-64 Cascade + `M64_SAM_EXTEND` + `spec_draft_hint`), Glimmer `WarpPDA M=64` + Hyper-Grammar singleton sentinels & forced-run splicing, Glimmer Hyper-LMHead Tier A/B & Hyper-Prefill (`MultiQ-32` + `QSA-4M`), Qwen4 Hyper-MoE / Hyper-Loop / Hyper-LMHead / QSA cold-start hardening, Hyper-Prefix VoI `O_DIRECT` NVMe prefetch, 1T-lifetime circular `ORB1` Era Compaction (`meta.bin` v3 + `era_chronicle.orb1`), Qwen BF16 Split-K + desktop Blackwell TMA Reduce, hardware Green Context SM quotas, and NVFP4 precision recovery + LoopSpec planning CLI. |
 | **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), native lossless BF16 `lm_head` on-GPU `WHILE` CUDA Graph loop (`lm_qt=30`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, CUDA Graph capture hardening, Qwen4 `v4_s4` `W>16` fix, and fresh max-watt 4-GPU benchmarks. |
 | **`v1.5.1`** | Bit-exact GPU lossless KV & GDN compression (`NTLK`), async mid-graph arbitrary grammar delivery (`W > 1`), fail-closed `require_exact_prefix`, and calibrated ModelOpt MoE `input_scale` auto-loading. |
 | **`v1.5.0`** | Lossless Shadow Suffix (`W=16/32/64`), exact `T > 0` Exponential-Race speculative verification, Qwen4 `NVFP4_SH9` shared-expert fusion, zero-recapture VMM GPU sleep/wake, streaming prefill (`POST /v1/prefill`), and grammar-only `allowed_tools`. |
@@ -206,7 +207,6 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `STRATA_SPERLING_RING=1` | Retroactive KV rescue | Opt-in Sperling ring buffer (`STRATA_SPERLING_RING_TOK`, `STRATA_SPERLING_TTL`, `STRATA_SPERLING_KEEP_PCT`). | Default OFF; hard-rejected (`-8085`) on lossless port. |
 | `STRATA_PROV_BIAS_PATH=<file>` | Provenance attention bias | Loads `"NEUTRPRV"` binary table (`v1`: `n_tags=5`, `33,280 B`; `v2`: `n_tags=6`, `39,936 B`, tag `5 = PROV_RECALLED_STALE_KV`). | Default OFF; hard-rejected (`-8085`) on lossless port; strict CRC32 check. |
 | `--enable-somatic-telemetry` | Per-step confidence telemetry | Emits opt-in `choices[0].message.somatic_signals` (also request-level `include_somatic_signals: true`). | Default OFF; adds response payload metadata only when enabled. |
-| `--vision-budget full\|reflexive` / `NEUTR_VISION_BUDGET` | Multi-image ViT prefill TTFT | Post-adapter dual-gate (`pixel-grad` + cosine) `4->1` macro-tile token merge preserving bit-exact OCR on dense text tiles (`full` = bit-exact default). | Default `full` (off); `:8086`/opt-in lossy merge on low-detail background patches only. |
 | `STRATA_HYPERMOE_MASS_EPS=<F>` / `STRATA_HYPERLOOP=1` | Qwen4 MoE bandwidth & adaptive loop depth | Depth-aware router-mass expert pruning restricted to the 24 audited safe middle GDN layers (`STRATA_HYPERMOE_MIN_K`), plus Bellman reflexive loop depth, U-Loop suffix spans, and LatentLoop early-visit thinning (`STRATA_HYPERLOOP_*`). | Default OFF; experimental bounded-KL path with hole-free multi-bank floor and lockstep batch safety. |
 | `STRATA_HYPERLMHEAD_SHORTLIST=1` / `STRATA_HYPERLMHEAD_TIERB=1` / `GLIMMER_HYPERPREFILL_QSA4M=1` | Large-vocab LM-head & sparse 4M prefill | Ancestral tree-walk `32K + 1K DynCtx` shortlist with row-compacted complement fallback (`Qwen4` & `Glimmer`) and Centroid-Radius Cauchy-Schwarz mass-certified `QSA-4M` sparse Global NoPE prefill (`Glimmer`). | Default OFF; strictly isolated to `:8086` fast mode. |
 | `STRATA_SHEXP_PARITY_UNFUSED=1` | Shared-expert numeric parity (`Qwen`) | Forces unfused shared-expert dispatch for `M < 256` to remove the fused-vs-unfused cliff (`engines/qwen/qwen_moe.cu`). | Default OFF; slower than fused Qwen dispatch. |
@@ -348,15 +348,15 @@ below.
 
 ```bash
 # Detects OS, arch, and GPU; checks CUDA 13 runtime; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.6.0
+sh install.sh --version v1.7.0
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.6.0 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.7.0 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.6.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.7.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -373,7 +373,7 @@ make zig-build && make zig-test
 # Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
 #   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
 #   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
-#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.6.0 .
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.7.0 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86

@@ -89,7 +89,7 @@ struct StrataCuDevSmResource {
   unsigned int smCoscheduledAlignment;
 };
 
-struct StrataCuDevResource {
+struct alignas(8) StrataCuDevResource {
   uint32_t      type;
   unsigned char _internal_padding[92];
   union {
@@ -111,6 +111,8 @@ static_assert(sizeof(StrataCuDevSmResource) == 12u,
               "StrataCuDevSmResource ABI size mismatch");
 static_assert(sizeof(StrataCuDevResource) == 144u,
               "StrataCuDevResource ABI size must be 144 bytes");
+static_assert(alignof(StrataCuDevResource) == 8u,
+              "StrataCuDevResource ABI alignment must be 8 bytes");
 static_assert(offsetof(StrataCuDevResource, sm) == 96u,
               "StrataCuDevResource::sm ABI offset must be 96 bytes");
 static_assert(sizeof(StrataCuDevSmResourceGroupParams) == 64u,
@@ -188,6 +190,30 @@ struct DriverApiTable {
   }
 };
 
+#if STRATA_HAS_CUDA_LOCALITY_DOMAIN_RUNTIME
+struct ScopedDeviceGuard {
+  int  prev_dev = -1;
+  bool switched = false;
+
+  explicit ScopedDeviceGuard(int target_dev) noexcept {
+    if (target_dev >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess) {
+      if (prev_dev != target_dev && cudaSetDevice(target_dev) == cudaSuccess) {
+        switched = true;
+      }
+    } else {
+      (void)cudaGetLastError();
+      prev_dev = -1;
+    }
+  }
+
+  ~ScopedDeviceGuard() noexcept {
+    if (switched && prev_dev >= 0) {
+      (void)cudaSetDevice(prev_dev);
+    }
+  }
+};
+#endif
+
 }  // namespace detail
 
 #if defined(__CUDACC__) && !STRATA_IS_HIP_AMD_ENABLED
@@ -214,11 +240,12 @@ struct LocalityDomainTopology {
   static LocalityDomainTopology probe(int dev_id = 0) noexcept {
     LocalityDomainTopology info{};
 #if STRATA_HAS_CUDA_LOCALITY_DOMAIN_RUNTIME
+    detail::ScopedDeviceGuard dev_guard(dev_id);
     int sm_cnt = 0;
     if (cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev_id) == cudaSuccess) {
       info.total_sms = sm_cnt;
     }
-    (void)cudaFree(0);  // ensure primary context is initialized
+    (void)cudaFree(0);  // ensure primary context on dev_id is initialized
     void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return info;
 
@@ -392,6 +419,7 @@ struct ProcessSmQuotaPartitioner {
 #if STRATA_HAS_CUDA_LOCALITY_DOMAIN_RUNTIME
   void*                    dl_lib         = nullptr;
   detail::CuGreenCtx_t     green_ctx      = nullptr;
+  detail::fn_str_create_t  fn_str_create  = nullptr;
   detail::fn_ctx_destroy_t fn_ctx_destroy = nullptr;
 #endif
 
@@ -445,13 +473,14 @@ struct ProcessSmQuotaPartitioner {
     topo               = LocalityDomainTopology::probe(dev_id);
 
 #if STRATA_HAS_CUDA_LOCALITY_DOMAIN_RUNTIME
+    detail::ScopedDeviceGuard dev_guard(dev_id);
     if (target_sms > 0 && topo.driver_has_green_ctx && topo.total_sms >= 2) {
-      (void)cudaSetDevice(dev_id);
-      (void)cudaFree(0);  // ensure primary context is active
+      (void)cudaFree(0);  // ensure primary context on dev_id is active
 
       dl_lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
       if (dl_lib) {
         const detail::DriverApiTable api = detail::DriverApiTable::load(dl_lib);
+        fn_str_create  = api.str_create;
         fn_ctx_destroy = api.ctx_destroy;
 
         if (api.has_core_green_ctx()) {
@@ -563,7 +592,8 @@ struct ProcessSmQuotaPartitioner {
                 if (api.str_create(&cu_str,
                                    green_ctx,
                                    detail::kCuStreamNonBlocking,
-                                   0) == detail::kCudaSuccess) {
+                                   0) == detail::kCudaSuccess &&
+                    cu_str != nullptr) {
                   stream          = reinterpret_cast<cudaStream_t>(cu_str);
                   provisioned_sms = static_cast<int32_t>(part_res.sm.smCount);
                   remainder_sms   = (rem_res.type == detail::kCuDevResourceTypeSm)
@@ -621,6 +651,47 @@ struct ProcessSmQuotaPartitioner {
     return false;
   }
 
+  // Create an auxiliary stream inside the isolated Green Context when active,
+  // or fall back to a standard non-blocking CUDA stream when inactive.
+  bool create_aux_stream(StreamHandle_t* out_stream, unsigned int flags = 0u) const noexcept {
+    if (out_stream == nullptr) return false;
+    *out_stream = nullptr;
+#if STRATA_HAS_CUDA_LOCALITY_DOMAIN_RUNTIME
+    if (active && green_ctx != nullptr && fn_str_create != nullptr) {
+      detail::ScopedDeviceGuard dev_guard(device_id);
+      const unsigned int cu_flags = (flags != 0u) ? flags : detail::kCuStreamNonBlocking;
+      detail::CuStream_t cu_str = nullptr;
+      if (fn_str_create(&cu_str, green_ctx, cu_flags, 0) == detail::kCudaSuccess &&
+          cu_str != nullptr) {
+        *out_stream = reinterpret_cast<cudaStream_t>(cu_str);
+        return true;
+      }
+    }
+    const unsigned int rt_flags = (flags != 0u) ? flags : cudaStreamNonBlocking;
+    cudaStream_t fallback = nullptr;
+    if (cudaStreamCreateWithFlags(&fallback, rt_flags) == cudaSuccess && fallback != nullptr) {
+      *out_stream = fallback;
+      return true;
+    }
+    return false;
+#else
+    (void)flags;
+    return false;
+#endif
+  }
+
+  // Return effective SM budget for engine occupancy heuristics (provisioned SM
+  // quota when active, otherwise full device_total_sms).
+  int32_t effective_sms(int32_t device_total_sms) const noexcept {
+    if (active && provisioned_sms > 0) {
+      if (device_total_sms > 0 && provisioned_sms > device_total_sms) {
+        return device_total_sms;
+      }
+      return provisioned_sms;
+    }
+    return device_total_sms;
+  }
+
   void destroy() noexcept {
     // CUDA 12.4/13.x ordering rule: destroy green-ctx stream BEFORE
     // cuGreenCtxDestroy and BEFORE dlclose.
@@ -638,6 +709,7 @@ struct ProcessSmQuotaPartitioner {
       dlclose(dl_lib);
       dl_lib = nullptr;
     }
+    fn_str_create  = nullptr;
     fn_ctx_destroy = nullptr;
 #else
     stream      = nullptr;

@@ -202,7 +202,7 @@ pub const ExpandedTokens = struct {
 // Hyper-ViT: Post-Adapter Dual-Gate Reflexive 4->1 2x2 Macro-Tile Merger
 // -----------------------------------------------------------------------------
 
-/// Vision token budget mode (`--vision-budget <full|reflexive>`):
+/// Vision token budget mode for post-adapter Hyper-ViT merging:
 /// - `full` (default): 0-bit diff baseline preserving 100% of post-adapter tokens.
 /// - `reflexive`: enables Hyper-ViT dual-gate (`pixel-gradient + embedding-cosine`)
 ///   4->1 2x2 macro-tile merging on homogeneous background/whitespace regions while
@@ -456,6 +456,7 @@ pub fn mergeHyperVitPostAdapterFromDiffs(
     cfg: HyperVitConfig,
 ) !HyperVitMergeResult {
     if (merged_h == 0 or merged_w == 0 or embed_dim == 0) return error.InvalidVisionGrid;
+    if (!std.math.isFinite(cfg.rms_eps) or cfg.rms_eps < 0.0) return error.InvalidConfig;
     const input_tokens = std.math.mul(usize, merged_h, merged_w) catch return error.InvalidVisionGrid;
     const expected_elems = std.math.mul(usize, input_tokens, embed_dim) catch return error.InvalidVisionGrid;
     if (embeddings.len != expected_elems) return error.InvalidVisionEmbeddings;
@@ -5460,4 +5461,23 @@ test "Hyper-ViT: flat UI/PDF screenshot achieves >= 50% token reduction while sh
     try std.testing.expectEqual(@as(?VisionBudget, null), VisionBudget.parse("aggressive"));
     try std.testing.expectEqualStrings("full", VisionBudget.full.asStr());
     try std.testing.expectEqualStrings("reflexive", VisionBudget.reflexive.asStr());
+
+    // 4. Reject negative, NaN, and Inf rms_eps fail-closed with error.InvalidConfig
+    const bad_eps_vals = [_]f32{ -1.0e-6, -1.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for (bad_eps_vals) |bad_eps| {
+        try std.testing.expectError(
+            error.InvalidConfig,
+            mergeHyperVitPostAdapter(alloc, embeds, merged_h, merged_w, embed_dim, rgb, tile_px, .{
+                .budget = .reflexive,
+                .rms_eps = bad_eps,
+            }),
+        );
+        try std.testing.expectError(
+            error.InvalidConfig,
+            mergeHyperVitPostAdapter(alloc, embeds, merged_h, merged_w, embed_dim, rgb, tile_px, .{
+                .budget = .full,
+                .rms_eps = bad_eps,
+            }),
+        );
+    }
 }

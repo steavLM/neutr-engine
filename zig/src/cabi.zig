@@ -1795,6 +1795,7 @@ pub const GlimmerCabi = struct {
     // 6. Telemetry
     glimmer_telemetry: *const fn (*const anyopaque, *GlimmerTelemetry) callconv(.c) i32,
     glimmer_reset_telemetry: *const fn (*anyopaque) callconv(.c) void,
+    glimmer_gpu_mem_info: ?*const fn (*const anyopaque, *u64, *u64) callconv(.c) i32 = null,
 
     // 7. Hyperdrive & Grace SoC Runtime Controls
 
@@ -1932,6 +1933,7 @@ pub const GlimmerCabi = struct {
             .glimmer_host_prefix_load = lib.lookup(*const fn (*anyopaque, i32, *const anyopaque, usize) callconv(.c) i32, "glimmer_host_prefix_load"),
             .glimmer_telemetry = lib.lookup(@TypeOf(@as(GlimmerCabi, undefined).glimmer_telemetry), "glimmer_telemetry") orelse return error.MissingSymbol,
             .glimmer_reset_telemetry = lib.lookup(@TypeOf(@as(GlimmerCabi, undefined).glimmer_reset_telemetry), "glimmer_reset_telemetry") orelse return error.MissingSymbol,
+            .glimmer_gpu_mem_info = lib.lookup(*const fn (*const anyopaque, *u64, *u64) callconv(.c) i32, "glimmer_gpu_mem_info"),
             .glimmer_set_hyperdrive_eps = lib.lookup(*const fn (*anyopaque, f32) callconv(.c) i32, "glimmer_set_hyperdrive_eps"),
             .glimmer_get_grace_mailbox_ptr = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "glimmer_get_grace_mailbox_ptr"),
             .glimmer_get_grace_cancel_mask_ptr = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "glimmer_get_grace_cancel_mask_ptr"),
