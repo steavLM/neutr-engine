@@ -662,7 +662,7 @@ class IrBoundaryDetector {
 // Zero-spill GPU kernel computing sliding IR-key window cosine rho_t for a
 // contiguous pre-RoPE key sequence [n_toks, head_dim] (FP16) under IR mask.
 // Grid: n_toks (positions < 2*w write rho = 1.0f), Block: 128 threads.
-inline __global__ __launch_bounds__(128)
+static __global__ __launch_bounds__(128)
 void k_ir_key_window_cosine_fp16(
     const __half* __restrict__ k_pre_rope,  // [n_toks, head_dim]
     int32_t                    n_toks,

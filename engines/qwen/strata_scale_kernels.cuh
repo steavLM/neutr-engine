@@ -3939,20 +3939,17 @@ void k_qsa_score_decode_ir_band_fp16(
 
   const int lane2 = lane << 1;
   const int d_base = lane << 2;
-  const float m0 = ir_mask.contains(d_base + 0) ? 1.0f : 0.0f;
-  const float m1 = ir_mask.contains(d_base + 1) ? 1.0f : 0.0f;
-  const float m2 = ir_mask.contains(d_base + 2) ? 1.0f : 0.0f;
-  const float m3 = ir_mask.contains(d_base + 3) ? 1.0f : 0.0f;
+  const uint32_t m_bits =
+      (ir_mask.contains(d_base + 0) ? 1u : 0u) |
+      (ir_mask.contains(d_base + 1) ? 2u : 0u) |
+      (ir_mask.contains(d_base + 2) ? 4u : 0u) |
+      (ir_mask.contains(d_base + 3) ? 8u : 0u);
   const float inv_n_ir = (ir_mask.n_ir > 0) ? (1.0f / static_cast<float>(ir_mask.n_ir)) : 0.0f;
 
   const __half2 q0_a = s_q[0][lane2], q0_b = s_q[0][lane2 + 1];
   const __half2 q1_a = s_q[1][lane2], q1_b = s_q[1][lane2 + 1];
   const __half2 q2_a = s_q[2][lane2], q2_b = s_q[2][lane2 + 1];
   const __half2 q3_a = s_q[3][lane2], q3_b = s_q[3][lane2 + 1];
-  const float2 q0fa = __half22float2(q0_a), q0fb = __half22float2(q0_b);
-  const float2 q1fa = __half22float2(q1_a), q1fb = __half22float2(q1_b);
-  const float2 q2fa = __half22float2(q2_a), q2fb = __half22float2(q2_b);
-  const float2 q3fa = __half22float2(q3_a), q3fb = __half22float2(q3_b);
   uint16_t* sc_row = qsa_scores_u16 + static_cast<size_t>(m) * max_blks;
 
   for (int b = b_beg + wid; b < b_end; b += 8) {
@@ -3972,6 +3969,10 @@ void k_qsa_score_decode_ir_band_fp16(
     const float d3 = warp_reduce_sum(f3.x + f3.y);
 
     // [NEW-P0-2] Broadcast lane-0 reduced mu_b & inv_cn to all 32 logical warp lanes
+    const float m0 = (m_bits & 1u) ? 1.0f : 0.0f;
+    const float m1 = (m_bits & 2u) ? 1.0f : 0.0f;
+    const float m2 = (m_bits & 4u) ? 1.0f : 0.0f;
+    const float m3 = (m_bits & 8u) ? 1.0f : 0.0f;
     float mu_b = warp_reduce_sum(kfa.x * m0 + kfa.y * m1 + kfb.x * m2 + kfb.y * m3) * inv_n_ir;
     mu_b = __shfl_sync(0xFFFFFFFFu, mu_b, 0);
     const float c0 = (kfa.x - mu_b) * m0;
@@ -3982,10 +3983,16 @@ void k_qsa_score_decode_ir_band_fp16(
     float inv_cn = (lane == 0) ? rsqrtf(fmaxf(cn2, 1.0e-12f)) : 0.0f;
     inv_cn = __shfl_sync(0xFFFFFFFFu, inv_cn, 0);
     const float u0 = c0 * inv_cn, u1 = c1 * inv_cn, u2 = c2 * inv_cn, u3 = c3 * inv_cn;
-    const float ir0 = warp_reduce_sum(q0fa.x * u0 + q0fa.y * u1 + q0fb.x * u2 + q0fb.y * u3);
-    const float ir1 = warp_reduce_sum(q1fa.x * u0 + q1fa.y * u1 + q1fb.x * u2 + q1fb.y * u3);
-    const float ir2 = warp_reduce_sum(q2fa.x * u0 + q2fa.y * u1 + q2fb.x * u2 + q2fb.y * u3);
-    const float ir3 = warp_reduce_sum(q3fa.x * u0 + q3fa.y * u1 + q3fb.x * u2 + q3fb.y * u3);
+    // Convert q*_a/q*_b on the fly to avoid holding 16 duplicate FP32 regs live across loop (STACK:0!)
+    auto ir_head_dot = [&](__half2 qa_h, __half2 qb_h) -> float {
+      const float2 qa = __half22float2(qa_h);
+      const float2 qb = __half22float2(qb_h);
+      return warp_reduce_sum(qa.x * u0 + qa.y * u1 + qb.x * u2 + qb.y * u3);
+    };
+    const float ir0 = ir_head_dot(q0_a, q0_b);
+    const float ir1 = ir_head_dot(q1_a, q1_b);
+    const float ir2 = ir_head_dot(q2_a, q2_b);
+    const float ir3 = ir_head_dot(q3_a, q3_b);
 
     if (lane == 0) {
       const float sc_base = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);

@@ -1125,7 +1125,6 @@ void k_hyperprefill_seal_block64_meta_nvfp4(
   const int32_t t0    = c_idx * kQsaBlockSize;
   const int32_t n_tok = min(kQsaBlockSize, max(0, total_valid_tokens - t0));
 
-  __shared__ float s_centroid[kHd];
   __shared__ float s_red[4];
 
   const int32_t lane = d & 31;
@@ -1146,7 +1145,6 @@ void k_hyperprefill_seal_block64_meta_nvfp4(
     sum_d += val;
   }
   const float mu_d = (n_tok > 0) ? (sum_d / static_cast<float>(n_tok)) : 0.0f;
-  s_centroid[d] = mu_d;
 
   // Centroid L2 norm via 4-warp reduction
   float sq = mu_d * mu_d;
