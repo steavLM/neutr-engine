@@ -36,9 +36,17 @@
 //   - Graceful fallback to buffered pread/pwrite when filesystem rejects O_DIRECT.
 // =============================================================================
 
+#if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#define GLIMMER_QSA4M_HD __host__ __device__ __forceinline__
+#else
+#define GLIMMER_QSA4M_HD inline
+#endif
+
+#include "strata_env.h"
+#include "strata_ir_coherence.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -129,6 +137,7 @@ static constexpr int32_t  kMaxQTileVecs              = 32;
 enum Qsa4MScoreMode : int32_t {
   kQsa4MScoreBoxUpper        = 0,  // Exact coordinate min/max bounding-box upper bound U_box
   kQsa4MScoreBoxPlusCentroid = 1,  // U_box + centroid_weight * <q, k_mean>
+  kQsa4MScoreIrCenteredBox   = 2,  // Exact U_box + centroid_weight * <q, nu(c_{h,b} - mu_h)>
 };
 
 // Grace C2C Orbital Read Diagnostic Status
@@ -164,6 +173,12 @@ struct Qsa4MConfig {
   int32_t  head_dim           = kQsa4MDefaultHeadDim;       // 128
   int32_t  score_mode         = kQsa4MScoreBoxUpper;
   float    centroid_weight    = 0.0f;
+  int32_t  enable_ir_centered = 0;                       // STRATA_QSA_IR_BAND (default 0 = OFF)
+  int32_t  enable_pr_topk     = 0;                       // STRATA_QSA_PR_TOPK (default 0 = OFF)
+  float    pr_tau             = 1.0f;                    // STRATA_QSA_PR_TAU
+  float    pr_gamma           = 1.5f;                    // STRATA_QSA_PR_GAMMA
+  int32_t  pr_k_min           = 16;                      // STRATA_QSA_PR_KMIN
+  int32_t  enable_ir_cut      = 0;                       // STRATA_QSA_IR_CUT (default 0 = OFF)
   int32_t  enable_qsa_4m      = 0;                       // 0 = fail-closed OFF (:8085 safe!)
   uint32_t tier_magic         = 0u;                      // Must be kQsa4MTierMagic for :8086
   uint64_t tier_commit_hash   = 0ULL;                    // Must be non-zero for :8086
@@ -183,11 +198,35 @@ struct Qsa4MConfig {
     return c;
   }
 
-  __host__ __device__ __forceinline__ bool is_superluminal_armed() const noexcept {
+  GLIMMER_QSA4M_HD bool is_superluminal_armed() const noexcept {
     return (enable_qsa_4m != 0) &&
            (tier_magic == kQsa4MTierMagic) &&
            (tier_commit_hash != 0ULL) &&
            (qsa_threshold < INT32_MAX);
+  }
+
+  // Opt-in :8086 IR-band centered scoring, PR_* adaptive Top-K, and IR boundary cut parsing.
+  // Strictly fail-closed no-op on :8085 (uses strata_env_* via strata_ir_coherence.cuh; 0 raw getenv!).
+  inline void apply_coherence_env_8086() noexcept {
+    if (!is_superluminal_armed()) return;
+    const auto ir_cfg = strata::coherence::IrBandConfig::from_env(
+        head_dim, /*rd=*/0, kQsa4ML1Tokens);
+    if (ir_cfg.enabled) {
+      enable_ir_centered = 1;
+      score_mode         = kQsa4MScoreIrCenteredBox;
+      centroid_weight    = ir_cfg.centroid_weight;
+    }
+    const auto pr_cfg = strata::coherence::PrTopKConfig::from_env(/*default_k_min=*/16);
+    if (pr_cfg.enabled) {
+      enable_pr_topk = 1;
+      pr_tau         = pr_cfg.tau;
+      pr_gamma       = pr_cfg.gamma;
+      pr_k_min       = pr_cfg.k_min;
+    }
+    const auto cut_cfg = strata::coherence::IrBoundaryConfig::from_env();
+    if (cut_cfg.enabled) {
+      enable_ir_cut = 1;
+    }
   }
 };
 
@@ -204,6 +243,7 @@ struct alignas(16) Qsa4MSeqDesc {
 };
 static_assert(sizeof(Qsa4MSeqDesc) == 544, "Qsa4MSeqDesc must be 544 bytes");
 
+#if defined(__CUDACC__)
 // Summary vector types parameterized by HD (default HD = 128 -> 256B key, 512B box)
 template <int32_t HD = kQsa4MDefaultHeadDim>
 struct alignas(64) GlimmerQsa4MKey {
@@ -220,6 +260,7 @@ static_assert(sizeof(GlimmerQsa4MKey<128>) == 256,  "GlimmerQsa4MKey<128> must b
 static_assert(sizeof(GlimmerQsa4MBox<128>) == 512,  "GlimmerQsa4MBox<128> must be 512B");
 static_assert(sizeof(GlimmerQsa4MKey<256>) == 512,  "GlimmerQsa4MKey<256> must be 512B");
 static_assert(sizeof(GlimmerQsa4MBox<256>) == 1024, "GlimmerQsa4MBox<256> must be 1024B");
+#endif
 
 // Compact 16B metadata for L2 and L3 blocks (1 coalesced uint4 load)
 struct alignas(16) GlimmerQsa4MMeta {
@@ -243,7 +284,9 @@ struct alignas(64) Qsa4MSelectMeta {
   uint32_t orbital_status;      // GlimmerOrbitalStatus
   uint32_t orbital_seq_seen;    // Seqlock generation observed
   int32_t  used_dense_fallback; // 1 if :8085 / below threshold dense fallback
-  uint32_t pad[6];
+  int32_t  pr_k_eff;            // PR_* adaptive middle Top-K retained (0 when disabled)
+  float    pr_support;          // Participation ratio PR_*(pi) (0.0f when disabled)
+  uint32_t pad[4];
 };
 static_assert(sizeof(Qsa4MSelectMeta) == 64, "Qsa4MSelectMeta must be 64B");
 
@@ -273,12 +316,12 @@ static_assert(sizeof(GlimmerOrbitalForcedBlocks) == 576,
 static_assert(offsetof(GlimmerOrbitalForcedBlocks, blk_ids) == 64,
               "blk_ids must start at byte offset 64");
 
-__host__ __device__ __forceinline__ uint32_t rotl32(uint32_t x, uint32_t r) noexcept {
+GLIMMER_QSA4M_HD uint32_t rotl32(uint32_t x, uint32_t r) noexcept {
   r &= 31u;
   return r ? ((x << r) | (x >> (32u - r))) : x;
 }
 
-__host__ __device__ __forceinline__ uint32_t compute_orbital_meta_xor(
+GLIMMER_QSA4M_HD uint32_t compute_orbital_meta_xor(
     uint32_t        tier_magic,
     uint64_t        tier_commit_hash,
     int32_t         slot_id,
@@ -296,7 +339,9 @@ __host__ __device__ __forceinline__ uint32_t compute_orbital_meta_xor(
   ck ^= rotl32(static_cast<uint32_t>(query_pos), 17u) ^ rotl32(flags, 23u);
   ck ^= rotl32(max_l1_blk_hint, 29u);
   if (reserved != nullptr) {
+#if defined(__CUDA_ARCH__)
     #pragma unroll
+#endif
     for (int k = 0; k < 5; ++k) {
       ck ^= rotl32(reserved[k], static_cast<uint32_t>(k * 5 + 3));
     }
@@ -305,11 +350,11 @@ __host__ __device__ __forceinline__ uint32_t compute_orbital_meta_xor(
 }
 
 // Non-permutation-invariant order-sensitive per-block mix (exact canonical wire formula shared with Zig)
-__host__ __device__ __forceinline__ uint32_t orbital_blk_mix(uint32_t blk_id, uint32_t idx) noexcept {
+GLIMMER_QSA4M_HD uint32_t orbital_blk_mix(uint32_t blk_id, uint32_t idx) noexcept {
   return rotl32(blk_id * 0x27D4EB2Du + (idx + 1u) * 0x165667B1u, (idx * 7u + 5u) & 31u);
 }
 
-__host__ __device__ __forceinline__ uint32_t compute_orbital_checksum_xor(
+GLIMMER_QSA4M_HD uint32_t compute_orbital_checksum_xor(
     const GlimmerOrbitalForcedBlocks& e) noexcept {
   const uint32_t n = (e.count > static_cast<uint32_t>(kMaxOrbitalForced))
                          ? static_cast<uint32_t>(kMaxOrbitalForced)
@@ -419,6 +464,94 @@ static inline void host_clear_orbital_forced(
     uint64_t                    tier_commit_hash) noexcept {
   (void)host_publish_orbital_forced(entry, slot_id, tier_commit_hash, nullptr, 0u, -1, 0u, 0u);
 }
+
+// =============================================================================
+// 3b. Zero-Embedder Pre-RoPE IR Key Semantic Boundary Cuts (:8086 Opt-In)
+//     Works over Glimmer's NoPE Global L1 keys (`rope_dim = 0`, all 128 dims
+//     in M_IR) to export semantic L1 block cut positions for ORB1 / QSA chunking.
+// =============================================================================
+
+struct IrBoundaryCutResult {
+  std::vector<uint32_t> cut_l1_blks;   // L1 block indices where semantic cuts fired
+  int32_t               n_l1_scanned = 0;
+  int32_t               n_cuts       = 0;
+  bool                  enabled      = false;
+};
+
+// Apply streaming Welford z-score cut rule over precomputed sliding-window cosines
+// `rho_seq[0..n_l1_blks-1]` (e.g., computed on GPU by `k_ir_key_window_cosine_fp16`).
+inline IrBoundaryCutResult detect_ir_boundary_cuts_from_rho(
+    const float*                               rho_seq,
+    int32_t                                    n_l1_blks,
+    const strata::coherence::IrBoundaryConfig& cfg) {
+  IrBoundaryCutResult out{};
+  out.enabled = cfg.enabled;
+  if (!cfg.enabled || rho_seq == nullptr || n_l1_blks <= 0) return out;
+  const int32_t w       = std::max<int32_t>(2, std::min<int32_t>(cfg.window_w, strata::coherence::kMaxIrBoundaryWin));
+  const int32_t min_seg = std::max<int32_t>(4, cfg.min_seg);
+  const int32_t max_seg = std::max<int32_t>(min_seg, cfg.max_seg);
+  const int32_t cap     = 2 * w;
+  int32_t seg_len = 0;
+  int32_t n_obs   = 0;
+  double  mu_rho  = 0.0;
+  double  m2_rho  = 0.0;
+  out.n_l1_scanned = n_l1_blks;
+  for (int32_t t = 0; t < n_l1_blks; ++t) {
+    ++seg_len;
+    bool fire = false;
+    if (t + 1 >= cap && std::isfinite(rho_seq[t])) {
+      const double rho = std::max(-1.0, std::min(1.0, static_cast<double>(rho_seq[t])));
+      const double sigma_prev = (n_obs >= 2)
+          ? std::sqrt(std::max(0.0, m2_rho / static_cast<double>(n_obs - 1)))
+          : 0.0;
+      const double eff_sigma = std::max(sigma_prev, 1.0e-5);
+      const double thresh = mu_rho - static_cast<double>(cfg.z_cut) * eff_sigma;
+      if (seg_len >= max_seg) {
+        fire = true;
+      } else if (seg_len >= min_seg && n_obs >= 4 && rho < thresh) {
+        fire = true;
+      }
+      ++n_obs;
+      const double delta = rho - mu_rho;
+      mu_rho += delta / static_cast<double>(n_obs);
+      const double delta2 = rho - mu_rho;
+      m2_rho += delta * delta2;
+    } else if (seg_len >= max_seg) {
+      fire = true;
+    }
+    if (fire) {
+      out.cut_l1_blks.push_back(static_cast<uint32_t>(t));
+      ++out.n_cuts;
+      seg_len = 0;
+    }
+  }
+  return out;
+}
+
+// Host streaming IR boundary cut detector over NoPE L1 keys [n_l1_blks, head_dim].
+// Returns empty result immediately when `!cfg.enabled` (0-bit diff default OFF!).
+inline IrBoundaryCutResult detect_ir_boundary_cuts_from_l1_f32(
+    const float*                               l1_keys_f32,
+    int32_t                                    n_l1_blks,
+    int32_t                                    head_dim,
+    const strata::coherence::IrBoundaryConfig& cfg) {
+  IrBoundaryCutResult out{};
+  out.enabled = cfg.enabled;
+  if (!cfg.enabled || l1_keys_f32 == nullptr || n_l1_blks <= 0 || head_dim <= 0) return out;
+  strata::coherence::IrBoundaryDetector det{};
+  det.init(cfg, head_dim);
+  out.n_l1_scanned = n_l1_blks;
+  for (int32_t b = 0; b < n_l1_blks; ++b) {
+    const auto dec = det.push(l1_keys_f32 + static_cast<size_t>(b) * static_cast<size_t>(head_dim));
+    if (dec.cut) {
+      out.cut_l1_blks.push_back(static_cast<uint32_t>(b));
+      ++out.n_cuts;
+    }
+  }
+  return out;
+}
+
+#if defined(__CUDACC__)
 
 // RAII C2C coherent ring allocator (0 B GPU VRAM via cudaHostAllocMapped)
 struct GlimmerOrbitalCoherentRing {
@@ -697,8 +830,8 @@ __device__ __forceinline__ bool smem_bsearch_u32(
   return false;
 }
 
-// Warp-level exact bounding-box upper-bound score (+ optional centroid term)
-// 100% coalesced global loads & 0-way SMEM bank conflicts across 32 lanes!
+// Warp-level exact bounding-box upper-bound score (+ optional centroid / IR mean-centered term)
+// 100% coalesced global loads & 0-way SMEM bank conflicts across 32 lanes, 0 B register spills!
 template <int32_t HD>
 __device__ __forceinline__ float warp_score_box_block(
     const __half2 (&s_Q)[kMaxQTileVecs][HD / 2],
@@ -707,14 +840,19 @@ __device__ __forceinline__ float warp_score_box_block(
     const GlimmerQsa4MKey<HD>*     __restrict__ mean_ptr,
     int32_t                        score_mode,
     float                          centroid_weight,
-    int32_t                        lane) noexcept {
+    int32_t                        lane,
+    const GlimmerQsa4MKey<HD>*     __restrict__ d_head_mean_k = nullptr) noexcept {
   constexpr int32_t kHalf2Cols   = HD / 2;
   constexpr int32_t kPerLane     = kHalf2Cols / 32;  // 4 for HD=256, 2 for HD=128
   static_assert((kHalf2Cols % 32) == 0, "HD must be a multiple of 64");
 
   const __half2* __restrict__ p_min = reinterpret_cast<const __half2*>(box_ptr->k_min);
   const __half2* __restrict__ p_max = reinterpret_cast<const __half2*>(box_ptr->k_max);
-  const bool use_mean = (score_mode == kQsa4MScoreBoxPlusCentroid) &&
+  const bool use_ir_centered = (score_mode == kQsa4MScoreIrCenteredBox) &&
+                               (d_head_mean_k != nullptr) &&
+                               (centroid_weight != 0.0f);
+  const bool use_mean = !use_ir_centered &&
+                        (score_mode == kQsa4MScoreBoxPlusCentroid) &&
                         (mean_ptr != nullptr) &&
                         (centroid_weight != 0.0f);
   const __half2* __restrict__ p_mu  = use_mean
@@ -736,7 +874,57 @@ __device__ __forceinline__ float warp_score_box_block(
   }
 
   float best = -1.0e38f;
-  if (!use_mean) {
+  if (use_ir_centered) {
+    // Glimmer global layers are NoPE (all HD=128 dims in M_IR):
+    //   c_tilde_{h,b} = nu(c_{h,b} - mu_h), nu(x) = x / max(||x||_2, 1e-6)
+    // Uses stored mean_ptr if present, else zero-extra-DRAM box midpoint 0.5*(k_min + k_max).
+    const __half2* __restrict__ p_hmu = reinterpret_cast<const __half2*>(d_head_mean_k->k);
+    const __half2* __restrict__ p_bmu = (mean_ptr != nullptr)
+                                            ? reinterpret_cast<const __half2*>(mean_ptr->k)
+                                            : nullptr;
+    float ct_x[kPerLane], ct_y[kPerLane];
+    float n2 = 0.0f;
+    #pragma unroll
+    for (int32_t i = 0; i < kPerLane; ++i) {
+      const int32_t col = lane + i * 32;
+      const float2 fhmu = __half22float2(__ldg(p_hmu + col));
+      float cx, cy;
+      if (p_bmu != nullptr) {
+        const float2 fbmu = __half22float2(__ldg(p_bmu + col));
+        cx = fbmu.x - fhmu.x;
+        cy = fbmu.y - fhmu.y;
+      } else {
+        cx = 0.5f * (mn_x[i] + mx_x[i]) - fhmu.x;
+        cy = 0.5f * (mn_y[i] + mx_y[i]) - fhmu.y;
+      }
+      ct_x[i] = cx;
+      ct_y[i] = cy;
+      n2 = fmaf(cx, cx, fmaf(cy, cy, n2));
+    }
+    const float norm_sq = warp_sum_all(n2);
+    const float inv_n   = 1.0f / fmaxf(sqrtf(fmaxf(norm_sq, 0.0f)), 1.0e-6f);
+    #pragma unroll
+    for (int32_t i = 0; i < kPerLane; ++i) {
+      ct_x[i] *= inv_n;
+      ct_y[i] *= inv_n;
+    }
+    for (int32_t r = 0; r < n_q_vecs; ++r) {
+      float acc_box = 0.0f;
+      float acc_ct  = 0.0f;
+      #pragma unroll
+      for (int32_t i = 0; i < kPerLane; ++i) {
+        const int32_t col = lane + i * 32;
+        const float2 qf   = __half22float2(s_Q[r][col]);
+        acc_box = fmaf(qf.x, (qf.x >= 0.0f) ? mx_x[i] : mn_x[i], acc_box);
+        acc_box = fmaf(qf.y, (qf.y >= 0.0f) ? mx_y[i] : mn_y[i], acc_box);
+        acc_ct  = fmaf(qf.x, ct_x[i], acc_ct);
+        acc_ct  = fmaf(qf.y, ct_y[i], acc_ct);
+      }
+      float r_sc = warp_sum_all(fmaf(centroid_weight, acc_ct, acc_box));
+      if (!isfinite(r_sc)) r_sc = -1.0e30f;
+      best = fmaxf(best, r_sc);
+    }
+  } else if (!use_mean) {
     for (int32_t r = 0; r < n_q_vecs; ++r) {
       float acc = 0.0f;
       #pragma unroll
@@ -779,13 +967,17 @@ __device__ __forceinline__ float warp_score_box_block(
   return isfinite(best) ? best : -1.0e30f;
 }
 
-// Warp-level L1 exact mean-key dot product score (100% coalesced, 0-way SMEM conflicts)
+// Warp-level L1 exact mean-key dot product score (+ optional IR mean-centered term)
+// 100% coalesced, 0-way SMEM conflicts, 0 B register spills!
 template <int32_t HD>
 __device__ __forceinline__ float warp_score_l1_block(
     const __half2 (&s_Q)[kMaxQTileVecs][HD / 2],
     int32_t                        n_q_vecs,
     const GlimmerQsa4MKey<HD>*     __restrict__ key_ptr,
-    int32_t                        lane) noexcept {
+    int32_t                        lane,
+    const GlimmerQsa4MKey<HD>*     __restrict__ d_head_mean_k = nullptr,
+    int32_t                        score_mode = kQsa4MScoreBoxUpper,
+    float                          centroid_weight = 0.0f) noexcept {
   constexpr int32_t kHalf2Cols = HD / 2;
   constexpr int32_t kPerLane   = kHalf2Cols / 32;
 
@@ -799,19 +991,61 @@ __device__ __forceinline__ float warp_score_l1_block(
     ky[i] = fk.y;
   }
 
+  const bool use_ir_centered = (score_mode == kQsa4MScoreIrCenteredBox) &&
+                               (d_head_mean_k != nullptr) &&
+                               (centroid_weight != 0.0f);
   float best = -1.0e38f;
-  for (int32_t r = 0; r < n_q_vecs; ++r) {
-    float acc = 0.0f;
+  if (use_ir_centered) {
+    const __half2* __restrict__ p_hmu = reinterpret_cast<const __half2*>(d_head_mean_k->k);
+    float ct_x[kPerLane], ct_y[kPerLane];
+    float n2 = 0.0f;
     #pragma unroll
     for (int32_t i = 0; i < kPerLane; ++i) {
       const int32_t col = lane + i * 32;
-      const float2 qf   = __half22float2(s_Q[r][col]);
-      acc = fmaf(qf.x, kx[i], acc);
-      acc = fmaf(qf.y, ky[i], acc);
+      const float2 fhmu = __half22float2(__ldg(p_hmu + col));
+      const float cx    = kx[i] - fhmu.x;
+      const float cy    = ky[i] - fhmu.y;
+      ct_x[i] = cx;
+      ct_y[i] = cy;
+      n2 = fmaf(cx, cx, fmaf(cy, cy, n2));
     }
-    acc = warp_sum_all(acc);
-    if (!isfinite(acc)) acc = -1.0e30f;
-    best = fmaxf(best, acc);
+    const float norm_sq = warp_sum_all(n2);
+    const float inv_n   = 1.0f / fmaxf(sqrtf(fmaxf(norm_sq, 0.0f)), 1.0e-6f);
+    #pragma unroll
+    for (int32_t i = 0; i < kPerLane; ++i) {
+      ct_x[i] *= inv_n;
+      ct_y[i] *= inv_n;
+    }
+    for (int32_t r = 0; r < n_q_vecs; ++r) {
+      float acc_raw = 0.0f;
+      float acc_ct  = 0.0f;
+      #pragma unroll
+      for (int32_t i = 0; i < kPerLane; ++i) {
+        const int32_t col = lane + i * 32;
+        const float2 qf   = __half22float2(s_Q[r][col]);
+        acc_raw = fmaf(qf.x, kx[i], acc_raw);
+        acc_raw = fmaf(qf.y, ky[i], acc_raw);
+        acc_ct  = fmaf(qf.x, ct_x[i], acc_ct);
+        acc_ct  = fmaf(qf.y, ct_y[i], acc_ct);
+      }
+      float r_sc = warp_sum_all(fmaf(centroid_weight, acc_ct, acc_raw));
+      if (!isfinite(r_sc)) r_sc = -1.0e30f;
+      best = fmaxf(best, r_sc);
+    }
+  } else {
+    for (int32_t r = 0; r < n_q_vecs; ++r) {
+      float acc = 0.0f;
+      #pragma unroll
+      for (int32_t i = 0; i < kPerLane; ++i) {
+        const int32_t col = lane + i * 32;
+        const float2 qf   = __half22float2(s_Q[r][col]);
+        acc = fmaf(qf.x, kx[i], acc);
+        acc = fmaf(qf.y, ky[i], acc);
+      }
+      acc = warp_sum_all(acc);
+      if (!isfinite(acc)) acc = -1.0e30f;
+      best = fmaxf(best, acc);
+    }
   }
   return isfinite(best) ? best : -1.0e30f;
 }
@@ -1382,6 +1616,56 @@ void k_glimmer_qsa4m_build_l3_summary(
 // Grid:  dim3(num_kv_heads, num_seqs)
 // Block: 256 threads (8 warps)
 // Output:
+// Zero-spill per-(layer, slot, h_kv) running mean-key kernel for IR-Band centered scoring
+// (`STRATA_QSA_IR_BAND=1`, :8086 ONLY; 0 B SMEM, < 20 regs, 0 B register spills!).
+// Grid: dim3(num_kv_heads, n_layers), Block: 128 threads.
+template <int32_t HD = kQsa4MDefaultHeadDim>
+__global__ __launch_bounds__(128, 2)
+void k_glimmer_qsa4m_update_head_mean_k(
+    const GlimmerQsa4MKey<HD>* __restrict__ d_l1_base,
+    size_t                                  l1_slot_stride,
+    size_t                                  l1_layer_stride,
+    size_t                                  l1_head_stride,
+    GlimmerQsa4MKey<HD>*       __restrict__ d_head_mean_base,   // [kNumGlobLayers, max_slots, num_kv_heads]
+    size_t                                  hm_layer_stride,    // max_slots * num_kv_heads
+    int32_t                                 num_kv_heads,
+    int32_t                                 g_idx_beg,
+    int32_t                                 slot_id,
+    const int32_t*             __restrict__ d_pos0,
+    int32_t                                 pos0_host,
+    int32_t                                 append_len,
+    int32_t                                 total_seq_len_opt,
+    int32_t                                 max_l1_blks) {
+  const int32_t h_kv  = static_cast<int32_t>(blockIdx.x);
+  const int32_t g_idx = g_idx_beg + static_cast<int32_t>(blockIdx.y);
+  const int32_t tid   = static_cast<int32_t>(threadIdx.x);
+  if (h_kv >= num_kv_heads || slot_id < 0) return;
+
+  const int32_t pos0    = (d_pos0 != nullptr) ? *d_pos0 : pos0_host;
+  const int32_t seq_len = (total_seq_len_opt > 0) ? total_seq_len_opt : (pos0 + append_len);
+  const int32_t n_l1    = min(max(0, (seq_len + kQsa4ML1Tokens - 1) >> kQsa4ML1Shift), max_l1_blks);
+
+  const GlimmerQsa4MKey<HD>* l1_h =
+      d_l1_base +
+      static_cast<size_t>(g_idx) * l1_layer_stride +
+      static_cast<size_t>(slot_id) * l1_slot_stride +
+      static_cast<size_t>(h_kv) * l1_head_stride;
+  GlimmerQsa4MKey<HD>* out_mu =
+      d_head_mean_base +
+      static_cast<size_t>(g_idx) * hm_layer_stride +
+      static_cast<size_t>(slot_id) * static_cast<size_t>(num_kv_heads) +
+      static_cast<size_t>(h_kv);
+
+  for (int32_t d = tid; d < HD; d += 128) {
+    float acc = 0.0f;
+    for (int32_t b = 0; b < n_l1; ++b) {
+      acc += __half2float(__ldg(&l1_h[b].k[d]));
+    }
+    const float mu = (n_l1 > 0) ? (acc / static_cast<float>(n_l1)) : 0.0f;
+    out_mu->k[d] = __float2half(isfinite(mu) ? mu : 0.0f);
+  }
+}
+
 //   - d_sel_blks[(seq_idx * num_kv_heads + h_kv) * out_cap + 0..cnt-1] (strict uint32_t!)
 //   - d_sel_count[seq_idx * num_kv_heads + h_kv] (-1 on :8085 / below-threshold dense fallback)
 //   - d_meta_out[seq_idx * num_kv_heads + h_kv]  (optional diagnostic telemetry)
@@ -1412,7 +1696,8 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
     int32_t                                        out_cap,
     uint32_t*                         __restrict__ d_sel_blks,       // strict uint32_t!
     int32_t*                          __restrict__ d_sel_count,
-    Qsa4MSelectMeta*                  __restrict__ d_meta_out = nullptr) {
+    Qsa4MSelectMeta*                  __restrict__ d_meta_out = nullptr,
+    const GlimmerQsa4MKey<HD>*        __restrict__ d_head_mean_k = nullptr) {
   static_assert((HD % 64) == 0 && HD <= 256, "HD must be 64, 128, 192, or 256");
 
   detail::pdl_wait_prior();
@@ -1477,6 +1762,7 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
   __shared__ volatile int32_t  s_warp_cnt[8];
   __shared__ volatile int32_t  s_warp_off[8];
   __shared__ volatile int32_t  s_chunk_tot;
+  __shared__ float             s_pr_scratch[16];
 
   // Step 0: Warp 0 reads Grace C2C Orbital Forced Blocks (ld.acquire.sys + un-foldable PTX xor.b32)
   if (warp == 0) {
@@ -1530,12 +1816,19 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
     __syncthreads();
   }
 
-  int32_t n_l3_scanned = 0;
-  int32_t n_l2_scanned = 0;
-  int32_t n_l1_scanned = 0;
-  int32_t n_qsa_k      = 0;
+  int32_t n_l3_scanned   = 0;
+  int32_t n_l2_scanned   = 0;
+  int32_t n_l1_scanned   = 0;
+  int32_t n_qsa_k        = 0;
+  int32_t pr_k_eff_out   = 0;
+  float   pr_support_out = 0.0f;
 
   // Base pointers for this (slot, h_kv)
+  const GlimmerQsa4MKey<HD>* head_mu_h =
+      (d_head_mean_k != nullptr && cfg.enable_ir_centered != 0)
+          ? (d_head_mean_k + static_cast<size_t>(slot) * static_cast<size_t>(cfg.num_kv_heads) +
+             static_cast<size_t>(h_kv))
+          : nullptr;
   const GlimmerQsa4MBox<HD>* l3_box_h =
       d_l3_boxes + static_cast<size_t>(slot) * l3_slot_stride + static_cast<size_t>(h_kv) * l3_head_stride;
   const GlimmerQsa4MKey<HD>* l3_mu_h =
@@ -1583,7 +1876,7 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
                            ? detail::warp_score_box_block<HD>(
                                  s_Q, n_q_vecs_single, &l3_box_h[l3_id],
                                  (l3_mu_h != nullptr) ? &l3_mu_h[l3_id] : nullptr,
-                                 cfg.score_mode, cfg.centroid_weight, lane)
+                                 cfg.score_mode, cfg.centroid_weight, lane, head_mu_h)
                            : -1.0e38f;
             if (!isfinite(sc)) sc = -1.0e30f;
             if (lane == 0) {
@@ -1604,7 +1897,7 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
                              ? detail::warp_score_box_block<HD>(
                                    s_Q, nqv, &l3_box_h[l3_id],
                                    (l3_mu_h != nullptr) ? &l3_mu_h[l3_id] : nullptr,
-                                   cfg.score_mode, cfg.centroid_weight, lane)
+                                   cfg.score_mode, cfg.centroid_weight, lane, head_mu_h)
                              : -1.0e38f;
               if (!isfinite(sc)) sc = -1.0e30f;
               if (lane == 0) {
@@ -1668,7 +1961,7 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
               sc = detail::warp_score_box_block<HD>(
                   s_Q, n_q_vecs_single, &l2_box_h[l2_id],
                   (l2_mu_h != nullptr) ? &l2_mu_h[l2_id] : nullptr,
-                  cfg.score_mode, cfg.centroid_weight, lane);
+                  cfg.score_mode, cfg.centroid_weight, lane, head_mu_h);
               if (!isfinite(sc)) sc = -1.0e30f;
             }
             if (lane == 0) {
@@ -1696,7 +1989,7 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
                 sc = detail::warp_score_box_block<HD>(
                     s_Q, nqv, &l2_box_h[l2_id],
                     (l2_mu_h != nullptr) ? &l2_mu_h[l2_id] : nullptr,
-                    cfg.score_mode, cfg.centroid_weight, lane);
+                    cfg.score_mode, cfg.centroid_weight, lane, head_mu_h);
                 if (!isfinite(sc)) sc = -1.0e30f;
               }
               if (lane == 0) {
@@ -1753,7 +2046,9 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
                                (l1_id <  static_cast<uint32_t>(mid_end));
             float sc = -1.0e38f;
             if (valid && n_q_vecs_single > 0) {
-              sc = detail::warp_score_l1_block<HD>(s_Q, n_q_vecs_single, &l1_key_h[l1_id], lane);
+              sc = detail::warp_score_l1_block<HD>(
+                  s_Q, n_q_vecs_single, &l1_key_h[l1_id], lane,
+                  head_mu_h, cfg.score_mode, cfg.centroid_weight);
               if (!isfinite(sc)) sc = -1.0e30f;
             }
             if (lane == 0) {
@@ -1778,7 +2073,9 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
                                  (l1_id <  static_cast<uint32_t>(mid_end));
               float sc = -1.0e38f;
               if (valid && nqv > 0) {
-                sc = detail::warp_score_l1_block<HD>(s_Q, nqv, &l1_key_h[l1_id], lane);
+                sc = detail::warp_score_l1_block<HD>(
+                    s_Q, nqv, &l1_key_h[l1_id], lane,
+                    head_mu_h, cfg.score_mode, cfg.centroid_weight);
                 if (!isfinite(sc)) sc = -1.0e30f;
               }
               if (lane == 0) {
@@ -1800,6 +2097,23 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
       }
 
       n_qsa_k = min(eff_top_l1, min(total_l1_cands, n_mid_l1));
+
+      // Opt-in :8086 Participation-Ratio Adaptive Top-K (PR_*; 0 B spills, 0 extra DRAM!)
+      if (cfg.enable_pr_topk != 0) {
+        if (n_qsa_k > cfg.pr_k_min) {
+          float pr_val = 0.0f;
+          const int32_t k_eff = strata::coherence::device_detail::block_pr_adaptive_topk_256(
+              s_score, n_qsa_k, n_qsa_k,
+              cfg.pr_tau, cfg.pr_gamma, cfg.pr_k_min,
+              tid, s_pr_scratch, &pr_val);
+          n_qsa_k        = k_eff;
+          pr_k_eff_out   = k_eff;
+          pr_support_out = pr_val;
+        } else {
+          pr_k_eff_out   = n_qsa_k;
+          pr_support_out = static_cast<float>(n_qsa_k);
+        }
+      }
     }
   }
 
@@ -1902,12 +2216,96 @@ void k_glimmer_qsa4m_select_3level_with_orbital(
       m.orbital_status      = s_orb_status;
       m.orbital_seq_seen    = s_orb_seq;
       m.used_dense_fallback = 0;
+      m.pr_k_eff            = pr_k_eff_out;
+      m.pr_support          = pr_support_out;
       d_meta_out[out_row]   = m;
     }
   }
 
   detail::pdl_launch_dependents();
 }
+
+// =============================================================================
+// 6b. GPU Zero-Embedder Pre-RoPE IR Key Semantic Boundary Cut Hook (:8086 Opt-In)
+//     Allocates 0 B VRAM when STRATA_QSA_IR_CUT=0 (default OFF).
+// =============================================================================
+
+template <int32_t HD = kQsa4MDefaultHeadDim>
+struct GlimmerQsa4MIrBoundaryHook {
+  strata::coherence::IrBoundaryConfig cfg{};
+  strata::coherence::IrSubspaceMask   ir_mask{};
+  float*                              d_rho   = nullptr;
+  int32_t                             rho_cap = 0;
+  bool                                armed   = false;
+
+  bool init_from_config(const Qsa4MConfig& qsa_cfg) noexcept {
+    destroy();
+    if (!qsa_cfg.is_superluminal_armed() || qsa_cfg.enable_ir_cut == 0) {
+      return false;
+    }
+    cfg         = strata::coherence::IrBoundaryConfig::from_env();
+    cfg.enabled = true;
+    // Glimmer global layers are full NoPE (rope_dim = 0 => all HD dims in M_IR!)
+    ir_mask     = strata::coherence::build_ir_rope_mask(HD, /*rope_dim=*/0, kQsa4ML1Tokens);
+    armed       = true;
+    return true;
+  }
+
+  void destroy() noexcept {
+    if (d_rho != nullptr) {
+      (void)cudaFree(d_rho);
+      d_rho = nullptr;
+    }
+    rho_cap = 0;
+    armed   = false;
+  }
+
+  ~GlimmerQsa4MIrBoundaryHook() { destroy(); }
+  GlimmerQsa4MIrBoundaryHook() = default;
+  GlimmerQsa4MIrBoundaryHook(const GlimmerQsa4MIrBoundaryHook&) = delete;
+  GlimmerQsa4MIrBoundaryHook& operator=(const GlimmerQsa4MIrBoundaryHook&) = delete;
+
+  // Compute L1 semantic boundary block cuts over contiguous FP16 NoPE L1 keys
+  // `d_l1_keys_h[0..n_l1_blks-1]` via zero-spill `k_ir_key_window_cosine_fp16`.
+  IrBoundaryCutResult compute_cuts_from_l1_gpu(
+      const GlimmerQsa4MKey<HD>* d_l1_keys_h,
+      int32_t                    n_l1_blks,
+      cudaStream_t               stream = nullptr) {
+    IrBoundaryCutResult out{};
+    if (!armed || !cfg.enabled || d_l1_keys_h == nullptr || n_l1_blks <= 0) {
+      return out;
+    }
+    if (n_l1_blks > rho_cap) {
+      if (d_rho != nullptr) {
+        (void)cudaFree(d_rho);
+        d_rho   = nullptr;
+        rho_cap = 0;
+      }
+      if (cudaMalloc(&d_rho, static_cast<size_t>(n_l1_blks) * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return out;
+      }
+      rho_cap = n_l1_blks;
+    }
+    const __half* k_fp16 = reinterpret_cast<const __half*>(d_l1_keys_h);
+    strata::coherence::k_ir_key_window_cosine_fp16
+        <<<static_cast<unsigned>(n_l1_blks), 128u, 0, stream>>>(
+            k_fp16, n_l1_blks, HD, cfg.window_w, ir_mask, d_rho);
+    if (cudaGetLastError() != cudaSuccess) {
+      (void)cudaGetLastError();
+      return out;
+    }
+    std::vector<float> h_rho(static_cast<size_t>(n_l1_blks), 1.0f);
+    if (cudaMemcpyAsync(h_rho.data(), d_rho,
+                        static_cast<size_t>(n_l1_blks) * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return out;
+    }
+    return detect_ir_boundary_cuts_from_rho(h_rho.data(), n_l1_blks, cfg);
+  }
+};
 
 // =============================================================================
 // 7. NVMe O_DIRECT Cold VMM KV Slab Pager (GlimmerNvmeKvPager)
@@ -3016,5 +3414,7 @@ class GlimmerNvmeKvPager {
   std::list<uint64_t>                    hot_lru_;
   std::vector<uint64_t>                  free_disk_slots_;
 };
+
+#endif  // defined(__CUDACC__)
 
 }  // namespace glimmer_qsa4m

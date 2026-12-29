@@ -1024,20 +1024,14 @@ struct GlimmerHandle {
     // cap of 60 silently dropped every later live hit. Honor the full C2C ring (4 sink + 64 local +
     // 128 orbital <= 512 still leaves >= 316 QSA slots). Opt-down via STRATA_QSA4M_MAX_FORCED.
     c.max_forced_orbital = glimmer_qsa4m::kMaxOrbitalForced;
-    auto parse_env_range = [](const char* name, int32_t min_v, int32_t max_v, int32_t& dst) noexcept {
-      if (const char* e = std::getenv(name)) {
-        char* end = nullptr;
-        const long v = std::strtol(e, &end, 10);
-        // Ignore empty / non-numeric / out-of-range values (atoi would silently map garbage -> 0).
-        if (end != e && *end == '\0' && v >= min_v && v <= max_v) {
-          dst = static_cast<int32_t>(v);
-        }
-      }
-    };
-    parse_env_range("STRATA_QSA4M_MAX_FORCED", 0, glimmer_qsa4m::kMaxOrbitalForced, c.max_forced_orbital);
-    parse_env_range("STRATA_QSA4M_TOP_L3", 1, glimmer_qsa4m::kMaxTopL3Cap, c.top_l3);
-    parse_env_range("STRATA_QSA4M_TOP_L2", 1, glimmer_qsa4m::kMaxTopL2Cap, c.top_l2);
-    parse_env_range("STRATA_QSA4M_TOP_L1", 1, glimmer_qsa4m::kMaxTopL1Cap, c.top_l1);
+    c.max_forced_orbital = strata_env_int(
+        "STRATA_QSA4M_MAX_FORCED", c.max_forced_orbital, 0, glimmer_qsa4m::kMaxOrbitalForced);
+    c.top_l3 = strata_env_int("STRATA_QSA4M_TOP_L3", c.top_l3, 1, glimmer_qsa4m::kMaxTopL3Cap);
+    c.top_l2 = strata_env_int("STRATA_QSA4M_TOP_L2", c.top_l2, 1, glimmer_qsa4m::kMaxTopL2Cap);
+    c.top_l1 = strata_env_int("STRATA_QSA4M_TOP_L1", c.top_l1, 1, glimmer_qsa4m::kMaxTopL1Cap);
+    // Opt-in :8086 IR-band centered box scoring, PR_* adaptive Top-K, and IR boundary cuts
+    // (strictly guarded by `c.is_superluminal_armed()`; default OFF = 0-bit diff on :8085!)
+    c.apply_coherence_env_8086();
     if (qsa4m_threshold < 4096) {
       c.sink_blks  = std::max<int32_t>(1, std::min<int32_t>(4, qsa4m_threshold / 64));
       c.local_blks = std::max<int32_t>(1, std::min<int32_t>(64, qsa4m_threshold / 64));

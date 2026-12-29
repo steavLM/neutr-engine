@@ -3900,6 +3900,102 @@ void k_qsa_score_decode_splitk_fp16(
   }
 }
 
+// 1b. [Track D Item #1 + NEW-P1-1] Opt-in Single-Seq IR-Band Partial-RoPE + Mean-Centered Unit-Sphere QSA Scorer
+// Strictly behind STRATA_QSA_IR_BAND=1 (default OFF -> k_qsa_score_decode_splitk_fp16 100% untouched!).
+// Zero extra SMEM/VRAM, zero .local spills; lane-0 __shfl_sync broadcasts for mu_b & inv_cn.
+// Grid: dim3(32, M), Block: 256
+__global__ __launch_bounds__(256)
+void k_qsa_score_decode_ir_band_fp16(
+    const __half* __restrict__ qsa_qrot,    // [M, 4, 128]
+    const __half* __restrict__ qsa_blk_k,   // [max_blks, 128]
+    uint16_t* __restrict__ qsa_scores_u16,  // [M, max_blks]
+    const int32_t* __restrict__ d_pos0,
+    int32_t max_blks,
+    strata::coherence::IrSubspaceMask ir_mask,
+    float centroid_weight) {
+  const int sp = blockIdx.x;
+  const int m = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  const int32_t pos = *d_pos0 + m;
+  const int32_t n_blks = (pos + 1) >> 2;
+  if (n_blks <= kQsaTopkBlks) return;
+
+  const int32_t n_sp = static_cast<int32_t>(gridDim.x);
+  const int32_t chunk = (n_blks + n_sp - 1) / n_sp;
+  const int32_t b_beg = sp * chunk;
+  const int32_t b_end = min(n_blks, b_beg + chunk);
+  if (b_beg >= b_end) return;
+
+  __shared__ __half2 s_q[4][64];
+  {
+    const int h = tid >> 6;
+    const int d2 = tid & 63;
+    s_q[h][d2] = *reinterpret_cast<const __half2*>(qsa_qrot + (static_cast<size_t>(m) * 4 + h) * 128 + (d2 << 1));
+  }
+  __syncthreads();
+
+  const int lane2 = lane << 1;
+  const int d_base = lane << 2;
+  const float m0 = ir_mask.contains(d_base + 0) ? 1.0f : 0.0f;
+  const float m1 = ir_mask.contains(d_base + 1) ? 1.0f : 0.0f;
+  const float m2 = ir_mask.contains(d_base + 2) ? 1.0f : 0.0f;
+  const float m3 = ir_mask.contains(d_base + 3) ? 1.0f : 0.0f;
+  const float inv_n_ir = (ir_mask.n_ir > 0) ? (1.0f / static_cast<float>(ir_mask.n_ir)) : 0.0f;
+
+  const __half2 q0_a = s_q[0][lane2], q0_b = s_q[0][lane2 + 1];
+  const __half2 q1_a = s_q[1][lane2], q1_b = s_q[1][lane2 + 1];
+  const __half2 q2_a = s_q[2][lane2], q2_b = s_q[2][lane2 + 1];
+  const __half2 q3_a = s_q[3][lane2], q3_b = s_q[3][lane2 + 1];
+  const float2 q0fa = __half22float2(q0_a), q0fb = __half22float2(q0_b);
+  const float2 q1fa = __half22float2(q1_a), q1fb = __half22float2(q1_b);
+  const float2 q2fa = __half22float2(q2_a), q2fb = __half22float2(q2_b);
+  const float2 q3fa = __half22float2(q3_a), q3fb = __half22float2(q3_b);
+  uint16_t* sc_row = qsa_scores_u16 + static_cast<size_t>(m) * max_blks;
+
+  for (int b = b_beg + wid; b < b_end; b += 8) {
+    const __half2* kp = reinterpret_cast<const __half2*>(qsa_blk_k + static_cast<size_t>(b) * 128 + (lane2 << 1));
+    const __half2 ka = __ldg(kp);
+    const __half2 kb = __ldg(kp + 1);
+    const float2 kfa = __half22float2(ka);
+    const float2 kfb = __half22float2(kb);
+
+    const float2 f0 = __half22float2(__hfma2(q0_b, kb, __hmul2(q0_a, ka)));
+    const float2 f1 = __half22float2(__hfma2(q1_b, kb, __hmul2(q1_a, ka)));
+    const float2 f2 = __half22float2(__hfma2(q2_b, kb, __hmul2(q2_a, ka)));
+    const float2 f3 = __half22float2(__hfma2(q3_b, kb, __hmul2(q3_a, ka)));
+    const float d0 = warp_reduce_sum(f0.x + f0.y);
+    const float d1 = warp_reduce_sum(f1.x + f1.y);
+    const float d2 = warp_reduce_sum(f2.x + f2.y);
+    const float d3 = warp_reduce_sum(f3.x + f3.y);
+
+    // [NEW-P0-2] Broadcast lane-0 reduced mu_b & inv_cn to all 32 logical warp lanes
+    float mu_b = warp_reduce_sum(kfa.x * m0 + kfa.y * m1 + kfb.x * m2 + kfb.y * m3) * inv_n_ir;
+    mu_b = __shfl_sync(0xFFFFFFFFu, mu_b, 0);
+    const float c0 = (kfa.x - mu_b) * m0;
+    const float c1 = (kfa.y - mu_b) * m1;
+    const float c2 = (kfb.x - mu_b) * m2;
+    const float c3 = (kfb.y - mu_b) * m3;
+    const float cn2 = warp_reduce_sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);
+    float inv_cn = (lane == 0) ? rsqrtf(fmaxf(cn2, 1.0e-12f)) : 0.0f;
+    inv_cn = __shfl_sync(0xFFFFFFFFu, inv_cn, 0);
+    const float u0 = c0 * inv_cn, u1 = c1 * inv_cn, u2 = c2 * inv_cn, u3 = c3 * inv_cn;
+    const float ir0 = warp_reduce_sum(q0fa.x * u0 + q0fa.y * u1 + q0fb.x * u2 + q0fb.y * u3);
+    const float ir1 = warp_reduce_sum(q1fa.x * u0 + q1fa.y * u1 + q1fb.x * u2 + q1fb.y * u3);
+    const float ir2 = warp_reduce_sum(q2fa.x * u0 + q2fa.y * u1 + q2fb.x * u2 + q2fb.y * u3);
+    const float ir3 = warp_reduce_sum(q3fa.x * u0 + q3fa.y * u1 + q3fb.x * u2 + q3fb.y * u3);
+
+    if (lane == 0) {
+      const float sc_base = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+      const float sc_ir   = fmaxf(ir0, 0.0f) + fmaxf(ir1, 0.0f) + fmaxf(ir2, 0.0f) + fmaxf(ir3, 0.0f);
+      const float sc = sc_base + centroid_weight * sc_ir;
+      sc_row[b] = __half_as_ushort(__float2half_rn(fminf(sc, 65504.0f))) & 0x7FFFu;
+    }
+  }
+}
+
 // 2. 16-Token-per-CTA FP16 Tensor-Core Prefill QSA Scorer: Grid dim3((M + 15) / 16, 4), Block 128 (4 warps = 4 Q-heads!)
 __global__ __launch_bounds__(128, 3)
 void k_qsa_score_prefill_tc_fp16(
@@ -4277,9 +4373,13 @@ __global__ __launch_bounds__(256, 1)
 void k_qsa_topk_from_u16_fp16(
     const uint16_t* __restrict__ qsa_scores_u16,  // [M, max_blks]
     int32_t* __restrict__ qsa_sel_blks,           // [M, kQsaTopkBlks]
-    int32_t* __restrict__ qsa_n_sel,              // [M] (-1 => dense causal, else 512)
+    int32_t* __restrict__ qsa_n_sel,              // [M] (-1 => dense causal, else k_eff <= 512)
     const int32_t* __restrict__ d_pos0,
-    int32_t max_blks, int32_t m_off = 0) {
+    int32_t max_blks, int32_t m_off = 0,
+    int32_t pr_enabled = 0,
+    float   pr_tau     = 1.0f,
+    float   pr_gamma   = 1.5f,
+    int32_t pr_k_min   = 32) {
   const int m_loc = blockIdx.x;
   const int m = m_off + m_loc;
   const int tid = threadIdx.x;
@@ -4470,6 +4570,58 @@ void k_qsa_topk_from_u16_fp16(
   }
   __syncthreads();
 
+  int32_t k_eff = kQsaTopkBlks;
+  if (pr_enabled != 0) {
+    // [Track D Item #2 + NEW-P1-1] Reuse dead s_hist/s_wc SMEM (3,136 B <= kQsaHistBytes -> 0 extra SMEM, 0 B spills):
+    float*    s_pr_scores  = reinterpret_cast<float*>(s_hist);
+    uint16_t* s_pr_u16     = reinterpret_cast<uint16_t*>(s_pr_scores + kQsaTopkBlks);
+    float*    s_pr_scratch = reinterpret_cast<float*>(s_pr_scores + kQsaTopkBlks + 256);
+    auto u16_to_f32_pr = [](uint16_t u) -> float {
+      __half h;
+      memcpy(&h, &u, sizeof(h));
+      return __half2float(h);
+    };
+    const int32_t b0_id = s_sel[tid];
+    const int32_t b1_id = s_sel[tid + 256];
+    const uint16_t u0 = (b0_id >= 0 && b0_id < n_blks) ? __ldg(sc_row + b0_id) : 0u;
+    const uint16_t u1 = (b1_id >= 0 && b1_id < n_blks) ? __ldg(sc_row + b1_id) : 0u;
+    s_pr_u16[tid]          = u0;
+    s_pr_u16[tid + 256]    = u1;
+    s_pr_scores[tid]       = u16_to_f32_pr(u0);
+    s_pr_scores[tid + 256] = u16_to_f32_pr(u1);
+    __syncthreads();
+
+    k_eff = strata::coherence::device_detail::block_pr_adaptive_topk_256(
+        s_pr_scores, kQsaTopkBlks, kQsaTopkBlks, pr_tau, pr_gamma, pr_k_min, tid, s_pr_scratch);
+    __syncthreads();
+
+    if (k_eff < kQsaTopkBlks) {
+      // Bitonic sort (s_pr_u16, s_sel) in DESCENDING score order (tie-break smaller block ID)
+      // so s_sel[0..k_eff-1] retains the EXACT top k_eff highest-scoring blocks!
+      for (int k = 2; k <= kQsaTopkBlks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+          const int mask = j - 1;
+          const int i = ((tid & ~mask) << 1) | (tid & mask);
+          const int ixj = i | j;
+          const bool asc = ((i & k) == 0);
+          const uint16_t ua = s_pr_u16[i];
+          const uint16_t ub = s_pr_u16[ixj];
+          const int32_t  ba = s_sel[i];
+          const int32_t  bb = s_sel[ixj];
+          const bool a_after_b = (ua < ub) || (ua == ub && ba > bb);
+          if (a_after_b == asc) {
+            s_pr_u16[i] = ub; s_pr_u16[ixj] = ua;
+            s_sel[i]    = bb; s_sel[ixj]    = ba;
+          }
+          __syncthreads();
+        }
+      }
+      if (tid >= k_eff)       s_sel[tid]       = 0x7FFFFFFF;
+      if (tid + 256 >= k_eff) s_sel[tid + 256] = 0x7FFFFFFF;
+      __syncthreads();
+    }
+  }
+
   // Ascending 512-element bitonic sort in SMEM
   for (int k = 2; k <= kQsaTopkBlks; k <<= 1) {
     for (int j = k >> 1; j > 0; j >>= 1) {
@@ -4484,9 +4636,9 @@ void k_qsa_topk_from_u16_fp16(
   }
 
   int32_t* dst = qsa_sel_blks + static_cast<size_t>(m) * kQsaTopkBlks;
-  dst[tid] = s_sel[tid];
-  dst[tid + 256] = s_sel[tid + 256];
-  if (tid == 0) qsa_n_sel[m] = kQsaTopkBlks;
+  dst[tid]       = (tid < k_eff) ? s_sel[tid] : -1;
+  dst[tid + 256] = (tid + 256 < k_eff) ? s_sel[tid + 256] : -1;
+  if (tid == 0) qsa_n_sel[m] = k_eff;
 }
 
 // 3b. Wave V13.4-B Group-Shared Max-Pooled 15-bit uint16_t Top-512 Selection + Ascending Bitonic Sort!
@@ -11178,13 +11330,129 @@ void k_qsa_score_decode_multitok_batch_seqs_fp16(
   }
 }
 
+// [Track D Item #1] Opt-in IR-Band Partial-RoPE + Mean-Centered Unit-Sphere QSA Scorer
+// Strictly behind STRATA_QSA_IR_BAND=1 (default OFF -> baseline splitk/multitok kernels 100% untouched!).
+// Zero extra VRAM, zero extra SMEM, zero .local register spills (flat scalar warp reductions).
+// Grid: dim3(n_sp, M), Block: 256
+__global__ __launch_bounds__(256)
+void k_qsa_score_decode_ir_band_batch_seqs_fp16(
+    const __half* __restrict__ qsa_qrot,     // [M, 4, 128]
+    const __half* __restrict__ b_qsa_blk_k,  // [cap, n_full, max_blks, 128]
+    uint16_t* __restrict__ qsa_scores_u16,   // [M, max_blks]
+    int32_t n_full, int32_t fi, int32_t max_blks,
+    const int32_t* __restrict__ d_pos_b,
+    const int32_t* __restrict__ d_slot_ids,
+    int32_t S,
+    const int32_t* __restrict__ d_tok_bi,
+    const int32_t* __restrict__ d_tok_s,
+    strata::coherence::IrSubspaceMask ir_mask,
+    float centroid_weight,
+    const int32_t* __restrict__ d_tree_alt_start = nullptr) {
+  const int sp = blockIdx.x;
+  const int m = blockIdx.y;
+  const int bi = d_tok_bi ? d_tok_bi[m] : ((S > 1) ? (m / S) : m);
+  if (bi < 0) return;
+  const int s = d_tok_s ? d_tok_s[m] : ((S > 1) ? (m - bi * S) : 0);
+  const int slot = d_slot_ids ? d_slot_ids[bi] : bi;
+  if (slot < 0) return;
+  const int32_t pos0 = d_pos_b[bi];
+  int32_t blk_lim_pos = pos0 + s;
+  if (d_tree_alt_start != nullptr && bi == 0) {
+    int32_t tas = 0, alt_parent = 0;
+    if (st_tree_slot_branch(*d_tree_alt_start, s, &tas, &alt_parent)) blk_lim_pos = pos0 + alt_parent;
+  }
+  const int32_t n_blks = (blk_lim_pos + 1) >> 2;
+  if (n_blks <= kQsaTopkBlks) return;
+
+  const int32_t n_sp = static_cast<int32_t>(gridDim.x);
+  const int32_t chunk = (n_blks + n_sp - 1) / n_sp;
+  const int32_t b_beg = sp * chunk;
+  const int32_t b_end = min(n_blks, b_beg + chunk);
+  if (b_beg >= b_end) return;
+
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ __half2 s_q[4][64];
+  {
+    const int h = tid >> 6;
+    const int d2 = tid & 63;
+    s_q[h][d2] = *reinterpret_cast<const __half2*>(qsa_qrot + (static_cast<size_t>(m) * 4 + h) * 128 + (d2 << 1));
+  }
+  __syncthreads();
+
+  const int lane2 = lane << 1;
+  const int d_base = lane << 2;
+  const float m0 = ir_mask.contains(d_base + 0) ? 1.0f : 0.0f;
+  const float m1 = ir_mask.contains(d_base + 1) ? 1.0f : 0.0f;
+  const float m2 = ir_mask.contains(d_base + 2) ? 1.0f : 0.0f;
+  const float m3 = ir_mask.contains(d_base + 3) ? 1.0f : 0.0f;
+  const float inv_n_ir = (ir_mask.n_ir > 0) ? (1.0f / static_cast<float>(ir_mask.n_ir)) : 0.0f;
+
+  const __half2 q0_a = s_q[0][lane2], q0_b = s_q[0][lane2 + 1];
+  const __half2 q1_a = s_q[1][lane2], q1_b = s_q[1][lane2 + 1];
+  const __half2 q2_a = s_q[2][lane2], q2_b = s_q[2][lane2 + 1];
+  const __half2 q3_a = s_q[3][lane2], q3_b = s_q[3][lane2 + 1];
+  const float2 q0fa = __half22float2(q0_a), q0fb = __half22float2(q0_b);
+  const float2 q1fa = __half22float2(q1_a), q1fb = __half22float2(q1_b);
+  const float2 q2fa = __half22float2(q2_a), q2fb = __half22float2(q2_b);
+  const float2 q3fa = __half22float2(q3_a), q3fb = __half22float2(q3_b);
+
+  const __half* blk_sl = b_qsa_blk_k + (static_cast<size_t>(slot) * n_full + fi) * max_blks * 128;
+  uint16_t* sc_row = qsa_scores_u16 + static_cast<size_t>(m) * max_blks;
+
+  for (int b = b_beg + wid; b < b_end; b += 8) {
+    const __half2* kp = reinterpret_cast<const __half2*>(blk_sl + static_cast<size_t>(b) * 128 + (lane2 << 1));
+    const __half2 ka = __ldg(kp);
+    const __half2 kb = __ldg(kp + 1);
+    const float2 kfa = __half22float2(ka);
+    const float2 kfb = __half22float2(kb);
+
+    // Baseline full dot across 4 QSA heads
+    const float2 f0 = __half22float2(__hfma2(q0_b, kb, __hmul2(q0_a, ka)));
+    const float2 f1 = __half22float2(__hfma2(q1_b, kb, __hmul2(q1_a, ka)));
+    const float2 f2 = __half22float2(__hfma2(q2_b, kb, __hmul2(q2_a, ka)));
+    const float2 f3 = __half22float2(__hfma2(q3_b, kb, __hmul2(q3_a, ka)));
+    const float d0 = warp_reduce_sum(f0.x + f0.y);
+    const float d1 = warp_reduce_sum(f1.x + f1.y);
+    const float d2 = warp_reduce_sum(f2.x + f2.y);
+    const float d3 = warp_reduce_sum(f3.x + f3.y);
+
+    // Mean-centered unit-sphere IR-band centroid contribution on M_IR (0 extra SMEM / 0 spills)
+    // [NEW-P0-2] Broadcast lane-0 reduced mu_b & inv_cn to all 32 logical warp lanes
+    float mu_b = warp_reduce_sum(kfa.x * m0 + kfa.y * m1 + kfb.x * m2 + kfb.y * m3) * inv_n_ir;
+    mu_b = __shfl_sync(0xFFFFFFFFu, mu_b, 0);
+    const float c0 = (kfa.x - mu_b) * m0;
+    const float c1 = (kfa.y - mu_b) * m1;
+    const float c2 = (kfb.x - mu_b) * m2;
+    const float c3 = (kfb.y - mu_b) * m3;
+    const float cn2 = warp_reduce_sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);
+    float inv_cn = (lane == 0) ? rsqrtf(fmaxf(cn2, 1.0e-12f)) : 0.0f;
+    inv_cn = __shfl_sync(0xFFFFFFFFu, inv_cn, 0);
+    const float u0 = c0 * inv_cn, u1 = c1 * inv_cn, u2 = c2 * inv_cn, u3 = c3 * inv_cn;
+    const float ir0 = warp_reduce_sum(q0fa.x * u0 + q0fa.y * u1 + q0fb.x * u2 + q0fb.y * u3);
+    const float ir1 = warp_reduce_sum(q1fa.x * u0 + q1fa.y * u1 + q1fb.x * u2 + q1fb.y * u3);
+    const float ir2 = warp_reduce_sum(q2fa.x * u0 + q2fa.y * u1 + q2fb.x * u2 + q2fb.y * u3);
+    const float ir3 = warp_reduce_sum(q3fa.x * u0 + q3fa.y * u1 + q3fb.x * u2 + q3fb.y * u3);
+
+    if (lane == 0) {
+      const float sc_base = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+      const float sc_ir   = fmaxf(ir0, 0.0f) + fmaxf(ir1, 0.0f) + fmaxf(ir2, 0.0f) + fmaxf(ir3, 0.0f);
+      const float sc = sc_base + centroid_weight * sc_ir;
+      sc_row[b] = __half_as_ushort(__float2half_rn(fminf(sc, 65504.0f))) & 0x7FFFu;
+    }
+  }
+}
+
 // Batched Phase 3b: Exact 15-bit uint16_t Top-512 Selection + Ascending Bitonic Sort per token m
+// Optional [Track D Item #2] Participation-Ratio Adaptive Top-K (pr_enabled != 0, default 0 = 0-bit diff!)
 // Grid: dim3(M, 1), Block: 256, Dynamic SMEM: kQsaTopkSmemBytes (71,744 B)
 __global__ __launch_bounds__(256, 1)
 void k_qsa_topk_from_u16_batch_seqs_fp16(
     const uint16_t* __restrict__ qsa_scores_u16,  // [M, max_blks]
     int32_t* __restrict__ qsa_sel_blks,           // [M, kQsaTopkBlks]
-    int32_t* __restrict__ qsa_n_sel,              // [M] (-1 => dense causal, else 512)
+    int32_t* __restrict__ qsa_n_sel,              // [M] (-1 => dense causal, else k_eff <= 512)
     const int32_t* __restrict__ d_pos_b,
     const int32_t* __restrict__ d_slot_ids,
     int32_t S,
@@ -11195,7 +11463,11 @@ void k_qsa_topk_from_u16_batch_seqs_fp16(
     const uint8_t* __restrict__ ph_exact_mask = nullptr,
     uint32_t* __restrict__ ph_unexact_hits = nullptr,
     int32_t ph_lazy_slots = 0,
-    int32_t ph_mask_stride = 0) {
+    int32_t ph_mask_stride = 0,
+    int32_t pr_enabled = 0,
+    float   pr_tau     = 1.0f,
+    float   pr_gamma   = 1.5f,
+    int32_t pr_k_min   = 32) {
   const int m = blockIdx.x;
   const int tid = threadIdx.x;
   const int bi = d_tok_bi ? d_tok_bi[m] : ((S > 1) ? (m / S) : m);
@@ -11325,6 +11597,58 @@ void k_qsa_topk_from_u16_batch_seqs_fp16(
   }
   __syncthreads();
 
+  int32_t k_eff = kQsaTopkBlks;
+  if (pr_enabled != 0) {
+    // [Track D Item #2] Reuse dead s_hist SMEM (3,136 B <= kQsaHistBytes -> 0 extra SMEM, 0 B spills):
+    float*    s_pr_scores  = reinterpret_cast<float*>(s_hist);
+    uint16_t* s_pr_u16     = reinterpret_cast<uint16_t*>(s_pr_scores + kQsaTopkBlks);
+    float*    s_pr_scratch = reinterpret_cast<float*>(s_pr_scores + kQsaTopkBlks + 256);
+    auto u16_to_f32_pr = [](uint16_t u) -> float {
+      __half h;
+      memcpy(&h, &u, sizeof(h));
+      return __half2float(h);
+    };
+    const int32_t b0_id = s_sel[tid];
+    const int32_t b1_id = s_sel[tid + 256];
+    const uint16_t u0 = (b0_id >= 0 && b0_id < n_blks) ? __ldg(sc_row + b0_id) : 0u;
+    const uint16_t u1 = (b1_id >= 0 && b1_id < n_blks) ? __ldg(sc_row + b1_id) : 0u;
+    s_pr_u16[tid]          = u0;
+    s_pr_u16[tid + 256]    = u1;
+    s_pr_scores[tid]       = u16_to_f32_pr(u0);
+    s_pr_scores[tid + 256] = u16_to_f32_pr(u1);
+    __syncthreads();
+
+    k_eff = strata::coherence::device_detail::block_pr_adaptive_topk_256(
+        s_pr_scores, kQsaTopkBlks, kQsaTopkBlks, pr_tau, pr_gamma, pr_k_min, tid, s_pr_scratch);
+    __syncthreads();
+
+    if (k_eff < kQsaTopkBlks) {
+      // Bitonic sort (s_pr_u16, s_sel) in DESCENDING score order (tie-break smaller block ID)
+      // so s_sel[0..k_eff-1] retains the EXACT top k_eff highest-scoring blocks!
+      for (int k = 2; k <= kQsaTopkBlks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+          const int mask = j - 1;
+          const int i = ((tid & ~mask) << 1) | (tid & mask);
+          const int ixj = i | j;
+          const bool asc = ((i & k) == 0);
+          const uint16_t ua = s_pr_u16[i];
+          const uint16_t ub = s_pr_u16[ixj];
+          const int32_t  ba = s_sel[i];
+          const int32_t  bb = s_sel[ixj];
+          const bool a_after_b = (ua < ub) || (ua == ub && ba > bb);
+          if (a_after_b == asc) {
+            s_pr_u16[i] = ub; s_pr_u16[ixj] = ua;
+            s_sel[i]    = bb; s_sel[ixj]    = ba;
+          }
+          __syncthreads();
+        }
+      }
+      if (tid >= k_eff)       s_sel[tid]       = 0x7FFFFFFF;
+      if (tid + 256 >= k_eff) s_sel[tid + 256] = 0x7FFFFFFF;
+      __syncthreads();
+    }
+  }
+
   for (int k = 2; k <= kQsaTopkBlks; k <<= 1) {
     for (int j = k >> 1; j > 0; j >>= 1) {
       const int mask = j - 1;
@@ -11341,19 +11665,19 @@ void k_qsa_topk_from_u16_batch_seqs_fp16(
   int32_t* dst = qsa_sel_blks + static_cast<size_t>(m) * kQsaTopkBlks;
   const int32_t b0_sel = s_sel[tid];
   const int32_t b1_sel = s_sel[tid + 256];
-  dst[tid] = b0_sel;
-  dst[tid + 256] = b1_sel;
+  dst[tid]       = (tid < k_eff) ? b0_sel : -1;
+  dst[tid + 256] = (tid + 256 < k_eff) ? b1_sel : -1;
   if (ph_exact_mask != nullptr && ph_unexact_hits != nullptr &&
       slot < ph_lazy_slots && ph_mask_stride > 0) {
     const size_t base_m = static_cast<size_t>(slot) * static_cast<size_t>(ph_mask_stride);
-    if (b0_sel >= 0 && b0_sel < ph_mask_stride && __ldg(ph_exact_mask + base_m + b0_sel) == 0u) {
+    if (tid < k_eff && b0_sel >= 0 && b0_sel < ph_mask_stride && __ldg(ph_exact_mask + base_m + b0_sel) == 0u) {
       atomicAdd(ph_unexact_hits + base_m + b0_sel, 1u);
     }
-    if (b1_sel >= 0 && b1_sel < ph_mask_stride && __ldg(ph_exact_mask + base_m + b1_sel) == 0u) {
+    if (tid + 256 < k_eff && b1_sel >= 0 && b1_sel < ph_mask_stride && __ldg(ph_exact_mask + base_m + b1_sel) == 0u) {
       atomicAdd(ph_unexact_hits + base_m + b1_sel, 1u);
     }
   }
-  if (tid == 0) qsa_n_sel[m] = kQsaTopkBlks;
+  if (tid == 0) qsa_n_sel[m] = k_eff;
 }
 
 

@@ -935,6 +935,37 @@ Total: **22** variable(s). All opt-in (`default OFF` unless enabled via parent m
 | `GLIMMER_HYPERPREFILL_MULTIQ32` | `0 (off)` | `lossless` | 1 | `engines/glimmer/glimmer_config.h:726` | Glimmer Hyper-Prefill Path 1 (`0.000000 KL`, `:8085` and `:8086`): `MultiQ-32` (`32 Q/CTA`) Global NoPE FlashAttention-2 prefill reducing Global KV DRAM reads `8x` |
 | `GLIMMER_HYPERPREFILL_QSA4M` | `0 (off)` | `experimental` | 1 | `engines/glimmer/glimmer_config.h:727` | Glimmer Hyper-Prefill Path 2 (`:8086` only): Centroid-Radius Cauchy-Schwarz mass-certified `QSA-4M` sparse Global NoPE prefill |
 
+## V17 IR Coherence & Attention Monitor Runtime Keys
+
+Total: **24** variable(s). All opt-in (`default OFF`); strictly blocked on `:8085` lossless / deterministic tiers (`0`-bit diff when OFF).
+
+| Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
+|---|---|---|---:|---|---|
+| `STRATA_QSA_IR_BAND` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:93` | Enables Infrared-Band pre-RoPE subspace (`M_IR`) + per-head mean-centered block centroids + exact min/max envelope scoring in QSA / QSA-4M (`:8086` only) |
+| `STRATA_QSA_IR_CENTROID_W` | `0.5` (`0.0..8.0`) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:98` | Blend weight applied to the mean-centered normalized centroid dot product when `STRATA_QSA_IR_BAND=1` |
+| `STRATA_QSA_PR_TOPK` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:223` | Enables `O(K)` Participation-Ratio adaptive Top-K (`PR_*`) dynamic sparse KV block budget in Glimmer QSA-4M / Hyper-Prefill and Qwen4 QSA (`:8086` only) |
+| `STRATA_QSA_PR_TAU` | `1.0` (`0.05..16.0`) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:224` | Softmax temperature multiplier (`tau * sigma`) for `PR_*` effective support computation |
+| `STRATA_QSA_PR_GAMMA` | `1.5` (`0.5..8.0`) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:225` | Safety multiplier `ceil(gamma * PR_*)` converting effective support to retained middle block count `k_eff` |
+| `STRATA_QSA_PR_KMIN` | `16` (`1..1024`; `32` Qwen) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:226` | Minimum retained middle block count floor under `STRATA_QSA_PR_TOPK=1` |
+| `STRATA_QSA_IR_CUT` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:405` | Enables zero-embedder sliding-window pre-RoPE IR-key cosine semantic boundary detection on GPU QSA/QSA-4M streams (`:8086` only) |
+| `STRATA_QSA_IR_CUT_W` | `16` (`2..128`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:406` | Sliding half-window length `w` (tokens/blocks) for GPU IR-key cosine `cos(K_{t-2w:t-w}, K_{t-w:t})` |
+| `STRATA_QSA_IR_CUT_MIN_SEG` | `64` (`4..65536`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:407` | Minimum segment length before an online Welford cosine drop can trigger a semantic cut |
+| `STRATA_QSA_IR_CUT_MAX_SEG` | `1024` (`min_seg..262144`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:408` | Maximum segment length before a forced cap cut is emitted |
+| `STRATA_QSA_IR_CUT_Z` | `1.5` (`0.1..8.0`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:409` | Welford z-score drop threshold `rho_t < mu_{t-1} - z_c * sigma_{t-1}` for GPU IR boundary cuts |
+| `STRATA_ORB1_IR_CUT` | `0 (off)` | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:91` | Enables zero-embedder IR semantic boundary splitting for `:8086` `ORB1` Era Compaction (`era_chronicle.orb1`) and live-tail chunking |
+| `STRATA_ORB1_IR_CUT_W` | `16` (`1..256`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:92` | Sliding half-window width `w` for Zig `ORB1` IR semantic boundary detection |
+| `STRATA_ORB1_IR_CUT_MIN_SEG` | `64` (`1..65536`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:93` | Minimum segment length for Zig `ORB1` IR semantic boundary cuts |
+| `STRATA_ORB1_IR_CUT_MAX_SEG` | `1024` (`min_seg..65536`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:94` | Maximum segment length before a forced cut in Zig `ORB1` IR semantic boundary detection |
+| `STRATA_ORB1_IR_CUT_Z` | `1.5` (`0.1..10.0`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:95` | Welford z-score drop threshold `z_c` for Zig `ORB1` IR semantic boundary detection |
+| `STRATA_HYPERLOOP_ATTN_MONITOR` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:604` | Enables training-free robust Median/MAD attention `Lock` vs. `Mirror` monitor feeding Qwen4 `STRATA_HYPERLOOP=1` depth escalation (`:8086` only) |
+| `STRATA_ATTN_LOCK_Z_THRESH` | `2.0` (`0.25..10.0`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:605` | Robust z-score excess floor `P_u` required for isolated attention `Lock` classification |
+| `STRATA_ATTN_LOCK_R_MIN` | `0.08` (`0.01..0.99`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:606` | Minimum peak isolation ratio `s_u = (P_u - D_u) / P_u` required for attention `Lock` |
+| `STRATA_ATTN_LOCK_M_COH` | `0.20` (`0.01..0.99`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:607` | Minimum top-1 vs. top-2 excess coherence margin `M_2` required for attention `Lock` |
+| `STRATA_ATTN_LOCK_PR_MAX` | `6.0` (`1.1..64.0`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:608` | Maximum effective support `PR_*(e)` for sharp attention `Lock` |
+| `STRATA_ATTN_LOCK_PEAK_PAD` | `2` (`0..16`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:611` | Block neighborhood radius excluded around dominant peak `j_u` when computing distractor ceiling `D_u` |
+| `STRATA_ATTN_MIRROR_M3_MIN` | `0.15` (`0.01..0.99`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:609` | Minimum forward/reverse geometric-mean dominance ratio `M_3` for `Mirror` echo detection |
+| `STRATA_ATTN_MIRROR_SYM_TH` | `0.68` (`0.10..0.999`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:610` | Normalized forward/reverse geometric symmetry floor triggering `Mirror` depth escalation |
+
 ## Indirect / Table-Driven Keys (Not Literal in `getenv`)
 
 These 5 variables appear as string constants/tables passed indirectly to `getenv` / `std.posix.getenv` rather than literal arguments:

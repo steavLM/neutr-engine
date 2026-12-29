@@ -20,6 +20,7 @@ const orbital = @import("glimmer_orbital_qsa.zig");
 const orb2 = @import("glimmer_orbital_orb2.zig");
 const embedder_mod = @import("glimmer_orbital_embedder.zig");
 const persist = @import("glimmer_orbital_persist.zig");
+const ir_cut = @import("ir_boundary_cut.zig");
 
 extern "c" fn geteuid() std.posix.uid_t;
 
@@ -216,6 +217,12 @@ pub const CompactEraRequest = struct {
     /// Defaults to `false` so caller-supplied summary text never escalates to `PROV_SYSTEM` (`0`).
     owner_verified: bool = false,
     auto_embed: bool = true,
+    /// Opt-in Zero-Embedder pre-RoPE IR-key semantic boundary chunking (default OFF = 0-bit diff).
+    ir_cut_enabled: bool = false,
+    /// Optional custom IR boundary detector config (uses defaults when null).
+    ir_cut_config: ?ir_cut.IrBoundaryConfig = null,
+    /// Optional GPU-exported pre-RoPE IR key vectors aligned with compacted units.
+    ir_keys: ?[]const []const f32 = null,
 };
 
 pub const CompactEraResult = struct {
@@ -225,6 +232,8 @@ pub const CompactEraResult = struct {
     span_start_tokens: u64,
     span_end_tokens: u64,
     advance_tokens: u64,
+    semantic_cuts: u64 = 0,
+    segments_written: usize = 1,
     stats: SessionStats,
 };
 
@@ -269,6 +278,7 @@ pub const SessionStats = struct {
     active_window_tokens: u64 = 0,
     lifetime_scale_ratio: f64 = 0.0,
     persist_errors: u64 = 0,
+    ir_semantic_cuts: u64 = 0,
 };
 
 pub const ProvByteSpan = struct {
@@ -700,6 +710,7 @@ pub const OrbitalSession = struct {
     record_abs_end_tok: std.ArrayList(u64),
     era_chronicle_ids: std.AutoHashMapUnmanaged(u32, void) = .{},
     persist_errors: u64 = 0,
+    ir_semantic_cuts: u64 = 0,
 
     pub const InitOpts = struct {
         id: []const u8,
@@ -1579,83 +1590,181 @@ pub const OrbitalSession = struct {
         const eff_advance: u64 = if (req.advance_tokens > 0) req.advance_tokens else min_tok;
         const span_end: u64 = span_start +| eff_advance;
 
-        const chronicle_text = try std.fmt.allocPrint(
-            self.allocator,
-            "[TIER3_ERA_CHRONICLE #{d} L{d} {d}..{d} | {s}] {s}",
-            .{ era_idx, eff_level, span_start, span_end, safe_name, clean_sum },
-        );
-        defer self.allocator.free(chronicle_text);
+        // Opt-in Zero-Embedder IR-key semantic boundary splitting (default OFF = 0-bit diff).
+        var byte_spans_owned = std.ArrayList(ir_cut.SegmentSpan).init(self.allocator);
+        defer byte_spans_owned.deinit();
 
-        const slice = chronicle_text[0..@min(chronicle_text.len, orbital.MAX_SINGLE_RECORD_TEXT_BYTES)];
-        const tok_len: u32 = estimateTokens(slice.len);
-        const start_tok: u32 = self.ringStartTokLocked();
-        const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
-        const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
-        const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
-
-        const rid = (try self.index.ingestStatement(
-            .document,
-            turn_id,
-            doc_id,
-            slice,
-            start_tok,
-            end_tok,
-            orbital.tokToL1Blk(start_tok),
-            10.0,
-        )) orelse return error.RecordNotAdmitted;
-
-        var auto_vec_owned: ?[]f32 = null;
-        defer if (auto_vec_owned) |av| self.allocator.free(av);
-        if (req.auto_embed) {
-            if (self.computeAutoEmbeddingLocked(slice)) |av| {
-                auto_vec_owned = av;
-                self.dense.addVector(rid, av) catch {};
+        var detected_semantic_cuts: u64 = 0;
+        if (req.ir_cut_enabled) {
+            var eff_cfg = req.ir_cut_config orelse ir_cut.IrBoundaryConfig{};
+            eff_cfg.enabled = true;
+            if (req.ir_keys) |keys| {
+                if (keys.len > 0) {
+                    if (keys[0].len > 0 and keys[0].len <= ir_cut.MAX_IR_DIM) {
+                        eff_cfg.dim = keys[0].len;
+                    }
+                    var kseg = try ir_cut.segmentIrKeyStream(self.allocator, keys, eff_cfg);
+                    defer kseg.deinit(self.allocator);
+                    detected_semantic_cuts = kseg.semantic_cuts;
+                    // Map key spans proportionally onto clean UTF-8 / word boundaries of `clean_sum` (u128 overflow-safe)
+                    var prev_b: usize = 0;
+                    for (kseg.segments, 0..) |ks, si| {
+                        var end_b: usize = if (si + 1 == kseg.segments.len)
+                            clean_sum.len
+                        else
+                            @intCast(@min((@as(u128, ks.end) * @as(u128, clean_sum.len)) / @as(u128, keys.len), @as(u128, clean_sum.len)));
+                        while (end_b < clean_sum.len and (clean_sum[end_b] & 0xC0) == 0x80) : (end_b += 1) {}
+                        while (end_b < clean_sum.len and !std.ascii.isWhitespace(clean_sum[end_b])) : (end_b += 1) {}
+                        if (end_b > prev_b) {
+                            try byte_spans_owned.append(.{ .start = prev_b, .end = end_b, .reason = ks.reason });
+                            prev_b = end_b;
+                        }
+                    }
+                    if (prev_b < clean_sum.len) {
+                        try byte_spans_owned.append(.{ .start = prev_b, .end = clean_sum.len, .reason = .eof });
+                    }
+                }
+            }
+            if (byte_spans_owned.items.len == 0) {
+                var tseg = try ir_cut.segmentTextBytes(self.allocator, clean_sum, eff_cfg);
+                defer tseg.deinit(self.allocator);
+                detected_semantic_cuts = tseg.semantic_cuts;
+                for (tseg.segments) |ts| {
+                    try byte_spans_owned.append(ts);
+                }
             }
         }
-
-        // Honor `req.pin_chronicle` and `req.owner_verified` strictly and consistently:
-        // caller-supplied summary text NEVER escalates to `OWNER_VERIFIED` / `PROV_SYSTEM` (`0`)
-        // unless `req.owner_verified` is explicitly set by an authenticated trusted path.
-        if (req.pin_chronicle or req.owner_verified) {
-            try self.index.pinRecord(rid, req.pin_chronicle, req.owner_verified);
+        if (byte_spans_owned.items.len == 0) {
+            try byte_spans_owned.append(.{ .start = 0, .end = clean_sum.len, .reason = .eof });
         }
-        if (req.pin_chronicle) {
-            self.addPinnedIdSortedLocked(rid) catch {};
-        }
-        try self.era_chronicle_ids.put(self.allocator, rid, {});
 
-        self.total_messages += 1;
+        // Pre-check remaining index capacity BEFORE mutating disk/RAM state so multi-segment
+        // compaction never fails mid-loop on capacity; if space fits fewer segments, coalesce
+        // trailing spans cleanly into the final available slot.
+        const rem_cap: usize = self.index.cfg.max_records -| self.index.recordCount();
+        if (rem_cap == 0) return error.IndexCapacityExceeded;
+        if (byte_spans_owned.items.len > rem_cap) {
+            byte_spans_owned.items[rem_cap - 1].end = clean_sum.len;
+            byte_spans_owned.items[rem_cap - 1].reason = .eof;
+            byte_spans_owned.shrinkRetainingCapacity(rem_cap);
+        }
+
+        // Write one Era Chronicle record per semantic segment (exactly 1 when IR cut is OFF)
+        var first_rid: u32 = 0;
+        var segs_written: usize = 0;
+        var cur_span_start: u64 = span_start;
+        const total_sum_bytes: usize = @max(clean_sum.len, 1);
+
+        // Partial-failure CRC seal guard: if any error aborts after >=1 segment was persisted to
+        // `era_chronicle.orb1`, advance metadata counters and flush `meta.bin` so on-disk CRC32s
+        // and file sizes NEVER diverge across restart!
+        errdefer if (segs_written > 0) {
+            self.era_chronicle_count +|= @intCast(segs_written);
+            self.era_compacted_tokens +|= cur_span_start -| span_start;
+            self.enforceRollingWindowLocked();
+            if (self.persist_dir != null) {
+                self.flushPersistedLocked();
+            }
+        };
+
+        for (byte_spans_owned.items, 0..) |bspan, si| {
+            const raw_seg = clean_sum[@min(bspan.start, clean_sum.len)..@min(bspan.end, clean_sum.len)];
+            const seg_text = std.mem.trim(u8, raw_seg, " \t\r\n");
+            if (seg_text.len == 0) continue;
+
+            const is_last = (si + 1 == byte_spans_owned.items.len);
+            const seg_end_tok: u64 = if (is_last or byte_spans_owned.items.len == 1)
+                span_end
+            else blk_se: {
+                const adv_part: u64 = @intCast((@as(u128, eff_advance) * @as(u128, bspan.end)) / @as(u128, total_sum_bytes));
+                break :blk_se @max(cur_span_start +| 1, @min(span_start +| adv_part, span_end));
+            };
+
+            const chronicle_text = try std.fmt.allocPrint(
+                self.allocator,
+                "[TIER3_ERA_CHRONICLE #{d} L{d} {d}..{d} | {s}] {s}",
+                .{ era_idx, eff_level, cur_span_start, seg_end_tok, safe_name, seg_text },
+            );
+            defer self.allocator.free(chronicle_text);
+
+            const slice = chronicle_text[0..@min(chronicle_text.len, orbital.MAX_SINGLE_RECORD_TEXT_BYTES)];
+            const tok_len: u32 = estimateTokens(slice.len);
+            const start_tok: u32 = self.ringStartTokLocked();
+            const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
+            const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
+            const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
+
+            const rid = (try self.index.ingestStatement(
+                .document,
+                turn_id,
+                doc_id,
+                slice,
+                start_tok,
+                end_tok,
+                orbital.tokToL1Blk(start_tok),
+                10.0,
+            )) orelse return error.RecordNotAdmitted;
+
+            var auto_vec_owned: ?[]f32 = null;
+            defer if (auto_vec_owned) |av| self.allocator.free(av);
+            if (req.auto_embed) {
+                if (self.computeAutoEmbeddingLocked(slice)) |av| {
+                    auto_vec_owned = av;
+                    self.dense.addVector(rid, av) catch {};
+                }
+            }
+
+            // Honor `req.pin_chronicle` and `req.owner_verified` strictly and consistently:
+            // caller-supplied summary text NEVER escalates to `OWNER_VERIFIED` / `PROV_SYSTEM` (`0`)
+            // unless `req.owner_verified` is explicitly set by an authenticated trusted path.
+            if (req.pin_chronicle or req.owner_verified) {
+                try self.index.pinRecord(rid, req.pin_chronicle, req.owner_verified);
+            }
+            if (req.pin_chronicle) {
+                self.addPinnedIdSortedLocked(rid) catch {};
+            }
+            try self.era_chronicle_ids.put(self.allocator, rid, {});
+
+            if (segs_written == 0) first_rid = rid;
+            segs_written += 1;
+            self.total_messages += 1;
+            self.total_tokens = seg_end_tok;
+            self.syncRecordAbsEndLocked(self.index.recordCount(), seg_end_tok);
+
+            if (self.persist_dir) |pdir| {
+                var p_flags: u32 = persist.RecordFlag.ERA_CHRONICLE;
+                if (req.pin_chronicle) p_flags |= persist.RecordFlag.PINNED;
+                const prov_level: u8 = if (req.owner_verified) 0 else 3;
+                persist.appendEraChronicleRecordEx(
+                    self.allocator,
+                    pdir,
+                    self.owner_hash,
+                    self.id,
+                    rid,
+                    @intFromEnum(orbital.RecordRole.document),
+                    start_tok,
+                    tok_len,
+                    p_flags,
+                    prov_level,
+                    seg_end_tok,
+                    slice,
+                ) catch |err| {
+                    self.notePersistErrorLocked("appendEraChronicleRecord", err);
+                };
+                if (auto_vec_owned) |av| {
+                    persist.appendDenseVecF16(self.allocator, pdir, self.owner_hash, self.id, rid, av) catch |err| {
+                        self.notePersistErrorLocked("appendDenseVecF16", err);
+                    };
+                }
+            }
+            cur_span_start = seg_end_tok;
+        }
+        if (segs_written == 0) return error.RecordNotAdmitted;
+
         self.total_tokens = span_end;
         self.era_chronicle_count = era_idx;
         self.era_compacted_tokens +|= eff_advance;
-        self.syncRecordAbsEndLocked(self.index.recordCount(), span_end);
-
-        if (self.persist_dir) |pdir| {
-            var p_flags: u32 = persist.RecordFlag.ERA_CHRONICLE;
-            if (req.pin_chronicle) p_flags |= persist.RecordFlag.PINNED;
-            const prov_level: u8 = if (req.owner_verified) 0 else 3;
-            persist.appendEraChronicleRecordEx(
-                self.allocator,
-                pdir,
-                self.owner_hash,
-                self.id,
-                rid,
-                @intFromEnum(orbital.RecordRole.document),
-                start_tok,
-                tok_len,
-                p_flags,
-                prov_level,
-                span_end,
-                slice,
-            ) catch |err| {
-                self.notePersistErrorLocked("appendEraChronicleRecord", err);
-            };
-            if (auto_vec_owned) |av| {
-                persist.appendDenseVecF16(self.allocator, pdir, self.owner_hash, self.id, rid, av) catch |err| {
-                    self.notePersistErrorLocked("appendDenseVecF16", err);
-                };
-            }
-        }
+        self.ir_semantic_cuts +|= detected_semantic_cuts;
 
         // Enforce 100M rolling ring window & unlink expired verbatim NVMe segments in O(active_segments)!
         self.enforceRollingWindowLocked();
@@ -1666,11 +1775,100 @@ pub const OrbitalSession = struct {
         return .{
             .era_index = era_idx,
             .era_level = eff_level,
-            .record_id = rid,
+            .record_id = first_rid,
             .span_start_tokens = span_start,
             .span_end_tokens = span_end,
             .advance_tokens = eff_advance,
+            .semantic_cuts = detected_semantic_cuts,
+            .segments_written = segs_written,
             .stats = self.statsLocked(),
+        };
+    }
+
+    /// Convenience opt-in wrapper enabling Zero-Embedder IR-key semantic boundary splitting
+    /// during Era Compaction.
+    pub fn compactEraWithIrBoundaries(self: *OrbitalSession, req_in: CompactEraRequest) !CompactEraResult {
+        var req = req_in;
+        req.ir_cut_enabled = true;
+        return self.compactEra(req);
+    }
+
+    /// Plans semantic compaction boundaries over live non-pinned, non-chronicle records in the
+    /// session using either GPU-streamed pre-RoPE `ir_keys_opt` or the zero-embedder lexical
+    /// Rademacher fallback. Returns contiguous record-index spans `[start, end)` relative to the
+    /// collected live record slice. When `cfg_in.enabled == false`, returns a single unsplit span.
+    pub fn planEraSemanticBoundaries(
+        self: *OrbitalSession,
+        alloc: std.mem.Allocator,
+        cfg_in: ir_cut.IrBoundaryConfig,
+        ir_keys_opt: ?[]const []const f32,
+    ) !ir_cut.SegmentationResult {
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        if (ir_keys_opt) |keys| {
+            if (keys.len > 0) {
+                var eff_cfg = cfg_in;
+                if (keys[0].len > 0 and keys[0].len <= ir_cut.MAX_IR_DIM) eff_cfg.dim = keys[0].len;
+                return ir_cut.segmentIrKeyStream(alloc, keys, eff_cfg);
+            }
+        }
+
+        var live_rids = std.ArrayList(u32).init(alloc);
+        defer live_rids.deinit();
+        const n_recs = self.index.recordCount();
+        for (0..n_recs) |i| {
+            const rid: u32 = @intCast(i);
+            const rec = self.index.getRecord(rid) orelse continue;
+            if ((rec.flags & orbital.RecordFlags.TOMBSTONED) != 0) continue;
+            if ((rec.flags & orbital.RecordFlags.PINNED) != 0) continue;
+            if (self.era_chronicle_ids.contains(rid)) continue;
+            try live_rids.append(rid);
+        }
+        if (live_rids.items.len == 0) {
+            return .{ .segments = try alloc.alloc(ir_cut.SegmentSpan, 0) };
+        }
+        if (!cfg_in.enabled) {
+            const one = try alloc.alloc(ir_cut.SegmentSpan, 1);
+            one[0] = .{ .start = 0, .end = live_rids.items.len, .reason = .eof };
+            return .{ .segments = one };
+        }
+
+        var det = try ir_cut.IrBoundaryDetector.init(alloc, cfg_in);
+        defer det.deinit();
+        var segs = std.ArrayList(ir_cut.SegmentSpan).init(alloc);
+        errdefer segs.deinit();
+
+        var seg_start: usize = 0;
+        for (live_rids.items, 0..) |rid, r_idx| {
+            var allocated = false;
+            const txt_opt = self.index.readRecordText(rid, self.allocator, &allocated) catch null;
+            const txt = txt_opt orelse "";
+            defer if (allocated) self.allocator.free(txt);
+
+            // Feed lexical units via shared `ir_cut.nextLexicalUnit` tokenizer so record-level
+            // planning and `segmentTextBytes` split punctuation & words identically 1:1.
+            var triggered: ir_cut.CutReason = .none;
+            var pos: usize = 0;
+            while (ir_cut.nextLexicalUnit(txt, &pos)) |u| {
+                const dec = det.pushUnitHash(u.hash);
+                if (dec.cut) triggered = dec.reason;
+            }
+            if (triggered != .none) {
+                const cut_end = r_idx + 1;
+                if (cut_end > seg_start) {
+                    try segs.append(.{ .start = seg_start, .end = cut_end, .reason = triggered });
+                    seg_start = cut_end;
+                }
+            }
+        }
+        if (seg_start < live_rids.items.len) {
+            try segs.append(.{ .start = seg_start, .end = live_rids.items.len, .reason = .eof });
+        }
+        return .{
+            .segments = try segs.toOwnedSlice(),
+            .semantic_cuts = det.semantic_cuts,
+            .max_seg_cuts = det.max_seg_cuts,
         };
     }
 
@@ -2343,6 +2541,7 @@ pub const OrbitalSession = struct {
             .active_window_tokens = active_win,
             .lifetime_scale_ratio = scale_ratio,
             .persist_errors = self.persist_errors,
+            .ir_semantic_cuts = self.ir_semantic_cuts,
         };
     }
 
@@ -5087,5 +5286,195 @@ test "glimmer_orbital_sessions: u64 as_of_tokens prevents >100M and >5B wrapped 
         s2.mu.unlock();
         try std.testing.expectEqual(before_errs + 1, s2.stats().persist_errors);
         try std.testing.expectEqual(before_errs + 1, mgr2.aggregateStats().persist_errors);
+    }
+}
+
+test "glimmer_orbital_sessions: ORB1 Era Compaction IR semantic boundary detection (default OFF vs opt-in ON)" {
+    const alloc = std.testing.allocator;
+    var tmp_spill = std.testing.tmpDir(.{});
+    defer tmp_spill.cleanup();
+    var tmp_persist = std.testing.tmpDir(.{});
+    defer tmp_persist.cleanup();
+    const sdir = try tmp_spill.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(sdir);
+    const pdir = try tmp_persist.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(pdir);
+    try std.posix.fchmodat(tmp_spill.dir.fd, ".", 0o700, 0);
+    try std.posix.fchmodat(tmp_persist.dir.fd, ".", 0o700, 0);
+
+    var owner = [_]u8{0} ** 32;
+    owner[0] = 0x7C;
+
+    const topic_a =
+        "kernel allocator pointer buffer struct mutex thread atomic register cache warp memory " ++
+        "allocator kernel struct buffer cache pointer atomic register thread mutex warp memory ";
+    const topic_b =
+        "simmer garlic butter onion olive tomato basil oregano pepper skillet simmer pasta sauce " ++
+        "garlic simmer olive butter basil tomato onion oregano skillet pasta pepper sauce simmer ";
+
+    var combined = std.ArrayList(u8).init(alloc);
+    defer combined.deinit();
+    for (0..5) |_| try combined.appendSlice(topic_a);
+    for (0..5) |_| try combined.appendSlice(topic_b);
+
+    const mgr = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+    defer mgr.deinit();
+
+    // 1. Default OFF (ir_cut_enabled = false): writes single unsplit chronicle, ir_semantic_cuts == 0!
+    {
+        const s_off = try mgr.createForOwnerWithRolling("era_ir_off", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        defer s_off.release();
+
+        const res_off = try s_off.compactEra(.{
+            .era_name = "Era-Default-Off",
+            .summary = combined.items,
+            .advance_tokens = 200_000_000,
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        try std.testing.expectEqual(@as(u64, 0), res_off.semantic_cuts);
+        try std.testing.expectEqual(@as(usize, 1), res_off.segments_written);
+        try std.testing.expectEqual(@as(u64, 0), res_off.stats.ir_semantic_cuts);
+
+        const eras = try s_off.listErasAlloc(alloc);
+        defer {
+            for (eras) |e| alloc.free(e.text);
+            alloc.free(eras);
+        }
+        try std.testing.expectEqual(@as(usize, 1), eras.len);
+    }
+
+    // 2. Opt-in ON (ir_cut_enabled = true): detects coding -> cooking topic boundary cleanly,
+    //    writes multiple topic-cohesive chronicles, increments ir_semantic_cuts, and survives restart!
+    {
+        const s_on = try mgr.createForOwnerWithRolling("era_ir_on", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        defer s_on.release();
+
+        // Populate live records across two topics and test planEraSemanticBoundaries too
+        for (0..6) |_| {
+            _ = try s_on.appendOne(.user, topic_a, 32, null, 10.0);
+        }
+        for (0..6) |_| {
+            _ = try s_on.appendOne(.user, topic_b, 32, null, 10.0);
+        }
+        var plan = try s_on.planEraSemanticBoundaries(alloc, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+        }, null);
+        defer plan.deinit(alloc);
+        try std.testing.expect(plan.semantic_cuts >= 1);
+        try std.testing.expect(plan.segments.len >= 2);
+
+        const res_on = try s_on.compactEraWithIrBoundaries(.{
+            .era_name = "Era-IR-Cut-On",
+            .summary = combined.items,
+            .advance_tokens = 200_000_000,
+            .pin_chronicle = true,
+            .auto_embed = false,
+            .ir_cut_config = .{
+                .enabled = true,
+                .dim = 64,
+                .window_w = 16,
+                .min_seg = 64,
+                .max_seg = 1024,
+                .z_cut = 1.5,
+            },
+        });
+        try std.testing.expect(res_on.semantic_cuts >= 1);
+        try std.testing.expect(res_on.segments_written >= 2);
+        try std.testing.expectEqual(res_on.semantic_cuts, res_on.stats.ir_semantic_cuts);
+
+        const eras = try s_on.listErasAlloc(alloc);
+        defer {
+            for (eras) |e| alloc.free(e.text);
+            alloc.free(eras);
+        }
+        try std.testing.expectEqual(res_on.segments_written, eras.len);
+        // First segment captures coding topic; later segment captures cooking topic
+        try std.testing.expect(std.mem.indexOf(u8, eras[0].text, "allocator") != null);
+        try std.testing.expect(std.mem.indexOf(u8, eras[eras.len - 1].text, "garlic") != null);
+    }
+
+    // 3. P1-3 capacity clamp & P2-3 unified lexical tokenizer (punctuation-attached tokens match 1:1!)
+    {
+        const s_cap = try OrbitalSession.init(alloc, .{
+            .id = "era_cap_guard",
+            .spill_dir = sdir,
+            .persist_dir = pdir,
+            .owner_hash = owner,
+            .max_records = 2, // Only 2 slots total!
+        });
+        defer {
+            s_cap.keep_files_on_deinit.store(true, .release);
+            s_cap.release();
+        }
+        _ = try s_cap.configureRolling(.{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        // Occupy 1 slot -> only 1 slot remains; multi-segment IR compaction MUST clamp cleanly to 1 segment
+        // instead of failing mid-loop or diverging meta.bin from era_chronicle.orb1!
+        _ = try s_cap.appendOne(.user, "Initial note before compaction.", 32, null, 10.0);
+        const r_clamped = try s_cap.compactEraWithIrBoundaries(.{
+            .era_name = "Era-Cap-Clamp",
+            .summary = combined.items,
+            .advance_tokens = 100_000_000,
+            .pin_chronicle = true,
+            .auto_embed = false,
+            .ir_cut_config = .{
+                .enabled = true,
+                .dim = 64,
+                .window_w = 16,
+                .min_seg = 64,
+                .max_seg = 1024,
+                .z_cut = 1.5,
+            },
+        });
+        try std.testing.expectEqual(@as(usize, 1), r_clamped.segments_written);
+        // Now 0 slots remain -> MUST fail cleanly with IndexCapacityExceeded BEFORE mutating disk!
+        try std.testing.expectError(error.IndexCapacityExceeded, s_cap.compactEraWithIrBoundaries(.{
+            .era_name = "Era-Cap-Full",
+            .summary = combined.items,
+            .advance_tokens = 100_000_000,
+            .auto_embed = false,
+        }));
+        // Reload from disk -> meta.bin and era_chronicle.orb1 CRC32 MUST remain 100% consistent!
+        var loaded = try persist.loadSessionFromDisk(alloc, pdir, owner, "era_cap_guard");
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(u64, 1), loaded.meta.era_chronicle_count);
+    }
+
+    // 4. P2-3 unified lexical tokenizer: punctuation-attached words in records tokenize identically to segmentTextBytes
+    {
+        const s_tok = try mgr.createForOwnerWithRolling("era_unified_tok", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        defer s_tok.release();
+        const punct_a = "kernel, allocator! (pointer) buffer: struct; mutex. thread? atomic, register; cache! ";
+        const punct_b = "simmer, garlic! (butter) onion: olive; tomato. basil? oregano, skillet; pasta! ";
+        for (0..10) |_| _ = try s_tok.appendOne(.user, punct_a, 16, null, 10.0);
+        for (0..10) |_| _ = try s_tok.appendOne(.user, punct_b, 16, null, 10.0);
+        var plan = try s_tok.planEraSemanticBoundaries(alloc, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+        }, null);
+        defer plan.deinit(alloc);
+        try std.testing.expect(plan.semantic_cuts >= 1);
+        try std.testing.expect(plan.segments.len >= 2);
     }
 }

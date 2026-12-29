@@ -1196,6 +1196,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
 
     // Pre-map slot 0 and rebuild summaries for any already-prefilled slots
     h->hyperprefill_qsa_ws.reset_all();
+    h->qsa4m.configure_coherence_8086(h->make_qsa4m_config(), h->stream);
     (void)h->qsa4m.ensure_slot_capacity(0, std::max<int32_t>(16, h->slot_seq_len[0]), h->stream);
     for (int32_t s = 0; s < h->max_slots; ++s) {
       if (h->slot_seq_len[s] > 0) {
@@ -1337,6 +1338,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     h->invalidate_graphs();
     h->graph_kv_mode       = h->kv_mode;
     if (want_qsa) {
+      h->qsa4m.configure_coherence_8086(h->make_qsa4m_config(), h->stream);
       std::fprintf(stderr,
           "[glimmer:8086] ORBITAL_KIVI2 (INT2-g64 + QSA-4M + Orbital Ring) active: 13L x 2H x 128D blk64 (max_ctx=%d, thresh=%d, orbital_slots=%d, global_vmm_pages=0)\n",
           h->max_ctx, h->qsa4m_threshold, h->orbital_ring.n_slots);

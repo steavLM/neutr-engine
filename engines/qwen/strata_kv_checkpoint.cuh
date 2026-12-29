@@ -437,7 +437,7 @@ static inline Plan build_export_plan(const Qwen38Engine* eng, int32_t slot_id, i
     p.loop_passes = is_batch ? eng->get_slot_loop_passes(slot_id) : eng->cur_single_loop_passes;
     if (eng->loop_pack.loaded && p.loop_passes >= 2) {
       int32_t ready_ep = 0;
-      const int32_t max_ep = std::min<int32_t>(p.loop_passes - 1, kMaxLoopExtraPasses);
+      const int32_t max_ep = is_batch ? eng->slot_active_loop_banks(slot_id) : eng->single_active_loop_banks();
       for (int32_t ep = 0; ep < max_ep; ++ep) {
         const bool ep_ready = is_batch ? eng->loop_batch_state[ep].ready : eng->loop_single_state[ep].ready;
         if (ep_ready) ready_ep = ep + 1;

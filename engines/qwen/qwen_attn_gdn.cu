@@ -10169,11 +10169,21 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 }
               }
               static const bool qsa_multitok_on = !(getenv("STRATA_NO_QSA_MULTITOK") && atoi(getenv("STRATA_NO_QSA_MULTITOK")) != 0);
+              // [Track D Item #1] Opt-in IR-Band Partial-RoPE + Mean-Centered Centroid QSA scorer (default OFF = 0-bit diff!)
+              const bool use_qsa_ir_band_now =
+                  (qsa_ir_band_cfg.enabled && !qsa_fp8_blkk && d_b_qsa_blk_k != nullptr && qsa_ir_mask.n_ir > 0);
               // [LANE-D] 2-Level Bit-Exact Hierarchical QSA Decode Scorer (on-device ctx >= 32768 gate, 100% CUDA-Graph-safe!)
               const bool use_qsa_hier_now =
-                  (qsa_hier_enabled && d_b_qsa_blk_k_l2 != nullptr && d_qsa_l2_keep_mask != nullptr && qsa_l2_layer_bytes > 0);
+                  (!use_qsa_ir_band_now && qsa_hier_enabled && d_b_qsa_blk_k_l2 != nullptr &&
+                   d_qsa_l2_keep_mask != nullptr && qsa_l2_layer_bytes > 0);
               const int32_t n_sp_mt = (B_seqs == 1) ? 96 : ((B_seqs <= 4) ? 48 : ((B_seqs <= 8) ? 24 : 16));
-              if (use_qsa_hier_now) {
+              if (use_qsa_ir_band_now) {
+                const int32_t n_sp_ir = (M <= 16) ? 32 : 16;
+                k_qsa_score_decode_ir_band_batch_seqs_fp16<<<dim3(n_sp_ir, M), 256, 0, stream>>>(
+                    d_qsa_qrot, d_b_qsa_blk_k, d_qsa_scores_u, pass_qsa_n_full, static_cast<int32_t>(st_full), max_blks,
+                    d_b_pos, d_b_slot_ids, seqs_S, r_tok_bi, r_tok_s,
+                    qsa_ir_mask, qsa_ir_band_cfg.centroid_weight, d_tree_alt_start);
+              } else if (use_qsa_hier_now) {
                 k_qsa_hier_stage_a_scan<<<dim3(n_sp_mt, B_seqs), 256, 0, stream>>>(
                     d_qsa_qrot, d_b_qsa_blk_k_l2, d_qsa_scores_u, d_qsa_l2_keep_mask, qsa_l2_mask_stride_u32,
                     pass_qsa_n_full, static_cast<int32_t>(st_full), max_blks, qsa_l2_layer_bytes,
@@ -10239,7 +10249,8 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
               k_qsa_topk_from_u16_batch_seqs_fp16<<<dim3(M, 1), 256, kQsaTopkSmemBytes, stream>>>(
                   d_qsa_scores_u, d_qsa_sel_blks, d_qsa_n_sel,
                   d_b_pos, d_b_slot_ids, seqs_S, r_tok_bi, r_tok_s, max_blks, d_tree_alt_start,
-                  ph_emask, ph_uhits, ph_lslots, ph_mstride);
+                  ph_emask, ph_uhits, ph_lslots, ph_mstride,
+                  qsa_pr_cfg.enabled ? 1 : 0, qsa_pr_cfg.tau, qsa_pr_cfg.gamma, qsa_pr_cfg.k_min);
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
               if (orbital_c2c.armed) {
                 orbital_c2c.launch_inject(
@@ -11697,8 +11708,13 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
             }
             prof_mark(p_qsa_p);
             if ((M < 16 || save_verify_bufs) && !qsa_sparse_prefill) {
-              // [LANE-D] 2-Level Bit-Exact Hierarchical Single-Seq Decode Scorer (on-device ctx >= 32768 gate!)
-              if (qsa_hier_enabled && d_qsa_blk_k_l2 != nullptr && d_qsa_l2_keep_mask != nullptr && qsa_l2_layer_bytes > 0) {
+              // [Track D Item #1 + NEW-P1-1] Opt-in Single-Seq IR-Band QSA scorer (ahead of hier, default OFF = 0-bit diff!)
+              const bool use_qsa_ir_band_s = (qsa_ir_band_cfg.enabled && blk_k_l != nullptr && qsa_ir_mask.n_ir > 0);
+              if (use_qsa_ir_band_s) {
+                k_qsa_score_decode_ir_band_fp16<<<dim3(32, M), 256, 0, stream>>>(
+                    d_qsa_qrot, blk_k_l, d_qsa_scores_u, d_step_pos, max_blks,
+                    qsa_ir_mask, qsa_ir_band_cfg.centroid_weight);
+              } else if (qsa_hier_enabled && d_qsa_blk_k_l2 != nullptr && d_qsa_l2_keep_mask != nullptr && qsa_l2_layer_bytes > 0) {
                 k_qsa_hier_stage_a_scan<<<dim3(96, 1), 256, 0, stream>>>(
                     d_qsa_qrot, d_qsa_blk_k_l2, d_qsa_scores_u, d_qsa_l2_keep_mask, qsa_l2_mask_stride_u32,
                     pass_qsa_n_full, static_cast<int32_t>(st_full), max_blks, qsa_l2_layer_bytes,
@@ -11716,7 +11732,8 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                     d_qsa_qrot, blk_k_l, d_qsa_scores_u, d_step_pos, max_blks);
               }
               k_qsa_topk_from_u16_fp16<<<dim3(M, 1), 256, kQsaTopkSmemBytes, stream>>>(
-                  d_qsa_scores_u, d_qsa_sel_blks, d_qsa_n_sel, d_step_pos, max_blks, 0);
+                  d_qsa_scores_u, d_qsa_sel_blks, d_qsa_n_sel, d_step_pos, max_blks, 0,
+                  qsa_pr_cfg.enabled ? 1 : 0, qsa_pr_cfg.tau, qsa_pr_cfg.gamma, qsa_pr_cfg.k_min);
               qsa_single_per_tok_valid = true;
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
               if (orbital_c2c.armed) {

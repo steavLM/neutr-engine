@@ -453,6 +453,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     hfree(h_next_toks_pinned);
     hfree(h_top1_prob_pinned);
     hfree(h_sel_ids_pinned);
+    hfree(h_qsa_mon_u16);
     df2.cleanup();
     // [LANE-C] 2E
     l20_probe.cleanup();
@@ -964,6 +965,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     single_last_argmax_tok = -1;
     single_last_top1_prob = 0.5f;
     single_last_margin = 1.0f;
+    single_attn_escalate = false;
     set_single_yarn_factor(dynamic_yarn_enabled ? 1.0f : yarn_factor);
     set_single_rope_delta(0);
 #ifdef STRATA_GPU
@@ -2668,9 +2670,20 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
   eng->hypermoe_cfg = strata::hypermoe::HyperMoeConfig::from_env(cfg.n_layers, cfg.n_experts, cfg.n_experts_used);
   eng->hyperloop_cfg = strata::hyperloop::HyperLoopConfig::from_env();
   eng->hyperlmhead_cfg = strata::hyperlmhead::HyperLmHeadConfig::from_env();
+  // [Track D + NEW-P2-3] Desktop-only opt-in Coherence Suite (ALL default OFF = 0-bit diff on :8085)
+  const int32_t init_qsa_rd = std::min<int32_t>(cfg.rotary_dim, 128);
+  eng->qsa_ir_band_cfg = strata::coherence::IrBandConfig::from_env(
+      /*hd=*/128, init_qsa_rd, /*blk=*/4, cfg.rope_theta);
+  eng->qsa_ir_mask = strata::coherence::build_ir_rope_mask(
+      eng->qsa_ir_band_cfg.head_dim, eng->qsa_ir_band_cfg.rope_dim,
+      eng->qsa_ir_band_cfg.block_size, eng->qsa_ir_band_cfg.rope_base,
+      eng->qsa_ir_band_cfg.phase_limit_rad);
+  eng->qsa_pr_cfg = strata::coherence::PrTopKConfig::from_env(/*default_k_min=*/32);
+  eng->qsa_ir_cut_cfg = strata::coherence::IrBoundaryConfig::from_env();
+  eng->hyperloop_attn_mon_cfg = strata::coherence::AttnLockMirrorConfig::from_env();
 #ifdef STRATA_GPU
-  // [NeonXHigh P1-4 + NEW-P1-2] Enforce :8085 Lossless / STRATA_DETERMINISTIC=1 / STRATA_NO_HYPERDRIVE=1
-  // fail-closed firewall on all non-lossless Qwen Hyper-* toggles BEFORE allocating HyperLmHeadRuntime VRAM,
+  // [NeonXHigh P1-4 + NEW-P1-2 + Track D] Enforce :8085 Lossless / STRATA_DETERMINISTIC=1 / STRATA_NO_HYPERDRIVE=1
+  // fail-closed firewall on all non-lossless Qwen Hyper-* & Coherence toggles BEFORE allocating runtime VRAM,
   // while permitting opt-in flags cleanly on ROCm/HIP (gfx1151), ep_size > 1, and standalone strata-bench!
   {
     const char* raw_hd_preset = strata_env_str("STRATA_HYPERDRIVE_PRESET", nullptr);
@@ -2681,15 +2694,22 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     if (!cfg.use_cuda || strata::hyperdrive::hd_kill_switch_active() ||
         explicit_lossless_preset || deterministic_env) {
       const bool blocked_any =
-          (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled || eng->hyperlmhead_cfg.enabled);
+          (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled || eng->hyperlmhead_cfg.enabled ||
+           eng->qsa_ir_band_cfg.enabled || eng->qsa_pr_cfg.enabled ||
+           eng->qsa_ir_cut_cfg.enabled || eng->hyperloop_attn_mon_cfg.enabled);
       if (blocked_any) {
         fprintf(stderr,
-                "[qwen] [FIREWALL] Force-disabling non-lossless Hyper-* toggles "
-                "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperlmhead=%d->0) under lossless / deterministic / STRATA_NO_HYPERDRIVE guard "
+                "[qwen] [FIREWALL] Force-disabling non-lossless Hyper-*/Coherence toggles "
+                "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperlmhead=%d->0, qsa_ir_band=%d->0, qsa_pr=%d->0, qsa_ir_cut=%d->0, attn_mon=%d->0) "
+                "under lossless / deterministic / STRATA_NO_HYPERDRIVE guard "
                 "(gpu=%d, preset=%s, deterministic=%d, kill_switch=%d)\n",
                 static_cast<double>(eng->hypermoe_cfg.mass_eps),
                 eng->hyperloop_cfg.enabled ? 1 : 0,
                 eng->hyperlmhead_cfg.enabled ? 1 : 0,
+                eng->qsa_ir_band_cfg.enabled ? 1 : 0,
+                eng->qsa_pr_cfg.enabled ? 1 : 0,
+                eng->qsa_ir_cut_cfg.enabled ? 1 : 0,
+                eng->hyperloop_attn_mon_cfg.enabled ? 1 : 0,
                 cfg.use_cuda ? 1 : 0,
                 strata::hyperdrive::hyperdrive_preset_name(eng->hd_spec_rt.cfg.preset_id),
                 deterministic_env ? 1 : 0,
@@ -2697,7 +2717,34 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
         eng->hypermoe_cfg.mass_eps = 0.0f;
         eng->hyperloop_cfg.enabled = false;
         eng->hyperlmhead_cfg.enabled = false;
+        eng->qsa_ir_band_cfg.enabled = false;
+        eng->qsa_pr_cfg.enabled = false;
+        eng->qsa_ir_cut_cfg.enabled = false;
+        eng->hyperloop_attn_mon_cfg.enabled = false;
       }
+    }
+  }
+#endif
+  if (eng->qsa_ir_band_cfg.enabled || eng->qsa_pr_cfg.enabled ||
+      eng->qsa_ir_cut_cfg.enabled || eng->hyperloop_attn_mon_cfg.enabled) {
+    fprintf(stderr,
+            "[qwen] Coherence suite enabled (qsa_ir_band=%d[n_ir=%d/%d,w=%.2f], qsa_pr=%d[tau=%.2f,gamma=%.2f,k_min=%d], "
+            "qsa_ir_cut=%d[w=%d,z=%.2f], attn_mon=%d)\n",
+            eng->qsa_ir_band_cfg.enabled ? 1 : 0, eng->qsa_ir_mask.n_ir, eng->qsa_ir_mask.head_dim,
+            static_cast<double>(eng->qsa_ir_band_cfg.centroid_weight),
+            eng->qsa_pr_cfg.enabled ? 1 : 0,
+            static_cast<double>(eng->qsa_pr_cfg.tau), static_cast<double>(eng->qsa_pr_cfg.gamma), eng->qsa_pr_cfg.k_min,
+            eng->qsa_ir_cut_cfg.enabled ? 1 : 0, eng->qsa_ir_cut_cfg.window_w, static_cast<double>(eng->qsa_ir_cut_cfg.z_cut),
+            eng->hyperloop_attn_mon_cfg.enabled ? 1 : 0);
+  }
+#ifdef STRATA_GPU
+  if (cfg.use_cuda && eng->hyperloop_attn_mon_cfg.enabled && eng->hyperloop_cfg.enabled) {
+    const size_t mon_bytes = static_cast<size_t>(kMaxBatchSlots) *
+                             static_cast<size_t>(strata::coherence::kMaxMonitorBlocks) * sizeof(uint16_t);
+    if (cudaMallocHost(&eng->h_qsa_mon_u16, mon_bytes) != cudaSuccess) {
+      eng->h_qsa_mon_u16 = nullptr;
+      fprintf(stderr, "[qwen] WARNING: failed to allocate pinned QSA monitor staging buffer; disabling STRATA_HYPERLOOP_ATTN_MONITOR\n");
+      eng->hyperloop_attn_mon_cfg.enabled = false;
     }
   }
 #endif
@@ -6244,6 +6291,24 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
             eng->qsa_budget = budget;
             eng->qsa_compress = compress;
             eng->qsa_rotary_dim = rot_d;
+            const int32_t prev_ir_n   = eng->qsa_ir_mask.n_ir;
+            const int32_t prev_ir_rd  = eng->qsa_ir_band_cfg.rope_dim;
+            const int32_t prev_ir_blk = eng->qsa_ir_band_cfg.block_size;
+            eng->qsa_ir_band_cfg.rope_dim = std::max<int32_t>(0, std::min<int32_t>(rot_d, 128));
+            eng->qsa_ir_band_cfg.block_size = std::max<int32_t>(1, compress);
+            eng->qsa_ir_mask = strata::coherence::build_ir_rope_mask(
+                128, eng->qsa_ir_band_cfg.rope_dim, eng->qsa_ir_band_cfg.block_size,
+                cfg.rope_theta, eng->qsa_ir_band_cfg.phase_limit_rad);
+            if ((eng->qsa_ir_band_cfg.enabled || eng->qsa_ir_cut_cfg.enabled) &&
+                (eng->qsa_ir_mask.n_ir != prev_ir_n ||
+                 eng->qsa_ir_band_cfg.rope_dim != prev_ir_rd ||
+                 eng->qsa_ir_band_cfg.block_size != prev_ir_blk)) {
+              fprintf(stderr,
+                      "[qwen] QSA sidecar updated IR-band mask (rope_dim=%d->%d, block_size=%d->%d, n_ir=%d->%d/%d)\n",
+                      prev_ir_rd, eng->qsa_ir_band_cfg.rope_dim,
+                      prev_ir_blk, eng->qsa_ir_band_cfg.block_size,
+                      prev_ir_n, eng->qsa_ir_mask.n_ir, eng->qsa_ir_mask.head_dim);
+            }
             eng->qsa_loaded = true;
             fprintf(stderr, "[STRATA-QSA] Native QSA Indexer loaded from %s (%.2f MiB weights, ring=%d, tile_m=%d, budget=%d, kv=%s, yarn=%.2fx@%.0f, mtp_share=%d, batch_qsa=%d, hier_l2=%d(%.2f MiB/L), fp8_blkk=%d)\n",
                     qsa_path.c_str(), static_cast<double>(total_w) / (1024.0 * 1024.0),

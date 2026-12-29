@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "qwen_config.h"
+#include "strata_ir_coherence.cuh"
 #include "strata_qwen_hyperlmhead.cuh"
 #include "strata_qwen_hyperloop.cuh"
 #include "strata_qwen_hypermoe.cuh"
@@ -476,6 +477,132 @@ void test_hyperloop_bellman_uloop_and_latentloop() {
   for (int i = 4; i < 8; ++i) {
     TEST_CHECK(ll_ids[i] == -1 && ll_w[i] == 0.0f);
   }
+
+  // (e) Single-horizon in-distribution Bellman depth selection ({1, target_T} ONLY!):
+  //   - base_T == 1 ALWAYS returns 1 even on maximum uncertainty
+  //   - base_T == 2 returns ONLY {1, 2} (NEVER upgrades to 3 or 4!)
+  //   - base_T == 3 returns ONLY {1, 3} (NEVER exits mid-horizon at 2, NEVER upgrades to 4!)
+  //   - Batch lockstep returns base_T if ANY lane is uncertain, 1 ONLY if ALL lanes are confident
+  {
+    HyperLoopConfig ih_cfg{};
+    ih_cfg.enabled       = true;
+    ih_cfg.max_T         = 4;
+    ih_cfg.cost_lambda   = 0.15f;
+    ih_cfg.uloop_enabled = false;
+    ih_cfg.early_top_k   = 8;
+
+    // base_T == 1 NEVER loops even on extreme uncertainty
+    TEST_CHECK(select_bellman_in_horizon_depth(1, 0.05f, 0.0f, ih_cfg, 3, 12, 28, 8) == 1);
+    TEST_CHECK(select_bellman_in_horizon_depth(1, 0.01f, 0.0f, ih_cfg, 4, 12, 28, 8) == 1);
+
+    // Disabled config ALWAYS returns 1
+    HyperLoopConfig dis_cfg = ih_cfg;
+    dis_cfg.enabled = false;
+    TEST_CHECK(select_bellman_in_horizon_depth(2, 0.05f, 0.0f, dis_cfg, 3, 12, 28, 8) == 1);
+    TEST_CHECK(select_bellman_in_horizon_depth(3, 0.05f, 0.0f, dis_cfg, 3, 12, 28, 8) == 1);
+
+    // base_T == 2: high confidence -> 1, high uncertainty -> 2, NEVER 3 or 4!
+    HyperLoopBellmanDecision dec2_hi{}, dec2_lo{};
+    const int32_t t2_hi = select_bellman_in_horizon_depth(
+        2, 0.95f, 3.0f, ih_cfg, /*avail_max_T=*/3, 12, 28, 8, &dec2_hi, /*num_state_slots=*/2);
+    const int32_t t2_lo = select_bellman_in_horizon_depth(
+        2, 0.15f, 0.1f, ih_cfg, /*avail_max_T=*/3, 12, 28, 8, &dec2_lo, /*num_state_slots=*/2);
+    TEST_CHECK(t2_hi == 1);
+    TEST_CHECK(t2_lo == 2);
+    TEST_CHECK(dec2_lo.net_value > 0.0f);
+    // Sweep full (p1, mrg) grid for base_T == 2: output MUST lie strictly in {1, 2}
+    for (int ip = 0; ip <= 10; ++ip) {
+      for (int im = 0; im <= 10; ++im) {
+        const float p1 = 0.05f + 0.09f * static_cast<float>(ip);
+        const float mg = 0.5f * static_cast<float>(im);
+        const int32_t t = select_bellman_in_horizon_depth(2, p1, mg, ih_cfg, 4, 12, 28, 8, nullptr, 2);
+        TEST_CHECK(t == 1 || t == 2);
+      }
+    }
+
+    // base_T == 3: high confidence -> 1, high uncertainty -> 3, NEVER 2 (mid-horizon) or 4!
+    HyperLoopBellmanDecision dec3_hi{}, dec3_lo{};
+    const int32_t t3_hi = select_bellman_in_horizon_depth(
+        3, 0.95f, 3.0f, ih_cfg, /*avail_max_T=*/3, 12, 28, 8, &dec3_hi, /*num_state_slots=*/2);
+    const int32_t t3_lo = select_bellman_in_horizon_depth(
+        3, 0.15f, 0.1f, ih_cfg, /*avail_max_T=*/3, 12, 28, 8, &dec3_lo, /*num_state_slots=*/2);
+    TEST_CHECK(t3_hi == 1);
+    TEST_CHECK(t3_lo == 3);
+    TEST_CHECK(dec3_lo.net_value > 0.0f);
+    // Sweep full (p1, mrg) grid for base_T == 3: output MUST lie strictly in {1, 3}
+    for (int ip = 0; ip <= 10; ++ip) {
+      for (int im = 0; im <= 10; ++im) {
+        const float p1 = 0.05f + 0.09f * static_cast<float>(ip);
+        const float mg = 0.5f * static_cast<float>(im);
+        const int32_t t = select_bellman_in_horizon_depth(3, p1, mg, ih_cfg, 4, 12, 28, 8, nullptr, 2);
+        TEST_CHECK(t == 1 || t == 3);
+      }
+    }
+
+    // Batch lockstep: returns base_T if ANY lane is uncertain, 1 ONLY if ALL lanes are confident!
+    const float p_all_conf[4]  = {0.95f, 0.97f, 0.96f, 0.98f};
+    const float m_all_conf[4]  = {3.0f,  4.0f,  3.5f,  5.0f};
+    const float p_one_unc[4]   = {0.95f, 0.97f, 0.15f, 0.98f};
+    const float m_one_unc[4]   = {3.0f,  4.0f,  0.1f,  5.0f};
+    TEST_CHECK(select_bellman_in_horizon_depth_batch(1, p_one_unc, m_one_unc, 4, ih_cfg, 3, 12, 28, 8, 2) == 1);
+    TEST_CHECK(select_bellman_in_horizon_depth_batch(2, p_all_conf, m_all_conf, 4, ih_cfg, 3, 12, 28, 8, 2) == 1);
+    TEST_CHECK(select_bellman_in_horizon_depth_batch(2, p_one_unc,  m_one_unc,  4, ih_cfg, 3, 12, 28, 8, 2) == 2);
+    TEST_CHECK(select_bellman_in_horizon_depth_batch(3, p_all_conf, m_all_conf, 4, ih_cfg, 3, 12, 28, 8, 2) == 1);
+    TEST_CHECK(select_bellman_in_horizon_depth_batch(3, p_one_unc,  m_one_unc,  4, ih_cfg, 3, 12, 28, 8, 2) == 3);
+
+    // [P0-1] Horizon down-shift guard: when base_T > avail_max_T (e.g. --loop-passes 4 > trained_max=3)
+    // OR base_T > cfg.max_T (e.g. STRATA_HYPERLOOP_MAX_T=2 < base_T=3), MUST return base_T unchanged
+    // so decode NEVER down-shifts to a mismatched 1 < target_T < base_T horizon!
+    {
+      HyperLoopBellmanDecision dec_p0{};
+      TEST_CHECK(select_bellman_in_horizon_depth(4, 0.99f, 6.0f, ih_cfg, /*avail_max_T=*/3, 12, 28, 8, &dec_p0, 2) == 4);
+      TEST_CHECK(dec_p0.chosen_T == 4);
+      TEST_CHECK(select_bellman_in_horizon_depth_batch(4, p_all_conf, m_all_conf, 4, ih_cfg, /*avail_max_T=*/3, 12, 28, 8, 2) == 4);
+
+      HyperLoopConfig low_max_cfg = ih_cfg;
+      low_max_cfg.max_T = 2;
+      TEST_CHECK(select_bellman_in_horizon_depth(3, 0.99f, 6.0f, low_max_cfg, /*avail_max_T=*/3, 12, 28, 8, &dec_p0, 2) == 3);
+      TEST_CHECK(dec_p0.chosen_T == 3);
+      TEST_CHECK(select_bellman_in_horizon_depth_batch(3, p_all_conf, m_all_conf, 4, low_max_cfg, /*avail_max_T=*/3, 12, 28, 8, 2) == 3);
+    }
+
+    // [Track D Item #4] Attention Lock vs. Mirror escalation -> Hyper-Loop depth override:
+    //   - Sharp isolated Lock allows complacent high p1=0.98, mrg=5.0 -> fast T=1!
+    //   - Self-echoing / symmetric diffuse Mirror overrides complacent high p1=0.98, mrg=5.0 -> full base_T!
+    {
+      using namespace strata::coherence;
+      AttnLockMirrorConfig mon_cfg = AttnLockMirrorConfig::defaults();
+      mon_cfg.enabled = true;
+
+      // Sharp evidence Lock at block 11 among 32 low-background blocks
+      float s_lock[32]{};
+      for (int i = 0; i < 32; ++i) s_lock[i] = 1.0f + 0.05f * static_cast<float>(i % 3);
+      s_lock[11] = 18.0f;
+      const auto v_lock = evaluate_attn_lock_mirror(s_lock, 32, mon_cfg);
+      TEST_CHECK(v_lock.is_lock);
+      TEST_CHECK(!v_lock.should_escalate_depth);
+      TEST_CHECK(select_bellman_in_horizon_depth(
+          2, 0.98f, 5.0f, ih_cfg, 3, 12, 28, 8, nullptr, 2, ULoopSafetyCaps{}, v_lock.should_escalate_depth) == 1);
+      TEST_CHECK(select_bellman_in_horizon_depth(
+          3, 0.98f, 5.0f, ih_cfg, 3, 12, 28, 8, nullptr, 2, ULoopSafetyCaps{}, v_lock.should_escalate_depth) == 1);
+      TEST_CHECK(select_bellman_in_horizon_depth_batch(
+          3, p_all_conf, m_all_conf, 4, ih_cfg, 3, 12, 28, 8, 2, ULoopSafetyCaps{}, v_lock.should_escalate_depth) == 1);
+
+      // Symmetric echo / Mirror pattern (no isolated Lock, high fwd/rev symmetry)
+      float s_mirror[32]{};
+      for (int i = 0; i < 32; ++i) s_mirror[i] = 4.0f + 0.8f * std::sin(3.14159265f * static_cast<float>(i) / 31.0f);
+      const auto v_mirror = evaluate_attn_lock_mirror(s_mirror, 32, mon_cfg);
+      TEST_CHECK(!v_mirror.is_lock);
+      TEST_CHECK(v_mirror.is_mirror);
+      TEST_CHECK(v_mirror.should_escalate_depth);
+      TEST_CHECK(select_bellman_in_horizon_depth(
+          2, 0.98f, 5.0f, ih_cfg, 3, 12, 28, 8, nullptr, 2, ULoopSafetyCaps{}, v_mirror.should_escalate_depth) == 2);
+      TEST_CHECK(select_bellman_in_horizon_depth(
+          3, 0.98f, 5.0f, ih_cfg, 3, 12, 28, 8, nullptr, 2, ULoopSafetyCaps{}, v_mirror.should_escalate_depth) == 3);
+      TEST_CHECK(select_bellman_in_horizon_depth_batch(
+          3, p_all_conf, m_all_conf, 4, ih_cfg, 3, 12, 28, 8, 2, ULoopSafetyCaps{}, v_mirror.should_escalate_depth) == 3);
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -691,6 +818,44 @@ void test_qsa_cold_start_guard_and_config_defaults() {
   TEST_CHECK(json.find("\"STRATA_HYPERMOE_TREE_CTRL\":false") != std::string::npos);
   TEST_CHECK(json.find("\"STRATA_HYPERLOOP\":false") != std::string::npos);
   TEST_CHECK(json.find("\"STRATA_HYPERLMHEAD_SHORTLIST\":false") != std::string::npos);
+
+  // [Track D] Verify ALL 4 Desktop-Only Coherence Suite configs default OFF (0-bit diff on :8085!)
+  // plus Qwen4 QSA partial-RoPE M_IR mask (head_dim=128, rotary_dim=64, block_size=4) invariants.
+  {
+    using namespace strata::coherence;
+    const IrBandConfig ir_def = IrBandConfig::defaults();
+    const PrTopKConfig pr_def = PrTopKConfig::defaults();
+    const IrBoundaryConfig cut_def = IrBoundaryConfig::defaults();
+    const AttnLockMirrorConfig mon_def = AttnLockMirrorConfig::defaults();
+    TEST_CHECK(!ir_def.enabled);
+    TEST_CHECK(!pr_def.enabled);
+    TEST_CHECK(!cut_def.enabled);
+    TEST_CHECK(!mon_def.enabled);
+
+    const IrSubspaceMask q4_mask = build_ir_rope_mask(/*head_dim=*/128, /*rope_dim=*/64, /*block_size=*/4, 1000000.0f);
+    TEST_CHECK(q4_mask.head_dim == 128);
+    // All 64 NoPE dims [64..127] MUST be in M_IR, and fast high-freq dim 0 (theta_0=1.0, span=3 >= pi/2) MUST be excluded!
+    TEST_CHECK(!q4_mask.contains(0));
+    TEST_CHECK(!q4_mask.contains(32));
+    for (int32_t d = 64; d < 128; ++d) TEST_CHECK(q4_mask.contains(d));
+    TEST_CHECK(q4_mask.n_ir > 64 && q4_mask.n_ir < 128);
+
+    // Verify [P2-2] complete 4-token QSA block range formula (never copies incomplete trailing blocks!)
+    auto complete_qsa_blks = [](int32_t p_beg, int32_t m_acc, size_t max_blks,
+                                size_t& out_blk_cnt, size_t& out_sb_cnt) {
+      const int32_t pos_end = p_beg + m_acc;
+      const size_t b0 = std::min<size_t>(static_cast<size_t>(p_beg >> 2), max_blks);
+      const size_t b_end_full = std::min<size_t>(static_cast<size_t>(pos_end >> 2), max_blks);
+      out_blk_cnt = (b_end_full > b0) ? (b_end_full - b0) : 0u;
+      const size_t sb0 = b0 >> 3;
+      out_sb_cnt = (out_blk_cnt > 0u) ? (((b_end_full - 1u) >> 3) - sb0 + 1u) : 0u;
+    };
+    size_t bc = 99, sc = 99;
+    complete_qsa_blks(100, 1, 1024, bc, sc); TEST_CHECK(bc == 0 && sc == 0);  // pos 100 incomplete
+    complete_qsa_blks(103, 1, 1024, bc, sc); TEST_CHECK(bc == 1 && sc == 1);  // pos 103 completes blk 25
+    complete_qsa_blks(101, 5, 1024, bc, sc); TEST_CHECK(bc == 1 && sc == 1);  // completes blk 25, skips partial blk 26
+    complete_qsa_blks(126, 8, 1024, bc, sc); TEST_CHECK(bc == 2 && sc == 2);  // crosses sb 3 -> sb 4
+  }
 }
 
 }  // namespace

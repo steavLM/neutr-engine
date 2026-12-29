@@ -4,6 +4,7 @@ const std = @import("std");
 const cabi = @import("cabi.zig");
 const tok_mod = @import("tokenizer.zig");
 const qwen_orbital_live = @import("qwen_orbital_live.zig");
+const ir_cut = @import("ir_boundary_cut.zig");
 const tool_gram = @import("tool_grammar.zig");
 const vision = @import("vision.zig");
 const nvme_pck = @import("nvme_prefix_cache.zig");
@@ -4991,8 +4992,14 @@ pub const NeuTRServingEngine = struct {
             const n_ob = @min(params.orbital_forced_blocks.len, cabi.STRATA_QWEN_ORBITAL_MAX_FORCED);
             owned_orb_blks = try self.allocator.dupe(u32, params.orbital_forced_blocks[0..n_ob]);
         } else if (self.orbital_c2c_armed and n_media == 0 and prompt_text_opt != null) {
-            if (params.orbital_live_tail) |lt| {
+            if (params.orbital_live_tail) |lt_in| {
                 // HTTP thread: exact offsets from the engine's own `prompt_tokens` (zero re-tokenize).
+                // Strictly :8086-only (`self.orbital_c2c_armed`): wire STRATA_ORB1_IR_CUT* env defaults when unset.
+                var lt = lt_in;
+                if (lt.ir_cut_cfg == null) {
+                    const env_ir = ir_cut.configFromEnv(true);
+                    if (env_ir.enabled) lt.ir_cut_cfg = env_ir;
+                }
                 if (qwen_orbital_live.computeQwenForcedBlocks(self.allocator, self.tokenizer, prompt_text_opt.?, prompt_tokens, lt)) |fr| {
                     orb_max_blk_hint = fr.n_blks_lim;
                     if (fr.blocks.len > 0) owned_orb_blks = fr.blocks else self.allocator.free(fr.blocks);

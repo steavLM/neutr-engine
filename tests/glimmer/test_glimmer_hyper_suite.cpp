@@ -26,6 +26,7 @@
 #include "glimmer_hyperflash_policy.h"
 #include "strata_glimmer_hyperlmhead.cuh"
 #include "strata_glimmer_hyperprefill.cuh"
+#include "strata_glimmer_qsa_4m.cuh"
 
 // Include WarpPDA constants directly under host C++20 (GLIMMER_LM0KL_HAS_COND_GRAPH == 0)
 #ifndef GLIMMER_LM0KL_HAS_COND_GRAPH
@@ -1215,6 +1216,273 @@ void test_second_pass_audit_hardening() {
   }
 }
 
+// =============================================================================
+// Test 8: IR-Band Mean-Centered Box Scoring + PR_* Adaptive Top-K +
+//         Zero-Embedder Pre-RoPE IR Key Boundary Cuts (`strata_glimmer_qsa_4m.cuh`
+//         & `strata_glimmer_hyperprefill.cuh`)
+// =============================================================================
+void test_qsa4m_ir_coherence_and_pr_topk() {
+  // 8a. Strict :8085 Fail-Closed Qsa4MConfig + 64B Qsa4MSelectMeta ABI invariant
+  {
+    static_assert(sizeof(glimmer_qsa4m::Qsa4MSelectMeta) == 64,
+                  "Qsa4MSelectMeta must remain exact 64B ABI");
+    TEST_CHECK(sizeof(glimmer_qsa4m::Qsa4MSelectMeta) == 64);
+
+    const auto cfg_8085 = glimmer_qsa4m::Qsa4MConfig::lossless_8085();
+    TEST_CHECK(cfg_8085.enable_ir_centered == 0);
+    TEST_CHECK(cfg_8085.enable_pr_topk     == 0);
+    TEST_CHECK(cfg_8085.enable_ir_cut      == 0);
+    TEST_CHECK(cfg_8085.score_mode         == glimmer_qsa4m::kQsa4MScoreBoxUpper);
+    TEST_CHECK(!cfg_8085.is_superluminal_armed());
+
+    // Even when coherence env vars are set, :8085 lossless config MUST remain fail-closed!
+    setenv("STRATA_QSA_IR_BAND",       "1",    1);
+    setenv("STRATA_QSA_IR_CENTROID_W", "0.75", 1);
+    setenv("STRATA_QSA_PR_TOPK",       "1",    1);
+    setenv("STRATA_QSA_PR_TAU",        "0.8",  1);
+    setenv("STRATA_QSA_PR_GAMMA",      "1.75", 1);
+    setenv("STRATA_QSA_PR_KMIN",       "12",   1);
+    setenv("STRATA_QSA_IR_CUT",        "1",    1);
+
+    auto cfg_8085_env = glimmer_qsa4m::Qsa4MConfig::lossless_8085();
+    cfg_8085_env.apply_coherence_env_8086();
+    TEST_CHECK(cfg_8085_env.enable_ir_centered == 0);
+    TEST_CHECK(cfg_8085_env.enable_pr_topk     == 0);
+    TEST_CHECK(cfg_8085_env.enable_ir_cut      == 0);
+    TEST_CHECK(cfg_8085_env.score_mode         == glimmer_qsa4m::kQsa4MScoreBoxUpper);
+    TEST_CHECK(!cfg_8085_env.is_superluminal_armed());
+
+    // On armed :8086 Superluminal config, env opt-in activates cleanly via strata_env_*!
+    auto cfg_8086 = glimmer_qsa4m::Qsa4MConfig::superluminal_8086(0xDEADBEEFCAFEBABEULL);
+    TEST_CHECK(cfg_8086.is_superluminal_armed());
+    TEST_CHECK(cfg_8086.enable_ir_centered == 0);
+    TEST_CHECK(cfg_8086.enable_pr_topk     == 0);
+    cfg_8086.apply_coherence_env_8086();
+    TEST_CHECK(cfg_8086.enable_ir_centered == 1);
+    TEST_CHECK(cfg_8086.score_mode         == glimmer_qsa4m::kQsa4MScoreIrCenteredBox);
+    TEST_CHECK(std::fabs(cfg_8086.centroid_weight - 0.75f) < 1e-6f);
+    TEST_CHECK(cfg_8086.enable_pr_topk     == 1);
+    TEST_CHECK(std::fabs(cfg_8086.pr_tau   - 0.8f)  < 1e-6f);
+    TEST_CHECK(std::fabs(cfg_8086.pr_gamma - 1.75f) < 1e-6f);
+    TEST_CHECK(cfg_8086.pr_k_min           == 12);
+    TEST_CHECK(cfg_8086.enable_ir_cut      == 1);
+
+    unsetenv("STRATA_QSA_IR_BAND");
+    unsetenv("STRATA_QSA_IR_CENTROID_W");
+    unsetenv("STRATA_QSA_PR_TOPK");
+    unsetenv("STRATA_QSA_PR_TAU");
+    unsetenv("STRATA_QSA_PR_GAMMA");
+    unsetenv("STRATA_QSA_PR_KMIN");
+    unsetenv("STRATA_QSA_IR_CUT");
+
+    // With env unset, :8086 stays default OFF for all coherence features
+    auto cfg_8086_def = glimmer_qsa4m::Qsa4MConfig::superluminal_8086(0xDEADBEEFCAFEBABEULL);
+    cfg_8086_def.apply_coherence_env_8086();
+    TEST_CHECK(cfg_8086_def.enable_ir_centered == 0);
+    TEST_CHECK(cfg_8086_def.enable_pr_topk     == 0);
+    TEST_CHECK(cfg_8086_def.enable_ir_cut      == 0);
+  }
+
+  // 8b. Glimmer Global NoPE (HD=128, rope_dim=0) IR-Band Mean-Centered Box Scoring
+  {
+    const auto mask = strata::coherence::build_ir_rope_mask(128, /*rope_dim=*/0, 32);
+    TEST_CHECK(mask.head_dim == 128);
+    TEST_CHECK(mask.n_ir     == 128);
+
+    std::vector<float> mu_h(128, 0.0f);
+    mu_h[0] = 50.0f;  // Shared massive activation DC spike on dim 0
+    std::vector<float> q(128, 0.0f);
+    q[1] = 2.0f;
+    std::vector<float> k_min_needle(128, 0.0f), k_max_needle(128, 0.0f), c_needle(128, 0.0f);
+    std::vector<float> k_min_dist(128, 0.0f),   k_max_dist(128, 0.0f),   c_dist(128, 0.0f);
+    c_needle[0] = 50.0f; c_needle[1] =  1.0f;
+    c_dist[0]   = 50.0f; c_dist[1]   = -1.0f;
+    for (int d = 0; d < 128; ++d) {
+      k_min_needle[d] = c_needle[d] - 0.1f; k_max_needle[d] = c_needle[d] + 0.1f;
+      k_min_dist[d]   = c_dist[d]   - 0.1f; k_max_dist[d]   = c_dist[d]   + 0.1f;
+    }
+    const float sc_needle = strata::coherence::score_ir_centered_envelope_host(
+        q.data(), k_min_needle.data(), k_max_needle.data(), c_needle.data(), mu_h.data(), mask, 0.5f);
+    const float sc_dist = strata::coherence::score_ir_centered_envelope_host(
+        q.data(), k_min_dist.data(), k_max_dist.data(), c_dist.data(), mu_h.data(), mask, 0.5f);
+    TEST_CHECK(sc_needle > sc_dist + 4.0f);
+  }
+
+  // 8c. HyperPrefill Path 2 with PrTopKConfig:
+  //     - Disabled => 0-bit identical to baseline
+  //     - Enabled on needle distribution => shrinks k_eff sharply while certifying <= epsilon_attn
+  //     - Enabled on broad distribution  => expands k_eff cleanly while certifying <= epsilon_attn
+  {
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    constexpr int32_t pos0_qsa = 12288;  // 192 blocks (4 sink + 64 local + 124 distant)
+    constexpr int32_t n_blocks = pos0_qsa / glimmer_hyperprefill::kQsaBlockSize;
+    constexpr int32_t n_q      = 16;
+    constexpr int32_t qsa_hd   = 32;
+    const float qsa_scale      = 3.87f / std::sqrt(static_cast<float>(qsa_hd));
+
+    std::vector<float> q_tile(static_cast<size_t>(n_q) * qsa_hd, 0.0f);
+    for (int32_t i = 0; i < n_q; ++i) {
+      q_tile[static_cast<size_t>(i) * qsa_hd + 0] = 3.5f + rand_f32(rng, -0.02f, 0.02f);
+      for (int32_t d = 1; d < qsa_hd; ++d) {
+        q_tile[static_cast<size_t>(i) * qsa_hd + static_cast<size_t>(d)] = rand_f32(rng, -0.01f, 0.01f);
+      }
+    }
+
+    // Needle scenario: ONLY blocks 25 & 80 align with +e_0; remaining 122 distant blocks align with -e_0
+    std::vector<float> k_needle(static_cast<size_t>(pos0_qsa) * qsa_hd, 0.0f);
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      const bool is_needle = (c == 25 || c == 80);
+      for (int32_t t = 0; t < glimmer_hyperprefill::kQsaBlockSize; ++t) {
+        float* kr = k_needle.data() + static_cast<size_t>(c * glimmer_hyperprefill::kQsaBlockSize + t) * qsa_hd;
+        kr[0] = is_needle ? (4.5f + rand_f32(rng, -0.02f, 0.02f))
+                          : (-2.5f + rand_f32(rng, -0.02f, 0.02f));
+        for (int32_t d = 1; d < qsa_hd; ++d) kr[d] = rand_f32(rng, -0.01f, 0.01f);
+      }
+    }
+    std::vector<glimmer_hyperprefill::Block64CentroidRadiusF32> meta_needle(static_cast<size_t>(n_blocks));
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      meta_needle[static_cast<size_t>(c)] = glimmer_hyperprefill::seal_block64_meta_f32(
+          k_needle.data() + static_cast<size_t>(c * glimmer_hyperprefill::kQsaBlockSize) * qsa_hd,
+          c, glimmer_hyperprefill::kQsaBlockSize, qsa_hd);
+    }
+
+    // Broad scenario: ALL distant blocks carry nearly uniform relevance along +e_0
+    // (small deterministic spread across blocks without right-skewed extreme-value radius outliers)
+    std::vector<float> k_broad(static_cast<size_t>(pos0_qsa) * qsa_hd, 0.0f);
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      const float blk_val = 2.0f - 0.001f * static_cast<float>(c % 64);
+      for (int32_t t = 0; t < glimmer_hyperprefill::kQsaBlockSize; ++t) {
+        float* kr = k_broad.data() + static_cast<size_t>(c * glimmer_hyperprefill::kQsaBlockSize + t) * qsa_hd;
+        kr[0] = blk_val;
+        kr[1] = 0.01f * static_cast<float>((t & 1) ? 1 : -1);
+      }
+    }
+    std::vector<glimmer_hyperprefill::Block64CentroidRadiusF32> meta_broad(static_cast<size_t>(n_blocks));
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      meta_broad[static_cast<size_t>(c)] = glimmer_hyperprefill::seal_block64_meta_f32(
+          k_broad.data() + static_cast<size_t>(c * glimmer_hyperprefill::kQsaBlockSize) * qsa_hd,
+          c, glimmer_hyperprefill::kQsaBlockSize, qsa_hd);
+    }
+
+    const auto pr_off = strata::coherence::PrTopKConfig::defaults();
+    strata::coherence::PrTopKConfig pr_on{};
+    pr_on.enabled = true;
+    pr_on.tau     = 1.0f;
+    pr_on.gamma   = 1.5f;
+    pr_on.k_min   = 8;
+
+    // 0-bit diff check when PR_* disabled
+    const auto base_n = glimmer_hyperprefill::select_qsa4m_certified_blocks_cpu(
+        q_tile.data(), n_q, k_needle.data(), meta_needle.data(), n_blocks,
+        pos0_qsa, qsa_hd, qsa_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn);
+    const auto off_n = glimmer_hyperprefill::select_qsa4m_certified_blocks_cpu(
+        q_tile.data(), n_q, k_needle.data(), meta_needle.data(), n_blocks,
+        pos0_qsa, qsa_hd, qsa_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn,
+        glimmer_hyperprefill::kQsaSinkTokens, glimmer_hyperprefill::kQsaLocalWindow, pr_off);
+    TEST_CHECK(base_n.selected_blocks == off_n.selected_blocks);
+    TEST_CHECK(off_n.pr_k_eff == 0);
+    TEST_CHECK(off_n.pr_support == 0.0f);
+
+    // Needle vs Broad with PR_* enabled
+    const auto on_needle = glimmer_hyperprefill::select_qsa4m_certified_blocks_cpu(
+        q_tile.data(), n_q, k_needle.data(), meta_needle.data(), n_blocks,
+        pos0_qsa, qsa_hd, qsa_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn,
+        glimmer_hyperprefill::kQsaSinkTokens, glimmer_hyperprefill::kQsaLocalWindow, pr_on);
+    const auto on_broad = glimmer_hyperprefill::select_qsa4m_certified_blocks_cpu(
+        q_tile.data(), n_q, k_broad.data(), meta_broad.data(), n_blocks,
+        pos0_qsa, qsa_hd, qsa_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn,
+        glimmer_hyperprefill::kQsaSinkTokens, glimmer_hyperprefill::kQsaLocalWindow, pr_on);
+
+    // Needle shrinks `pr_k_eff` sharply (<= 12 out of 124), Broad expands (`>= 100`), both certified!
+    TEST_CHECK(on_needle.pr_k_eff >= 8 && on_needle.pr_k_eff <= 12);
+    TEST_CHECK(on_broad.pr_k_eff  >= 100);
+    TEST_CHECK(on_broad.pr_k_eff  >  on_needle.pr_k_eff * 5);
+    TEST_CHECK(on_needle.certified_tail_ub <= static_cast<double>(glimmer_hyperprefill::kQsaDefaultEpsAttn));
+    TEST_CHECK(on_broad.certified_tail_ub  <= static_cast<double>(glimmer_hyperprefill::kQsaDefaultEpsAttn));
+
+    // GPU-mirror fixed-budget PR_* tail pruning (`prune_qsa4m_topk_with_pr_floor`)
+    std::vector<float> u_needle(124, -6.0f);
+    u_needle[0] = 12.0f;
+    u_needle[1] = 11.8f;
+    std::vector<float> u_broad(124, 5.0f);
+    for (int32_t i = 0; i < 124; ++i) u_broad[static_cast<size_t>(i)] -= 0.001f * static_cast<float>(i);
+
+    double tail_off = 0.0, tail_n = 0.0, tail_b = 0.0;
+    int32_t pk_off = -1, pk_n = 0, pk_b = 0;
+    const int32_t keep_off = glimmer_hyperprefill::prune_qsa4m_topk_with_pr_floor(
+        u_needle.data(), 124, 5.0f, 0.0, 0.01f, pr_off, &tail_off, &pk_off);
+    const int32_t keep_needle = glimmer_hyperprefill::prune_qsa4m_topk_with_pr_floor(
+        u_needle.data(), 124, 5.0f, 0.0, 0.01f, pr_on, &tail_n, &pk_n);
+    const int32_t keep_broad = glimmer_hyperprefill::prune_qsa4m_topk_with_pr_floor(
+        u_broad.data(), 124, 5.0f, 0.0, 0.01f, pr_on, &tail_b, &pk_b);
+
+    TEST_CHECK(keep_off    == 124 && pk_off == 0);
+    TEST_CHECK(keep_needle <= 12  && tail_n <= 0.01);
+    TEST_CHECK(keep_broad  >= 100 && tail_b <= 0.01);
+    TEST_CHECK(keep_needle <  keep_broad);
+  }
+
+  // 8d. Zero-Embedder Pre-RoPE IR Key Semantic Boundary Cut Hook (default OFF vs topic shift)
+  {
+    constexpr int32_t n_l1 = 160;
+    constexpr int32_t hd   = 128;
+    std::vector<float> l1_keys(static_cast<size_t>(n_l1) * hd, 0.0f);
+    // Topic A on blocks [0..79], abrupt orthogonal Topic B on blocks [80..159]
+    for (int32_t b = 0; b < n_l1; ++b) {
+      float* k = l1_keys.data() + static_cast<size_t>(b) * hd;
+      if (b < 80) {
+        k[0] = 1.0f + 0.01f * static_cast<float>(b & 3);
+        k[1] = 0.05f * static_cast<float>((b & 7) - 3);
+      } else {
+        k[2] = 1.0f + 0.01f * static_cast<float>(b & 3);
+        k[3] = 0.05f * static_cast<float>((b & 7) - 3);
+      }
+    }
+
+    // Default OFF -> 0 cuts, disabled
+    const auto cut_off = glimmer_qsa4m::detect_ir_boundary_cuts_from_l1_f32(
+        l1_keys.data(), n_l1, hd, strata::coherence::IrBoundaryConfig::defaults());
+    TEST_CHECK(!cut_off.enabled);
+    TEST_CHECK(cut_off.n_cuts == 0);
+    TEST_CHECK(cut_off.cut_l1_blks.empty());
+
+    // Enabled -> detects semantic boundary right at topic shift (>= 80)
+    strata::coherence::IrBoundaryConfig cut_cfg{};
+    cut_cfg.enabled  = true;
+    cut_cfg.window_w = 8;
+    cut_cfg.min_seg  = 32;
+    cut_cfg.max_seg  = 256;
+    cut_cfg.z_cut    = 1.5f;
+    const auto cut_on = glimmer_qsa4m::detect_ir_boundary_cuts_from_l1_f32(
+        l1_keys.data(), n_l1, hd, cut_cfg);
+    TEST_CHECK(cut_on.enabled);
+    TEST_CHECK(cut_on.n_cuts >= 1);
+    TEST_CHECK(cut_on.cut_l1_blks[0] >= 80u && cut_on.cut_l1_blks[0] <= 96u);
+
+    // Precomputed rho path (`detect_ir_boundary_cuts_from_rho`) agrees bit-for-bit!
+    std::vector<float> rho_seq(static_cast<size_t>(n_l1), 1.0f);
+    for (int32_t t = 2 * cut_cfg.window_w - 1; t < n_l1; ++t) {
+      double dot = 0.0, na = 0.0, nb = 0.0;
+      const int32_t a0 = t + 1 - 2 * cut_cfg.window_w;
+      const int32_t b0 = t + 1 - cut_cfg.window_w;
+      for (int32_t d = 0; d < hd; ++d) {
+        double sa = 0.0, sb = 0.0;
+        for (int32_t j = 0; j < cut_cfg.window_w; ++j) {
+          sa += static_cast<double>(l1_keys[static_cast<size_t>(a0 + j) * hd + static_cast<size_t>(d)]);
+          sb += static_cast<double>(l1_keys[static_cast<size_t>(b0 + j) * hd + static_cast<size_t>(d)]);
+        }
+        dot += sa * sb;
+        na  += sa * sa;
+        nb  += sb * sb;
+      }
+      rho_seq[static_cast<size_t>(t)] = static_cast<float>(dot / std::sqrt(na * nb));
+    }
+    const auto cut_rho = glimmer_qsa4m::detect_ir_boundary_cuts_from_rho(
+        rho_seq.data(), n_l1, cut_cfg);
+    TEST_CHECK(cut_rho.cut_l1_blks == cut_on.cut_l1_blks);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1225,6 +1493,7 @@ int main() {
   test_hyperlmhead_tier_b_ancestral_guard();
   test_hyperprefill_multiq32_and_qsa4m();
   test_second_pass_audit_hardening();
+  test_qsa4m_ir_coherence_and_pr_topk();
 
   std::printf("[test_glimmer_hyper_suite] checks=%d failed=%d\n", g_tests_run, g_tests_failed);
   return (g_tests_failed == 0) ? 0 : 1;

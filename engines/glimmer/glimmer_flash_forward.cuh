@@ -954,9 +954,16 @@ inline void GlimmerHandle::enqueue_base_layers(
               kv.global_nvfp4_ptr(slot_id, il), slot_id, g_idx_hp, hist_end_tok64, s);
           const int32_t sel_m64        = std::min<int32_t>(M, 64);
           const __nv_bfloat16* q_sel64 = d_q_rot + static_cast<size_t>(M - sel_m64) * kQDim;
+          strata::coherence::PrTopKConfig hp_pr_cfg{};
+          if (qsa4m_cfg.is_superluminal_armed() && qsa4m_cfg.enable_pr_topk != 0) {
+            hp_pr_cfg.enabled = true;
+            hp_pr_cfg.tau     = qsa4m_cfg.pr_tau;
+            hp_pr_cfg.gamma   = qsa4m_cfg.pr_gamma;
+            hp_pr_cfg.k_min   = qsa4m_cfg.pr_k_min;
+          }
           hyperprefill_qsa_ws.select_layer(
               q_sel64, sel_m64, slot_id, g_idx_hp,
-              hist_end_tok64, cfg.attn_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn, s);
+              hist_end_tok64, cfg.attn_scale, glimmer_hyperprefill::kQsaDefaultEpsAttn, s, hp_pr_cfg);
           glimmer_tc_prefill::launch_glimmer_tc_flash_prefill_hyper_qsa4m(
               d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
               d_attn_out, kv, il, slot_id, eff_d_pos0, eff_pos0_h, M,

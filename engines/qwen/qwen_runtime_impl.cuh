@@ -825,6 +825,8 @@
     const bool do_b1_prof = (decode_profile_mode > 0 && decode_prof_b1_cnt == 3);
     if (decode_profile_mode > 0) ++decode_prof_b1_cnt;
     // [NEW-P0-2] Resolve eff_loop_T explicitly, guarantee scratch_cap_m >= 1, and pass explicit loop_T_override!
+    const int32_t orig_base_T = (loop_pack.loaded && cur_single_loop_passes > 1)
+        ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
     int32_t eff_loop_T = resolve_single_loop_passes();
     if (eff_loop_T >= 2 && loop_pack.scratch_cap_m < 1) {
       bool realloced = false;
@@ -908,6 +910,10 @@
     if (df2.loaded && df2.enabled) {
       df2.run_inject_accepted(cublas, pos, 1, cfg.use_cuda_graph, cfg.is_neutr, d_tbl, d_excess, d_tail, stream);
     }
+    // [P0-1] Exact zero-hole KV/GDN/QSA bank propagation strictly when Hyper-Loop runs exec_T == 1 < orig_base_T!
+    if (hyperloop_cfg.enabled && loop_pack.loaded && orig_base_T >= 2 && eff_loop_T == 1) {
+      propagate_hyperloop_banks_single(pos, 1, orig_base_T, 1);
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     float h_step_margin = single_last_margin;
@@ -917,6 +923,25 @@
     if (read_hl_margin) {
       CUDA_CHECK(cudaMemcpyAsync(&h_step_margin, d_flm_margin, sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
+    // [Track D Item #4 + NEW-P1-2] Zero-extra-sync single-seq QSA attention Lock/Mirror score slice gated on exact want_single_qsa_layer preconditions!
+    int32_t single_mon_n = 0;
+    const bool sample_qsa_mon_single =
+        (hyperloop_attn_mon_cfg.enabled && hyperloop_cfg.enabled && h_qsa_mon_u16 != nullptr &&
+         qsa_enabled && qsa_loaded && qsa_n_full > 0 &&
+         d_qsa_blk_k != nullptr && d_qsa_raw_k != nullptr &&
+         (use_nvfp4_kv || use_fp8_kv || use_fp16_kv) &&
+         d_qsa_scores_u != nullptr && 1 <= qsa_score_tile_m);
+    if (sample_qsa_mon_single) {
+      const int32_t max_blks = std::max<int32_t>(1, cfg.max_context >> 2);
+      const int32_t nb = std::min<int32_t>(max_blks, (pos + 1) >> 2);
+      if (nb > kQsaTopkBlks) {
+        single_mon_n = std::min<int32_t>(nb, strata::coherence::kMaxMonitorBlocks);
+        const int32_t b_start = nb - single_mon_n;
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_qsa_mon_u16, d_qsa_scores_u + static_cast<size_t>(b_start),
+            static_cast<size_t>(single_mon_n) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+      }
+    }
     if (out_logits) {
       CUDA_CHECK(cudaMemcpyAsync(out_logits, d_logits, static_cast<size_t>(cfg.vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
@@ -925,6 +950,15 @@
       single_last_margin = h_step_margin;
       const float clamped_m = std::min<float>(20.0f, h_step_margin);
       single_last_top1_prob = 1.0f / (1.0f + std::exp(-clamped_m));
+    }
+    if (hyperloop_attn_mon_cfg.enabled) {
+      if (sample_qsa_mon_single && single_mon_n >= 2) {
+        float mon_f32[strata::coherence::kMaxMonitorBlocks]{};
+        for (int32_t k = 0; k < single_mon_n; ++k) mon_f32[k] = qsa_u16_to_f32_host(h_qsa_mon_u16[k]);
+        (void)update_single_attn_monitor(mon_f32, single_mon_n);
+      } else {
+        single_attn_escalate = false;
+      }
     }
     single_last_res_hc_valid = (d_single_last_res_hc != nullptr);
     single_last_argmax_tok = h_next_toks_pinned[0];
@@ -1167,8 +1201,16 @@
       CUDA_CHECK(cudaMemcpyAsync(d_step_toks, h_step_toks_pinned, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaMemcpyAsync(d_step_pos, h_step_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-      // [NEW-P0-2] Resolve eff_loop_T explicitly, grow scratch_cap_m >= M BEFORE enqueue, and pass explicit loop_T_override!
-      int32_t eff_loop_T = resolve_single_loop_passes();
+      // Prefill MUST ALWAYS execute at full base_T (cur_single_loop_passes) so prompt KV/GDN/QSA
+      // across all active loop banks ep=-1..base_T-2 and DFlash2 prompt taps match base_T natively!
+      // [P2-1] Reset confidence & attn monitor on BOTH fresh (start_pos==0) AND continuation (start_pos>0) prefills!
+      if (off == 0) {
+        single_last_top1_prob = 0.5f;
+        single_last_margin    = 1.0f;
+        single_attn_escalate  = false;
+      }
+      int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
+          ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
       if (eff_loop_T >= 2 && M > loop_pack.scratch_cap_m) {
         bool realloced = false;
         if (!loop_pack.ensure_scratch_cap(M, stream, &realloced)) {
@@ -1351,7 +1393,12 @@
     if (n_vis > 0 && (!vis_embeds || !vis_tok_idx)) return -1;
     if (!ensure_single_kv_mapped(start_pos + n_toks + 64)) return -1;
 
-    int32_t eff_loop_T = resolve_single_loop_passes();
+    // [P2-1] Reset confidence & attn monitor on BOTH fresh (start_pos==0) AND continuation (start_pos>0) prefills!
+    single_last_top1_prob = 0.5f;
+    single_last_margin    = 1.0f;
+    single_attn_escalate  = false;
+    int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
+        ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
     const int32_t chunk_sz = std::max<int32_t>(16, std::min<int32_t>(scratch_max_m, prefill_chunk_m));
     if (!ensure_vision_staging(std::min(chunk_sz, n_toks), std::max<int32_t>(1, n_vis))) return -1;
     if (eff_loop_T >= 2) {
@@ -3796,6 +3843,8 @@ int32_t strata_slot_loopd_pipeline(
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_LOOPD_ENABLED
   if (!handle || !sp || !out_toks) return -1;
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  // [P1-2] Keep Hyper-Loop slots on unified {1, base_T} routing with hole-free bank propagation.
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) return -1;
   STRATA_SET_DEV(eng);
   strata::StrataLoopDPipeline* pipe = nullptr;
   {
@@ -3930,6 +3979,8 @@ int32_t strata_slot_loop_self_spec(
 #if defined(STRATA_GPU) && STRATA_ENABLE_LOOP_SELF_SPEC_ENABLED
   if (!handle || !sp || !out_toks) return -1;
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  // [P1-2] Keep Hyper-Loop slots on unified {1, base_T} routing with hole-free bank propagation.
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) return -1;
   STRATA_SET_DEV(eng);
   strata::LoopSelfSpecState* hv = nullptr;
   {
@@ -3966,6 +4017,8 @@ int32_t strata_slot_ponder_on_fork(
 #if defined(STRATA_GPU) && STRATA_ENABLE_LOOP_SELF_SPEC_ENABLED
   if (!handle || !sp || !out_toks) return -1;
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  // [P1-2] Keep Hyper-Loop slots on unified {1, base_T} routing with hole-free bank propagation.
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) return -1;
   STRATA_SET_DEV(eng);
   strata::LoopSelfSpecState* hv = nullptr;
   {
@@ -4047,6 +4100,12 @@ int32_t strata_slot_spec_devloop(
   //   STRATA_LOOP_SELF_SPEC=2 -> Pure AR (T=1 -> Half-Verify, zero DFlash2) for T >= 2
   //   STRATA_LOOP_SELF_SPEC=3 -> (Default) Cascaded for T >= 3 (T=2 stays on direct path
   //                              when DFlash2 is loaded; auto Pure AR for T >= 2 if !df2.loaded)
+  // Hyper-Loop unified-routing guard: when STRATA_HYPERLOOP=1 on a looped slot (sl_T >= 2), bypass
+  // LoopD / Ponder-on-Fork / LoopSelfSpec / StrataSpecDevLoop so ALL decode routes through
+  // cuda_slot_spec_step_batch / cuda_slot_step_batch with unified Bellman depth + exact bank cloning!
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) {
+    return -1;
+  }
 #if STRATA_ENABLE_LOOPD_ENABLED
   // [LANE-F] Opt-in Track-1/2 LoopD Cross-Depth L12..L27 Pipeline (default OFF: STRATA_LOOPD_PIPE=0)
   static const int32_t loopd_pipe_en = []() {
@@ -4598,12 +4657,15 @@ int32_t strata_slot_spec_devloop_batch(
 #ifdef STRATA_GPU
   eng->reset_l2_pin_cache();
 #endif
-  // [Wave 16-C] Weight-tied PLT unrolling (T > trained_max_passes) or adaptive velocity halting
-  // cleanly falls back to host step loop (cuda_slot_step_batch) rather than shared-GDN spec devloop.
+  // [Wave 16-C] Weight-tied PLT unrolling (T > trained_max_passes), adaptive velocity halting,
+  // or Hyper-Loop on any looped slot (sl_T >= 2) falls back cleanly to cuda_slot_spec_step_batch /
+  // cuda_slot_step_batch so unified Bellman depth + exact bank propagation govern every step.
   if (eng->loop_pack.loaded) {
     for (int32_t b = 0; b < B; ++b) {
       const int32_t sl_T_sdl = eng->get_slot_loop_passes(slot_ids[b]);
-      if (sl_T_sdl > eng->loop_pack.trained_max_passes || eng->loop_pack.adaptive_halt_active(sl_T_sdl)) {
+      if ((eng->hyperloop_cfg.enabled && sl_T_sdl >= 2) ||
+          sl_T_sdl > eng->loop_pack.trained_max_passes ||
+          eng->loop_pack.adaptive_halt_active(sl_T_sdl)) {
         return -1;
       }
     }

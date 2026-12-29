@@ -17,6 +17,7 @@ const std = @import("std");
 const orbital = @import("glimmer_orbital_qsa.zig");
 const orbital_sessions = @import("glimmer_orbital_sessions.zig");
 const tok_mod = @import("tokenizer.zig");
+const ir_cut = @import("ir_boundary_cut.zig");
 
 /// Tokens per Qwen QSA block (`kQsaBlkTokens` in `strata_scale_kernels.cuh`).
 pub const QSA_BLK_TOKENS: usize = 4;
@@ -46,6 +47,10 @@ pub const LiveTailRequest = struct {
     mem_prov_spans: []const orbital_sessions.ProvByteSpan = &.{},
     /// Index & query the rendered live prompt (Glimmer `prepareSlotOrbitalBeforeDecode` parity).
     enable_live_tail: bool = true,
+    /// Opt-in Zero-Embedder IR-key semantic boundary chunking (default OFF = 100% backwards-compatible).
+    ir_cut_cfg: ?ir_cut.IrBoundaryConfig = null,
+    /// Optional GPU-streamed pre-RoPE IR key vectors aligned with prompt tokens.
+    ir_keys: ?[]const []const f32 = null,
 };
 
 pub const ForcedBlocksResult = struct {
@@ -54,7 +59,96 @@ pub const ForcedBlocksResult = struct {
     live_tail_hits: usize,
     mem_spans: usize,
     n_blks_lim: u32,
+    ir_semantic_cuts: u64 = 0,
 };
+
+pub const LiveIrSegmentation = struct {
+    token_spans: []TokSpan,
+    semantic_cuts: u64 = 0,
+    max_seg_cuts: u64 = 0,
+
+    pub fn deinit(self: *LiveIrSegmentation, allocator: std.mem.Allocator) void {
+        if (self.token_spans.len > 0) allocator.free(self.token_spans);
+        self.token_spans = &.{};
+    }
+};
+
+/// Opt-in Zero-Embedder IR-key semantic boundary chunker for Qwen live-tail prompts.
+/// Consumes GPU-streamed pre-RoPE `ir_keys_opt` when provided, otherwise runs the
+/// deterministic zero-embedder Rademacher projection on `prompt_tokens` (or `prompt_text`).
+/// When `cfg.enabled == false`, returns a single full `[0, n_toks)` span with 0 cuts.
+pub fn segmentLivePromptByIrBoundaries(
+    allocator: std.mem.Allocator,
+    prompt_text: []const u8,
+    prompt_tokens: []const i32,
+    offs: ?[]const u32,
+    ir_keys_opt: ?[]const []const f32,
+    cfg: ir_cut.IrBoundaryConfig,
+) !LiveIrSegmentation {
+    const n_toks: usize = if (prompt_tokens.len > 0)
+        prompt_tokens.len
+    else if (offs) |o|
+        o.len
+    else
+        prompt_text.len;
+    if (n_toks == 0) {
+        return .{ .token_spans = try allocator.alloc(TokSpan, 0) };
+    }
+    if (!cfg.enabled) {
+        const one = try allocator.alloc(TokSpan, 1);
+        one[0] = .{ .lo = 0, .hi = n_toks };
+        return .{ .token_spans = one };
+    }
+
+    if (ir_keys_opt) |keys| {
+        if (keys.len > 0) {
+            var eff_cfg = cfg;
+            if (keys[0].len > 0 and keys[0].len <= ir_cut.MAX_IR_DIM) eff_cfg.dim = keys[0].len;
+            var seg = try ir_cut.segmentIrKeyStream(allocator, keys, eff_cfg);
+            defer seg.deinit(allocator);
+            var out = try allocator.alloc(TokSpan, seg.segments.len);
+            for (seg.segments, 0..) |s, i| {
+                const lo = @min(s.start, n_toks);
+                const hi = @min(s.end, n_toks);
+                out[i] = .{ .lo = lo, .hi = @max(hi, lo) };
+            }
+            return .{
+                .token_spans = out,
+                .semantic_cuts = seg.semantic_cuts,
+                .max_seg_cuts = seg.max_seg_cuts,
+            };
+        }
+    }
+
+    if (prompt_tokens.len > 0) {
+        var seg = try ir_cut.segmentTokenStream(allocator, prompt_tokens, cfg);
+        defer seg.deinit(allocator);
+        var out = try allocator.alloc(TokSpan, seg.segments.len);
+        for (seg.segments, 0..) |s, i| {
+            out[i] = .{ .lo = s.start, .hi = s.end };
+        }
+        return .{
+            .token_spans = out,
+            .semantic_cuts = seg.semantic_cuts,
+            .max_seg_cuts = seg.max_seg_cuts,
+        };
+    }
+
+    var seg = try ir_cut.segmentTextBytes(allocator, prompt_text, cfg);
+    defer seg.deinit(allocator);
+    var spans = std.ArrayList(TokSpan).init(allocator);
+    errdefer spans.deinit();
+    for (seg.segments) |s| {
+        if (byteSpanToTokSpan(offs, n_toks, prompt_text.len, s.start, s.end)) |ts| {
+            try spans.append(ts);
+        }
+    }
+    return .{
+        .token_spans = try spans.toOwnedSlice(),
+        .semantic_cuts = seg.semantic_cuts,
+        .max_seg_cuts = seg.max_seg_cuts,
+    };
+}
 
 pub const TokSpan = struct { lo: usize, hi: usize };
 
@@ -219,10 +313,93 @@ pub fn computeQwenForcedBlocksWithOffsets(
                 .max_ram_text_bytes = @min(eff_text.len + 4096, MAX_LIVE_TAIL_TEXT_BYTES),
             });
             defer idx.deinit();
-            _ = idx.ingestTurn(.user, 0, 0, eff_text, 0, eff_n_u32, eff_offs, 0.0) catch |err| switch (err) {
-                error.IndexCapacityExceeded => 0,
-                else => return err,
-            };
+
+            const use_ir_cut = if (req.ir_cut_cfg) |ic| ic.enabled else false;
+            if (use_ir_cut) {
+                const ic = req.ir_cut_cfg.?;
+                var rebased_offs = std.ArrayList(u32).init(allocator);
+                defer rebased_offs.deinit();
+
+                if (req.ir_keys) |keys| {
+                    if (keys.len > 0) {
+                        var kseg = try segmentLivePromptByIrBoundaries(allocator, eff_text, &.{}, eff_offs, keys, ic);
+                        defer kseg.deinit(allocator);
+                        res.ir_semantic_cuts = kseg.semantic_cuts;
+                        for (kseg.token_spans, 0..) |ts_raw, si| {
+                            const lo = @min(ts_raw.lo, eff_toks_usize);
+                            const hi = @min(@max(ts_raw.hi, lo), eff_toks_usize);
+                            if (hi <= lo) continue;
+                            var b_lo: usize = if (eff_offs) |o|
+                                (if (lo < o.len) @min(@as(usize, o[lo]), eff_text.len) else eff_text.len)
+                            else
+                                @intCast(@min((@as(u128, lo) * @as(u128, eff_text.len)) / @as(u128, eff_toks_usize), @as(u128, eff_text.len)));
+                            var b_hi: usize = if (eff_offs) |o|
+                                (if (hi < o.len) @min(@as(usize, o[hi]), eff_text.len) else eff_text.len)
+                            else
+                                @intCast(@min((@as(u128, hi) * @as(u128, eff_text.len)) / @as(u128, eff_toks_usize), @as(u128, eff_text.len)));
+                            while (b_lo < eff_text.len and (eff_text[b_lo] & 0xC0) == 0x80) : (b_lo += 1) {}
+                            while (b_hi < eff_text.len and (eff_text[b_hi] & 0xC0) == 0x80) : (b_hi += 1) {}
+                            if (b_hi <= b_lo) continue;
+                            const seg_start_tok: u32 = @intCast(lo);
+                            const seg_end_tok: u32 = @intCast(hi);
+                            const seg_offs: ?[]const u32 = if (eff_offs) |o| blk_ro: {
+                                if (hi > o.len) break :blk_ro null;
+                                rebased_offs.clearRetainingCapacity();
+                                const base_b: u32 = @intCast(b_lo);
+                                try rebased_offs.ensureTotalCapacity(hi - lo);
+                                for (o[lo..hi]) |off_v| {
+                                    rebased_offs.appendAssumeCapacity(off_v -| base_b);
+                                }
+                                break :blk_ro rebased_offs.items;
+                            } else null;
+                            const seg_turn: u32 = @intCast(@min(si, std.math.maxInt(u32)));
+                            const seg_doc: u16 = @intCast(@min(si, std.math.maxInt(u16)));
+                            _ = idx.ingestTurn(.user, seg_turn, seg_doc, eff_text[b_lo..b_hi], seg_start_tok, seg_end_tok, seg_offs, 0.0) catch |err| switch (err) {
+                                error.IndexCapacityExceeded => break,
+                                else => return err,
+                            };
+                        }
+                    } else {
+                        _ = idx.ingestTurn(.user, 0, 0, eff_text, 0, eff_n_u32, eff_offs, 0.0) catch |err| switch (err) {
+                            error.IndexCapacityExceeded => 0,
+                            else => return err,
+                        };
+                    }
+                } else {
+                    var seg = try ir_cut.segmentTextBytes(allocator, eff_text, ic);
+                    defer seg.deinit(allocator);
+                    res.ir_semantic_cuts = seg.semantic_cuts;
+                    for (seg.segments, 0..) |sp, si| {
+                        const b_lo = @min(sp.start, eff_text.len);
+                        const b_hi = @min(sp.end, eff_text.len);
+                        if (b_hi <= b_lo) continue;
+                        const ts = byteSpanToTokSpan(eff_offs, eff_toks_usize, eff_text.len, b_lo, b_hi) orelse continue;
+                        const seg_start_tok: u32 = @intCast(@min(ts.lo, eff_n_u32));
+                        const seg_end_tok: u32 = @intCast(@min(@max(ts.hi, ts.lo + 1), eff_n_u32));
+                        const seg_offs: ?[]const u32 = if (eff_offs) |o| blk_ro: {
+                            if (seg_end_tok > o.len) break :blk_ro null;
+                            rebased_offs.clearRetainingCapacity();
+                            const base_b: u32 = @intCast(b_lo);
+                            try rebased_offs.ensureTotalCapacity(seg_end_tok - seg_start_tok);
+                            for (o[seg_start_tok..seg_end_tok]) |off_v| {
+                                rebased_offs.appendAssumeCapacity(off_v -| base_b);
+                            }
+                            break :blk_ro rebased_offs.items;
+                        } else null;
+                        const seg_turn: u32 = @intCast(@min(si, std.math.maxInt(u32)));
+                        const seg_doc: u16 = @intCast(@min(si, std.math.maxInt(u16)));
+                        _ = idx.ingestTurn(.user, seg_turn, seg_doc, eff_text[b_lo..b_hi], seg_start_tok, seg_end_tok, seg_offs, 0.0) catch |err| switch (err) {
+                            error.IndexCapacityExceeded => break,
+                            else => return err,
+                        };
+                    }
+                }
+            } else {
+                _ = idx.ingestTurn(.user, 0, 0, eff_text, 0, eff_n_u32, eff_offs, 0.0) catch |err| switch (err) {
+                    error.IndexCapacityExceeded => 0,
+                    else => return err,
+                };
+            }
             var hits: [MAX_LIVE_TAIL_HITS]orbital.RetrievalHit = undefined;
             const n_hits = idx.retrieve(allocator, req.query_text, null, .{ .top_k = MAX_LIVE_TAIL_HITS }, &hits) catch 0;
             for (hits[0..n_hits]) |h| {
@@ -344,4 +521,138 @@ test "qwen_orbital_live: live-tail needle maps to exact padded QSA blocks; ORB1 
     var k: usize = 0;
     while (k < 100) : (k += 1) bs.addTokSpan(10_000 + k * 400, 10_000 + k * 400 + 8);
     try std.testing.expectEqual(MAX_FORCED, bs.len);
+}
+
+test "qwen_orbital_live: opt-in segmentLivePromptByIrBoundaries detects topic shifts while default OFF is untouched" {
+    const alloc = std.testing.allocator;
+
+    // 1. Token stream with clear topic shift at token 120
+    var toks: [240]i32 = undefined;
+    for (0..120) |i| toks[i] = @intCast(20 + (i % 10));
+    for (120..240) |i| toks[i] = @intCast(4000 + (i % 10));
+
+    // Default OFF returns single full [0, 240) span with 0 cuts
+    var off = try segmentLivePromptByIrBoundaries(alloc, "", &toks, null, null, .{ .enabled = false });
+    defer off.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), off.token_spans.len);
+    try std.testing.expectEqual(@as(usize, 0), off.token_spans[0].lo);
+    try std.testing.expectEqual(@as(usize, 240), off.token_spans[0].hi);
+    try std.testing.expectEqual(@as(u64, 0), off.semantic_cuts);
+
+    // Opt-in ON splits at topic transition
+    var on = try segmentLivePromptByIrBoundaries(alloc, "", &toks, null, null, .{
+        .enabled = true,
+        .dim = 64,
+        .window_w = 16,
+        .min_seg = 64,
+        .max_seg = 1024,
+        .z_cut = 1.5,
+    });
+    defer on.deinit(alloc);
+    try std.testing.expect(on.semantic_cuts >= 1);
+    try std.testing.expect(on.token_spans.len >= 2);
+    try std.testing.expect(on.token_spans[0].hi >= 120 and on.token_spans[0].hi <= 144);
+
+    // 2. computeQwenForcedBlocksWithOffsets with opt-in ir_cut_cfg detects semantic cuts and still forces needle blocks
+    const topic_a = "kernel allocator pointer buffer struct mutex thread atomic register cache warp memory ";
+    const topic_b = "simmer garlic butter onion olive tomato basil oregano pepper skillet pasta sauce ";
+    var prompt = std.ArrayList(u8).init(alloc);
+    defer prompt.deinit();
+    for (0..30) |_| try prompt.appendSlice(topic_a);
+    try prompt.appendSlice("\nNEEDLE_IR_CUT_KEY=AURORA_8821\n");
+    for (0..30) |_| try prompt.appendSlice(topic_b);
+
+    const n_toks = prompt.items.len;
+    const offs = try alloc.alloc(u32, n_toks);
+    defer alloc.free(offs);
+    for (offs, 0..) |*o, idx| o.* = @intCast(idx);
+
+    const r_off = try computeQwenForcedBlocksWithOffsets(alloc, prompt.items, n_toks, offs, .{
+        .query_text = "What is NEEDLE_IR_CUT_KEY?",
+    });
+    defer alloc.free(r_off.blocks);
+    try std.testing.expectEqual(@as(u64, 0), r_off.ir_semantic_cuts);
+    try std.testing.expect(r_off.blocks.len > 0);
+
+    const r_on = try computeQwenForcedBlocksWithOffsets(alloc, prompt.items, n_toks, offs, .{
+        .query_text = "What is NEEDLE_IR_CUT_KEY?",
+        .ir_cut_cfg = .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+        },
+    });
+    defer alloc.free(r_on.blocks);
+    try std.testing.expect(r_on.ir_semantic_cuts >= 1);
+    try std.testing.expect(r_on.blocks.len > 0);
+
+    // 3. P1-2 + P2-4: GPU-streamed `req.ir_keys` is honored AND variable-width BPE token offsets are
+    //    rebased exactly (never degraded to linear byte-density interpolation!).
+    {
+        // Build a 2500-token prompt with highly skewed token widths:
+        //   - Tokens 0..1200: 1 byte each ("a") -> 1200 bytes
+        //   - Tokens 1200..1220: needle sentence (1 byte per char -> exact tokens 1200..1220)
+        //   - Tokens 1220..2500: 16 bytes each ("bbbbbbbbbbbbbbbb") -> 20,480 bytes!
+        // Linear interpolation would misplace token 1200 near byte 1200 / 21700 ~= token 138 (block 34),
+        // whereas exact rebased BPE offsets map it to exact token 1200 (block 300)!
+        var var_text = std.ArrayList(u8).init(alloc);
+        defer var_text.deinit();
+        var var_offs = std.ArrayList(u32).init(alloc);
+        defer var_offs.deinit();
+
+        for (0..1200) |_| {
+            try var_offs.append(@intCast(var_text.items.len));
+            try var_text.append('a');
+        }
+        try var_offs.append(@intCast(var_text.items.len));
+        try var_text.append('\n');
+        const needle_tok_lo = var_offs.items.len;
+        const needle_str = "SKEW_KEY=EXACT_991";
+        for (needle_str) |ch| {
+            try var_offs.append(@intCast(var_text.items.len));
+            try var_text.append(ch);
+        }
+        try var_offs.append(@intCast(var_text.items.len));
+        try var_text.append('\n');
+        while (var_offs.items.len < 2500) {
+            try var_offs.append(@intCast(var_text.items.len));
+            try var_text.appendSlice("bbbbbbbbbbbbbbbb");
+        }
+
+        // Provide orthogonal GPU pre-RoPE IR keys shifting at token 1000 (so needle sits inside segment 2!)
+        var u_ir: [16]f32 = [_]f32{0.0} ** 16;
+        var v_ir: [16]f32 = [_]f32{0.0} ** 16;
+        for (0..8) |i| u_ir[i] = 0.5;
+        for (8..16) |i| v_ir[i] = 0.5;
+        const ir_keys = try alloc.alloc([]const f32, var_offs.items.len);
+        defer alloc.free(ir_keys);
+        for (0..1000) |i| ir_keys[i] = &u_ir;
+        for (1000..ir_keys.len) |i| ir_keys[i] = &v_ir;
+
+        const r_keys = try computeQwenForcedBlocksWithOffsets(alloc, var_text.items, var_offs.items.len, var_offs.items, .{
+            .query_text = "What is SKEW_KEY?",
+            .ir_cut_cfg = .{
+                .enabled = true,
+                .dim = 16,
+                .window_w = 16,
+                .min_seg = 64,
+                .max_seg = 2048,
+                .z_cut = 1.5,
+            },
+            .ir_keys = ir_keys,
+        });
+        defer alloc.free(r_keys.blocks);
+        // Must honor req.ir_keys semantic shift at token 1000
+        try std.testing.expect(r_keys.ir_semantic_cuts >= 1);
+        // Must map needle to its EXACT BPE block (`needle_tok_lo / 4 == 300`), NOT linearly interpolated block!
+        const expected_blk: u32 = @intCast(needle_tok_lo / QSA_BLK_TOKENS);
+        var found_exact_blk = false;
+        for (r_keys.blocks) |b| {
+            if (b == expected_blk) found_exact_blk = true;
+        }
+        try std.testing.expect(found_exact_blk);
+    }
 }

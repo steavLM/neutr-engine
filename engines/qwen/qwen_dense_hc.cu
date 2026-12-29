@@ -4898,13 +4898,14 @@ void k_ple_conv_state_save(
         flush_pending_next_comb();
         loop_pack.save_anchor(d_res_hc, res_is_bf16 ? d_res_hc_bf16 : nullptr, M, stream);
       }
-      // [P1-1 + NEW-P1-3(a),(c)] Live Hyper-Loop Bellman mid-loop velocity early-exit gate (opt-in STRATA_HYPERLOOP=1):
-      // Strictly enforces P0-B1 hole-free multi-bank floor (loop_pass + 1 >= hole_free_min_loop_passes),
-      // P0-B3 uniform lockstep halting on M > 1, and DFlash2 feature-tap protection (!(df2.loaded && df2.enabled));
-      // never syncs inside CUDA Graph capture.
+      // [P1-1 + NEW-P1-3(a),(c)] Legacy mid-loop velocity early-exit gate (opt-in STRATA_HYPERLOOP=1):
+      // Strictly gated to non-prefill, non-trained-horizon passes (eff_loop_T > trained_max_passes && loop_pass >= 1)
+      // so trained horizons ({1, base_T}) are governed solely by pre-step Bellman selection with zero stale d_s_prev
+      // reads on loop_pass==0 and zero early prefill halts; also enforces P0-B1 hole-free floor & DFlash2 protection.
       if (lc_mode == 0 && hyperloop_cfg.enabled && loop_pack.loaded && !cd_active && loop_half_mode == 0 &&
           !(df2.loaded && df2.enabled) &&
-          eff_loop_T >= 2 && loop_pass >= 0 && loop_pass < eff_loop_T - 1 &&
+          !is_any_batch_prefill && lm_mode != 1 && lm_mode != 2 &&
+          eff_loop_T > loop_pack.trained_max_passes && loop_pass >= 1 && loop_pass < eff_loop_T - 1 &&
           il == loop_pack.core_end - 1 && loop_pack.d_s_prev != nullptr && loop_pack.d_tok_vel != nullptr &&
           M > 0 && M <= 256) {
         const int32_t hl_min_hf_T = strata::hyperloop::hole_free_min_loop_passes(

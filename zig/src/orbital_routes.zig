@@ -24,6 +24,7 @@ const api_v2 = @import("glimmer_api_v2_wire.zig");
 const cabi = @import("cabi.zig");
 const glimmer_tpl = @import("glimmer_template.zig");
 const vision_mod = @import("vision.zig");
+const ir_cut = @import("ir_boundary_cut.zig");
 
 const ServerCtx = server_ctx.ServerCtx;
 const sendJson = server_ctx.sendJson;
@@ -1508,7 +1509,7 @@ pub fn parseRollingConfigJson(
 
 pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats) !void {
     try w.print(
-        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d},\"era_chronicle_count\":{d},\"era_compacted_tokens\":{d},\"active_window_tokens\":{d},\"lifetime_scale_ratio\":{d:.4},\"persist_errors\":{d}",
+        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d},\"era_chronicle_count\":{d},\"era_compacted_tokens\":{d},\"active_window_tokens\":{d},\"lifetime_scale_ratio\":{d:.4},\"persist_errors\":{d},\"ir_semantic_cuts\":{d}",
         .{
             ss.rolling_window_tokens,
             ss.rolling_segment_tokens,
@@ -1524,6 +1525,7 @@ pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats
             ss.active_window_tokens,
             ss.lifetime_scale_ratio,
             ss.persist_errors,
+            ss.ir_semantic_cuts,
         },
     );
 }
@@ -1707,6 +1709,20 @@ pub fn handleMemoryOpsSubroute(
         const owner_verified: bool = if (obj.get("owner_verified")) |ov| (ov == .bool and ov.bool) else false;
         const auto_embed: bool = if (obj.get("auto_embed")) |aev| (if (aev == .bool) aev.bool else true) else true;
 
+        // `/compact_era` is strictly :8086-only; honor STRATA_ORB1_IR_CUT* env defaults when
+        // omitted, and reject non-boolean `ir_cut_enabled` values with HTTP 400.
+        const env_ir = ir_cut.configFromEnv(true);
+        var ir_cut_req: bool = env_ir.enabled;
+        if (obj.get("ir_cut_enabled")) |iv| {
+            if (iv != .bool) {
+                try sendErrorJson(allocator, writer, 400, "'ir_cut_enabled' must be a boolean", "invalid_request_error");
+                return true;
+            }
+            ir_cut_req = iv.bool;
+        }
+        var ir_cfg = env_ir;
+        ir_cfg.enabled = ir_cut_req;
+
         const cres = sess.compactEra(.{
             .era_name = era_name,
             .summary = summary,
@@ -1715,9 +1731,20 @@ pub fn handleMemoryOpsSubroute(
             .pin_chronicle = pin_chronicle,
             .owner_verified = owner_verified,
             .auto_embed = auto_embed,
+            .ir_cut_enabled = ir_cut_req,
+            .ir_cut_config = ir_cfg,
         }) catch |err| {
             const code: u16 = switch (err) {
-                error.RollingWindowRequired, error.InvalidEraName, error.InvalidEraSummary, error.EraAdvanceTooLarge => 400,
+                error.RollingWindowRequired,
+                error.InvalidEraName,
+                error.InvalidEraSummary,
+                error.EraAdvanceTooLarge,
+                error.InvalidIrDim,
+                error.InvalidWindowWidth,
+                error.InvalidMinSeg,
+                error.InvalidMaxSeg,
+                error.InvalidZCut,
+                => 400,
                 else => 500,
             };
             try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
@@ -1729,7 +1756,7 @@ pub fn handleMemoryOpsSubroute(
         try ow.writeAll("{\"session_id\":");
         try std.json.stringify(sess.id, .{}, ow);
         try ow.print(
-            ",\"era_index\":{d},\"era_level\":{d},\"record_id\":{d},\"span_start_tokens\":{d},\"span_end_tokens\":{d},\"advance_tokens\":{d},\"total_tokens\":{d},\"total_records\":{d},\"spill_bytes\":{d}",
+            ",\"era_index\":{d},\"era_level\":{d},\"record_id\":{d},\"span_start_tokens\":{d},\"span_end_tokens\":{d},\"advance_tokens\":{d},\"semantic_cuts\":{d},\"segments_written\":{d},\"total_tokens\":{d},\"total_records\":{d},\"spill_bytes\":{d}",
             .{
                 cres.era_index,
                 cres.era_level,
@@ -1737,6 +1764,8 @@ pub fn handleMemoryOpsSubroute(
                 cres.span_start_tokens,
                 cres.span_end_tokens,
                 cres.advance_tokens,
+                cres.semantic_cuts,
+                cres.segments_written,
                 cres.stats.total_tokens,
                 cres.stats.total_records,
                 cres.stats.spill_bytes,
@@ -4922,5 +4951,54 @@ test "per-user rolling circular ORB1 HTTP routes: POST create, PATCH /config liv
         try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, "\"rolling_window_tokens\":50000000") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, "\"live_auto_ingest\":false") != null);
+    }
+
+    // 6. P2-2: /compact-era rejects non-boolean ir_cut_enabled with HTTP 400 and exposes semantic_cuts/segments_written
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(
+            alloc,
+            true,
+            mgr,
+            owner_a,
+            "POST",
+            "/v1/orbital/sessions/u20m/compact-era",
+            "{\"era_name\":\"BadBool\",\"summary\":\"hello world\",\"ir_cut_enabled\":\"yes\"}",
+            out.writer(),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 400") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "'ir_cut_enabled' must be a boolean") != null);
+    }
+    {
+        const topic_a = "kernel allocator pointer buffer struct mutex thread atomic register cache ";
+        const topic_b = "simmer garlic butter onion olive tomato basil oregano skillet pasta ";
+        var body = std.ArrayList(u8).init(alloc);
+        defer body.deinit();
+        try body.appendSlice("{\"era_name\":\"TwoTopics\",\"advance_tokens\":100000000,\"ir_cut_enabled\":true,\"auto_embed\":false,\"summary\":\"");
+        for (0..12) |_| try body.appendSlice(topic_a);
+        for (0..12) |_| try body.appendSlice(topic_b);
+        try body.appendSlice("\"}");
+
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(
+            alloc,
+            true,
+            mgr,
+            owner_a,
+            "POST",
+            "/v1/orbital/sessions/u20m/compact-era",
+            body.items,
+            out.writer(),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        const json_start = std.mem.indexOf(u8, out.items, "\r\n\r\n").? + 4;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[json_start..], .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        try std.testing.expect(o.get("semantic_cuts").?.integer >= 1);
+        try std.testing.expect(o.get("segments_written").?.integer >= 2);
+        try std.testing.expectEqual(o.get("semantic_cuts").?.integer, o.get("ir_semantic_cuts").?.integer);
     }
 }

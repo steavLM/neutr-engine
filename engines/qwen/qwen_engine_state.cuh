@@ -391,6 +391,145 @@ struct Qwen38Engine {
 #if STRATA_ENABLE_DENSE_INT8_ENABLED
   StrataDenseInt8State dense_int8{};      // [W6-C] Opt-in SI8D v1 BF16-matched INT8 dense + lm_head state (default OFF, 0 B)
 #endif
+  // Portable Hyper-* & Track D Coherence Suite configs/state (CPU + GPU builds; ALL default OFF!)
+  strata::hypermoe::HyperMoeConfig        hypermoe_cfg{};              // Hyper-MoE Mode A/B config (default OFF)
+  strata::hyperloop::HyperLoopConfig      hyperloop_cfg{};             // Hyper-Loop Bellman/U-Loop/LatentLoop (default OFF)
+  strata::hyperlmhead::HyperLmHeadConfig  hyperlmhead_cfg{};           // Hyper-LMHead Tier B config (default OFF)
+  strata::coherence::IrBandConfig         qsa_ir_band_cfg{};           // STRATA_QSA_IR_BAND (default OFF)
+  strata::coherence::IrSubspaceMask       qsa_ir_mask{};               // Pre-computed QSA partial-RoPE M_IR mask
+  strata::coherence::PrTopKConfig         qsa_pr_cfg{};                // STRATA_QSA_PR_TOPK (default OFF)
+  strata::coherence::IrBoundaryConfig     qsa_ir_cut_cfg{};            // STRATA_QSA_IR_CUT (default OFF)
+  strata::coherence::AttnLockMirrorConfig hyperloop_attn_mon_cfg{};    // STRATA_HYPERLOOP_ATTN_MONITOR (default OFF)
+  std::vector<uint8_t>                    slot_attn_escalate;          // Per-slot Mirror/diffuse depth escalation flag
+  bool                                    single_attn_escalate = false;
+  uint64_t                                attn_lock_hits = 0;
+  uint64_t                                attn_mirror_escalations = 0;
+  int32_t                                 effective_num_sms = 0;       // [P1-7] Provisioned Green Context SM quota (0 = full device)
+  float                                   single_last_top1_prob = 0.5f;// [P1-1] Rolling single-decode confidence for Hyper-Loop Bellman
+  float                                   single_last_margin    = 1.0f;
+  std::vector<float>                      slot_last_top1_prob;
+  std::vector<float>                      slot_last_margin;
+
+  inline void update_slot_confidence(int32_t slot_id, float top1_prob, float margin) {
+    if (slot_id < 0 || slot_id >= kMaxBatchSlots) return;
+    const size_t si = static_cast<size_t>(slot_id);
+    if (si >= slot_last_top1_prob.size()) {
+      slot_last_top1_prob.resize(si + 1u, 0.5f);
+    }
+    if (si >= slot_last_margin.size()) {
+      slot_last_margin.resize(si + 1u, 1.0f);
+    }
+    if (std::isfinite(top1_prob)) {
+      slot_last_top1_prob[si] = std::max<float>(0.01f, std::min<float>(0.9999f, top1_prob));
+    }
+    if (std::isfinite(margin) && margin >= 0.0f) {
+      slot_last_margin[si] = margin;
+    }
+  }
+
+  inline void set_slot_attn_escalate(int32_t slot_id, bool escalate) {
+    if (slot_id < 0 || slot_id >= kMaxBatchSlots) return;
+    const size_t si = static_cast<size_t>(slot_id);
+    if (si >= slot_attn_escalate.size()) {
+      slot_attn_escalate.resize(si + 1u, 0u);
+    }
+    slot_attn_escalate[si] = escalate ? 1u : 0u;
+  }
+
+  inline bool slot_needs_attn_escalation(int32_t slot_id) const {
+    if (!hyperloop_attn_mon_cfg.enabled || slot_id < 0) return false;
+    const size_t si = static_cast<size_t>(slot_id);
+    return (si < slot_attn_escalate.size()) && (slot_attn_escalate[si] != 0u);
+  }
+
+  inline strata::coherence::AttnLockMirrorVerdict update_slot_attn_monitor(
+      int32_t slot_id, const float* block_scores, int32_t n_scores,
+      const float* rev_scores = nullptr) {
+    strata::coherence::AttnLockMirrorVerdict v{};
+    if (!hyperloop_attn_mon_cfg.enabled || !block_scores || n_scores < 2) {
+      set_slot_attn_escalate(slot_id, false);
+      return v;
+    }
+    v = strata::coherence::evaluate_attn_lock_mirror(block_scores, n_scores, hyperloop_attn_mon_cfg, rev_scores);
+    set_slot_attn_escalate(slot_id, v.should_escalate_depth);
+    if (v.is_lock) ++attn_lock_hits;
+    if (v.should_escalate_depth) ++attn_mirror_escalations;
+    return v;
+  }
+
+  inline strata::coherence::AttnLockMirrorVerdict update_single_attn_monitor(
+      const float* block_scores, int32_t n_scores, const float* rev_scores = nullptr) {
+    strata::coherence::AttnLockMirrorVerdict v{};
+    if (!hyperloop_attn_mon_cfg.enabled || !block_scores || n_scores < 2) {
+      single_attn_escalate = false;
+      return v;
+    }
+    v = strata::coherence::evaluate_attn_lock_mirror(block_scores, n_scores, hyperloop_attn_mon_cfg, rev_scores);
+    single_attn_escalate = v.should_escalate_depth;
+    if (v.is_lock) ++attn_lock_hits;
+    if (v.should_escalate_depth) ++attn_mirror_escalations;
+    return v;
+  }
+
+  static inline float qsa_u16_to_f32_host(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t f_bits = 0u;
+    if (exp == 0u) {
+      if (mant == 0u) {
+        f_bits = sign;
+      } else {
+        uint32_t m = mant;
+        int32_t e = -14;
+        while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+        m &= 0x03FFu;
+        f_bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+      }
+    } else if (exp == 31u) {
+      f_bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+      f_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f_bits, sizeof(out));
+    return out;
+  }
+
+  // [Track D Item #3] Zero-embedder pre-RoPE IR-key semantic boundary detector (opt-in STRATA_QSA_IR_CUT=1).
+  inline int32_t detect_ir_boundaries_host(const float* k_pre_rope, int32_t n_toks, int32_t head_dim,
+                                           int32_t* out_cut_positions, int32_t max_cuts) const {
+    if (!qsa_ir_cut_cfg.enabled || !k_pre_rope || n_toks <= 0 || head_dim <= 0) return 0;
+    const int32_t hd = std::min<int32_t>(head_dim, strata::coherence::kMaxIrHeadDim);
+#ifdef STRATA_GPU
+    const int32_t eff_rd  = std::min<int32_t>(qsa_rotary_dim, hd);
+    const int32_t eff_blk = std::max<int32_t>(1, qsa_compress);
+#else
+    const int32_t eff_rd  = std::min<int32_t>(cfg.rotary_dim, hd);
+    const int32_t eff_blk = 4;
+#endif
+    const strata::coherence::IrSubspaceMask mask = (qsa_ir_mask.head_dim == hd && qsa_ir_mask.n_ir > 0)
+        ? qsa_ir_mask
+        : strata::coherence::build_ir_rope_mask(hd, eff_rd, eff_blk, cfg.rope_theta);
+    const int32_t ir_dim = (mask.n_ir > 0) ? mask.n_ir : hd;
+    strata::coherence::IrBoundaryDetector det{};
+    det.init(qsa_ir_cut_cfg, ir_dim);
+    float k_ir[strata::coherence::kMaxIrHeadDim]{};
+    int32_t n_cuts = 0;
+    for (int32_t t = 0; t < n_toks; ++t) {
+      const float* row = k_pre_rope + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
+      int32_t idx = 0;
+      for (int32_t d = 0; d < hd; ++d) {
+        if (mask.n_ir == 0 || mask.contains(d)) k_ir[idx++] = row[d];
+      }
+      const auto dec = det.push(k_ir);
+      if (dec.cut) {
+        if (out_cut_positions != nullptr && n_cuts < max_cuts) out_cut_positions[n_cuts] = t;
+        ++n_cuts;
+      }
+    }
+    return n_cuts;
+  }
 
 #ifdef STRATA_GPU
   // [LANE-B] Optional SM-partitioned CUDA Green Context helper (STRATA_GREEN_CTX=1)
@@ -753,11 +892,7 @@ struct Qwen38Engine {
   };
   strata::hyperdrive::HyperdriveSpecRuntime hd_spec_rt{};              // [Wave 11 / H1]
   strata::hyperlmhead::HyperLmHeadRuntime hyperlmhead_rt{};            // Hyper-LMHead Tier B ancestral guard
-#endif
-  strata::hypermoe::HyperMoeConfig hypermoe_cfg{};                     // Hyper-MoE Mode A/B config (default OFF)
-  strata::hyperloop::HyperLoopConfig hyperloop_cfg{};                  // Hyper-Loop Bellman/U-Loop/LatentLoop (default OFF)
-  strata::hyperlmhead::HyperLmHeadConfig hyperlmhead_cfg{};            // Hyper-LMHead Tier B config (default OFF)
-#ifdef STRATA_GPU
+  uint16_t*                               h_qsa_mon_u16 = nullptr;     // Pinned host slice [kMaxBatchSlots * kMaxMonitorBlocks], 0 B when OFF!
   static_assert(kGdnMaxPendS == strata::hypermoe::kHyperMoeGdnMaxPendS,
                 "kGdnMaxPendS must match Hyper-MoE kHyperMoeGdnMaxPendS (32)");
   static_assert(GGML_NVFP4 == strata::hypermoe::kHmQtypeNvfp4 &&
@@ -767,28 +902,40 @@ struct Qwen38Engine {
                 GGML_Q3_H  == strata::hypermoe::kHmQtypeQ3_H  &&
                 GGML_Q2_H  == strata::hypermoe::kHmQtypeQ2_H,
                 "Hyper-MoE qtype table must match GGML enum values");
-#endif
-  int32_t effective_num_sms = 0;       // [P1-7] Provisioned Green Context SM quota (0 = full device)
-  float single_last_top1_prob = 0.5f;  // [P1-1] Rolling single-decode confidence for Hyper-Loop Bellman
-  float single_last_margin    = 1.0f;
-  std::vector<float> slot_last_top1_prob;
-  std::vector<float> slot_last_margin;
 
-  inline void update_slot_confidence(int32_t slot_id, float top1_prob, float margin) {
-    if (slot_id < 0 || slot_id >= kMaxBatchSlots) return;
-    const size_t si = static_cast<size_t>(slot_id);
-    if (si >= slot_last_top1_prob.size()) {
-      slot_last_top1_prob.resize(si + 1u, 0.5f);
-    }
-    if (si >= slot_last_margin.size()) {
-      slot_last_margin.resize(si + 1u, 1.0f);
-    }
-    if (std::isfinite(top1_prob)) {
-      slot_last_top1_prob[si] = std::max<float>(0.01f, std::min<float>(0.9999f, top1_prob));
-    }
-    if (std::isfinite(margin) && margin >= 0.0f) {
-      slot_last_margin[si] = margin;
-    }
+  inline bool compute_ir_boundary_rho_gpu(const __half* d_k_pre_rope, int32_t n_toks,
+                                          int32_t head_dim, float* d_out_rho) const {
+    if (!qsa_ir_cut_cfg.enabled || !d_k_pre_rope || !d_out_rho || n_toks <= 0 || head_dim <= 0) return false;
+    const int32_t hd = std::min<int32_t>(head_dim, strata::coherence::kMaxIrHeadDim);
+    const strata::coherence::IrSubspaceMask mask = (qsa_ir_mask.head_dim == hd && qsa_ir_mask.n_ir > 0)
+        ? qsa_ir_mask
+        : strata::coherence::build_ir_rope_mask(hd, std::min<int32_t>(qsa_rotary_dim, hd),
+                                                std::max<int32_t>(1, qsa_compress), cfg.rope_theta);
+    strata::coherence::k_ir_key_window_cosine_fp16<<<static_cast<unsigned>(n_toks), 128, 0, stream>>>(
+        d_k_pre_rope, n_toks, hd, qsa_ir_cut_cfg.window_w, mask, d_out_rho);
+    return true;
+  }
+#endif
+
+  inline int32_t single_active_loop_banks() const {
+#ifdef STRATA_GPU
+    if (!loop_pack.loaded) return 0;
+    const int32_t T = (cur_single_loop_passes > 1) ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
+    return std::min<int32_t>(std::max<int32_t>(0, T - 1), loop_pack.num_state_slots());
+#else
+    return 0;
+#endif
+  }
+
+  inline int32_t slot_active_loop_banks(int32_t slot_id) const {
+#ifdef STRATA_GPU
+    if (!loop_pack.loaded) return 0;
+    const int32_t T = get_slot_loop_passes(slot_id);
+    return std::min<int32_t>(std::max<int32_t>(0, T - 1), loop_pack.num_state_slots());
+#else
+    (void)slot_id;
+    return 0;
+#endif
   }
 
   inline int32_t select_hyperloop_slot_passes(int32_t slot_id, float top1_prob, float margin,
@@ -797,19 +944,22 @@ struct Qwen38Engine {
     const int32_t base_T = (base_T_override > 0)
         ? loop_pack.clamp_passes(base_T_override)
         : get_slot_loop_passes(slot_id);
-    if (!hyperloop_cfg.enabled || !loop_pack.loaded) return base_T;
-    const int32_t avail_T = std::max<int32_t>(base_T, loop_pack.max_passes);
+    if (!hyperloop_cfg.enabled || !loop_pack.loaded || base_T <= 1) return base_T;
+    // [P0-1] Never down-shift horizon when base_T exceeds trained_max_passes or hyperloop_cfg.max_T:
+    // return base_T unchanged so decode stays 100% horizon-consistent with prefill!
+    if (base_T > loop_pack.trained_max_passes || base_T > hyperloop_cfg.max_T) return base_T;
+    // [Track D Item #4] Attention Lock vs. Mirror monitor overrides complacent high p1 -> full base_T!
+    const bool attn_esc = hyperloop_attn_mon_cfg.enabled &&
+        ((slot_id < 0) ? single_attn_escalate : slot_needs_attn_escalation(slot_id));
+    if (attn_esc) return base_T;
     const int32_t n_slots = loop_pack.num_state_slots();
-    // Enforce hole-free minimum passes across persistent extra KV/GDN loop banks
-    // (the engine does not clone p=0 KV/GDN into skipped extra banks on early exit).
-    const int32_t min_T = strata::hyperloop::hole_free_min_loop_passes(avail_T, n_slots, /*has_bank_clone=*/false);
     const strata::hyperloop::ULoopSafetyCaps u_caps{
         /*kv_gdn_hole_free_bank=*/(n_slots == 0),
         /*anchor_manifold_aligned=*/(hyperloop_cfg.uloop_enabled && loop_pack.loaded)};
-    const int32_t chosen = strata::hyperloop::select_bellman_loop_depth(
-        top1_prob, margin, hyperloop_cfg, avail_T,
+    const int32_t chosen = strata::hyperloop::select_bellman_in_horizon_depth(
+        base_T, top1_prob, margin, hyperloop_cfg, loop_pack.trained_max_passes,
         loop_pack.core_start, loop_pack.core_end, cfg.n_experts_used,
-        nullptr, min_T, n_slots, u_caps);
+        nullptr, n_slots, u_caps, false);
     return loop_pack.clamp_passes(chosen);
 #else
     (void)slot_id; (void)top1_prob; (void)margin; (void)base_T_override;
@@ -817,14 +967,14 @@ struct Qwen38Engine {
 #endif
   }
 
-  // [NEW-P0-2] Explicit single-sequence loop pass resolver used by cuda_step, cuda_prefill_impl,
-  // multimodal prefill, and cuda_verify_custom so callers allocate scratch_cap_m and snapshot/rollback
+  // [NEW-P0-2] Explicit single-sequence loop pass resolver used by cuda_step and cuda_verify_custom
+  // (NOT prefill, which always runs full base_T) so callers allocate scratch_cap_m and snapshot/rollback
   // for the EXACT eff_loop_T passed to enqueue_cuda_forward_batch(..., loop_T_override).
   inline int32_t resolve_single_loop_passes() const {
 #ifdef STRATA_GPU
     if (!loop_pack.loaded) return 1;
-    if (hyperloop_cfg.enabled) {
-      return select_hyperloop_slot_passes(0, single_last_top1_prob, single_last_margin, cur_single_loop_passes);
+    if (hyperloop_cfg.enabled && cur_single_loop_passes > 1) {
+      return select_hyperloop_slot_passes(-1, single_last_top1_prob, single_last_margin, cur_single_loop_passes);
     }
     return (cur_single_loop_passes > 1) ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
 #else
@@ -832,23 +982,34 @@ struct Qwen38Engine {
 #endif
   }
   inline int32_t select_hyperloop_batch_passes(int32_t slot_id, const float* top1_probs,
-                                               const float* margins, int32_t M) const {
+                                               const float* margins, int32_t M,
+                                               const int32_t* slot_ids = nullptr) const {
 #ifdef STRATA_GPU
     const int32_t base_T = get_slot_loop_passes(slot_id);
-    if (!hyperloop_cfg.enabled || !loop_pack.loaded) return base_T;
-    const int32_t avail_T = std::max<int32_t>(base_T, loop_pack.max_passes);
+    if (!hyperloop_cfg.enabled || !loop_pack.loaded || base_T <= 1) return base_T;
+    // [P0-1] Never down-shift horizon when base_T exceeds trained_max_passes or hyperloop_cfg.max_T!
+    if (base_T > loop_pack.trained_max_passes || base_T > hyperloop_cfg.max_T) return base_T;
+    // [Track D Item #4] Lockstep Mirror escalation: if ANY active slot flags Mirror/diffuse drift -> full base_T!
+    if (hyperloop_attn_mon_cfg.enabled) {
+      if (slot_ids != nullptr && M > 0) {
+        for (int32_t b = 0; b < M; ++b) {
+          if (slot_needs_attn_escalation(slot_ids[b])) return base_T;
+        }
+      } else if (slot_needs_attn_escalation(slot_id)) {
+        return base_T;
+      }
+    }
     const int32_t n_slots = loop_pack.num_state_slots();
-    const int32_t min_T = strata::hyperloop::hole_free_min_loop_passes(avail_T, n_slots, /*has_bank_clone=*/false);
     const strata::hyperloop::ULoopSafetyCaps u_caps{
         /*kv_gdn_hole_free_bank=*/(n_slots == 0),
         /*anchor_manifold_aligned=*/(hyperloop_cfg.uloop_enabled && loop_pack.loaded)};
-    const int32_t chosen = strata::hyperloop::select_bellman_loop_depth_batch(
-        top1_probs, margins, M, hyperloop_cfg, avail_T,
+    const int32_t chosen = strata::hyperloop::select_bellman_in_horizon_depth_batch(
+        base_T, top1_probs, margins, M, hyperloop_cfg, loop_pack.trained_max_passes,
         loop_pack.core_start, loop_pack.core_end, cfg.n_experts_used,
-        min_T, n_slots, u_caps);
+        n_slots, u_caps, false);
     return loop_pack.clamp_passes(chosen);
 #else
-    (void)slot_id; (void)top1_probs; (void)margins; (void)M;
+    (void)slot_id; (void)top1_probs; (void)margins; (void)M; (void)slot_ids;
     return 1;
 #endif
   }
@@ -1786,7 +1947,7 @@ struct Qwen38Engine {
     if (vmm_qsa_blk_k.active())    ok = ok && vmm_qsa_blk_k.ensure_slot_bytes(0, qsa_bytes, stream);
     if (vmm_qsa_blk_k_l2.active()) ok = ok && vmm_qsa_blk_k_l2.ensure_slot_bytes(0, qsa_l2_bytes, stream);  // [LANE-D]
     if (loop_pack.loaded && cur_single_loop_passes >= 2) {
-      const int32_t n_ep = std::min<int32_t>(cur_single_loop_passes - 1, loop_pack.num_state_slots());
+      const int32_t n_ep = single_active_loop_banks();
       for (int32_t ep = 0; ep < n_ep; ++ep) {
         auto& ls = loop_single_state[ep];
         if (!ls.ready) continue;
@@ -1879,8 +2040,7 @@ struct Qwen38Engine {
     if (vmm_b_qsa_blk_k_l2.active()) ok = ok && vmm_b_qsa_blk_k_l2.ensure_slot_bytes(slot_id, qsa_l2_bytes, stream);  // [LANE-D]
     if (vmm_b_qsa_blk_k_f8.active()) ok = ok && vmm_b_qsa_blk_k_f8.ensure_slot_bytes(slot_id, qsa_f8_bytes, stream);  // [LANE-D]
     if (loop_pack.loaded) {
-      const int32_t sl_T = get_slot_loop_passes(slot_id);
-      const int32_t n_ep = std::min<int32_t>(std::max<int32_t>(0, sl_T - 1), loop_pack.num_state_slots());
+      const int32_t n_ep = slot_active_loop_banks(slot_id);
       for (int32_t ep = 0; ep < n_ep; ++ep) {
         auto& lb = loop_batch_state[ep];
         if (!lb.ready) continue;
@@ -1967,6 +2127,9 @@ struct Qwen38Engine {
     }
     if (static_cast<size_t>(slot_id) < slot_last_margin.size()) {
       slot_last_margin[static_cast<size_t>(slot_id)] = 1.0f;
+    }
+    if (static_cast<size_t>(slot_id) < slot_attn_escalate.size()) {
+      slot_attn_escalate[static_cast<size_t>(slot_id)] = 0u;
     }
     if (static_cast<size_t>(slot_id) < slot_loop_cd_omegas.size()) {
       slot_loop_cd_omegas[static_cast<size_t>(slot_id)] = default_loop_cd_omega;
@@ -2706,6 +2869,9 @@ struct Qwen38Engine {
       }
       if (slot_last_margin.size() < static_cast<size_t>(batch_pool_cap)) {
         slot_last_margin.resize(static_cast<size_t>(batch_pool_cap), 1.0f);
+      }
+      if (slot_attn_escalate.size() < static_cast<size_t>(batch_pool_cap)) {
+        slot_attn_escalate.resize(static_cast<size_t>(batch_pool_cap), 0u);
       }
     }
     cur_single_loop_passes = loop_pack.default_passes;

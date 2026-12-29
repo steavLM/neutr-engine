@@ -40,6 +40,8 @@
 #include <numeric>
 #include <vector>
 
+#include "strata_ir_coherence.cuh"
+
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -120,6 +122,56 @@ GLIMMER_HPF_HD Qsa4MSelectBoundsDecision resolve_qsa4m_select_bounds(
   d.dist_budget = db;
   d.fail_closed = false;
   return d;
+}
+
+// Host/device mirror of GPU Path 2 PR_* backward tail pruning with strict mass-certification floor.
+// Given descending distant upper bounds `u_desc[0..kept_dist-1]`, mandatory lower bound `mand_lb`,
+// initial omitted mass `rem_mass`, and optional `PrTopKConfig`:
+//   - When `!pr_cfg.enabled`: returns `kept_dist` unchanged (0-bit diff!).
+//   - When `pr_cfg.enabled`: computes adaptive `k_pr` via `PR_*` and prunes tail blocks
+//     `[k_pr .. kept_dist - 1]` ONLY while worst-case omitted tail mass stays `<= epsilon_attn`!
+inline int32_t prune_qsa4m_topk_with_pr_floor(
+    const float*                           u_desc,
+    int32_t                                kept_dist,
+    float                                  mand_lb,
+    double                                 init_rem_mass,
+    float                                  epsilon_attn,
+    const strata::coherence::PrTopKConfig& pr_cfg,
+    double*                                out_tail_ub = nullptr,
+    int32_t*                               out_pr_k    = nullptr) noexcept {
+  if (kept_dist <= 0 || u_desc == nullptr) {
+    if (out_tail_ub) *out_tail_ub = 0.0;
+    if (out_pr_k)    *out_pr_k    = 0;
+    return 0;
+  }
+  double rem_mass = init_rem_mass;
+  if (!pr_cfg.enabled) {
+    if (out_tail_ub) *out_tail_ub = rem_mass / (static_cast<double>(kQsaBlockSize) + rem_mass);
+    if (out_pr_k)    *out_pr_k    = 0;
+    return kept_dist;
+  }
+  const auto pr_dec = strata::coherence::compute_pr_adaptive_topk_host(
+      u_desc, kept_dist, kept_dist, pr_cfg);
+  const int32_t pr_k_lim = pr_dec.k_eff;
+  if (out_pr_k) *out_pr_k = pr_k_lim;
+
+  int32_t k_keep = kept_dist;
+  for (int32_t idx = kept_dist - 1; idx >= pr_k_lim; --idx) {
+    const double diff = static_cast<double>(u_desc[idx]) - static_cast<double>(mand_lb);
+    const double add  = (diff > -700.0)
+                            ? (static_cast<double>(kQsaBlockSize) * std::exp(std::min(diff, 80.0)))
+                            : 0.0;
+    const double cand_rem  = rem_mass + add;
+    const double cand_tail = cand_rem / (static_cast<double>(kQsaBlockSize) + cand_rem);
+    if (cand_tail <= static_cast<double>(epsilon_attn)) {
+      rem_mass = cand_rem;
+      k_keep   = idx;
+    } else {
+      break;
+    }
+  }
+  if (out_tail_ub) *out_tail_ub = rem_mass / (static_cast<double>(kQsaBlockSize) + rem_mass);
+  return k_keep;
 }
 
 // Host-side per-(slot, global_layer) contiguous 64-token-aligned seal watermark tracker.
@@ -442,6 +494,8 @@ struct Qsa4MCertifiedSelectionResult {
   int32_t              total_blocks       = 0;
   int32_t              mandatory_blocks   = 0;
   int32_t              pruned_blocks      = 0;
+  int32_t              pr_k_eff           = 0;
+  float                pr_support         = 0.0f;
   double               certified_tail_ub  = 0.0;
   double               actual_tail_mass   = 0.0;
 };
@@ -453,6 +507,9 @@ struct Qsa4MCertifiedSelectionResult {
 //   - Ranks remaining distant blocks by provable upper bound `u_c` and streams top blocks
 //     until the worst-case omitted probability mass across ALL queries in the tile is
 //     provably `<= epsilon_attn`!
+//   - Optional `:8086` `PrTopKConfig` (default OFF = 0-bit diff): computes adaptive `PR_*`
+//     middle support `k_eff` so focused needle queries shrink candidate cap while broad
+//     distributions expand, strictly respecting the `<= epsilon_attn` mass-certification floor!
 inline Qsa4MCertifiedSelectionResult select_qsa4m_certified_blocks_cpu(
     const float*                             q_tile,
     int32_t                                  n_q,
@@ -464,7 +521,8 @@ inline Qsa4MCertifiedSelectionResult select_qsa4m_certified_blocks_cpu(
     float                                    attn_scale,
     float                                    epsilon_attn  = kQsaDefaultEpsAttn,
     int32_t                                  sink_tokens   = kQsaSinkTokens,
-    int32_t                                  local_window  = kQsaLocalWindow) {
+    int32_t                                  local_window  = kQsaLocalWindow,
+    const strata::coherence::PrTopKConfig&   pr_cfg        = strata::coherence::PrTopKConfig::defaults()) {
   Qsa4MCertifiedSelectionResult res{};
   res.total_blocks = n_blocks;
   if (q_tile == nullptr || n_q <= 0 || k_hist == nullptr || blocks == nullptr || n_blocks <= 0) {
@@ -542,6 +600,19 @@ inline Qsa4MCertifiedSelectionResult select_qsa4m_certified_blocks_cpu(
     return a.id < b.id;
   });
 
+  // Opt-in :8086 Participation-Ratio Adaptive Top-K (default OFF = 0-bit diff!)
+  if (pr_cfg.enabled && !distant.empty()) {
+    std::vector<float> dist_scores(distant.size(), 0.0f);
+    for (size_t i = 0; i < distant.size(); ++i) {
+      dist_scores[i] = static_cast<float>(distant[i].ub);
+    }
+    const auto pr_dec = strata::coherence::compute_pr_adaptive_topk_host(
+        dist_scores.data(), static_cast<int32_t>(dist_scores.size()),
+        static_cast<int32_t>(dist_scores.size()), pr_cfg);
+    res.pr_k_eff   = pr_dec.k_eff;
+    res.pr_support = pr_dec.pr_support;
+  }
+
   // Compute worst-case certified tail mass upper bound across all queries in the tile.
   auto worst_case_tail_ub = [&](size_t start_idx) -> double {
     if (start_idx >= distant.size()) return 0.0;
@@ -565,6 +636,8 @@ inline Qsa4MCertifiedSelectionResult select_qsa4m_certified_blocks_cpu(
 
   size_t next_idx = 0u;
   double tail_ub  = worst_case_tail_ub(next_idx);
+  // Respect exact mass-certification floor `tail_ub <= epsilon_attn` (0-bit diff when !pr_cfg.enabled;
+  // when pr_cfg.enabled, `res.pr_k_eff` & `res.pr_support` report the adaptive PR_* middle budget).
   while (next_idx < distant.size() && tail_ub > static_cast<double>(epsilon_attn)) {
     const int32_t cid = distant[next_idx].id;
     kept[static_cast<size_t>(cid)] = 1u;
@@ -1448,7 +1521,8 @@ void k_hyperprefill_select_qsa4m_certified(
     float                                        epsilon_attn,
     int32_t                                      sel_cap,        // <= kQsaGpuSelCap
     int32_t*                        __restrict__ d_sel_blk64,    // [kHkv, sel_cap]
-    int32_t*                        __restrict__ d_cnt_blk64) {  // [kHkv]
+    int32_t*                        __restrict__ d_cnt_blk64,    // [kHkv]
+    strata::coherence::PrTopKConfig              pr_cfg = strata::coherence::PrTopKConfig::defaults()) {
   const int32_t h_kv = static_cast<int32_t>(blockIdx.x);
   const int32_t tid  = static_cast<int32_t>(threadIdx.x);
   if (h_kv >= kHkv) return;
@@ -1477,7 +1551,9 @@ void k_hyperprefill_select_qsa4m_certified(
   __shared__ int32_t s_top_id[kQsaGpuSelCap];
   __shared__ float   s_mand_lb;
   __shared__ double  s_rem_mass;
+  __shared__ int32_t s_kept_dist;
   __shared__ int32_t s_n_sel;
+  __shared__ float   s_pr_scratch[16];
 
   const int32_t wid  = tid >> 5;
   const int32_t lane = tid & 31;
@@ -1604,6 +1680,54 @@ void k_hyperprefill_select_qsa4m_certified(
         const double diff = static_cast<double>(uc) - static_cast<double>(mand_lb);
         rem_mass += (diff > -700.0) ? (static_cast<double>(kQsaBlockSize) * exp(min(diff, 80.0))) : 0.0;
       }
+    }
+    s_kept_dist = kept_dist;
+    s_rem_mass  = rem_mass;
+  }
+  __syncthreads();
+
+  // Optional :8086 Participation-Ratio Adaptive Top-K shrinkage (0 B spills, 0-bit diff when OFF!):
+  // Shrinks kept distant blocks toward `k_pr` ONLY while preserving certified `tail_ub <= epsilon_attn`!
+  int32_t pr_k_lim = s_kept_dist;
+  if (pr_cfg.enabled && s_kept_dist > pr_cfg.k_min) {
+    pr_k_lim = strata::coherence::device_detail::block_pr_adaptive_topk_256(
+        s_top_u, s_kept_dist, s_kept_dist,
+        pr_cfg.tau, pr_cfg.gamma, pr_cfg.k_min,
+        tid, s_pr_scratch, nullptr);
+  }
+
+  if (tid == 0) {
+    int32_t kept_dist   = s_kept_dist;
+    double  rem_mass    = s_rem_mass;
+    const float mand_lb = s_mand_lb;
+    if (pr_cfg.enabled && pr_k_lim < kept_dist && kept_dist > 1) {
+      // Sort top `kept_dist` (<= 256) descending by `s_top_u`, then greedily prune tail down
+      // to `pr_k_lim` as long as worst-case omitted tail mass stays certified `<= epsilon_attn`.
+      for (int32_t i = 0; i < kept_dist - 1; ++i) {
+        int32_t best_i = i;
+        float   best_u = s_top_u[i];
+        for (int32_t j = i + 1; j < kept_dist; ++j) {
+          if (s_top_u[j] > best_u) { best_u = s_top_u[j]; best_i = j; }
+        }
+        if (best_i != i) {
+          const float   tu = s_top_u[i];  s_top_u[i]  = s_top_u[best_i];  s_top_u[best_i]  = tu;
+          const int32_t ti = s_top_id[i]; s_top_id[i] = s_top_id[best_i]; s_top_id[best_i] = ti;
+        }
+      }
+      int32_t k_keep = kept_dist;
+      for (int32_t idx = kept_dist - 1; idx >= pr_k_lim; --idx) {
+        const double diff = static_cast<double>(s_top_u[idx]) - static_cast<double>(mand_lb);
+        const double add  = (diff > -700.0) ? (static_cast<double>(kQsaBlockSize) * exp(min(diff, 80.0))) : 0.0;
+        const double cand_rem  = rem_mass + add;
+        const double cand_tail = cand_rem / (static_cast<double>(kQsaBlockSize) + cand_rem);
+        if (cand_tail <= static_cast<double>(epsilon_attn)) {
+          rem_mass = cand_rem;
+          k_keep   = idx;
+        } else {
+          break;
+        }
+      }
+      kept_dist = k_keep;
     }
 
     // Worst-case denominator mass from mandatory blocks >= kQsaBlockSize * exp(mand_lb)
@@ -1754,11 +1878,12 @@ struct HyperPrefillQsa4MWorkspace {
       int32_t hist_end_tok,
       float attn_scale,
       float epsilon_attn,
-      cudaStream_t stream) const {
+      cudaStream_t stream,
+      const strata::coherence::PrTopKConfig& pr_cfg = strata::coherence::PrTopKConfig::defaults()) const {
     if (!ready || slot_id < 0 || slot_id >= max_slots || g_idx < 0 || g_idx >= kNumGlobLayers) return;
     cuda_detail::k_hyperprefill_select_qsa4m_certified<<<static_cast<unsigned>(kHkv), 256u, 0, stream>>>(
         d_q_sel, n_q_sel, layer_meta_ptr(slot_id, g_idx), max_blk64,
-        hist_end_tok, attn_scale, epsilon_attn, kSel64Cap, d_sel_blk64, d_cnt_blk64);
+        hist_end_tok, attn_scale, epsilon_attn, kSel64Cap, d_sel_blk64, d_cnt_blk64, pr_cfg);
   }
 };
 

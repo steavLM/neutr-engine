@@ -262,6 +262,113 @@ inline int32_t select_bellman_loop_depth_batch(const float* top1_probs,
   return worst_T;
 }
 
+// Single-horizon in-distribution Bellman depth selector over strictly {1, base_T}:
+//   - NEVER turns on looping when base_T <= 1 (always returns 1).
+//   - NEVER upgrades above base_T and NEVER down-shifts base_T to a different 1 < target_T < base_T
+//     when base_T > min(avail_max_T, cfg.max_T, kHyperLoopMaxSupportedT) ([P0-1]: returns base_T unchanged).
+//   - NEVER exits mid-horizon (e.g. T=2 when base_T=3) directly into Coda; compares ONLY {1, base_T}
+//     using exact Bellman value V(base_T) vs V(1) = 0, paired with exact hole-free KV/GDN/QSA
+//     bank propagation when T = 1 is selected!
+//   - When `attn_escalate` is true (Attention Lock vs. Mirror monitor), overrides high p1 -> base_T.
+inline int32_t select_bellman_in_horizon_depth(int32_t base_T,
+                                               float top1_prob,
+                                               float top2_margin,
+                                               const HyperLoopConfig& cfg,
+                                               int32_t avail_max_T = kHyperLoopMaxSupportedT,
+                                               int32_t core_start = 4,
+                                               int32_t core_end = 36,
+                                               int32_t model_K = 8,
+                                               HyperLoopBellmanDecision* out = nullptr,
+                                               int32_t num_state_slots = 0,
+                                               ULoopSafetyCaps caps = ULoopSafetyCaps{},
+                                               bool attn_escalate = false) noexcept {
+  HyperLoopBellmanDecision dec{};
+  dec.chosen_T        = 1;
+  dec.min_hole_free_T = 1;
+  if (!cfg.enabled || base_T <= 1) {
+    if (out) *out = dec;
+    return 1;
+  }
+  const int32_t ceiling_T = std::min<int32_t>(
+      avail_max_T, std::min<int32_t>(cfg.max_T, kHyperLoopMaxSupportedT));
+  // [P0-1] Never down-shift a configured horizon base_T to a different 1 < target_T < base_T:
+  // return base_T unchanged so decode stays 100% horizon-consistent with prefill.
+  if (base_T > ceiling_T) {
+    dec.chosen_T = base_T;
+    if (out) *out = dec;
+    return base_T;
+  }
+  const int32_t target_T = base_T;
+  if (attn_escalate) {
+    dec.chosen_T    = target_T;
+    dec.uncertainty = 1.0f;
+    dec.net_value   = 1.0f;
+    if (out) *out = dec;
+    return target_T;
+  }
+
+  const float p1 = std::isfinite(top1_prob)
+      ? std::max<float>(0.0f, std::min<float>(1.0f, top1_prob))
+      : 0.5f;
+  const float mrg = std::isfinite(top2_margin)
+      ? std::max<float>(0.0f, top2_margin)
+      : 0.0f;
+
+  const float u_prob = 1.0f - p1;
+  const float u_mrg  = std::exp(-0.5f * mrg);
+  const float U = std::max<float>(0.0f, std::min<float>(1.0f, 0.65f * u_prob + 0.35f * u_mrg));
+  dec.uncertainty = U;
+
+  constexpr float kGainDecay = 0.55f;
+  const float expected_gain = U * (1.0f - std::pow(kGainDecay, static_cast<float>(target_T - 1)));
+  float cum_cost = 0.0f;
+  for (int32_t p = 1; p < target_T; ++p) {
+    cum_cost += relative_pass_cost(p, target_T, core_start, core_end, model_K, cfg, num_state_slots, caps);
+  }
+  const float v_target = expected_gain - cfg.cost_lambda * cum_cost;
+  if (v_target > 0.0f) {
+    dec.chosen_T  = target_T;
+    dec.net_value = v_target;
+  } else {
+    dec.chosen_T  = 1;
+    dec.net_value = 0.0f;
+  }
+  if (out) *out = dec;
+  return dec.chosen_T;
+}
+
+// Lockstep batch in-horizon Bellman depth selector over strictly {1, base_T}:
+// Returns base_T if ANY active slot/token needs base_T (or triggers attn_escalate); returns 1 ONLY if ALL M lanes are confident.
+inline int32_t select_bellman_in_horizon_depth_batch(int32_t base_T,
+                                                     const float* top1_probs,
+                                                     const float* top2_margins,
+                                                     int32_t M,
+                                                     const HyperLoopConfig& cfg,
+                                                     int32_t avail_max_T = kHyperLoopMaxSupportedT,
+                                                     int32_t core_start = 4,
+                                                     int32_t core_end = 36,
+                                                     int32_t model_K = 8,
+                                                     int32_t num_state_slots = 0,
+                                                     ULoopSafetyCaps caps = ULoopSafetyCaps{},
+                                                     bool attn_escalate = false) noexcept {
+  if (!cfg.enabled || base_T <= 1) return 1;
+  const int32_t ceiling_T = std::min<int32_t>(
+      avail_max_T, std::min<int32_t>(cfg.max_T, kHyperLoopMaxSupportedT));
+  if (base_T > ceiling_T) return base_T;
+  const int32_t target_T = base_T;
+  if (attn_escalate) return target_T;
+  if (M <= 0 || top1_probs == nullptr || top2_margins == nullptr) return target_T;
+  int32_t worst_T = 1;
+  for (int32_t m = 0; m < M; ++m) {
+    const int32_t tm = select_bellman_in_horizon_depth(
+        base_T, top1_probs[m], top2_margins[m], cfg, avail_max_T,
+        core_start, core_end, model_K, nullptr, num_state_slots, caps, false);
+    if (tm > worst_T) worst_T = tm;
+    if (worst_T >= target_T) return target_T;
+  }
+  return worst_T;
+}
+
 // Mid-loop velocity continuation gate after completing pass `completed_pass` (0-based).
 // Enforces the bank-floor invariant: NEVER halts before `completed_pass + 1 >= min(min_hole_free_T, target_T)`.
 inline bool should_continue_loop_pass(int32_t completed_pass,
@@ -573,6 +680,50 @@ inline void dispatch_hyperloop_latent_thin(
   } else {
     k_hyperloop_latent_thin_topk<16><<<grid, 256, 0, stream>>>(
         d_sel_ids, d_sel_weights, M, K, keep_k, d_tok_bi);
+  }
+}
+
+// Zero-spill vectorized GPU clone of core linear GDN S state (BF16 stored as uint16_t)
+// from main bank's active ping-pong buffer (selected on-GPU via d_buf_idx[slot_id] & 1)
+// into extra loop bank dst_S for one batch slot. ZERO host sync, 0 B .local/private scratch!
+// Grid: dim3(n_blocks_per_layer, loop_n_core_lin), Block: 256.
+__global__ __launch_bounds__(256)
+void k_hyperloop_clone_gdn_S_slot(
+    const uint16_t* __restrict__ src_S,
+    const uint16_t* __restrict__ src_S_bak,
+    const int32_t*  __restrict__ d_buf_idx,
+    uint16_t*       __restrict__ dst_S,
+    int32_t                      slot_id,
+    int32_t                      loop_core_lin_first,
+    int32_t                      loop_n_core_lin,
+    size_t                       src_seq_stride,
+    size_t                       dst_seq_stride,
+    size_t                       layer_elems) {
+  const int32_t li = static_cast<int32_t>(blockIdx.y);
+  if (li < 0 || li >= loop_n_core_lin) return;
+  const int32_t cur_b = (d_buf_idx != nullptr && src_S_bak != nullptr) ? (d_buf_idx[slot_id] & 1) : 0;
+  const uint16_t* base_src = (cur_b != 0) ? src_S_bak : src_S;
+  const uint16_t* s_ptr = base_src + static_cast<size_t>(slot_id) * src_seq_stride
+                        + static_cast<size_t>(loop_core_lin_first + li) * layer_elems;
+  uint16_t*       d_ptr = dst_S + static_cast<size_t>(slot_id) * dst_seq_stride
+                        + static_cast<size_t>(li) * layer_elems;
+  const size_t tid    = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x)
+                      + static_cast<size_t>(threadIdx.x);
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  const bool aligned16 =
+      (((reinterpret_cast<uintptr_t>(s_ptr) | reinterpret_cast<uintptr_t>(d_ptr)) & 15u) == 0u) &&
+      ((layer_elems & 7u) == 0u);
+  if (aligned16) {
+    const size_t n_vec = layer_elems >> 3;
+    const uint4* __restrict__ sv = reinterpret_cast<const uint4*>(s_ptr);
+    uint4*       __restrict__ dv = reinterpret_cast<uint4*>(d_ptr);
+    for (size_t i = tid; i < n_vec; i += stride) {
+      dv[i] = sv[i];
+    }
+  } else {
+    for (size_t i = tid; i < layer_elems; i += stride) {
+      d_ptr[i] = s_ptr[i];
+    }
   }
 }
 #endif  // __CUDACC__ || STRATA_HIP_AMD

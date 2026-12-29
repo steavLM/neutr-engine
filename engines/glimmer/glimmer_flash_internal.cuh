@@ -154,6 +154,10 @@ struct GlimmerQsa4MRuntime {
   int32_t*                        d_sel_count_32          = nullptr;  // [2]
   glimmer_qsa4m::Qsa4MSelectMeta* d_meta                  = nullptr;  // [2]
   uint64_t*                       d_orbital_injected_total = nullptr; // [1]
+  // Opt-in :8086 IR-Band mean-centered head key buffer ([kNumGlobLayers, max_slots, 2]; 0 B when OFF!)
+  glimmer_qsa4m::GlimmerQsa4MKey<128>* d_head_mean_k      = nullptr;
+  // Opt-in :8086 Zero-Embedder IR key semantic boundary cut hook (0 B when OFF!)
+  glimmer_qsa4m::GlimmerQsa4MIrBoundaryHook<128> ir_cut_hook{};
 
   static size_t round_up(size_t val, size_t gran) {
     return (gran == 0) ? val : ((val + gran - 1) / gran) * gran;
@@ -287,9 +291,53 @@ struct GlimmerQsa4MRuntime {
     if (d_sel_count_32)           { (void)cudaFree(d_sel_count_32);           d_sel_count_32           = nullptr; }
     if (d_meta)                   { (void)cudaFree(d_meta);                   d_meta                   = nullptr; }
     if (d_orbital_injected_total) { (void)cudaFree(d_orbital_injected_total); d_orbital_injected_total = nullptr; }
+    if (d_head_mean_k)            { (void)cudaFree(d_head_mean_k);            d_head_mean_k            = nullptr; }
+    ir_cut_hook.destroy();
     ready = false;
     vmm_active = false;
     l1_per_head_vmm = l2_per_head_vmm = false;
+  }
+
+  // Opt-in :8086 coherence setup (0 B VRAM when STRATA_QSA_IR_BAND=0 & STRATA_QSA_IR_CUT=0!)
+  void configure_coherence_8086(const glimmer_qsa4m::Qsa4MConfig& cfg, cudaStream_t s = nullptr) {
+    if (!ready || !cfg.is_superluminal_armed()) return;
+    if (cfg.enable_ir_centered != 0 && d_head_mean_k == nullptr && max_slots > 0) {
+      const size_t n_mu = static_cast<size_t>(kNumGlobLayers) * static_cast<size_t>(max_slots) * 2u;
+      if (cudaMalloc(&d_head_mean_k, n_mu * sizeof(glimmer_qsa4m::GlimmerQsa4MKey<128>)) == cudaSuccess) {
+        (void)cudaMemsetAsync(d_head_mean_k, 0, n_mu * sizeof(glimmer_qsa4m::GlimmerQsa4MKey<128>), s);
+      } else {
+        (void)cudaGetLastError();
+        d_head_mean_k = nullptr;
+      }
+    }
+    if (cfg.enable_ir_cut != 0 && !ir_cut_hook.armed) {
+      (void)ir_cut_hook.init_from_config(cfg);
+    }
+  }
+
+  // Export semantic L1 block cut positions for ORB1 / QSA chunking when STRATA_QSA_IR_CUT=1 (:8086 ONLY)
+  glimmer_qsa4m::IrBoundaryCutResult export_ir_boundary_cuts(
+      int32_t                           slot_id,
+      int32_t                           g_idx,
+      int32_t                           h_kv,
+      int32_t                           seq_len,
+      const glimmer_qsa4m::Qsa4MConfig& cfg,
+      cudaStream_t                      s = nullptr) {
+    glimmer_qsa4m::IrBoundaryCutResult empty{};
+    if (!ready || !cfg.is_superluminal_armed() || cfg.enable_ir_cut == 0 ||
+        slot_id < 0 || slot_id >= max_slots || g_idx < 0 || g_idx >= kNumGlobLayers ||
+        h_kv < 0 || h_kv >= 2 || seq_len <= 0) {
+      return empty;
+    }
+    if (!ir_cut_hook.armed && !ir_cut_hook.init_from_config(cfg)) return empty;
+    const int32_t n_l1 = std::min<int32_t>(
+        (seq_len + glimmer_qsa4m::kQsa4ML1Tokens - 1) >> glimmer_qsa4m::kQsa4ML1Shift,
+        max_l1_blks);
+    const auto* l1_h = l1_base_ptr() +
+                       static_cast<size_t>(g_idx) * l1_layer_stride +
+                       static_cast<size_t>(slot_id) * l1_slot_stride +
+                       static_cast<size_t>(h_kv) * l1_head_stride;
+    return ir_cut_hook.compute_cuts_from_l1_gpu(l1_h, n_l1, s);
   }
 
   bool ensure_slot_capacity(int32_t slot, int32_t total_tokens, cudaStream_t stream = nullptr) {
@@ -369,6 +417,13 @@ struct GlimmerQsa4MRuntime {
           l3_g, nullptr, nullptr, l3_slot_stride, l3_head_stride,
           nullptr, d_pos0, slot_id, pos0_host, append_len, max_l2_blks, max_l3_blks, total_seq_len_opt);
     }
+    if (d_head_mean_k != nullptr) {
+      glimmer_qsa4m::k_glimmer_qsa4m_update_head_mean_k<128>
+          <<<dim3(2u, static_cast<unsigned>(n_layers)), 128u, 0, s>>>(
+              l1_base_ptr(), l1_slot_stride, l1_layer_stride, l1_head_stride,
+              d_head_mean_k, static_cast<size_t>(max_slots) * 2u, 2,
+              g_idx_beg, slot_id, d_pos0, pos0_host, append_len, total_seq_len_opt, max_l1_blks);
+    }
   }
 
   void rebuild_slot(
@@ -397,6 +452,10 @@ struct GlimmerQsa4MRuntime {
     const auto* l1_g = l1_base_ptr() + static_cast<size_t>(g_idx) * l1_layer_stride;
     const auto* l2_g = l2_base_ptr() + static_cast<size_t>(g_idx) * l2_layer_stride;
     const auto* l3_g = l3_base_ptr() + static_cast<size_t>(g_idx) * l3_layer_stride;
+    const glimmer_qsa4m::GlimmerQsa4MKey<128>* hm_g =
+        (d_head_mean_k != nullptr && cfg.enable_ir_centered != 0)
+            ? (d_head_mean_k + static_cast<size_t>(g_idx) * static_cast<size_t>(max_slots) * 2u)
+            : nullptr;
 
     glimmer_qsa4m::k_glimmer_qsa4m_select_3level_with_orbital<__nv_bfloat16, 128>
         <<<dim3(2u, 1u), 256u, 0, s>>>(
@@ -408,7 +467,7 @@ struct GlimmerQsa4MRuntime {
             nullptr, nullptr, d_pos0,
             slot_id, pos0_host, M,
             cfg, kSel32Cap,
-            d_sel_blks_32, d_sel_count_32, d_meta);
+            d_sel_blks_32, d_sel_count_32, d_meta, hm_g);
 
     k_glimmer_qsa4m_expand_l1_to_blk16<<<2u, 256u, 0, s>>>(
         d_sel_blks_32, d_sel_count_32, d_meta, kSel32Cap,
@@ -452,6 +511,13 @@ struct GlimmerQsa4MRuntime {
           l3_g, nullptr, nullptr, l3_slot_stride, l3_head_stride,
           nullptr, nullptr, slot_id, old_pos, append_len, max_l2_blks, max_l3_blks, 0);
     }
+    if (d_head_mean_k != nullptr) {
+      glimmer_qsa4m::k_glimmer_qsa4m_update_head_mean_k<128>
+          <<<dim3(2u, static_cast<unsigned>(kNumGlobLayers)), 128u, 0, s>>>(
+              l1_base_ptr(), l1_slot_stride, l1_layer_stride, l1_head_stride,
+              d_head_mean_k, static_cast<size_t>(max_slots) * 2u, 2,
+              0, slot_id, nullptr, old_pos, append_len, 0, max_l1_blks);
+    }
   }
 
   void update_layer_from_kivi2_bf16(
@@ -483,6 +549,13 @@ struct GlimmerQsa4MRuntime {
         l2_g, nullptr, nullptr, l2_slot_stride, l2_head_stride,
         l3_g, nullptr, nullptr, l3_slot_stride, l3_head_stride,
         nullptr, nullptr, slot_id, pos0, append_len, max_l2_blks, max_l3_blks, total_seq_len_opt);
+    if (d_head_mean_k != nullptr) {
+      glimmer_qsa4m::k_glimmer_qsa4m_update_head_mean_k<128>
+          <<<dim3(2u, 1u), 128u, 0, s>>>(
+              l1_base_ptr(), l1_slot_stride, l1_layer_stride, l1_head_stride,
+              d_head_mean_k, static_cast<size_t>(max_slots) * 2u, 2,
+              g_idx, slot_id, nullptr, pos0, append_len, total_seq_len_opt, max_l1_blks);
+    }
   }
 
   void select_l1_to_blk64_layer(
@@ -505,6 +578,10 @@ struct GlimmerQsa4MRuntime {
     const auto* l1_g = l1_base_ptr() + static_cast<size_t>(g_idx) * l1_layer_stride;
     const auto* l2_g = l2_base_ptr() + static_cast<size_t>(g_idx) * l2_layer_stride;
     const auto* l3_g = l3_base_ptr() + static_cast<size_t>(g_idx) * l3_layer_stride;
+    const glimmer_qsa4m::GlimmerQsa4MKey<128>* hm_g =
+        (d_head_mean_k != nullptr && cfg.enable_ir_centered != 0)
+            ? (d_head_mean_k + static_cast<size_t>(g_idx) * static_cast<size_t>(max_slots) * 2u)
+            : nullptr;
     const int32_t eff_pos0 = std::max<int32_t>(0, n_sealed_blk * glimmer_kivi2::kBlkTok - sel_m);
     glimmer_qsa4m::k_glimmer_qsa4m_select_3level_with_orbital<__nv_bfloat16, 128>
         <<<dim3(2u, 1u), 256u, 0, s>>>(
@@ -516,7 +593,7 @@ struct GlimmerQsa4MRuntime {
             nullptr, nullptr, nullptr,
             slot_id, eff_pos0, sel_m,
             cfg, kSel32Cap,
-            d_sel_blks_32, d_sel_count_32, d_meta);
+            d_sel_blks_32, d_sel_count_32, d_meta, hm_g);
     // Count verified C2C Orbital accepts once per forward (g_idx == 0), matching
     // k_glimmer_qsa4m_expand_l1_to_blk16 so orbital_blocks_injected_total is live in ORBITAL_KIVI2.
     const bool count_orb = (g_idx == 0) && (d_meta != nullptr) && (d_orbital_injected_total != nullptr);
