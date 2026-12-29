@@ -62,6 +62,7 @@ struct GlimmerSpecDevLoopRunner {
     float           hf_t_ver48_ms       = 70.0f;
     float           hf_t_ver64_ms       = 75.0f;
     int32_t         hf_sam64_min_len    = 24;
+    bool            use_hyperlmhead_zero_mat = false;
     bool            cascade_allow_m32   = true;
     float           cascade_m32_margin  = 0.12f;
     float           cascade_min_ratio   = 1.35f;
@@ -169,6 +170,7 @@ struct GlimmerSpecDevLoopRunner {
              hf_t_ver48_ms        == o.hf_t_ver48_ms &&
              hf_t_ver64_ms        == o.hf_t_ver64_ms &&
              hf_sam64_min_len     == o.hf_sam64_min_len &&
+             use_hyperlmhead_zero_mat == o.use_hyperlmhead_zero_mat &&
              cascade_allow_m32    == o.cascade_allow_m32 &&
              cascade_m32_margin   == o.cascade_m32_margin &&
              cascade_min_ratio    == o.cascade_min_ratio &&
@@ -711,8 +713,16 @@ struct GlimmerSpecDevLoopRunner {
     const bool    need_pen        = pen_lp_hooks.pen_enabled();
     const bool    need_lp         = pen_lp_hooks.logprobs_enabled();
     const bool    need_async_gram = async_gram_hooks.enabled();
-    const bool    need_logits     = is_spec_sampled_mode(cfg.mode) || !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
+    const bool    is_ze_mode      = (cfg.mode == SPEC_SAMPLED_ZE);
+    const bool    is_filtered_ze  = (cfg.top_k > 0 && cfg.top_k < cfg.vocab_size) ||
+                                    (cfg.top_p > 0.0f && cfg.top_p < 1.0f) ||
+                                    (cfg.min_p > 0.0f);
     const int32_t n_verify        = is_tree64 ? cfg.tree64_m_budget : (is_tree ? kSpecTreeNodes : (cfg.draft_k + 1));
+    const bool    use_zero_mat_ze = cfg.use_hyperlmhead_zero_mat && is_ze_mode && is_tree && !is_tree64 &&
+                                    !is_filtered_ze && (n_verify >= 1 && n_verify <= kSpecTree64Nodes) &&
+                                    !need_pen && !need_lp && !need_async_gram && cfg.target_writes_argmax;
+    const bool    need_logits     = (is_spec_sampled_mode(cfg.mode) && !use_zero_mat_ze) ||
+                                    !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
     float*        logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
 
     if (is_tree64) {
@@ -765,9 +775,16 @@ struct GlimmerSpecDevLoopRunner {
                                      : (is_tree ? state->tree.view.d_tree_depth  : nullptr);
     vreq.d_tree_mask     = is_tree64 ? state->omni_tree64.view.d_tree_mask
                                      : (is_tree ? state->d_tree16_mask_u64       : nullptr);
-    vreq.d_cascade_mode  = nullptr;
-    vreq.d_verify_logits = logits_ptr;
-    vreq.d_verify_argmax = state->d_verify_argmax;
+    vreq.d_cascade_mode     = nullptr;
+    vreq.d_verify_logits    = logits_ptr;
+    vreq.d_verify_argmax    = state->d_verify_argmax;
+    vreq.ze_online_zero_mat = use_zero_mat_ze;
+    vreq.ze_temperature     = cfg.temperature;
+    vreq.ze_top_k           = cfg.top_k;
+    vreq.ze_top_p           = cfg.top_p;
+    vreq.ze_min_p           = cfg.min_p;
+    vreq.d_ze_req_seeds     = state->d_req_seeds;
+    vreq.ze_req_seed_imm    = cfg.req_seed;
 
     if (need_async_gram) {
       enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, n_verify, is_tree, s);
@@ -991,23 +1008,28 @@ struct GlimmerSpecDevLoopRunner {
           d_while_ctrl,
           state->d_stats);
     } else {
-      // SPEC_SAMPLED_ZE or SPEC_HYPERDRIVE_MZE -> Wave 4: 48-CTA/16-CTA fast verifiers + exact min_p!
-      enqueue_verify_ze_or_mze(
-          cfg.mode,
-          state->tree.view,
-          logits_ptr,
-          1,
-          kSpecTreeNodes,
-          kSpecTreeNodes,
-          cfg.vocab_size,
-          nullptr, cfg.temperature,
-          nullptr, cfg.top_k,
-          nullptr, cfg.top_p,
-          state->d_req_seeds, cfg.req_seed,
-          state->d_pos0, 0,
-          s,
-          nullptr, cfg.min_p,
-          &state->fast_verify_scratch);
+      // SPEC_SAMPLED_ZE or SPEC_HYPERDRIVE_MZE -> Tier A zero-mat ZE (0 B d_logits) or Wave 4 48-CTA verifier!
+      if (use_zero_mat_ze) {
+        glimmer_okc::k_verify_greedy_tree16<<<1u, 32u, 0, s>>>(
+            state->tree.view, state->d_verify_argmax);
+      } else {
+        enqueue_verify_ze_or_mze(
+            cfg.mode,
+            state->tree.view,
+            logits_ptr,
+            1,
+            kSpecTreeNodes,
+            kSpecTreeNodes,
+            cfg.vocab_size,
+            nullptr, cfg.temperature,
+            nullptr, cfg.top_k,
+            nullptr, cfg.top_p,
+            state->d_req_seeds, cfg.req_seed,
+            state->d_pos0, 0,
+            s,
+            nullptr, cfg.min_p,
+            &state->fast_verify_scratch);
+      }
 
       if (cfg.enable_online_calib) {
         k_glimmer_update_tree_calib<<<1u, 32u, 0, s>>>(
@@ -1685,7 +1707,13 @@ struct GlimmerSpecDevLoopRunner {
     dreq.d_sam_toks           = state->d_draft_toks;
     dreq.d_sam_meta           = sam_st.valid() ? state->d_sam_meta : nullptr;
     dreq.sam_min_branch_match = kNgramSamDefaultMinMatch;
+    if (state->d_hf_ts != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 0, s);
+    }
     draft_fn(dreq, s);
+    if (state->d_hf_ts != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 1, s);
+    }
 
     k_glimmer_sort_cand_rows_desc<<<static_cast<uint32_t>(kSpecMaxDraftK), 32u, 0, s>>>(
         state->d_cand_ids, state->d_cand_q, state->d_draft_toks, kSpecMaxDraftK);
@@ -1725,6 +1753,7 @@ struct GlimmerSpecDevLoopRunner {
     gcfg.hop_k             = kSpecMaxDraftK;
     gcfg.max_hops          = cfg.hyperflash_max_hops;
     gcfg.inputs_are_logits = false;
+    gcfg.latency_mode_tag  = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
     glimmer_hyperflash::launch_hyperflash_gate_eval(
         1, /*hop_idx=*/1, state->d_cand_q, kSpecMaxCands, nullptr,
         has_tail_sam ? state->d_hf_sam_len : nullptr, 0,
@@ -1787,6 +1816,7 @@ struct GlimmerSpecDevLoopRunner {
       gcfg.hop_k             = kSpecMaxDraftK;
       gcfg.max_hops          = cfg.hyperflash_max_hops;
       gcfg.inputs_are_logits = false;
+      gcfg.latency_mode_tag  = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
       glimmer_hyperflash::launch_hyperflash_gate_eval(
           1, hop_idx, d_cq, kSpecMaxCands, nullptr,
           nullptr, 0,
@@ -1846,35 +1876,60 @@ struct GlimmerSpecDevLoopRunner {
     const bool need_pen        = pen_lp_hooks.pen_enabled();
     const bool need_lp         = pen_lp_hooks.logprobs_enabled();
     const bool need_async_gram = async_gram_hooks.enabled();
-    const bool need_logits     = is_ze || !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
+    const bool is_filtered_ze  = (cfg.top_k > 0 && cfg.top_k < cfg.vocab_size) ||
+                                 (cfg.top_p > 0.0f && cfg.top_p < 1.0f) ||
+                                 (cfg.min_p > 0.0f);
+    // Tier A (0.000000 KL): Zero-materialization online ZE epilogue when opt-in enabled!
+    // Unfiltered T > 0 Tree-64 draws directly into d_verify_argmax with 0 B d_logits traffic.
+    const bool use_zero_mat_ze =
+        cfg.use_hyperlmhead_zero_mat && is_ze && !is_filtered_ze &&
+        (M_verify >= 1 && M_verify <= kSpecTree64Nodes) &&
+        !need_pen && !need_lp && !need_async_gram && cfg.target_writes_argmax;
+    const bool need_logits     = (is_ze && !use_zero_mat_ze) || !cfg.target_writes_argmax ||
+                                 need_pen || need_lp || need_async_gram;
     float*     logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
+    const uint32_t hf_mode_tag = is_ze ? 1u : 0u;
 
     GlimmerVerifyRequest vreq{};
-    vreq.batch_size      = 1;
-    vreq.draft_k         = M_verify - 1;
-    vreq.n_verify_tokens = M_verify;
-    vreq.tree_stride     = kSpecTree64Nodes;
-    vreq.mode            = cfg.mode;
-    vreq.is_tree         = true;
-    vreq.need_logits     = need_logits;
-    vreq.allow_graph     = cfg.allow_verify_graph;
-    vreq.d_slot_ids      = nullptr;
-    vreq.d_verify_tokens = state->hf_tree.view.d_tree_tokens;
-    vreq.d_pos0          = state->d_pos0;
-    vreq.d_draft_len     = state->d_draft_len;
-    vreq.d_bypass_flag   = state->d_bypass_flag;
-    vreq.d_tree_parent   = state->hf_tree.view.d_tree_parent;
-    vreq.d_tree_depth    = state->hf_tree.view.d_tree_depth;
-    vreq.d_tree_mask     = state->hf_tree.view.d_tree_mask;
-    vreq.d_cascade_mode  = state->d_hf_mode;
-    vreq.d_verify_logits = logits_ptr;
-    vreq.d_verify_argmax = state->d_verify_argmax;
+    vreq.batch_size         = 1;
+    vreq.draft_k            = M_verify - 1;
+    vreq.n_verify_tokens    = M_verify;
+    vreq.tree_stride        = kSpecTree64Nodes;
+    vreq.mode               = cfg.mode;
+    vreq.is_tree            = true;
+    vreq.need_logits        = need_logits;
+    vreq.allow_graph        = cfg.allow_verify_graph;
+    vreq.d_slot_ids         = nullptr;
+    vreq.d_verify_tokens    = state->hf_tree.view.d_tree_tokens;
+    vreq.d_pos0             = state->d_pos0;
+    vreq.d_draft_len        = state->d_draft_len;
+    vreq.d_bypass_flag      = state->d_bypass_flag;
+    vreq.d_tree_parent      = state->hf_tree.view.d_tree_parent;
+    vreq.d_tree_depth       = state->hf_tree.view.d_tree_depth;
+    vreq.d_tree_mask        = state->hf_tree.view.d_tree_mask;
+    vreq.d_cascade_mode     = state->d_hf_mode;
+    vreq.d_verify_logits    = logits_ptr;
+    vreq.d_verify_argmax    = state->d_verify_argmax;
+    vreq.ze_online_zero_mat = use_zero_mat_ze;
+    vreq.ze_temperature     = cfg.temperature;
+    vreq.ze_top_k           = cfg.top_k;
+    vreq.ze_top_p           = cfg.top_p;
+    vreq.ze_min_p           = cfg.min_p;
+    vreq.d_ze_req_seeds     = state->d_req_seeds;
+    vreq.ze_req_seed_imm    = cfg.req_seed;
 
     if (need_async_gram) {
       enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, M_verify, true, s);
     }
 
+    if (state->d_hf_ts != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 2, s);
+    }
     target_verify_fn(vreq, s);
+    if (state->d_hf_ts != nullptr && state->d_hf_lat != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_telemetry_update_from_ts(
+          state->d_hf_lat, state->d_hf_ts, state->d_bypass_flag, M_verify, hf_mode_tag, s);
+    }
 
     if (need_pen && logits_ptr != nullptr) {
       k_glimmer_apply_spec_penalties_exact<<<static_cast<uint32_t>(M_verify), 128u, 0, s>>>(
@@ -1897,13 +1952,17 @@ struct GlimmerSpecDevLoopRunner {
       enqueue_async_grammar_wait_and_mask(logits_ptr, M_verify, cfg.vocab_size, s);
     }
 
-    if (!is_ze) {
-      if ((need_pen || need_async_gram || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
+    if (!is_ze || use_zero_mat_ze) {
+      if (!is_ze && (need_pen || need_async_gram || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
         k_glimmer_argmax_logits<<<static_cast<uint32_t>(M_verify), 256u, 0, s>>>(
             logits_ptr, M_verify, cfg.vocab_size, state->d_verify_argmax);
       }
       glimmer_hyperflash::launch_verify_hyperflash_tree64_greedy(
           1, state->hf_tree.view, state->d_verify_argmax, s, M_verify);
+      if (is_ze && cfg.enable_online_calib) {
+        k_glimmer_update_tree_calib<<<1u, 32u, 0, s>>>(
+            state->calib.view, state->hf_tree.view.d_n_accepted, state->d_bypass_flag, 1, cfg.draft_k);
+      }
     } else {
       glimmer_hyperflash::launch_verify_hyperflash_tree64_ze(
           1, state->hf_tree.view, logits_ptr, cfg.vocab_size,
@@ -2042,6 +2101,7 @@ struct GlimmerSpecDevLoopRunner {
     key.hf_t_ver48_ms        = cfg.hyperflash_cfg.t_ver48_ms;
     key.hf_t_ver64_ms        = cfg.hyperflash_cfg.t_ver64_ms;
     key.hf_sam64_min_len     = cfg.hyperflash_cfg.sam64_min_match_len;
+    key.use_hyperlmhead_zero_mat = cfg.use_hyperlmhead_zero_mat;
     key.cascade_allow_m32    = cas_pol.allow_m32;
     key.cascade_m32_margin   = eff_cas_cfg.hysteresis_margin;
     key.cascade_min_ratio    = cas_pol.min_m32_ratio;
@@ -2389,7 +2449,16 @@ struct GlimmerSpecDevLoopRunner {
       ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_ver16, nullptr, nullptr, 0,
                                          cudaStreamCaptureModeThreadLocal);
       if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      if (state->d_hf_ts != nullptr) {
+        glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 2, cap_stream);
+      }
       this->enqueue_single_post_draft(slot_id, cfg, ext_verify_logits, ctrl_dev, cap_stream, /*count_m16_step=*/false);
+      if (state->d_hf_ts != nullptr && state->d_hf_lat != nullptr) {
+        const uint32_t hf_mode_tag = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
+        glimmer_hyperflash::launch_hyperflash_telemetry_update_from_ts(
+            state->d_hf_lat, state->d_hf_ts, state->d_bypass_flag,
+            glimmer_hyperflash::kTree16Nodes, hf_mode_tag, cap_stream);
+      }
       ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
       if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
 
@@ -3918,7 +3987,16 @@ struct GlimmerSpecDevLoopRunner {
     const int32_t hf_mode  = state->h_meta->hyperflash_mode[0];
     const int32_t target_m = glimmer_hyperflash::mode_target_m(hf_mode);
     if (target_m <= glimmer_hyperflash::kTree16Nodes) {
+      if (state->d_hf_ts != nullptr) {
+        glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 2, s);
+      }
       enqueue_single_post_draft(slot_id, cfg, ext_verify_logits, nullptr, s, /*count_m16_step=*/false);
+      if (state->d_hf_ts != nullptr && state->d_hf_lat != nullptr) {
+        const uint32_t hf_mode_tag = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
+        glimmer_hyperflash::launch_hyperflash_telemetry_update_from_ts(
+            state->d_hf_lat, state->d_hf_ts, state->d_bypass_flag,
+            glimmer_hyperflash::kTree16Nodes, hf_mode_tag, s);
+      }
       return cudaGetLastError();
     }
     if (!sam_hit) {

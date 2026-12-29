@@ -105,6 +105,9 @@ static inline int32_t strata_gqa8_nvfp4_splitk(int32_t M, int32_t Hkv = 0, bool 
 #include "strata_lossless_kernels.cuh"
 #endif
 #include "qwen_config.h"
+#include "strata_qwen_hypermoe.cuh"
+#include "strata_qwen_hyperloop.cuh"
+#include "strata_qwen_hyperlmhead.cuh"
 #include "../common/neutr_shadow_suffix.h"
 #include "../common/neutr_lossless_kv_codec.cuh"
 #include "../common/neutr_grammar_mailbox.cuh"
@@ -734,7 +737,61 @@ struct Qwen38Engine {
     ~HdShortFbGraphGuard() { E.hd_short_fb_root_g = prev; }
   };
   strata::hyperdrive::HyperdriveSpecRuntime hd_spec_rt{};              // [Wave 11 / H1]
+  strata::hyperlmhead::HyperLmHeadRuntime hyperlmhead_rt{};            // Hyper-LMHead Tier B ancestral guard
 #endif
+  strata::hypermoe::HyperMoeConfig hypermoe_cfg{};                     // Hyper-MoE Mode A/B config (default OFF)
+  strata::hyperloop::HyperLoopConfig hyperloop_cfg{};                  // Hyper-Loop Bellman/U-Loop/LatentLoop (default OFF)
+  strata::hyperlmhead::HyperLmHeadConfig hyperlmhead_cfg{};            // Hyper-LMHead Tier B config (default OFF)
+#ifdef STRATA_GPU
+  static_assert(kGdnMaxPendS == strata::hypermoe::kHyperMoeGdnMaxPendS,
+                "kGdnMaxPendS must match Hyper-MoE kHyperMoeGdnMaxPendS (32)");
+  static_assert(GGML_NVFP4 == strata::hypermoe::kHmQtypeNvfp4 &&
+                GGML_Q3_32 == strata::hypermoe::kHmQtypeQ3_32 &&
+                GGML_Q2_16 == strata::hypermoe::kHmQtypeQ2_16 &&
+                GGML_I4_H  == strata::hypermoe::kHmQtypeI4_H  &&
+                GGML_Q3_H  == strata::hypermoe::kHmQtypeQ3_H  &&
+                GGML_Q2_H  == strata::hypermoe::kHmQtypeQ2_H,
+                "Hyper-MoE qtype table must match GGML enum values");
+#endif
+  inline int32_t select_hyperloop_slot_passes(int32_t slot_id, float top1_prob, float margin) const {
+#ifdef STRATA_GPU
+    const int32_t base_T = get_slot_loop_passes(slot_id);
+    if (!hyperloop_cfg.enabled || !loop_pack.loaded) return base_T;
+    const int32_t avail_T = std::max<int32_t>(base_T, loop_pack.max_passes);
+    const int32_t n_slots = loop_pack.num_state_slots();
+    // Enforce hole-free minimum passes across persistent extra KV/GDN loop banks
+    // (the engine does not clone p=0 KV/GDN into skipped extra banks on early exit).
+    const int32_t min_T = strata::hyperloop::hole_free_min_loop_passes(avail_T, n_slots, /*has_bank_clone=*/false);
+    const strata::hyperloop::ULoopSafetyCaps u_caps{/*kv_gdn_hole_free_bank=*/(n_slots == 0),
+                                                    /*anchor_manifold_aligned=*/false};
+    return strata::hyperloop::select_bellman_loop_depth(
+        top1_prob, margin, hyperloop_cfg, avail_T,
+        loop_pack.core_start, loop_pack.core_end, cfg.n_experts_used,
+        nullptr, min_T, n_slots, u_caps);
+#else
+    (void)slot_id; (void)top1_prob; (void)margin;
+    return 1;
+#endif
+  }
+  inline int32_t select_hyperloop_batch_passes(int32_t slot_id, const float* top1_probs,
+                                               const float* margins, int32_t M) const {
+#ifdef STRATA_GPU
+    const int32_t base_T = get_slot_loop_passes(slot_id);
+    if (!hyperloop_cfg.enabled || !loop_pack.loaded) return base_T;
+    const int32_t avail_T = std::max<int32_t>(base_T, loop_pack.max_passes);
+    const int32_t n_slots = loop_pack.num_state_slots();
+    const int32_t min_T = strata::hyperloop::hole_free_min_loop_passes(avail_T, n_slots, /*has_bank_clone=*/false);
+    const strata::hyperloop::ULoopSafetyCaps u_caps{/*kv_gdn_hole_free_bank=*/(n_slots == 0),
+                                                    /*anchor_manifold_aligned=*/false};
+    return strata::hyperloop::select_bellman_loop_depth_batch(
+        top1_probs, margins, M, hyperloop_cfg, avail_T,
+        loop_pack.core_start, loop_pack.core_end, cfg.n_experts_used,
+        min_T, n_slots, u_caps);
+#else
+    (void)slot_id; (void)top1_probs; (void)margins; (void)M;
+    return 1;
+#endif
+  }
   // [Q1/Q2] Cached Hyperdrive & Orbital telemetry snapshots refreshed ONLY on the GPU scheduler thread
   // outside CUDA Graph capture so HTTP /health never calls cudaStreamSynchronize(stream) on worker threads.
   mutable std::mutex hd_stats_mu;

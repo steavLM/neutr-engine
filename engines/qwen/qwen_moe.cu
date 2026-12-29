@@ -3860,9 +3860,26 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           (!hd_photon_protect && cfg.exec_mode == 0 && ep_size <= 1 &&
            !cd_active && !layer_has_lora &&
            hd_sparsity.should_skip_routed_moe(il, L.is_full != 0, cfg.n_layers));
+      // Hyper-MoE Mode B (24 audited safe middle GDN layers) & Hyper-Loop LatentLoop early-pass thinning (default OFF).
+      // Guarded to cfg.exec_mode == 0 so tiered CPU/GPU offload (exec_mode == 1) never dereferences -1 sentinel IDs.
+      const bool hypermoe_mode_b_pre =
+          (!hd_photon_protect && cfg.exec_mode == 0 && K_exp <= 16 &&
+           hypermoe_cfg.is_mode_b_layer_eligible(il, L.is_full != 0, cfg.n_layers));
+      const int32_t hyperloop_eff_k_pre =
+          (cfg.exec_mode == 0)
+              ? strata::hyperloop::effective_latentloop_topk(
+                    loop_pass, eff_loop_T, il,
+                    loop_pack.loaded ? loop_pack.core_start : 0,
+                    loop_pack.loaded ? loop_pack.core_end : 0,
+                    K_exp, hyperloop_cfg)
+              : K_exp;
+      const bool hyperloop_thin_pre = (!hd_photon_protect && cfg.exec_mode == 0 && hyperloop_eff_k_pre < K_exp);
 #else
       constexpr bool hd_photon_protect = false;
       constexpr bool hd_skip_routed_moe = false;
+      constexpr bool hypermoe_mode_b_pre = false;
+      const int32_t hyperloop_eff_k_pre = K_exp;
+      constexpr bool hyperloop_thin_pre = false;
 #endif
       bool shexp_forked = false;
       bool shexp_joined = false;
@@ -4053,7 +4070,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           const char* e = getenv("STRATA_HIP_FUSE_ROUTER");
           return !(e && atoi(e) == 0);
         }();
-        if (hip_fuse_router_v18 && !router_has_lora && M == 1 &&
+        if (hip_fuse_router_v18 && !router_has_lora && !hypermoe_mode_b_pre && !hyperloop_thin_pre && M == 1 &&
             d_coop_cnt != nullptr && r_tok_bi == nullptr && cfg.n_experts <= 512 && K_exp <= 16) {
           k_rdna35_router_gemv_i8_h256_sudot4_v18<1, true><<<gx, 128, 0, stream>>>(
               L.ffn_gate_inp_q8, reinterpret_cast<const _Float16*>(L.ffn_gate_inp_q8s),
@@ -4122,7 +4139,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           const char* e = getenv("STRATA_HIP_RT_FLAT");
           return (e && atoi(e) != 0);
         }();
-        if (hip_fuse_router && !router_has_lora && M == 1 &&
+        if (hip_fuse_router && !router_has_lora && !hypermoe_mode_b_pre && !hyperloop_thin_pre && M == 1 &&
             d_coop_cnt != nullptr && r_tok_bi == nullptr && cfg.n_experts <= 512 && K_exp <= 16) {
           // Wave 9L + Wave 11: Cooperative Last-CTA Fused Router GEMV + Softmax + Top-K for M == 1 (M>=2 uses 0-LDS 8.0us GEMV + parallel M-CTA softmax!)
           if (hip_rt_flat) {
@@ -4430,7 +4447,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           const bool rt_use_vel_prune_pre =
               (loop_pass >= 2 && rt_loop_vel_tau_pre > 0.0f && loop_pack.loaded && loop_pack.d_tok_vel != nullptr && M <= 256);
           const bool rt_union_or_prune_pre =
-              prune_router_now ||
+              prune_router_now || hypermoe_mode_b_pre || hyperloop_thin_pre ||
               (!hd_photon_protect && hd_sparsity.should_use_union_cap(M, kMaxBatchVerM, cfg.n_experts, K_exp) &&
                d_union_cand_ids != nullptr && d_union_cand_p != nullptr && d_union_top10_sum != nullptr) ||
               (!hd_photon_protect && hd_sparsity.should_prune_mass(M, K_exp)) ||
@@ -4447,6 +4464,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
                cfg.n_experts >= 1 && cfg.n_experts <= 512 &&
                K_exp >= 1 && K_exp <= 16 && K_exp <= cfg.n_experts);
           if (use_rt_topk_fuse && !batch_seqs && M == 1 && !overlap_shexp && !cd_active && !hd_skip_routed_moe &&
+              !hypermoe_mode_b_pre && !hyperloop_thin_pre &&
               !ffn_mixed_is_bf16 && r_tok_bi == nullptr && !(layer_has_lora && cur_loras->has(LP_FFN_GATE_INP)) &&
               rt_bf16_geom_ok) {
             // [P4b] Fused M=1 BF16/Planar-P5 Router GEMV + Softmax + Exact Top-K (-40/-48 launches/tok!)
@@ -4641,6 +4659,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
 #endif
       bool use_hd_union_cap = false;
       bool use_legacy_union_cap = false;
+      bool any_union_cap = false;
+      bool any_dynamic_neg_sel_ids = ((cuda_m1_router_fused || hip_m1_router_fused) && prune_router_now);
       // [W14-E] Guardrail B: Adaptive high-batch MoE union budget safety floor for B >= 12 / M >= 48
       // Prevents STRATA_MOE_UNION_CAP=20,64,4 from starving 16-32 independent requests to 2-4 experts/user!
       // Set STRATA_MOE_UNION_STRICT=1 to preserve the exact hard cap for extreme pruning experiments.
@@ -4698,6 +4718,8 @@ static __global__ void k_moe_reduce_hits_add_cpu(
              cfg.n_experts <= 512 && K_exp <= 16 &&
              d_union_cand_ids != nullptr && d_union_cand_p != nullptr && d_union_top10_sum != nullptr);
         const bool use_union_cap = use_hd_union_cap || use_legacy_union_cap;
+        any_union_cap = use_union_cap;
+        any_dynamic_neg_sel_ids = (!use_union_cap && (hd_prune_now || hypermoe_mode_b_pre || prune_router_now));
 #else
         constexpr bool hd_prune_now = false;
         use_legacy_union_cap =
@@ -4828,7 +4850,9 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           }();
           const bool rt_use_vel_prune =
               (loop_pass >= 2 && rt_loop_vel_tau > 0.0f && loop_pack.loaded && loop_pack.d_tok_vel != nullptr && M <= 256);
-          const bool rt_no_post_prune = (!hd_prune_now && !(rt_singleton_eps > 0.0f || rt_use_vel_prune));
+          const bool rt_no_post_prune =
+              (!hd_prune_now && !hypermoe_mode_b_pre && !hyperloop_thin_pre &&
+               !(rt_singleton_eps > 0.0f || rt_use_vel_prune));
           if (strata_fuse_router_group_enabled() && rt_no_post_prune &&
               ep_size <= 1 && cfg.exec_mode == 0 && !use_mix1_moe && !use_sbm_moe && !is_w3_moe_layer &&
               r_tok_bi == nullptr && d_coop_cnt != nullptr &&
@@ -4894,6 +4918,20 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             d_sel_ids, d_sel_weights, M, K_exp,
             hd_sparsity.moe_mass_tau, eff_min_k, eff_max_k,
             d_hd_sparsity_tel, stream);
+      }
+      if (!use_union_cap && hyperloop_thin_pre) {
+        strata::hyperloop::dispatch_hyperloop_latent_thin(
+            d_sel_ids, d_sel_weights, M, K_exp, hyperloop_eff_k_pre, r_tok_bi, stream);
+        hd_grp_ready = false;
+        w3_grp_ready = false;
+      }
+      if (!use_union_cap && hypermoe_mode_b_pre) {
+        strata::hypermoe::dispatch_hypermoe_depth_mass_prune(
+            d_sel_ids, d_sel_weights, M, K_exp, seqs_S,
+            r_tok_bi, r_tok_s, tree_alt_start, d_tree_alt_start,
+            hypermoe_cfg, stream);
+        hd_grp_ready = false;
+        w3_grp_ready = false;
       }
 #endif
       if (!use_union_cap) {
@@ -4965,14 +5003,15 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           prof_mark(p_moe_rt);
           const auto& ML = mix1_moe_pack.layers[static_cast<size_t>(il)];
           if (M == 1) {
+            const int32_t mix1_m1_k = (!any_union_cap && hyperloop_thin_pre) ? hyperloop_eff_k_pre : K_exp;
             strata::mix1::dispatch_mix1_moe_gate_up_m1(
                 ML, mix1_moe_pack.d_e8p_h2, mix1_moe_pack.smask,
-                d_sel_ids, K_exp, d_mixed, nullptr, d_moe_act_f32, stream);
+                d_sel_ids, mix1_m1_k, d_mixed, nullptr, d_moe_act_f32, stream);
             prof_mark(p_moe_gu);
             CUDA_CHECK(cudaMemsetAsync(d_block_out, 0, static_cast<size_t>(H) * sizeof(float), stream));
             strata::mix1::dispatch_mix1_moe_down_m1(
                 ML, mix1_moe_pack.d_e8p_h2, mix1_moe_pack.smask,
-                d_sel_ids, d_sel_weights, K_exp, d_moe_act_f32, nullptr, d_block_out, stream);
+                d_sel_ids, d_sel_weights, mix1_m1_k, d_moe_act_f32, nullptr, d_block_out, stream);
             prof_mark(p_moe_dn);
           } else {
             const int32_t E = cfg.n_experts;
@@ -5018,6 +5057,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
               const bool mass_prune_on =
                   (use_hd_union_cap && hd_sparsity.moe_mass_tau > 0.0f && hd_sparsity.moe_mass_tau < 1.0f) ||
                   (!hd_photon_protect && hd_sparsity.should_prune_mass(M, K_exp)) ||
+                  (!any_union_cap && (hypermoe_mode_b_pre || hyperloop_thin_pre)) ||
                   (prune_router_now && moe_prune_mass_thresh > 0.0f);
               const float k_eff_ratio = mass_prune_on ? 0.75f : 1.0f;
               strata::mix1::dispatch_mix1_moe_grouped_dynamic(
@@ -5462,7 +5502,15 @@ static __global__ void k_moe_reduce_hits_add_cpu(
             dist_group->allreduce_sum_cuda(ep_rank, d_block_out, static_cast<size_t>(M) * H, stream);
           }
           moe_fused_acc = true;
-        } else if (M == 1 && !has_mixed_p6_gu_l && !has_mixed_p6_dn_l) {
+        } else if (M == 1 && !has_mixed_p6_gu_l && !has_mixed_p6_dn_l &&
+                   (!any_dynamic_neg_sel_ids ||
+                    strata::hypermoe::m1_qtype_supports_neg_sel_ids(
+                        L.ffn_gate_exps.qtype, L.ffn_up_exps.qtype, L.ffn_down_exps.qtype))) {
+          // GGML dp4a M==1 kernels do not guard sel_ids[k] < 0; dynamic pruning on GGML qtypes
+          // safely falls through to the grouped path below (k_moe_group_entries skips e < 0).
+          // When LatentLoop early-pass thinning compacts active experts into [0..m1_eff_k-1], passing
+          // m1_eff_k keeps ALL M==1 kernels (including GGML!) 100% OOB-free and cuts CTAs/DRAM proportionally.
+          const int32_t m1_eff_k = (!any_union_cap && hyperloop_thin_pre) ? hyperloop_eff_k_pre : K_exp;
           if (shexp_forked && !shexp_joined && overlap_shexp && !m1_shexp_late && !(shexp_stream_isolated_hip && hip_overlap_shexp_mode >= 2)) {
             CAP_CHECK(cudaStreamWaitEvent(stream, ev_sh_cur, 0));
             shexp_joined = true;
@@ -5472,7 +5520,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           const bool m1_fuse_sh = (hip_m1_fused_moe_shexp || w8_m1_fused_moe_shexp);
           dispatch_moe_gate_up_swiglu_m1_cuda(
               L.ffn_gate_exps, L.gate_exp_bytes, L.ffn_up_exps, L.up_exp_bytes,
-              nullptr, nullptr, d_sel_ids, nullptr, K_exp, moe_q_in, d_moe_act_f32, moe_q_ac,
+              nullptr, nullptr, d_sel_ids, nullptr, m1_eff_k, moe_q_in, d_moe_act_f32, moe_q_ac,
               cfg.is_neutr, d_tbl, d_excess, d_tail, stream, d_mixed, d_fp16_x,
               hip_m1_x_fwht_ready,
               m1_fuse_sh ? &L.ffn_gate_shexp : nullptr,
@@ -5485,7 +5533,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           if (moe_hess_d_dn != nullptr && cublas != nullptr && d_moe_act_f32 != nullptr) {
             const float one = 1.0f;
             const int32_t I = cfg.moe_inter;
-            const int32_t MK = M * K_exp;
+            const int32_t MK = M * m1_eff_k;
             cublasSetStream(cublas, stream);
             cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_T, I, I, MK, &one,
                          d_moe_act_f32, CUDA_R_32F, I, d_moe_act_f32, CUDA_R_32F, I, &one,
@@ -5494,7 +5542,7 @@ static __global__ void k_moe_reduce_hits_add_cpu(
           }
 #endif
           dispatch_moe_down_m1_cuda(
-              L.ffn_down_exps, L.down_exp_bytes, nullptr, d_sel_ids, nullptr, K_exp,
+              L.ffn_down_exps, L.down_exp_bytes, nullptr, d_sel_ids, nullptr, m1_eff_k,
               moe_q_ac, d_moe_down_tmp, stream, d_moe_act_f32, d_fp16_x,
               m1_fuse_sh ? &L.ffn_down_shexp : nullptr,
               m1_fuse_sh ? d_shexp_out : nullptr,

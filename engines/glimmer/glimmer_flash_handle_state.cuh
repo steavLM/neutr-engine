@@ -75,6 +75,12 @@ struct GlimmerHandle {
   glimmer_mixed::GlimmerMixedAttnWorkspace  batch_attn_ws;
   glimmer_engine::BatchRowSampleDesc*       d_batch_sample_descs = nullptr;  // [64]
   int32_t*                                  d_emitted_masked     = nullptr;  // [64] (glimmer::kSpecTree64Nodes)
+  int32_t*                                  d_sam_seed_stage     = nullptr;  // [8192] = 32 KiB dedicated SAM seed staging (H1)
+  int32_t*                                  h_sam_seed_pinned    = nullptr;  // [4 * 8192] = 128 KiB event-guarded host-pinned bounce ring
+  cudaEvent_t                               ev_sam_seed_h2d[glimmer_hf_policy::kSamSeedPinnedRingSlots]{};
+  bool                                      sam_seed_ring_armed[glimmer_hf_policy::kSamSeedPinnedRingSlots]{};
+  uint32_t                                  sam_seed_ring_cursor = 0u;
+  glimmer_hyperlmhead::HyperLmHeadWorkspace hyperlm_ws{};                    // Opt-in Tier A / Tier B Hyper-LMHead (0 B when off)
 
   // Wave 4-N5 Grace 20-Core NVLink-C2C / PCIe Coherent Mailbox + 0-us Cancel Mask Arena
   glimmer_grace::GlimmerGraceCoherentArena  grace_arena;
@@ -258,6 +264,7 @@ struct GlimmerHandle {
   int32_t*                       d_inj_new_kv_len   = nullptr;  // [32]
   glimmer::GlimmerNgramSamPool   sam_pool;
   bool                           sam_ready          = false;
+  bool                           sam_shared_seeded  = false;
   int32_t                        sam_shared_slot    = -1;
 
   // Optional 50L ViT-G/14 Vision Encoder (0.0 MiB idle VRAM!)
@@ -581,6 +588,20 @@ struct GlimmerHandle {
     batch_desc.destroy();
     cf(d_batch_sample_descs);
     cf(d_emitted_masked);
+    cf(d_sam_seed_stage);
+    for (int32_t i = 0; i < glimmer_hf_policy::kSamSeedPinnedRingSlots; ++i) {
+      if (ev_sam_seed_h2d[i] != nullptr) {
+        (void)cudaEventDestroy(ev_sam_seed_h2d[i]);
+        ev_sam_seed_h2d[i] = nullptr;
+      }
+      sam_seed_ring_armed[i] = false;
+    }
+    if (h_sam_seed_pinned != nullptr) {
+      (void)cudaFreeHost(h_sam_seed_pinned);
+      h_sam_seed_pinned = nullptr;
+    }
+    sam_seed_ring_cursor = 0u;
+    hyperlm_ws.destroy();
 
     glimmer_tc::free_nvfp4_act(&act_h_nv);
     glimmer_tc::free_nvfp4_act(&act_i_nv);
@@ -1605,6 +1626,9 @@ struct GlimmerHandle {
     slot_draft_k_hint[slot_id] = 0;
     wave9_ctrl.reset_slot(slot_id, GLIMMER_EFFORT_MEDIUM);
     if (slot_id == 0) {
+      // Clear per-request shared-hint Burst-1 unlock latch so subsequent hintless
+      // cold-prose / effort=none requests do not inherit stale Burst-1 unlock!
+      sam_shared_seeded = false;
       wave8_active_k_star_slot0 = hyperdrive_max_k;
       if (wave9_online.ready) {
         (void)wave9_online.reset_session(0x5B51BEEF2026ULL, stream);
@@ -2717,7 +2741,8 @@ struct GlimmerHandle {
     wave8_warp_pda_spliced_tokens += static_cast<uint64_t>(mpkt.committed_forced);
     wave8_warp_pda_masked_steps   += static_cast<uint64_t>(mpkt.committed_stochastic);
     spec_rounds                   += rds;
-    drafts_offered                += rds * static_cast<uint64_t>(eff_k);
+    drafts_offered                += glimmer_hf_policy::compute_burst_drafts_offered(
+                                         mpkt.rounds_executed, eff_k, eff_k + 1, mpkt.n_accepted);
     drafts_accepted               += static_cast<uint64_t>(mpkt.n_accepted);
     if (out_n_tokens) *out_n_tokens = n_comm;
     if (out_accepted) *out_accepted = mpkt.n_accepted;
@@ -2809,7 +2834,8 @@ struct GlimmerHandle {
       bool                 allow_hyperdrive_shortlist = false,
       const __half*        pre_x_f16 = nullptr,
       const int32_t*       d_draft_toks_opt = nullptr,
-      cudaGraph_t          root_graph_opt = nullptr);
+      cudaGraph_t          root_graph_opt = nullptr,
+      const int32_t*       d_tree_parent_opt = nullptr);
 
   bool fetch_audit_once(glimmer_neutr::GlimmerNeutrAuditSnapshot* out) const;
 

@@ -902,9 +902,11 @@ inline void GlimmerHandle::enqueue_base_layers(
             d_attn_out, pre_f16, kv, il, slot_id, d_pos0, pos0_host, M,
             cfg.attn_scale, s);
         attn_wrote_pre_f16 = (pre_f16 != nullptr);
-      } else if (is_glob && is_nvfp4_kv && use_qsa4m_8086 && M > 64 && use_tc_flash_prefill &&
+      } else if (is_glob && is_nvfp4_kv && (use_qsa4m_8086 || (is_superluminal_tier() && runtime_cfg.hyperprefill_qsa4m != 0)) &&
+                 M > 64 && use_tc_flash_prefill &&
                  eff_pos0_h >= qsa4m_threshold && qsa4m.ready && qsa_ws.d_sel_blks != nullptr &&
-                 ([]() { const char* e = std::getenv("STRATA_QSA4M_SPARSE_PREFILL"); return e == nullptr || std::atoi(e) != 0; }())) {
+                 (runtime_cfg.hyperprefill_qsa4m != 0 ||
+                  ([]() { const char* e = std::getenv("STRATA_QSA4M_SPARSE_PREFILL"); return e == nullptr || std::atoi(e) != 0; }()))) {
         // Block-sparse QSA-4M prefill (:8086 ONLY, opt-out via STRATA_QSA4M_SPARSE_PREFILL=0):
         // score trailing <=64 queries of this chunk against all L3->L2->L1 blocks across [0, pos0 & ~31),
         // attend to selected historical L1 blocks + exact causal intra-chunk [pos0 & ~31, pos0 + t]!
@@ -940,7 +942,8 @@ inline void GlimmerHandle::enqueue_base_layers(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
             d_attn_out, kv, il, slot_id, tc_d_pos0, tc_pos0_h, M,
             swa_stage, commit_swa_after, cfg.attn_scale, s, attn_pre_f16,
-            w8_hw_prof.l2_cache_bytes >= (64ULL << 20));
+            w8_hw_prof.l2_cache_bytes >= (64ULL << 20),
+            runtime_cfg.hyperprefill_multiq32 != 0);
         attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
       } else {
         const int32_t ga_pos0_h = (!is_glob && photon_refresh3b) ? 0 : eff_pos0_h;
@@ -992,7 +995,8 @@ inline void GlimmerHandle::enqueue_base_layers(
             d_q_rot, d_qkvg + (kQDim + 2 * kKvDim), kQkvGateDim,
             d_attn_out, kv, il, slot_id, d_pos0, pos0_host, M,
             swa_stage, commit_swa_after, cfg.attn_scale, s, attn_pre_f16,
-            w8_hw_prof.l2_cache_bytes >= (64ULL << 20));
+            w8_hw_prof.l2_cache_bytes >= (64ULL << 20),
+            runtime_cfg.hyperprefill_multiq32 != 0);
         attn_wrote_pre_f16 = (attn_pre_f16 != nullptr);
       } else {
         glimmer_attn::launch_glimmer_attention_gated(
@@ -1669,7 +1673,8 @@ inline void GlimmerHandle::enqueue_lm_head(
     bool                 allow_hyperdrive_shortlist /*= false*/,
     const __half*        pre_x_f16 /*= nullptr*/,
     const int32_t*       d_draft_toks_opt /*= nullptr*/,
-    cudaGraph_t          root_graph_opt /*= nullptr*/) {
+    cudaGraph_t          root_graph_opt /*= nullptr*/,
+    const int32_t*       d_tree_parent_opt /*= nullptr*/) {
   using namespace glimmer_engine;
   float*   dst_logits = out_logits_override ? out_logits_override : d_logits;
   int32_t* dst_argmax = out_argmax_override ? out_argmax_override : d_argmax_ids;
@@ -1840,14 +1845,15 @@ inline void GlimmerHandle::enqueue_lm_head(
     opts.fallback_margin_thresh    = 0.50f;
     opts.fallback_min_logit_thresh = -1e25f;
     opts.check_oov_draft           = (d_draft_toks_opt != nullptr);
-    opts.prefix_only               = false;
+    // Tier B fix: never let rejected off-path leaves force a 64-row fallback!
+    opts.prefix_only               = (M_lm > 1 && d_draft_toks_opt != nullptr);
     opts.apply_softcap             = true;
     opts.inputs_are_softcapped     = false;
     opts.logit_scale               = static_cast<float>(cfg.output_multiplier);
     opts.softcap                   = cfg.final_logit_softcapping;
 
-    // For M >= 2 (e.g. M=16 DFlash verify), score the 98K static shortlist via TMA48 Tensor Cores
-    // (~1.4 ms vs ~48 ms scalar SIMT!) + 0.05 ms top-2 reduction, then merge dynamic context & Cond-IF!
+    // For M >= 2 (e.g. M=16..64 DFlash/Hyper-Flash verify), score the active shortlist via TMA48 Tensor Cores
+    // + 0.05 ms top-2 reduction, then merge dynamic context & Cond-IF!
     const int32_t* ext_am = nullptr;
     const float*   ext_m1 = nullptr;
     const float*   ext_m2 = nullptr;
@@ -1886,6 +1892,58 @@ inline void GlimmerHandle::enqueue_lm_head(
             fb_s);
       }
     };
+
+    // Tier B (:8086 opt-in STRATA_HYPERLMHEAD_TIERB=1): walk Tree-64 from root FIRST on
+    // Static + DynCtx, verify margin/OOV ONLY on accepted path (<= n_acc + 1), and rescore
+    // full 202K ONLY on compacted uncertain rows (`M_fb <= 2`) instead of all M_lm rows!
+    if (runtime_cfg.hyperlmhead_tierb != 0 && hyperlm_ws.initialized &&
+        M_lm > 1 && M_lm <= glimmer_hyperlmhead::kMaxM &&
+        d_draft_toks_opt != nullptr && ext_am != nullptr && ext_m1 != nullptr && ext_m2 != nullptr) {
+      glimmer_dynctx::DynCtxGuardOpts merge_opts = opts;
+      merge_opts.fallback_margin_thresh    = 0.0f;    // merge-only: defer guard to ancestral tree walk
+      merge_opts.fallback_min_logit_thresh = -1e25f;
+      merge_opts.check_oov_draft           = false;
+      merge_opts.prefix_only               = false;
+      merge_opts.apply_softcap             = false;
+      dynctx.dispatch_score_merge_and_guard<glimmer_lm_cert::ActDtype::BF16>(
+          slot_for_mask, d_final_h, M_lm, d_draft_toks_opt,
+          ext_am, ext_m1, ext_m2,
+          dynctx.d_short_argmax, dynctx.d_short_max1, dynctx.d_short_max2,
+          /*d_out_accepted=*/nullptr, s, merge_opts, /*h_run_full_lm=*/0);
+
+      glimmer_hyperlmhead::TierBTreeGuardConfig tb_cfg{};
+      tb_cfg.margin_thresh    = opts.fallback_margin_thresh;
+      tb_cfg.min_p1_active    = 0.0f;
+      tb_cfg.max_compacted_fb = glimmer_hyperlmhead::kTierBMaxCompactedFb;
+      tb_cfg.max2_is_margin   = true;
+
+      auto compacted_fallback = [&](const __nv_bfloat16* x_fb, int32_t m_fb,
+                                    int32_t* fb_am, float* fb_av, cudaStream_t fb_s) {
+        if (can_use_lm0kl_online) {
+          const cudaError_t c_err = lm0kl_online.run_greedy_verify(
+              glimmer_lmhead_0kl::LmWeightView::from_nvfp4_matrix(lm_head),
+              x_fb, m_fb, fb_am, fb_av, fb_s,
+              static_cast<float>(cfg.output_multiplier), cfg.final_logit_softcapping);
+          if (c_err == cudaSuccess) return;
+          (void)cudaGetLastError();
+        }
+        call_lm_head_tma(
+            lm_head, x_fb, /*f16_in=*/nullptr, m_fb,
+            nullptr, fb_am, fb_av,
+            /*apply_sc=*/true,
+            static_cast<float>(cfg.output_multiplier), cfg.final_logit_softcapping, fb_s);
+      };
+
+      (void)hyperlm_ws.dispatch_tierb_ancestral_or_fallback(
+          d_final_h, M_lm, d_draft_toks_opt, d_tree_parent_opt,
+          dynctx.d_full_to_short, dynctx.V_full,
+          dynctx.d_short_argmax, dynctx.d_short_max1, dynctx.d_short_max2,
+          /*d_short_lse_opt=*/nullptr,
+          dst_argmax, dst_avals, tb_cfg, s, root_graph_opt, dynctx_cap_stream,
+          compacted_fallback, full_fallback);
+      return;
+    }
+
     (void)dynctx.dispatch_dynctx_cond_if<glimmer_lm_cert::ActDtype::BF16>(
         slot_for_mask, d_final_h, M_lm, d_draft_toks_opt,
         ext_am, ext_m1, ext_m2,
@@ -2881,9 +2939,10 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
       (kv_mode != GLIMMER_KV_NARMER_NOPE) &&
       (kv_mode != GLIMMER_KV_NARMER_ORBITAL) &&
       !is_kivi2_mode();
-  rcfg.enable_cascade_df2   = kv_allows_cascade && (rcfg.draft_k == 15);
-  rcfg.hyperflash_max_hops  = std::max<int32_t>(1, std::min<int32_t>(hyperflash_max_hops, 4));
-  rcfg.hyperflash_cfg.max_hops = rcfg.hyperflash_max_hops;
+  rcfg.enable_cascade_df2       = kv_allows_cascade && (rcfg.draft_k == 15);
+  rcfg.hyperflash_max_hops      = std::max<int32_t>(1, std::min<int32_t>(hyperflash_max_hops, 4));
+  rcfg.hyperflash_cfg.max_hops  = rcfg.hyperflash_max_hops;
+  rcfg.use_hyperlmhead_zero_mat = (runtime_cfg.hyperlmhead_zero_mat != 0);
   if (!is_greedy_t && !is_ze_safe) {
     rcfg.cascade_cfg.t_ver16_ms        = 70.0f;
     rcfg.cascade_cfg.t_ver32_ms        = 105.0f;
@@ -3011,7 +3070,7 @@ inline glimmer::GlimmerSpecRoundConfig GlimmerHandle::make_spec_round_cfg(
     // Wave 9/10 Track 1: Hardware-Adaptive OmniTrie-64 Cold-Prose Accelerator (TP=1, TP=2, & TP=4!
     // Calibrated T=1.50f, hard K=15 invariant, strict 0.000000 KL!)
     (void)wave9_ctrl.apply_to_round_cfg(
-        /*sid=*/0, rcfg, hyperdrive_mode, wave9_online.ready, kv_allows_cascade);
+        /*sid=*/0, rcfg, hyperdrive_mode, wave9_online.ready, kv_allows_cascade, sam_shared_seeded);
     rcfg.hyperdrive.draft_depth_k = rcfg.draft_k;
   } else if (is_greedy_t) {
     // Lossless SPEC_GREEDY_TREE16 (calibrated T=3.2f, full K=15 — [F5-3] K*=7 shrink deleted!)

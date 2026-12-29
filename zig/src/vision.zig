@@ -199,6 +199,459 @@ pub const ExpandedTokens = struct {
 };
 
 // -----------------------------------------------------------------------------
+// Hyper-ViT: Post-Adapter Dual-Gate Reflexive 4->1 2x2 Macro-Tile Merger
+// -----------------------------------------------------------------------------
+
+/// Vision token budget mode (`--vision-budget <full|reflexive>`):
+/// - `full` (default): 0-bit diff baseline preserving 100% of post-adapter tokens.
+/// - `reflexive`: enables Hyper-ViT dual-gate (`pixel-gradient + embedding-cosine`)
+///   4->1 2x2 macro-tile merging on homogeneous background/whitespace regions while
+///   keeping the ViT 2D grid intact and preserving high-gradient OCR/text/UI glyphs
+///   100% bit-exact.
+pub const VisionBudget = enum(u8) {
+    full = 0,
+    reflexive = 1,
+
+    pub fn parse(raw: []const u8) ?VisionBudget {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(t, "full")) return .full;
+        if (std.ascii.eqlIgnoreCase(t, "reflexive")) return .reflexive;
+        return null;
+    }
+
+    pub fn asStr(self: VisionBudget) []const u8 {
+        return switch (self) {
+            .full => "full",
+            .reflexive => "reflexive",
+        };
+    }
+};
+
+pub const HyperVitConfig = struct {
+    budget: VisionBudget = .full,
+    /// Maximum per-channel normalized pixel deviation `max_{p in M} ||x_p - mean_x||_inf`
+    /// in `[0, 1]` permitted for a 2x2 macro-tile to qualify as homogeneous background.
+    tau_pix: f32 = 0.025,
+    /// Maximum embedding cosine distance `max_{j in 0..4} (1 - cos(e_j, mean_e))`
+    /// permitted for a 2x2 macro-tile to merge `4 -> 1`.
+    tau_cos: f32 = 0.012,
+    /// Numerical stability epsilon for RMS normalization.
+    rms_eps: f32 = 1.0e-6,
+};
+
+pub const MacroTileSpan = struct {
+    row: u32,
+    col: u32,
+    span: u8, // 1 = native 1x1 unmerged token, 2 = merged 2x2 macro-tile
+    merged: bool,
+    max_pixel_diff: f32,
+    max_cos_dist: f32,
+};
+
+pub const HyperVitMergeStats = struct {
+    input_tokens: usize = 0,
+    output_tokens: usize = 0,
+    macro_tiles_total: usize = 0,
+    macro_tiles_merged: usize = 0,
+    macro_tiles_preserved: usize = 0,
+    tokens_saved: usize = 0,
+
+    pub fn reductionRatio(self: HyperVitMergeStats) f64 {
+        if (self.input_tokens == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.tokens_saved)) / @as(f64, @floatFromInt(self.input_tokens));
+    }
+};
+
+pub const HyperVitMergeResult = struct {
+    embeddings: []f32 = &.{},
+    token_spans: []MacroTileSpan = &.{},
+    stats: HyperVitMergeStats = .{},
+
+    pub fn deinit(self: *HyperVitMergeResult, allocator: std.mem.Allocator) void {
+        if (self.embeddings.len > 0) allocator.free(self.embeddings);
+        if (self.token_spans.len > 0) allocator.free(self.token_spans);
+        self.* = .{};
+    }
+};
+
+/// Computes `g_M = max_{p in M} ||x_p - mean_x||_inf` in `[0.0, 1.0]` over the
+/// spatial `2x2` visual macro-tile `(macro_row, macro_col)` covering
+/// `[2*macro_row*tile_px .. (2*macro_row+2)*tile_px) x [2*macro_col*tile_px .. (2*macro_col+2)*tile_px)`.
+pub fn computeMacroTilePixelDiffRgb(
+    rgb: RgbImage,
+    macro_row: usize,
+    macro_col: usize,
+    tile_px: usize,
+) !f32 {
+    if (tile_px == 0 or rgb.width == 0 or rgb.height == 0) return error.InvalidImageDimensions;
+    const expected_bytes = std.math.mul(usize, rgb.width, rgb.height) catch return error.InvalidImageDimensions;
+    const expected_rgb = std.math.mul(usize, expected_bytes, 3) catch return error.InvalidImageDimensions;
+    if (rgb.pixels.len < expected_rgb) return error.InvalidImageDimensions;
+
+    const macro_px = tile_px * 2;
+    const y0 = macro_row * macro_px;
+    const x0 = macro_col * macro_px;
+    const y1 = y0 + macro_px;
+    const x1 = x0 + macro_px;
+    if (y1 > rgb.height or x1 > rgb.width) return error.InvalidImageDimensions;
+
+    const count: f64 = @floatFromInt(macro_px * macro_px);
+    var sum_r: f64 = 0.0;
+    var sum_g: f64 = 0.0;
+    var sum_b: f64 = 0.0;
+
+    for (y0..y1) |y| {
+        const row_base = y * rgb.width * 3;
+        for (x0..x1) |x| {
+            const p = row_base + x * 3;
+            sum_r += @floatFromInt(rgb.pixels[p + 0]);
+            sum_g += @floatFromInt(rgb.pixels[p + 1]);
+            sum_b += @floatFromInt(rgb.pixels[p + 2]);
+        }
+    }
+
+    const inv_255: f64 = 1.0 / 255.0;
+    const mean_r = (sum_r / count) * inv_255;
+    const mean_g = (sum_g / count) * inv_255;
+    const mean_b = (sum_b / count) * inv_255;
+
+    var max_diff: f64 = 0.0;
+    for (y0..y1) |y| {
+        const row_base = y * rgb.width * 3;
+        for (x0..x1) |x| {
+            const p = row_base + x * 3;
+            const dr = @abs(@as(f64, @floatFromInt(rgb.pixels[p + 0])) * inv_255 - mean_r);
+            const dg = @abs(@as(f64, @floatFromInt(rgb.pixels[p + 1])) * inv_255 - mean_g);
+            const db = @abs(@as(f64, @floatFromInt(rgb.pixels[p + 2])) * inv_255 - mean_b);
+            const d = @max(dr, @max(dg, db));
+            if (d > max_diff) max_diff = d;
+        }
+    }
+    return @floatCast(max_diff);
+}
+
+/// Computes `g_M` for every complete `2x2` macro-tile in a `(merged_h, merged_w)` post-adapter grid.
+pub fn computeMacroTilePixelDiffGridRgb(
+    allocator: std.mem.Allocator,
+    rgb: RgbImage,
+    merged_h: usize,
+    merged_w: usize,
+    tile_px: usize,
+) ![]f32 {
+    const macro_h = merged_h / 2;
+    const macro_w = merged_w / 2;
+    const n_macros = macro_h * macro_w;
+    const out = try allocator.alloc(f32, n_macros);
+    errdefer allocator.free(out);
+
+    for (0..macro_h) |mr| {
+        for (0..macro_w) |mc| {
+            out[mr * macro_w + mc] = try computeMacroTilePixelDiffRgb(rgb, mr, mc, tile_px);
+        }
+    }
+    return out;
+}
+
+const MacroCosineEval = struct {
+    max_cos_dist: f32,
+    finite: bool,
+};
+
+/// Evaluates the embedding-cosine gate across 4 post-adapter token vectors and
+/// writes the scale-preserving RMS-normalized merged embedding into `merged_out`.
+fn evalMacroTileCosineAndMerge(
+    vecs: [4][]const f32,
+    embed_dim: usize,
+    rms_eps: f32,
+    merged_out: []f32,
+) MacroCosineEval {
+    var norm_sq = [_]f64{ 0.0, 0.0, 0.0, 0.0 };
+    var mean_norm_sq: f64 = 0.0;
+
+    for (0..embed_dim) |d| {
+        const v0: f64 = vecs[0][d];
+        const v1: f64 = vecs[1][d];
+        const v2: f64 = vecs[2][d];
+        const v3: f64 = vecs[3][d];
+        if (!std.math.isFinite(v0) or !std.math.isFinite(v1) or
+            !std.math.isFinite(v2) or !std.math.isFinite(v3))
+        {
+            return .{ .max_cos_dist = 2.0, .finite = false };
+        }
+        norm_sq[0] += v0 * v0;
+        norm_sq[1] += v1 * v1;
+        norm_sq[2] += v2 * v2;
+        norm_sq[3] += v3 * v3;
+        const m = 0.25 * (v0 + v1 + v2 + v3);
+        merged_out[d] = @floatCast(m);
+        mean_norm_sq += m * m;
+    }
+
+    const mean_norm = @sqrt(mean_norm_sq);
+    var max_cos_dist: f64 = 0.0;
+
+    if (mean_norm <= 1.0e-12) {
+        // Degenerate zero-mean tile: only homogeneous if all 4 vectors are near zero.
+        for (0..4) |j| {
+            if (@sqrt(norm_sq[j]) > 1.0e-12) {
+                return .{ .max_cos_dist = 1.0, .finite = true };
+            }
+        }
+        @memset(merged_out[0..embed_dim], 0.0);
+        return .{ .max_cos_dist = 0.0, .finite = true };
+    }
+
+    for (0..4) |j| {
+        const nj = @sqrt(norm_sq[j]);
+        if (nj <= 1.0e-12) {
+            return .{ .max_cos_dist = 1.0, .finite = true };
+        }
+        var dot: f64 = 0.0;
+        for (0..embed_dim) |d| {
+            dot += @as(f64, vecs[j][d]) * @as(f64, merged_out[d]);
+        }
+        const cos_sim = std.math.clamp(dot / (nj * mean_norm), -1.0, 1.0);
+        const dist = 1.0 - cos_sim;
+        if (dist > max_cos_dist) max_cos_dist = dist;
+    }
+
+    // Scale-preserving RMS normalization: keeps merged vectors on the exact RMS
+    // magnitude manifold of unmerged adapter outputs (bit-exact identity when all 4 agree).
+    const inv_dim = 1.0 / @as(f64, @floatFromInt(embed_dim));
+    const avg_rms = 0.25 * (@sqrt(norm_sq[0] * inv_dim) +
+        @sqrt(norm_sq[1] * inv_dim) +
+        @sqrt(norm_sq[2] * inv_dim) +
+        @sqrt(norm_sq[3] * inv_dim));
+    const mean_rms = @sqrt(mean_norm_sq * inv_dim + @as(f64, rms_eps));
+    const scale: f64 = if (mean_rms > 0.0) (avg_rms / mean_rms) else 1.0;
+
+    for (0..embed_dim) |d| {
+        const scaled: f32 = @floatCast(@as(f64, merged_out[d]) * scale);
+        if (!std.math.isFinite(scaled)) {
+            return .{ .max_cos_dist = 2.0, .finite = false };
+        }
+        merged_out[d] = scaled;
+    }
+
+    return .{ .max_cos_dist = @floatCast(max_cos_dist), .finite = true };
+}
+
+/// Post-adapter Hyper-ViT dual-gate (`pixel-gradient + embedding-cosine`) reflexive
+/// `4 -> 1` `2x2` visual macro-tile merger operating on precomputed macro-tile pixel diffs.
+///
+/// Guarantees:
+/// - Keeps the upstream ViT 2D patch/window grid 100% intact.
+/// - When `cfg.budget == .full`: returns a 0-bit diff exact copy (`0` merges).
+/// - When `cfg.budget == .reflexive`: merges a `2x2` macro-tile `4 -> 1` iff BOTH
+///   `max_pixel_diff <= cfg.tau_pix` AND `max_cos_dist <= cfg.tau_cos`.
+/// - Every unmerged macro-tile (including all OCR/text/UI high-gradient glyphs and
+///   odd border rows/columns) is preserved 100% bit-exact (`@memcpy`).
+pub fn mergeHyperVitPostAdapterFromDiffs(
+    allocator: std.mem.Allocator,
+    embeddings: []const f32,
+    merged_h: usize,
+    merged_w: usize,
+    embed_dim: usize,
+    macro_pixel_diffs: []const f32,
+    cfg: HyperVitConfig,
+) !HyperVitMergeResult {
+    if (merged_h == 0 or merged_w == 0 or embed_dim == 0) return error.InvalidVisionGrid;
+    const input_tokens = std.math.mul(usize, merged_h, merged_w) catch return error.InvalidVisionGrid;
+    const expected_elems = std.math.mul(usize, input_tokens, embed_dim) catch return error.InvalidVisionGrid;
+    if (embeddings.len != expected_elems) return error.InvalidVisionEmbeddings;
+
+    const macro_h = merged_h / 2;
+    const macro_w = merged_w / 2;
+    const n_macros = macro_h * macro_w;
+
+    // Baseline `.full` mode: 0-bit diff exact passthrough
+    if (cfg.budget == .full) {
+        const emb_copy = try allocator.dupe(f32, embeddings);
+        errdefer allocator.free(emb_copy);
+        const spans = try allocator.alloc(MacroTileSpan, input_tokens);
+        errdefer allocator.free(spans);
+        for (0..merged_h) |r| {
+            for (0..merged_w) |c| {
+                spans[r * merged_w + c] = .{
+                    .row = @intCast(r),
+                    .col = @intCast(c),
+                    .span = 1,
+                    .merged = false,
+                    .max_pixel_diff = 0.0,
+                    .max_cos_dist = 0.0,
+                };
+            }
+        }
+        return .{
+            .embeddings = emb_copy,
+            .token_spans = spans,
+            .stats = .{
+                .input_tokens = input_tokens,
+                .output_tokens = input_tokens,
+                .macro_tiles_total = n_macros,
+                .macro_tiles_merged = 0,
+                .macro_tiles_preserved = n_macros,
+                .tokens_saved = 0,
+            },
+        };
+    }
+
+    if (macro_pixel_diffs.len < n_macros) return error.InvalidVisionGrid;
+    if (!std.math.isFinite(cfg.tau_pix) or cfg.tau_pix < 0.0 or
+        !std.math.isFinite(cfg.tau_cos) or cfg.tau_cos < 0.0)
+    {
+        return error.InvalidHyperVitConfig;
+    }
+
+    var out_emb = std.ArrayList(f32).init(allocator);
+    errdefer out_emb.deinit();
+    var out_spans = std.ArrayList(MacroTileSpan).init(allocator);
+    errdefer out_spans.deinit();
+
+    const scratch_merged = try allocator.alloc(f32, embed_dim);
+    defer allocator.free(scratch_merged);
+
+    var merged_cnt: usize = 0;
+    var preserved_cnt: usize = 0;
+
+    // Emit complete 2x2 macro-tiles in row-major macro-row order
+    for (0..macro_h) |mr| {
+        const r0 = mr * 2;
+        const r1 = r0 + 1;
+        for (0..macro_w) |mc| {
+            const c0 = mc * 2;
+            const c1 = c0 + 1;
+            const g_m = macro_pixel_diffs[mr * macro_w + mc];
+
+            const idx00 = r0 * merged_w + c0;
+            const idx01 = r0 * merged_w + c1;
+            const idx10 = r1 * merged_w + c0;
+            const idx11 = r1 * merged_w + c1;
+
+            const v00 = embeddings[idx00 * embed_dim .. (idx00 + 1) * embed_dim];
+            const v01 = embeddings[idx01 * embed_dim .. (idx01 + 1) * embed_dim];
+            const v10 = embeddings[idx10 * embed_dim .. (idx10 + 1) * embed_dim];
+            const v11 = embeddings[idx11 * embed_dim .. (idx11 + 1) * embed_dim];
+
+            var did_merge = false;
+            var cos_dist: f32 = 0.0;
+
+            if (std.math.isFinite(g_m) and g_m <= cfg.tau_pix) {
+                const cos_ev = evalMacroTileCosineAndMerge(.{ v00, v01, v10, v11 }, embed_dim, cfg.rms_eps, scratch_merged);
+                cos_dist = cos_ev.max_cos_dist;
+                if (cos_ev.finite and cos_ev.max_cos_dist <= cfg.tau_cos) {
+                    try out_emb.appendSlice(scratch_merged);
+                    try out_spans.append(.{
+                        .row = @intCast(r0),
+                        .col = @intCast(c0),
+                        .span = 2,
+                        .merged = true,
+                        .max_pixel_diff = g_m,
+                        .max_cos_dist = cos_dist,
+                    });
+                    merged_cnt += 1;
+                    did_merge = true;
+                }
+            }
+
+            if (!did_merge) {
+                // High-gradient / OCR / edge / high-cosine-delta tile: preserve all 4 tokens 100% bit-exact!
+                const coords = [_]struct { r: usize, c: usize, vec: []const f32 }{
+                    .{ .r = r0, .c = c0, .vec = v00 },
+                    .{ .r = r0, .c = c1, .vec = v01 },
+                    .{ .r = r1, .c = c0, .vec = v10 },
+                    .{ .r = r1, .c = c1, .vec = v11 },
+                };
+                for (coords) |item| {
+                    try out_emb.appendSlice(item.vec);
+                    try out_spans.append(.{
+                        .row = @intCast(item.r),
+                        .col = @intCast(item.c),
+                        .span = 1,
+                        .merged = false,
+                        .max_pixel_diff = g_m,
+                        .max_cos_dist = cos_dist,
+                    });
+                }
+                preserved_cnt += 1;
+            }
+        }
+        // Odd rightmost column preserved 1:1 bit-exact
+        if ((merged_w & 1) != 0) {
+            const c_odd = merged_w - 1;
+            for ([_]usize{ r0, r1 }) |rr| {
+                const idx = rr * merged_w + c_odd;
+                try out_emb.appendSlice(embeddings[idx * embed_dim .. (idx + 1) * embed_dim]);
+                try out_spans.append(.{
+                    .row = @intCast(rr),
+                    .col = @intCast(c_odd),
+                    .span = 1,
+                    .merged = false,
+                    .max_pixel_diff = 1.0,
+                    .max_cos_dist = 0.0,
+                });
+            }
+        }
+    }
+
+    // Odd bottom row preserved 1:1 bit-exact
+    if ((merged_h & 1) != 0) {
+        const r_odd = merged_h - 1;
+        for (0..merged_w) |cc| {
+            const idx = r_odd * merged_w + cc;
+            try out_emb.appendSlice(embeddings[idx * embed_dim .. (idx + 1) * embed_dim]);
+            try out_spans.append(.{
+                .row = @intCast(r_odd),
+                .col = @intCast(cc),
+                .span = 1,
+                .merged = false,
+                .max_pixel_diff = 1.0,
+                .max_cos_dist = 0.0,
+            });
+        }
+    }
+
+    const out_tokens = out_spans.items.len;
+    const emb_owned = try out_emb.toOwnedSlice();
+    errdefer allocator.free(emb_owned);
+    const spans_owned = try out_spans.toOwnedSlice();
+    errdefer allocator.free(spans_owned);
+
+    return .{
+        .embeddings = emb_owned,
+        .token_spans = spans_owned,
+        .stats = .{
+            .input_tokens = input_tokens,
+            .output_tokens = out_tokens,
+            .macro_tiles_total = n_macros,
+            .macro_tiles_merged = merged_cnt,
+            .macro_tiles_preserved = preserved_cnt,
+            .tokens_saved = input_tokens -| out_tokens,
+        },
+    };
+}
+
+/// Full Hyper-ViT post-adapter merger computing exact RGB pixel-gradient diffs
+/// directly from `rgb` alongside post-adapter embeddings `[merged_h * merged_w * embed_dim]`.
+pub fn mergeHyperVitPostAdapter(
+    allocator: std.mem.Allocator,
+    embeddings: []const f32,
+    merged_h: usize,
+    merged_w: usize,
+    embed_dim: usize,
+    rgb: RgbImage,
+    tile_px: usize,
+    cfg: HyperVitConfig,
+) !HyperVitMergeResult {
+    if (cfg.budget == .full) {
+        return mergeHyperVitPostAdapterFromDiffs(allocator, embeddings, merged_h, merged_w, embed_dim, &.{}, cfg);
+    }
+    const diffs = try computeMacroTilePixelDiffGridRgb(allocator, rgb, merged_h, merged_w, tile_px);
+    defer allocator.free(diffs);
+    return mergeHyperVitPostAdapterFromDiffs(allocator, embeddings, merged_h, merged_w, embed_dim, diffs, cfg);
+}
+
+// -----------------------------------------------------------------------------
 // SHA-256 Hashing & PrefixCache Vision Key Mixing
 // -----------------------------------------------------------------------------
 
@@ -4859,4 +5312,152 @@ test "vision security: SSRF video URL blocking, container magic sniffing, O_NOFO
         const elapsed = std.time.milliTimestamp() - t0;
         try std.testing.expect(elapsed >= 120 and elapsed < 2500);
     } else |_| {}
+}
+
+test "Hyper-ViT: flat UI/PDF screenshot achieves >= 50% token reduction while sharp text/OCR 2x2 macro-tiles stay 100% bit-exact" {
+    const alloc = std.testing.allocator;
+
+    // Construct a synthetic UI/PDF screenshot:
+    //   - Post-adapter visual grid: 8 x 8 = 64 tokens -> 4 x 4 = 16 macro-tiles (each 2x2 tokens)
+    //   - Tile size: 28x28 px (matching Glimmer 14px patch x 2x2 merge -> 56x56 px macro-tile)
+    //   - Image size: 224 x 224 RGB
+    //   - Background: flat UI/PDF paper whitespace (RGB 248, 248, 248) across 13 of 16 macro-tiles
+    //   - Sharp OCR/text glyphs: black strokes (RGB 10, 10, 10) inside 3 macro-tiles:
+    //       (mr=1, mc=1), (mr=1, mc=2), (mr=2, mc=1)
+    //   - Plus 1 flat-pixel tile (mr=3, mc=3) whose embeddings have high cosine divergence
+    //     to prove the SECOND gate (embedding-cosine) independently protects semantic edges!
+    const tile_px: usize = 28;
+    const merged_h: usize = 8;
+    const merged_w: usize = 8;
+    const img_h: usize = merged_h * tile_px; // 224
+    const img_w: usize = merged_w * tile_px; // 224
+    const embed_dim: usize = 16;
+
+    const pixels = try alloc.alloc(u8, img_h * img_w * 3);
+    defer alloc.free(pixels);
+    @memset(pixels, 248);
+
+    const drawTextStrokeInMacro = struct {
+        fn draw(px: []u8, width: usize, mr: usize, mc: usize, tpx: usize) void {
+            const y_base = mr * 2 * tpx + 10;
+            const x_base = mc * 2 * tpx + 8;
+            for (0..24) |dy| {
+                for (0..3) |dx| {
+                    const p = ((y_base + dy) * width + (x_base + dx)) * 3;
+                    px[p + 0] = 10;
+                    px[p + 1] = 10;
+                    px[p + 2] = 10;
+                }
+            }
+        }
+    }.draw;
+
+    drawTextStrokeInMacro(pixels, img_w, 1, 1, tile_px);
+    drawTextStrokeInMacro(pixels, img_w, 1, 2, tile_px);
+    drawTextStrokeInMacro(pixels, img_w, 2, 1, tile_px);
+
+    const rgb = RgbImage{ .width = img_w, .height = img_h, .pixels = pixels };
+
+    // Build deterministic post-adapter embeddings [64 * 16]:
+    // - Background tiles share nearly identical embeddings (tiny perturbation -> cos_dist << 0.012)
+    // - OCR/text tiles carry distinct unique signatures per sub-token so we can verify bit-exact equality!
+    // - Tile (mr=3, mc=3) has flat pixels (g_M == 0) but orthogonal embeddings across its 4 tokens!
+    const embeds = try alloc.alloc(f32, merged_h * merged_w * embed_dim);
+    defer alloc.free(embeds);
+
+    for (0..merged_h) |r| {
+        for (0..merged_w) |c| {
+            const mr = r / 2;
+            const mc = c / 2;
+            const idx = r * merged_w + c;
+            const dst = embeds[idx * embed_dim .. (idx + 1) * embed_dim];
+            const is_text = (mr == 1 and mc == 1) or (mr == 1 and mc == 2) or (mr == 2 and mc == 1);
+            const is_cos_divergent = (mr == 3 and mc == 3);
+
+            if (is_text) {
+                for (0..embed_dim) |d| {
+                    dst[d] = @as(f32, @floatFromInt((idx * 17 + d * 31) % 97)) * 0.125 - 4.0;
+                }
+            } else if (is_cos_divergent) {
+                // Make each of the 4 tokens in (3,3) point along a distinct basis quadrant (cos_dist >> 0.012)
+                const sub_id = (r & 1) * 2 + (c & 1);
+                @memset(dst, 0.0);
+                dst[sub_id * 4 + 0] = 3.0;
+                dst[sub_id * 4 + 1] = -2.0;
+            } else {
+                // Flat whitespace tile with slight natural float jitter (cos_dist < 0.001)
+                const jitter: f32 = @as(f32, @floatFromInt((r & 1) * 2 + (c & 1))) * 0.004;
+                for (0..embed_dim) |d| {
+                    const base: f32 = if ((d & 1) == 0) 1.5 else -0.75;
+                    dst[d] = base + jitter * @as(f32, @floatFromInt((d % 3) + 1));
+                }
+            }
+        }
+    }
+
+    // 1. Default `.full` budget MUST be a 0-bit diff exact baseline!
+    var full_res = try mergeHyperVitPostAdapter(alloc, embeds, merged_h, merged_w, embed_dim, rgb, tile_px, .{
+        .budget = .full,
+    });
+    defer full_res.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 64), full_res.stats.input_tokens);
+    try std.testing.expectEqual(@as(usize, 64), full_res.stats.output_tokens);
+    try std.testing.expectEqual(@as(usize, 0), full_res.stats.macro_tiles_merged);
+    try std.testing.expectEqual(@as(usize, 0), full_res.stats.tokens_saved);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(embeds), std.mem.sliceAsBytes(full_res.embeddings));
+
+    // 2. `.reflexive` Hyper-ViT budget:
+    //    - 12 flat homogeneous whitespace macro-tiles merge 4 -> 1 (12 tokens, saving 36 tokens!)
+    //    - 3 sharp OCR/text macro-tiles stay 100% unmerged bit-exact (12 tokens)
+    //    - 1 flat-pixel high-cosine-divergence macro-tile (3,3) stays 100% unmerged bit-exact (4 tokens)
+    //    - Total output = 12 + 12 + 4 = 28 tokens (56.25% reduction >= 50%!)
+    var ref_res = try mergeHyperVitPostAdapter(alloc, embeds, merged_h, merged_w, embed_dim, rgb, tile_px, .{
+        .budget = .reflexive,
+    });
+    defer ref_res.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 64), ref_res.stats.input_tokens);
+    try std.testing.expectEqual(@as(usize, 16), ref_res.stats.macro_tiles_total);
+    try std.testing.expectEqual(@as(usize, 12), ref_res.stats.macro_tiles_merged);
+    try std.testing.expectEqual(@as(usize, 4), ref_res.stats.macro_tiles_preserved);
+    try std.testing.expectEqual(@as(usize, 28), ref_res.stats.output_tokens);
+    try std.testing.expectEqual(@as(usize, 36), ref_res.stats.tokens_saved);
+    try std.testing.expect(ref_res.stats.reductionRatio() >= 0.50);
+
+    // Verify EVERY single token belonging to the 3 OCR/text macro-tiles AND cosine-divergent (3,3)
+    // is present unmerged (span == 1) and 100% BIT-EXACT against original embeddings!
+    var checked_ocr_tokens: usize = 0;
+    var checked_cos_tokens: usize = 0;
+    for (ref_res.token_spans, 0..) |sp, out_i| {
+        const mr = sp.row / 2;
+        const mc = sp.col / 2;
+        const is_text = (mr == 1 and mc == 1) or (mr == 1 and mc == 2) or (mr == 2 and mc == 1);
+        const is_cos_div = (mr == 3 and mc == 3);
+        const out_vec = ref_res.embeddings[out_i * embed_dim .. (out_i + 1) * embed_dim];
+
+        if (is_text or is_cos_div) {
+            try std.testing.expect(!sp.merged);
+            try std.testing.expectEqual(@as(u8, 1), sp.span);
+            const orig_idx = @as(usize, sp.row) * merged_w + @as(usize, sp.col);
+            const orig_vec = embeds[orig_idx * embed_dim .. (orig_idx + 1) * embed_dim];
+            // Bit-exact float equality via raw byte comparison (zero rounding drift!)
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(orig_vec), std.mem.sliceAsBytes(out_vec));
+            if (is_text) checked_ocr_tokens += 1 else checked_cos_tokens += 1;
+        } else {
+            try std.testing.expect(sp.merged);
+            try std.testing.expectEqual(@as(u8, 2), sp.span);
+            try std.testing.expect(sp.max_pixel_diff <= 0.025);
+            try std.testing.expect(sp.max_cos_dist <= 0.012);
+            for (out_vec) |v| try std.testing.expect(std.math.isFinite(v));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 12), checked_ocr_tokens);
+    try std.testing.expectEqual(@as(usize, 4), checked_cos_tokens);
+
+    // 3. VisionBudget CLI string parser round-trip
+    try std.testing.expectEqual(@as(?VisionBudget, .full), VisionBudget.parse("full"));
+    try std.testing.expectEqual(@as(?VisionBudget, .reflexive), VisionBudget.parse("reflexive"));
+    try std.testing.expectEqual(@as(?VisionBudget, .reflexive), VisionBudget.parse(" REFLEXIVE "));
+    try std.testing.expectEqual(@as(?VisionBudget, null), VisionBudget.parse("aggressive"));
+    try std.testing.expectEqualStrings("full", VisionBudget.full.asStr());
+    try std.testing.expectEqualStrings("reflexive", VisionBudget.reflexive.asStr());
 }

@@ -113,6 +113,7 @@ pub const Config = struct {
     odirect_load: bool = true,
     no_vit: bool = false,
     vision_mode: []const u8 = "dynamic",
+    vision_budget: vision_mod.VisionBudget = .full,
     vision_cache_mb: i32 = 0,
     no_sam: bool = false,
     no_graphs: bool = false,
@@ -191,6 +192,10 @@ pub const Config = struct {
     kv_codec_green_ctx_set: bool = false,
     async_grammar: http_common.AsyncGrammarMode = .auto,
     async_grammar_set: bool = false,
+    hyper_grammar: bool = false,
+    hyper_grammar_singleton: bool = false,
+    hyper_grammar_max_run: usize = grammar_worker.DEFAULT_HYPER_GRAMMAR_MAX_RUN,
+    hyper_prefix_prefetch: bool = false,
     shutdown_flag: ?*const std.atomic.Value(bool) = null,
 
     pub fn resolvedKvCodecMode(self: Config) http_common.KvCodecMode {
@@ -220,6 +225,30 @@ pub const Config = struct {
             if (http_common.parseAsyncGrammarMode(raw)) |m| return m;
         }
         return .auto;
+    }
+
+    pub fn resolvedHyperGrammar(self: Config) bool {
+        if (self.hyper_grammar) return true;
+        return http_common.envBool("NEUTR_HYPER_GRAMMAR", false);
+    }
+
+    pub fn resolvedHyperGrammarSingleton(self: Config) bool {
+        if (self.hyper_grammar_singleton) return true;
+        return http_common.envBool("NEUTR_HYPER_GRAMMAR_SINGLETON", false);
+    }
+
+    pub fn resolvedHyperGrammarMaxRun(self: Config) usize {
+        if (self.hyper_grammar_max_run != grammar_worker.DEFAULT_HYPER_GRAMMAR_MAX_RUN) {
+            return @min(@max(self.hyper_grammar_max_run, 1), grammar_worker.MAX_HYPER_GRAMMAR_RUN);
+        }
+        const env_mr = http_common.envI32("NEUTR_HYPER_GRAMMAR_MAX_RUN", @intCast(grammar_worker.DEFAULT_HYPER_GRAMMAR_MAX_RUN));
+        const clamped = @min(@max(env_mr, 1), @as(i32, @intCast(grammar_worker.MAX_HYPER_GRAMMAR_RUN)));
+        return @intCast(clamped);
+    }
+
+    pub fn resolvedHyperPrefixPrefetch(self: Config) bool {
+        if (self.hyper_prefix_prefetch) return true;
+        return http_common.envBool("NEUTR_HYPER_PREFIX_PREFETCH", false);
     }
 
     pub fn resolvedWave8Config(self: Config) wave8.Wave8Config {
@@ -2153,6 +2182,7 @@ pub const PrefixCache = struct {
     max_gpu_bytes: usize,
     residency_policy: ResidencyPolicy = .freq_value_sink,
     nvme: ?*nvme_cache_mod.NvmePrefixCache = null,
+    nvme_prefetcher: ?*nvme_cache_mod.HyperPrefixPrefetcher = null,
     nvme_tier_passes: u8 = 1,
     nvme_tier_cd_key: u16 = 0,
     entries: std.ArrayList(Entry),
@@ -2852,15 +2882,32 @@ pub const PrefixCache = struct {
                         const min_gt = @max(ram_len, PREFIX_CACHE_MIN_HIT_TOKENS -| 1);
                         const nvme_query = if (media_lim < prompt.len) prompt[0..media_lim] else prompt;
                         const nvme_allow_exact = (media_lim < prompt.len) or prefill_only;
-                        if (nvme.findAndLoadLongestPrefixVis(
-                            nvme_query,
-                            0,
-                            self.nvme_tier_passes,
-                            self.nvme_tier_cd_key,
-                            &.{},
-                            nvme_allow_exact,
-                            min_gt,
-                        )) |hit_val| {
+                        // Check VoI-prefetched verified payload ring first (zero blocking NVMe read)
+                        const staged_or_disk: ?nvme_cache_mod.DiskHit = blk_nv: {
+                            if (self.nvme_prefetcher) |pf| {
+                                if (pf.takeStagedLongestPrefixVis(
+                                    nvme_query,
+                                    0,
+                                    self.nvme_tier_passes,
+                                    self.nvme_tier_cd_key,
+                                    &.{},
+                                    nvme_allow_exact,
+                                    min_gt,
+                                )) |sh| {
+                                    break :blk_nv sh;
+                                }
+                            }
+                            break :blk_nv nvme.findAndLoadLongestPrefixVis(
+                                nvme_query,
+                                0,
+                                self.nvme_tier_passes,
+                                self.nvme_tier_cd_key,
+                                &.{},
+                                nvme_allow_exact,
+                                min_gt,
+                            );
+                        };
+                        if (staged_or_disk) |hit_val| {
                             var hit = hit_val;
                             defer hit.deinit(self.allocator);
                             if (hit.n_tokens <= nvme_max_len and
@@ -4794,9 +4841,11 @@ pub const HealthSnapshot = struct {
     hyperdrive_tier: hyperdrive.Tier = .lossless,
     telemetry: cabi.GlimmerTelemetry = .{},
     vision_mode: []const u8 = "dynamic",
+    vision_budget: vision_mod.VisionBudget = .full,
     vision_loaded: bool = false,
     vision_idle_vram_mib: f64 = 0.0,
     video_max_tokens: usize = 12288,
+    hyper_vit_tokens_saved_total: u64 = 0,
     model_commit_sha256: [64]u8 = [_]u8{'0'} ** 64,
     total_requests: u64 = 0,
     total_gen_tokens: u64 = 0,
@@ -4869,6 +4918,8 @@ pub const HealthSnapshot = struct {
     kv_codec: ?cabi.GlimmerKvCodecStats = null,
     async_grammar: ?cabi.GlimmerAsyncGrammarStats = null,
     async_grammar_mode: http_common.AsyncGrammarMode = .auto,
+    hyper_grammar: grammar_worker.HyperGrammarTelemetry = .{},
+    hyper_prefix: nvme_cache_mod.PrefetchStats = .{},
 };
 
 pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
@@ -4926,13 +4977,16 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
     );
     const vis_vram = json_util.sanitizeFloat(h.vision_idle_vram_mib);
     try w.print(
-        "\"vision_mode\":\"{s}\",\"vision_loaded\":{s}," ++
-            "\"vision\":{{\"loaded\":{s},\"mode\":\"{s}\",\"vram_mib\":{d:.1},\"video\":true,\"video_max_tokens\":{d}}},",
+        "\"vision_mode\":\"{s}\",\"vision_budget\":\"{s}\",\"vision_loaded\":{s}," ++
+            "\"vision\":{{\"loaded\":{s},\"mode\":\"{s}\",\"budget\":\"{s}\",\"hyper_vit_tokens_saved_total\":{d},\"vram_mib\":{d:.1},\"video\":true,\"video_max_tokens\":{d}}},",
         .{
             h.vision_mode,
+            h.vision_budget.asStr(),
             if (h.vision_loaded) "true" else "false",
             if (h.vision_loaded) "true" else "false",
             h.vision_mode,
+            h.vision_budget.asStr(),
+            h.hyper_vit_tokens_saved_total,
             vis_vram,
             h.video_max_tokens,
         },
@@ -5170,6 +5224,28 @@ pub fn formatHealthJson(allocator: std.mem.Allocator, h: HealthSnapshot) ![]u8 {
             },
         );
     }
+    try w.print(
+        ",\"hyper_grammar\":{{\"forced_tokens\":{d},\"singleton_sentinels\":{d},\"terminal_emits\":{d}}}" ++
+            ",\"hyper_prefix\":{{\"enabled\":{s},\"scheduled\":{d},\"completed\":{d},\"staged_hits\":{d}," ++
+            "\"staged_entries\":{d},\"staged_bytes\":{d},\"blocked_vmm_headroom\":{d},\"blocked_low_voi\":{d}," ++
+            "\"corrupt_rejects\":{d},\"o_direct_reads\":{d},\"fadvise_dontneed_reads\":{d}}}",
+        .{
+            h.hyper_grammar.hyper_grammar_forced_tokens,
+            h.hyper_grammar.hyper_grammar_singleton_sentinels,
+            h.hyper_grammar.hyper_grammar_terminal_emits,
+            if (h.hyper_prefix.enabled) "true" else "false",
+            h.hyper_prefix.scheduled,
+            h.hyper_prefix.completed,
+            h.hyper_prefix.staged_hits,
+            h.hyper_prefix.staged_entries,
+            h.hyper_prefix.staged_bytes,
+            h.hyper_prefix.blocked_vmm_headroom,
+            h.hyper_prefix.blocked_low_voi,
+            h.hyper_prefix.corrupt_rejects,
+            h.hyper_prefix.o_direct_reads,
+            h.hyper_prefix.fadvise_dontneed_reads,
+        },
+    );
     try w.writeByte('}');
     return buf.toOwnedSlice();
 }
@@ -5840,6 +5916,13 @@ const ServerState = struct {
     // Prefix cache (owned exclusively by scheduler thread)
     prefix_cache: PrefixCache,
     nvme_cache: ?*nvme_cache_mod.NvmePrefixCache = null,
+    nvme_prefetcher: ?*nvme_cache_mod.HyperPrefixPrefetcher = null,
+
+    // Hyper-Grammar & Hyper-ViT lock-free telemetry counters
+    hyper_grammar_forced_tokens: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    hyper_grammar_singleton_sentinels: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    hyper_grammar_terminal_emits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    hyper_vit_tokens_saved_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     // Thread-safe multi-turn prompt segment tokenization LRU cache
     segment_cache: glimmer_seg_cache.GlimmerSegmentCache,
@@ -6486,6 +6569,7 @@ const ServerState = struct {
             &self.async_grammar_vocab.?,
         );
         errdefer worker.deinit();
+        worker.setSingletonSentinelEnabled(self.cfg.resolvedHyperGrammarSingleton());
         try worker.start();
         self.async_grammar_worker = worker;
         if (!builtin.is_test) {
@@ -6510,6 +6594,139 @@ const ServerState = struct {
             agw.confirmCommitted(@intCast(job.slot_id), job.async_grammar_gen, cur_epoch, tokens) catch {};
             job.async_grammar_commit_seq = cur_epoch;
         }
+    }
+
+    /// Hyper-Grammar: probes the active grammar constraint (async worker or WarpPDA) for a
+    /// terminal forced suffix (e.g. `}\n<|eot|>`). When deterministic to completion and within
+    /// `job.max_tokens`, emits all visible suffix tokens immediately with 0 GPU verify passes!
+    /// Returns `true` iff the turn terminated via instant emit.
+    fn tryEmitTerminalForcedSuffix(self: *ServerState, job: *GlimmerJob) bool {
+        if (!self.cfg.resolvedHyperGrammar()) return false;
+        const max_run = self.cfg.resolvedHyperGrammarMaxRun();
+        const rem_budget = job.max_tokens -| job.gen_tokens;
+        if (rem_budget == 0) return false;
+
+        if (job.async_grammar_bound and job.slot_id >= 0) {
+            const agw = self.async_grammar_worker orelse return false;
+            const forced_run = agw.probeForcedRunSync(
+                @intCast(job.slot_id),
+                job.async_grammar_gen,
+                @min(max_run, rem_budget + 1),
+                true,
+            ) catch return false;
+            if (!forced_run.is_terminal or forced_run.len == 0) return false;
+
+            var emitted_any = false;
+            for (forced_run.slice()) |tid| {
+                if (glimmer_tok.isStopTokenId(tid)) break;
+                if (job.gen_tokens >= job.max_tokens) break;
+                job.last_tok = tid;
+                job.gen_tokens += 1;
+                job.trackGeneratedToken(self.tokenizer, tid);
+                recordEmittedTokenEx(self, job, tid, true);
+                _ = self.total_gen_tokens.fetchAdd(1, .monotonic);
+                _ = job.events.pushBounded(.{ .token = tid }, &job.cancelled, &self.stop_flag, 5000);
+                emitted_any = true;
+            }
+            if (emitted_any or forced_run.is_terminal) {
+                _ = self.hyper_grammar_forced_tokens.fetchAdd(@intCast(forced_run.len), .monotonic);
+                _ = self.hyper_grammar_terminal_emits.fetchAdd(1, .monotonic);
+                return true;
+            }
+            return false;
+        }
+
+        if (job.wave8_warp_pda) |pda_h| {
+            const pda = pda_h.ptr();
+            const forced_run = grammar_pda.unrollForcedRunCpu(
+                pda.table,
+                pda.token_trans_cls,
+                job.wave8_pda_cursor,
+                @min(max_run, rem_budget + 1),
+            );
+            if (!forced_run.is_terminal or forced_run.len == 0) return false;
+
+            job.wave8_pda_cursor = forced_run.end_cursor;
+            job.wave8_pda_accepted = true;
+            for (forced_run.slice()) |tid| {
+                if (glimmer_tok.isStopTokenId(tid)) break;
+                if (job.gen_tokens >= job.max_tokens) break;
+                job.last_tok = tid;
+                job.gen_tokens += 1;
+                job.trackGeneratedToken(self.tokenizer, tid);
+                recordEmittedTokenEx(self, job, tid, true);
+                _ = self.total_gen_tokens.fetchAdd(1, .monotonic);
+                _ = job.events.pushBounded(.{ .token = tid }, &job.cancelled, &self.stop_flag, 5000);
+            }
+            _ = self.hyper_grammar_forced_tokens.fetchAdd(@intCast(forced_run.len), .monotonic);
+            _ = self.hyper_grammar_terminal_emits.fetchAdd(1, .monotonic);
+            return true;
+        }
+        return false;
+    }
+
+    /// Hyper-ViT: post-adapter dual-gate (`pixel-gradient + embedding-cosine`) merger honoring
+    /// `self.cfg.vision_budget` (`full` = 0-bit diff baseline; `reflexive` = 4->1 flat macro-tile merge).
+    pub fn applyHyperVitPostAdapterForRequest(
+        self: *ServerState,
+        allocator: std.mem.Allocator,
+        embeddings: []const f32,
+        merged_h: usize,
+        merged_w: usize,
+        embed_dim: usize,
+        rgb: vision_mod.RgbImage,
+        tile_px: usize,
+    ) !vision_mod.HyperVitMergeResult {
+        const res = try vision_mod.mergeHyperVitPostAdapter(
+            allocator,
+            embeddings,
+            merged_h,
+            merged_w,
+            embed_dim,
+            rgb,
+            tile_px,
+            .{ .budget = self.cfg.vision_budget },
+        );
+        if (res.stats.tokens_saved > 0) {
+            _ = self.hyper_vit_tokens_saved_total.fetchAdd(@intCast(res.stats.tokens_saved), .monotonic);
+        }
+        return res;
+    }
+
+    /// Hyper-Prefix: non-blocking VoI-gated NVMe `.ntrpck` prefetch triggered on
+    /// `tool_calls` / `tool_use` turn completion or incoming session header.
+    pub fn scheduleToolTurnPrefixPrefetch(
+        self: *ServerState,
+        tokens: []const i32,
+        trigger: nvme_cache_mod.PrefetchTrigger,
+    ) nvme_cache_mod.ScheduleOutcome {
+        const pf = self.nvme_prefetcher orelse return .disabled;
+        if (tokens.len == 0) return .not_found;
+        const media_lim = mediaBoundaryLen(tokens);
+        if (media_lim == 0) return .not_found;
+        const query_toks = tokens[0..media_lim];
+
+        // Estimate free VMM headroom conservatively from configured VMM pool minus live KV bytes.
+        const tel = self.getCachedTelemetry();
+        const used_kv_bytes: u64 = if (std.math.isFinite(tel.kv_mib) and tel.kv_mib > 0.0)
+            @intFromFloat(tel.kv_mib * 1024.0 * 1024.0)
+        else
+            0;
+        const total_vmm_bytes: u64 = if (tel.vram_bytes > 0)
+            tel.vram_bytes
+        else
+            @as(u64, self.cfg.prefix_cache_gpu_max_mb) * 1024 * 1024;
+        const free_vmm_bytes: u64 = total_vmm_bytes -| used_kv_bytes;
+
+        return pf.schedulePrefetch(
+            query_toks,
+            0,
+            self.prefix_cache.nvme_tier_passes,
+            self.prefix_cache.nvme_tier_cd_key,
+            trigger,
+            0.0,
+            free_vmm_bytes,
+        );
     }
 
     /// Binds per-slot GPU state (WarpPDA table or async grammar mailbox, GPU penalties +
@@ -7108,6 +7325,18 @@ const ServerState = struct {
         const w5_inj: u64 = if (self.cached_wave5_telemetry_valid) self.cached_wave5_telemetry.orbital_blocks_injected_total else 0;
         const hf_snap: cabi.GlimmerHyperFlashStats = if (self.cached_hyperflash_stats_valid) self.cached_hyperflash_stats else .{};
         self.telemetry_mu.unlock();
+        var hg_tel = grammar_worker.HyperGrammarTelemetry{
+            .hyper_grammar_forced_tokens = self.hyper_grammar_forced_tokens.load(.monotonic),
+            .hyper_grammar_singleton_sentinels = self.hyper_grammar_singleton_sentinels.load(.monotonic),
+            .hyper_grammar_terminal_emits = self.hyper_grammar_terminal_emits.load(.monotonic),
+        };
+        if (self.async_grammar_worker) |agw| {
+            const wt = agw.readHyperGrammarTelemetry();
+            hg_tel.hyper_grammar_forced_tokens += wt.hyper_grammar_forced_tokens;
+            hg_tel.hyper_grammar_singleton_sentinels += wt.hyper_grammar_singleton_sentinels;
+            hg_tel.hyper_grammar_terminal_emits += wt.hyper_grammar_terminal_emits;
+        }
+        const hp_stats: nvme_cache_mod.PrefetchStats = if (self.nvme_prefetcher) |pf| pf.stats() else .{};
         const w8_snap = wave8.buildHealthSnapshot(w8_tel, w8_valid, self.wave8_rt);
         const w11_snap = wave8.Wave11HealthSnapshot{
             .cabi_supported = self.wave11_state.cabi_supported or (self.lib.glimmer_wave11_get_telemetry != null),
@@ -7141,9 +7370,11 @@ const ServerState = struct {
             .hyperdrive_tier = self.cfg.hyperdrive_tier,
             .telemetry = tel,
             .vision_mode = eff_vision_mode,
+            .vision_budget = self.cfg.vision_budget,
             .vision_loaded = vision_loaded,
             .vision_idle_vram_mib = 0.0, // ViT-G/14 dynamic lazy-staging: 0.0 MiB idle
             .video_max_tokens = self.cfg.video_max_tokens,
+            .hyper_vit_tokens_saved_total = self.hyper_vit_tokens_saved_total.load(.monotonic),
             .model_commit_sha256 = self.getCommitHex(),
             .total_requests = self.total_requests.load(.monotonic),
             .total_gen_tokens = self.total_gen_tokens.load(.monotonic),
@@ -7215,6 +7446,8 @@ const ServerState = struct {
             .kv_codec = kc_snap,
             .async_grammar = ag_snap,
             .async_grammar_mode = self.async_grammar_mode,
+            .hyper_grammar = hg_tel,
+            .hyper_prefix = hp_stats,
         };
     }
 };
@@ -7819,7 +8052,12 @@ noinline fn finalizePrefilledSlot(
         5000,
     );
 
-    if (!pushed_pd_t0 or job.wave8_pda_accepted or async_gram_finished_t0 or job.gen_tokens >= job.max_tokens) {
+    const terminal_forced_t0 = if (pushed_pd_t0 and !job.wave8_pda_accepted and !async_gram_finished_t0 and job.gen_tokens < job.max_tokens)
+        st.tryEmitTerminalForcedSuffix(job)
+    else
+        false;
+
+    if (!pushed_pd_t0 or job.wave8_pda_accepted or async_gram_finished_t0 or terminal_forced_t0 or job.gen_tokens >= job.max_tokens) {
         job.assigned_slot_gen.store(SLOT_GEN_NONE, .release);
         if (st.grace_worker) |gw| {
             if (s_idx < grace_spec.MAX_SLOTS) _ = gw.enqueueResetSlot(s_idx);
@@ -7833,7 +8071,7 @@ noinline fn finalizePrefilledSlot(
         step2_tel_dirty.* = false;
         job.events.pushAndCloseBounded(.{
             .done = .{
-                .finish_reason = if (!pushed_pd_t0 or job.wave8_pda_accepted or async_gram_finished_t0) "stop" else "length",
+                .finish_reason = if (!pushed_pd_t0 or job.wave8_pda_accepted or async_gram_finished_t0 or terminal_forced_t0) "stop" else "length",
                 .gen_tokens = job.gen_tokens,
                 .reasoning_tokens = job.thinking_tokens_used,
             },
@@ -14531,6 +14769,10 @@ fn handleChatCompletionsOpts(
     else
         finish_reason;
 
+    if (std.mem.eql(u8, final_finish, "tool_calls")) {
+        _ = st.scheduleToolTurnPrefixPrefetch(job.prompt_tokens, .tool_calls);
+    }
+
     var pbuf_end: [64]u8 = undefined;
     const prov_end = st.buildProvenance(&pbuf_end, cert_mode, req_seed);
     if (is_stream) {
@@ -16497,6 +16739,9 @@ fn handleAnthropicMessagesOpts(
         }
         try parser.finish(&bridge);
         try bridge.flushStops();
+        if (emitter.has_tool_calls and !std.mem.eql(u8, finish_reason, "length")) {
+            _ = st.scheduleToolTurnPrefixPrefetch(job.prompt_tokens, .tool_use);
+        }
         if (!sent_start) {
             var pbuf: [64]u8 = undefined;
             const prov = st.buildProvenance(&pbuf, cert_mode, req_seed);
@@ -16604,6 +16849,9 @@ fn handleAnthropicMessagesOpts(
         }
         try parser.finish(&acc_cb);
         try acc_cb.flushStops();
+        if (acc_cb.tool_calls.items.len > 0 and !std.mem.eql(u8, finish_reason, "length")) {
+            _ = st.scheduleToolTurnPrefixPrefetch(job.prompt_tokens, .tool_use);
+        }
 
         const resp_json = try formatAnthropicFromGlimmerParsed(
             st.allocator,
@@ -17780,6 +18028,8 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
     // 5b. Optional Tier-3 NVMe Persistent Prefix Cache (`--prefix-cache-dir`)
     var nvme_cache_opt: ?*nvme_cache_mod.NvmePrefixCache = null;
     defer if (nvme_cache_opt) |nv| nv.deinit();
+    var nvme_prefetcher_opt: ?*nvme_cache_mod.HyperPrefixPrefetcher = null;
+    defer if (nvme_prefetcher_opt) |pf| pf.deinit();
     if (cfg.prefix_cache_dir.len > 0) {
         var init_ns_buf: [256]u8 = undefined;
         const init_tier_ns = formatTierKvNamespace(&init_ns_buf, init_commit[0..], init_tier_ctx);
@@ -17794,6 +18044,16 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
             std.log.info("[GLIMMER-ZIG] Tier-3 NVMe prefix cache enabled at {s} (entries={d}, max_gb={d:.1}, min_tokens={d})", .{
                 cfg.prefix_cache_dir, dst.entries, cfg.prefix_cache_disk_gb, cfg.prefix_cache_disk_min_tokens,
             });
+            if (cfg.resolvedHyperPrefixPrefetch()) {
+                if (nvme_cache_mod.HyperPrefixPrefetcher.init(allocator, nv, .{
+                    .enabled = true,
+                })) |pf| {
+                    nvme_prefetcher_opt = pf;
+                    std.log.info("[glimmer] Hyper-Prefix VoI-gated async NVMe prefetcher enabled (min_vmm_ratio=1.25x, O_DIRECT/DONTNEED)", .{});
+                } else |pf_err| {
+                    std.log.warn("[glimmer] Failed to init Hyper-Prefix prefetcher: {}", .{pf_err});
+                }
+            }
         } else |err| {
             std.log.warn("[GLIMMER-ZIG] Failed to init NVMe prefix cache at {s}: {} (continuing without disk tier)", .{ cfg.prefix_cache_dir, err });
         }
@@ -17985,15 +18245,20 @@ pub fn run(allocator: std.mem.Allocator, cfg: Config) !void {
         .vocab_size = vocab_sz,
         .waiting = std.ArrayList(*GlimmerJob).init(allocator),
         .started_ns = t0,
-        .prefix_cache = PrefixCache.initWithBudgets(
-            allocator,
-            cfg.prefix_cache_slots,
-            cfg.prefix_cache_max_mb,
-            cfg.prefix_cache_gpu_slots,
-            cfg.prefix_cache_gpu_max_mb,
-            nvme_cache_opt,
-        ),
+        .prefix_cache = blk_pc: {
+            var pc = PrefixCache.initWithBudgets(
+                allocator,
+                cfg.prefix_cache_slots,
+                cfg.prefix_cache_max_mb,
+                cfg.prefix_cache_gpu_slots,
+                cfg.prefix_cache_gpu_max_mb,
+                nvme_cache_opt,
+            );
+            pc.nvme_prefetcher = nvme_prefetcher_opt;
+            break :blk_pc pc;
+        },
         .nvme_cache = nvme_cache_opt,
+        .nvme_prefetcher = nvme_prefetcher_opt,
         .segment_cache = glimmer_seg_cache.GlimmerSegmentCache.init(allocator, .{
             .max_bytes = cfg.segment_cache_mb * 1024 * 1024,
         }),
@@ -30504,5 +30769,183 @@ test "Hyper-Flash & SAM seeding: spec_draft_hint UTF-8/token cap, shared SAM see
         try std.testing.expectEqual(@as(i64, 1), o.get("hyperflash_sam32_steps").?.integer);
         try std.testing.expectEqual(@as(i64, 4), o.get("hyperflash_sam64_steps").?.integer);
         try std.testing.expectApproxEqAbs(@as(f64, 1.68), o.get("hyperflash_mean_hops").?.float, 1e-3);
+    }
+}
+
+test "glimmer_server: Hyper-Grammar, Hyper-ViT, and Hyper-Prefix health JSON and PrefixCache staged hit integration" {
+    const alloc = std.testing.allocator;
+
+    // 1. Health JSON exposes vision_budget, hyper_grammar counters, and hyper_prefix stats cleanly
+    {
+        const models = [_][]const u8{"muse-glimmer-1.5-30b-neutr"};
+        const body = try formatHealthJson(alloc, .{
+            .served_models = &models,
+            .vision_budget = .reflexive,
+            .hyper_vit_tokens_saved_total = 144,
+            .hyper_grammar = .{
+                .hyper_grammar_forced_tokens = 28,
+                .hyper_grammar_singleton_sentinels = 19,
+                .hyper_grammar_terminal_emits = 3,
+            },
+            .hyper_prefix = .{
+                .enabled = true,
+                .scheduled = 4,
+                .completed = 3,
+                .staged_hits = 2,
+                .blocked_vmm_headroom = 1,
+                .o_direct_reads = 3,
+            },
+        });
+        defer alloc.free(body);
+
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expectEqualStrings("reflexive", o.get("vision_budget").?.string);
+        try std.testing.expectEqualStrings("reflexive", o.get("vision").?.object.get("budget").?.string);
+        try std.testing.expectEqual(@as(i64, 144), o.get("vision").?.object.get("hyper_vit_tokens_saved_total").?.integer);
+
+        const hg = o.get("hyper_grammar").?.object;
+        try std.testing.expectEqual(@as(i64, 28), hg.get("forced_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 19), hg.get("singleton_sentinels").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), hg.get("terminal_emits").?.integer);
+
+        const hp = o.get("hyper_prefix").?.object;
+        try std.testing.expect(hp.get("enabled").?.bool);
+        try std.testing.expectEqual(@as(i64, 4), hp.get("scheduled").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), hp.get("completed").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), hp.get("staged_hits").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), hp.get("blocked_vmm_headroom").?.integer);
+    }
+
+    // 2. PrefixCache consumes VoI-prefetched verified payload from HyperPrefixPrefetcher on restore
+    {
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+        const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+        defer alloc.free(dir_path);
+
+        const id = nvme_cache_mod.ModelIdentity{
+            .n_layers = 52,
+            .n_full = 13,
+            .hidden = 6656,
+            .vocab = 202048,
+            .kv_dtype = .nvfp4,
+            .model_salt = "glimmer-hyper-prefix-test",
+        };
+        const nvme = try nvme_cache_mod.NvmePrefixCache.init(alloc, .{
+            .dir_path = dir_path,
+            .max_disk_gb = 1.0,
+            .min_tokens = 32,
+            .spawn_writer_thread = false,
+        }, id);
+        defer nvme.deinit();
+
+        const pf = try nvme_cache_mod.HyperPrefixPrefetcher.init(alloc, nvme, .{
+            .enabled = true,
+            .spawn_worker_thread = true,
+        });
+        defer pf.deinit();
+
+        var pfx: [64]i32 = undefined;
+        for (&pfx, 0..) |*t, i| t.* = @intCast(300 + i);
+        var payload: [4096]u8 = undefined;
+        for (&payload, 0..) |*b, i| b.* = @truncate((i *% 19) ^ 0x4E);
+        try std.testing.expect(try nvme.saveSync(&pfx, &payload, 0, 1, 0));
+
+        // Schedule tool-turn VoI prefetch and flush background worker
+        try std.testing.expectEqual(
+            nvme_cache_mod.ScheduleOutcome.enqueued,
+            pf.schedulePrefetch(&pfx, 0, 1, 0, .tool_calls, 0.1, 1024 * 1024),
+        );
+        pf.flushPending();
+        try std.testing.expectEqual(@as(u64, 1), pf.stats().completed);
+
+        const MockHostLoad = struct {
+            loaded_bytes: usize = 0,
+            checksum: u64 = 0,
+            fn create(_: [*:0]const u8, _: ?[*:0]const u8, _: ?*const cabi.GlimmerSplinePack, _: i32, _: i32, _: u32) callconv(.c) ?*anyopaque {
+                return null;
+            }
+            fn destroy(_: *anyopaque) callconv(.c) void {}
+            fn reset(_: *anyopaque) callconv(.c) void {}
+            fn slotReset(_: *anyopaque, _: i32) callconv(.c) i32 {
+                return cabi.GLIMMER_OK;
+            }
+            fn seqLen(_: *const anyopaque) callconv(.c) i32 {
+                return 0;
+            }
+            fn slotSeqLen(_: *const anyopaque, _: i32) callconv(.c) i32 {
+                return 0;
+            }
+            fn vocab(_: *const anyopaque) callconv(.c) i32 {
+                return 202048;
+            }
+            fn has(_: *const anyopaque) callconv(.c) i32 {
+                return 0;
+            }
+            fn getCfg(_: *const anyopaque, out: *cabi.GlimmerConfig) callconv(.c) i32 {
+                out.* = .{};
+                return cabi.GLIMMER_OK;
+            }
+            fn prefill(_: *anyopaque, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+                return 0;
+            }
+            fn slotPrefill(_: *anyopaque, _: i32, _: [*]const i32, _: i32, _: ?[*]f32) callconv(.c) i32 {
+                return 0;
+            }
+            fn decode(_: *anyopaque, _: i32, _: ?[*]f32) callconv(.c) i32 {
+                return 0;
+            }
+            fn tel(_: *const anyopaque, out: *cabi.GlimmerTelemetry) callconv(.c) i32 {
+                out.* = .{};
+                return cabi.GLIMMER_OK;
+            }
+            fn resetTel(_: *anyopaque) callconv(.c) void {}
+            fn hostLoad(raw: *anyopaque, _: i32, ptr: *const anyopaque, len: usize) callconv(.c) i32 {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const bytes: [*]const u8 = @ptrCast(ptr);
+                self.loaded_bytes = len;
+                self.checksum = std.hash.XxHash64.hash(0, bytes[0..len]);
+                return cabi.GLIMMER_OK;
+            }
+        };
+        var mock_eng = MockHostLoad{};
+        var mock_lib = cabi.GlimmerCabi{
+            .handle = undefined,
+            .glimmer_create = &MockHostLoad.create,
+            .glimmer_destroy = &MockHostLoad.destroy,
+            .glimmer_reset = &MockHostLoad.reset,
+            .glimmer_slot_reset = &MockHostLoad.slotReset,
+            .glimmer_seq_len = &MockHostLoad.seqLen,
+            .glimmer_slot_seq_len = &MockHostLoad.slotSeqLen,
+            .glimmer_vocab_size = &MockHostLoad.vocab,
+            .glimmer_has_dflash = &MockHostLoad.has,
+            .glimmer_has_vit = &MockHostLoad.has,
+            .glimmer_get_config = &MockHostLoad.getCfg,
+            .glimmer_prefill = &MockHostLoad.prefill,
+            .glimmer_slot_prefill = &MockHostLoad.slotPrefill,
+            .glimmer_decode_step = &MockHostLoad.decode,
+            .glimmer_telemetry = &MockHostLoad.tel,
+            .glimmer_reset_telemetry = &MockHostLoad.resetTel,
+            .glimmer_host_prefix_load = &MockHostLoad.hostLoad,
+        };
+
+        var pc = PrefixCache.initWithBudgets(alloc, 4, 16, 0, 0, nvme);
+        pc.nvme_prefetcher = pf;
+        defer pc.deinit(&mock_lib, @ptrCast(&mock_eng));
+
+        var prompt: [80]i32 = undefined;
+        @memcpy(prompt[0..64], &pfx);
+        for (64..80) |i| prompt[i] = @intCast(5000 + i);
+
+        const res = pc.tryRestoreWithOpts(&mock_lib, @ptrCast(&mock_eng), 0, &prompt, false, false);
+        try std.testing.expectEqual(@as(usize, 64), res.tokens);
+        try std.testing.expectEqual(PrefixCache.RestoreTier.nvme, res.tier);
+        try std.testing.expectEqual(@as(usize, 4096), mock_eng.loaded_bytes);
+        try std.testing.expectEqual(std.hash.XxHash64.hash(0, &payload), mock_eng.checksum);
+        // Served from prefetcher ring (0 blocking NVMe hits on `nvme.stats().hits`!)
+        try std.testing.expectEqual(@as(u64, 1), pf.stats().staged_hits);
+        try std.testing.expectEqual(@as(u64, 0), nvme.stats().hits);
     }
 }

@@ -763,16 +763,25 @@ void k_glimmer_hyperflash_gpu_sam_tail_probe(
               cand_end + static_cast<uint32_t>(min_out) < cur_len) {
             bool eq = true;
             for (uint32_t j = 0u; j < n; ++j) {
-              if (cur.ring_toks[(cand_end - j) & cur.ring_mask] != s_tail[j]) {
+              const int32_t rt = cur.ring_toks[(cand_end - j) & cur.ring_mask];
+              if (rt < 0 || rt != s_tail[j]) {
                 eq = false;
                 break;
               }
             }
             if (eq) {
-              const uint32_t av = cur_len - 1u - cand_end;
-              my_n   = n;
-              my_pos = cand_end;
-              my_av  = (av > 48u) ? 48u : av;
+              const uint32_t raw_av = cur_len - 1u - cand_end;
+              const uint32_t cap_av = (raw_av > 48u) ? 48u : raw_av;
+              uint32_t av = 0u;
+              while (av < cap_av) {
+                if (cur.ring_toks[(cand_end + 1u + av) & cur.ring_mask] < 0) break;
+                ++av;
+              }
+              if (av >= static_cast<uint32_t>(min_out)) {
+                my_n   = n;
+                my_pos = cand_end;
+                my_av  = av;
+              }
             }
           }
         }
@@ -842,14 +851,23 @@ void k_glimmer_hyperflash_sam64_extend_bypass(
   }
   if (!src.valid()) return;
 
-  const uint32_t want = (m.avail_cont > 63u) ? 63u : m.avail_cont;
+  const uint32_t raw_want = (m.avail_cont > 63u) ? 63u : m.avail_cont;
   const uint32_t cur_dl = static_cast<uint32_t>(max(__ldg(d_draft_len), 0));
-  if (want <= cur_dl) return;
+  if (raw_want <= cur_dl) return;
 
   const uint32_t i0 = lane;
   const uint32_t i1 = lane + 32u;
-  if (i0 < want) d_draft_toks[i0] = src.ring_toks[(m.match_end_pos + 1u + i0) & src.ring_mask];
-  if (i1 < want) d_draft_toks[i1] = src.ring_toks[(m.match_end_pos + 1u + i1) & src.ring_mask];
+  const int32_t t0 = (i0 < raw_want) ? src.ring_toks[(m.match_end_pos + 1u + i0) & src.ring_mask] : 0;
+  const int32_t t1 = (i1 < raw_want) ? src.ring_toks[(m.match_end_pos + 1u + i1) & src.ring_mask] : 0;
+  const uint32_t s0 = __ballot_sync(0xFFFFFFFFu, (i0 < raw_want) && (t0 < 0));
+  const uint32_t s1 = __ballot_sync(0xFFFFFFFFu, (i1 < raw_want) && (t1 < 0));
+  uint32_t want = raw_want;
+  if (s0 != 0u)      want = static_cast<uint32_t>(__ffs(s0) - 1);
+  else if (s1 != 0u) want = 32u + static_cast<uint32_t>(__ffs(s1) - 1);
+  if (want <= cur_dl) return;
+
+  if (i0 < want) d_draft_toks[i0] = t0;
+  if (i1 < want) d_draft_toks[i1] = t1;
   if (lane == 0u) d_draft_len[0] = static_cast<int32_t>(want);
 }
 

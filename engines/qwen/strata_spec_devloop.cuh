@@ -7917,7 +7917,18 @@ struct StrataSpecDevLoop {
     if (!E.d_slot_spec_params || !E.df2.loaded || !E.df2.enabled || !E.df2.d_b_kc) return -1;
     if (static_cast<size_t>(slot_id) >= E.df2.slot_kv_len.size() || E.df2.slot_kv_len[slot_id] != pos0) return -1;
 
-    const int32_t K = (sp.slot_max_k > 0) ? std::min<int32_t>(draft_k, sp.slot_max_k) : draft_k;
+    const bool slot_cont = (slot_id >= 0 && slot_id < 64 && slot_last_pos[slot_id] == pos0 && pos0 > 0);
+    const float init_ema = (slot_cont && slot_ema_acc[slot_id] > 0.0f) ? slot_ema_acc[slot_id] : 4.0f;
+
+    const int32_t base_K = (sp.slot_max_k > 0) ? std::min<int32_t>(draft_k, sp.slot_max_k) : draft_k;
+    int32_t K = base_K;
+    if (E.hypermoe_cfg.tree_ctrl_enabled && base_K >= 3) {
+      // Hyper-MoE Mode A (0.000000 KL): Coupon-Collector Bellman verify width controller.
+      const float q_hat = strata::hypermoe::q_hat_from_ema_acc(init_ema);
+      const int32_t m_cap = std::min<int32_t>(base_K + 1, strata::kGdnMaxPendS);
+      const int32_t m_star = E.hypermoe_select_verify_width(q_hat, m_cap);
+      K = std::max<int32_t>(3, std::min<int32_t>(base_K, m_star - 1));
+    }
     if (K < 3) return -1;
     const int32_t S = K + 1;
     const int32_t T = E.get_slot_loop_passes(slot_id);
@@ -8135,9 +8146,7 @@ struct StrataSpecDevLoop {
     c.n_eos = std::min<int32_t>(n_eos, kDevLoopMaxEos);
     for (int32_t i = 0; i < c.n_eos; ++i) c.eos[i] = eos_ids[i];
 
-    // Resolve live slot EMA BEFORE computing calibrated sampled p_min so compute_sampled_p_min sees true ema_acc!
-    const bool slot_cont = (slot_id >= 0 && slot_id < 64 && slot_last_pos[slot_id] == pos0 && pos0 > 0);
-    const float init_ema = (slot_cont && slot_ema_acc[slot_id] > 0.0f) ? slot_ema_acc[slot_id] : 4.0f;
+    // Live slot EMA resolved above for both Hyper-MoE Bellman width selection and calibrated sampled p_min.
     const bool  sampled_turbo_on = (is_sampled && !sampled_turbo_kill_switch());
     const float sampled_pm_base  = sampled_pmin_base_from_env();
     const bool  sampled_pm_expl  = sampled_pmin_explicit_from_env();

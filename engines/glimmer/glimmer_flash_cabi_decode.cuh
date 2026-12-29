@@ -940,8 +940,13 @@ static int32_t run_spec_devloop_slot0(
   h->decode_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
   h->decode_tokens_total += static_cast<uint64_t>(res.n_emitted);
   h->spec_rounds         += static_cast<uint64_t>(std::max<int32_t>(1, res.rounds_executed));
-  h->drafts_offered      += static_cast<uint64_t>(std::max<int32_t>(1, res.rounds_executed)) *
-                            static_cast<uint64_t>(rcfg.draft_k);
+  {
+    const int32_t active_verify_m = rcfg.enable_cascade_df2
+        ? glimmer_hf_policy::hyperflash_target_m_for_hops(rcfg.hyperflash_max_hops)
+        : ((rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? rcfg.tree64_m_budget : (rcfg.draft_k + 1));
+    h->drafts_offered    += glimmer_hf_policy::compute_burst_drafts_offered(
+                                res.rounds_executed, rcfg.draft_k, active_verify_m, res.n_accepted);
+  }
   h->drafts_accepted     += static_cast<uint64_t>(res.n_accepted);
   h->sam_hits            += static_cast<uint64_t>(res.sam_bypass_rounds);
   if (rcfg.mode == glimmer::SPEC_GREEDY_TREE64) {
@@ -953,7 +958,7 @@ static int32_t run_spec_devloop_slot0(
     const int32_t rds_obs = std::max<int32_t>(1, res.rounds_executed);
     const int32_t avg_acc = (res.n_accepted + (rds_obs >> 1)) / rds_obs;
     const int8_t  b51_budget_ok = (eff_max_out >= h->wave9_ctrl.cfg.b51_min_gen_tokens) ? 1 : 0;
-    h->wave9_ctrl.observe_round(0, avg_acc, obs_root_p1, b51_budget_ok, rds_obs);
+    h->wave9_ctrl.observe_round(0, avg_acc, obs_root_p1, b51_budget_ok, rds_obs, res.sam_bypass_rounds);
   }
 
   if (out_n_tokens) *out_n_tokens = res.n_emitted;
@@ -1628,17 +1633,81 @@ GLIMMER_API void glimmer_sam_seed(
     int32_t n_tokens,
     int32_t shared) {
   if (!h || !h->sam_ready || !tokens || n_tokens <= 0) return;
-  const int32_t target_slot = (shared != 0 && h->sam_shared_slot >= 0) ? h->sam_shared_slot : 0;
+  const bool use_shared = (shared != 0 && h->sam_shared_slot >= 0);
+  const int32_t target_slot = use_shared ? h->sam_shared_slot : 0;
+  // H1 + O1: Stage via dedicated 32 KiB device buffer (never clobber h->d_tok_ids) +
+  // event-guarded 4-slot host-pinned bounce ring (100% lifetime-safe even if an external
+  // C ABI caller passes cudaHostAlloc memory and frees immediately after returning!),
+  // insert a `-1` boundary sentinel once between consecutive shared hints, and run
+  // parallel `<<<32, 256>>>` 3..8-gram ingest with ZERO host `cudaStreamSynchronize` stall!
+  int32_t* stage_buf = (h->d_sam_seed_stage != nullptr) ? h->d_sam_seed_stage : h->d_tok_ids;
+  const int32_t stage_cap = (h->d_sam_seed_stage != nullptr)
+      ? glimmer_hf_policy::kSamSeedStageTokens : h->prefill_chunk_cap;
+  const bool use_pinned_ring =
+      (h->h_sam_seed_pinned != nullptr) &&
+      (stage_cap <= glimmer_hf_policy::kSamSeedStageTokens);
+
+  // Fallback lifetime check if host-pinned bounce ring was unavailable: detect pinned/managed
+  // caller memory via cudaPointerGetAttributes so we copy through a local pageable bounce
+  // (which cudaMemcpyAsync drains synchronously before returning, preventing caller UAF).
+  bool caller_is_pinned_fallback = false;
+  if (!use_pinned_ring) {
+    cudaPointerAttributes attr{};
+    const cudaError_t ae = cudaPointerGetAttributes(&attr, tokens);
+    if (ae == cudaSuccess) {
+      caller_is_pinned_fallback =
+          (attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeManaged);
+    } else {
+      (void)cudaGetLastError();  // Unregistered pageable host pointer on older CUDA runtimes
+    }
+  }
+  std::vector<int32_t> pageable_bounce;
+
   int32_t done = 0;
   while (done < n_tokens) {
-    const int32_t chunk = std::min<int32_t>(h->prefill_chunk_cap, n_tokens - done);
-    cudaMemcpyAsync(h->d_tok_ids, tokens + done,
-                    static_cast<size_t>(chunk) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, h->stream);
-    h->sam_pool.enqueue_ingest(target_slot, h->d_tok_ids, chunk, h->stream);
+    const int32_t chunk = std::min<int32_t>(stage_cap, n_tokens - done);
+    const size_t  bytes = static_cast<size_t>(chunk) * sizeof(int32_t);
+    if (use_pinned_ring) {
+      const uint32_t b = h->sam_seed_ring_cursor &
+                         static_cast<uint32_t>(glimmer_hf_policy::kSamSeedPinnedRingSlots - 1);
+      h->sam_seed_ring_cursor = (b + 1u) &
+                                static_cast<uint32_t>(glimmer_hf_policy::kSamSeedPinnedRingSlots - 1);
+      if (h->sam_seed_ring_armed[b] && h->ev_sam_seed_h2d[b] != nullptr) {
+        if (cudaEventSynchronize(h->ev_sam_seed_h2d[b]) != cudaSuccess) return;
+      }
+      int32_t* h_slot = h->h_sam_seed_pinned +
+                        static_cast<size_t>(b) * static_cast<size_t>(glimmer_hf_policy::kSamSeedStageTokens);
+      std::memcpy(h_slot, tokens + done, bytes);
+      if (cudaMemcpyAsync(stage_buf, h_slot, bytes, cudaMemcpyHostToDevice, h->stream) != cudaSuccess) {
+        return;
+      }
+      if (h->ev_sam_seed_h2d[b] != nullptr &&
+          cudaEventRecord(h->ev_sam_seed_h2d[b], h->stream) == cudaSuccess) {
+        h->sam_seed_ring_armed[b] = true;
+      }
+    } else if (caller_is_pinned_fallback) {
+      pageable_bounce.assign(tokens + done, tokens + done + chunk);
+      if (cudaMemcpyAsync(stage_buf, pageable_bounce.data(), bytes,
+                          cudaMemcpyHostToDevice, h->stream) != cudaSuccess) {
+        return;
+      }
+    } else {
+      if (cudaMemcpyAsync(stage_buf, tokens + done, bytes,
+                          cudaMemcpyHostToDevice, h->stream) != cudaSuccess) {
+        return;
+      }
+    }
+    if (use_shared) {
+      h->sam_pool.enqueue_shared_ingest_parallel(
+          target_slot, stage_buf, chunk, /*insert_sentinel=*/(done == 0), h->stream);
+    } else {
+      h->sam_pool.enqueue_ingest(target_slot, stage_buf, chunk, h->stream);
+    }
     done += chunk;
   }
-  (void)cudaStreamSynchronize(h->stream);
+  if (use_shared) {
+    h->sam_shared_seeded = true;
+  }
 }
 
 }  // extern "C"

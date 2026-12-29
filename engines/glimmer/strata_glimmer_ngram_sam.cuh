@@ -358,14 +358,23 @@ __device__ __forceinline__ void sam_extend_one(
   }
 }
 
-// Appends one token into ring buffer, updates 3..8-gram open-addressed table, and extends SAM
+// Appends one token into ring buffer, updates 3..8-gram open-addressed table, and extends SAM.
+// Tokens < 0 (e.g., -1 boundary sentinel between independent shared hints) break n-gram hashing
+// and SAM extension so cross-hint n-grams are NEVER indexed.
 __device__ __forceinline__ void ingest_one_token(
     const GlimmerNgramSamSlotState& st, int32_t tok) noexcept {
   const uint32_t pos = st.hdr->ring_len;
   st.ring_toks[pos & st.ring_mask] = tok;
   st.hdr->ring_len = pos + 1u;
 
-  // Insert 3..8-gram hashes ending at `pos`
+  if (tok < 0) {
+    if (st.enable_sam && st.hdr != nullptr) {
+      st.hdr->sam_last_state = 0;
+    }
+    return;
+  }
+
+  // Insert 3..8-gram hashes ending at `pos` (stop immediately at any `< 0` boundary sentinel!)
   const uint32_t avail = pos + 1u;
   const uint32_t max_n = (avail < static_cast<uint32_t>(st.max_ngram))
       ? avail : static_cast<uint32_t>(st.max_ngram);
@@ -373,6 +382,7 @@ __device__ __forceinline__ void ingest_one_token(
   uint64_t acc = 0ULL;
   for (uint32_t len = 1u; len <= max_n; ++len) {
     const int32_t t = st.ring_toks[(pos - (len - 1u)) & st.ring_mask];
+    if (t < 0) break;
     acc = ng_hash_step(acc, t);
     if (len >= min_n) {
       const uint64_t h   = ng_hash_final(acc, len);
@@ -415,7 +425,7 @@ __device__ __forceinline__ uint32_t exact_backward_match_len(
   while (m < lim) {
     const int32_t tc = st.ring_toks[(cand_end - m) & st.ring_mask];
     const int32_t tq = st.ring_toks[(q_end - m) & st.ring_mask];
-    if (tc != tq) break;
+    if (tc < 0 || tq < 0 || tc != tq) break;
     ++m;
   }
   return m;
@@ -436,7 +446,7 @@ __device__ __forceinline__ uint32_t exact_backward_match_len_cross(
   while (m < lim) {
     const int32_t tc = ref_st.ring_toks[(ref_cand_end - m) & ref_st.ring_mask];
     const int32_t tq = q_st.ring_toks[(q_end - m) & q_st.ring_mask];
-    if (tc != tq) break;
+    if (tc < 0 || tq < 0 || tc != tq) break;
     ++m;
   }
   return m;
@@ -534,6 +544,96 @@ void k_glimmer_ngram_sam_ingest_dev_count(
   for (int32_t i = 0; i < n_new; ++i) {
     ngram_sam_detail::ingest_one_token(st, new_toks[i]);
   }
+}
+
+// Parallel shared-slot ring copy (`<<<32, 256>>>`, O1 + H1):
+// Optionally writes a `-1` boundary sentinel at `base_len` before copying `new_toks[0..n_new-1]`
+// so consecutive `glimmer_sam_seed(..., shared=1)` calls never cross-contaminate n-grams.
+__global__ __launch_bounds__(256)
+void k_glimmer_ngram_shared_copy_ring(
+    GlimmerNgramSamSlotState    st,
+    const int32_t* __restrict__ new_toks,
+    int32_t                     n_new,
+    int32_t                     insert_sentinel) {
+  if (!st.valid() || new_toks == nullptr || n_new <= 0) return;
+  const uint32_t base_len = st.hdr->ring_len;
+  const bool     has_sent = (insert_sentinel != 0) && (base_len > 0u);
+  const uint32_t tok_base = base_len + (has_sent ? 1u : 0u);
+  const uint32_t tid      = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride   = gridDim.x * blockDim.x;
+  if (has_sent && tid == 0u) {
+    st.ring_toks[base_len & st.ring_mask] = -1;
+  }
+  for (uint32_t i = tid; i < static_cast<uint32_t>(n_new); i += stride) {
+    st.ring_toks[(tok_base + i) & st.ring_mask] = __ldg(new_toks + i);
+  }
+}
+
+// Parallel shared-slot 3..8-gram hash indexer (`<<<32, 256>>>`, O1 + H1):
+// Zero serial host sync, zero online SAM state overhead (`enable_sam = false`), and stops at `< 0` sentinels!
+__global__ __launch_bounds__(256)
+void k_glimmer_ngram_shared_index_parallel(
+    GlimmerNgramSamSlotState st,
+    int32_t                  n_new,
+    int32_t                  insert_sentinel) {
+  if (!st.valid() || n_new <= 0) return;
+  const uint32_t base_len = st.hdr->ring_len;
+  const bool     has_sent = (insert_sentinel != 0) && (base_len > 0u);
+  const uint32_t tok_base = base_len + (has_sent ? 1u : 0u);
+  const uint32_t min_n    = static_cast<uint32_t>(st.min_ngram);
+  const uint32_t max_ng   = static_cast<uint32_t>(st.max_ngram);
+  const uint32_t tid      = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride   = gridDim.x * blockDim.x;
+
+  for (uint32_t i = tid; i < static_cast<uint32_t>(n_new); i += stride) {
+    const uint32_t pos = tok_base + i;
+    const uint32_t avail = pos + 1u;
+    const uint32_t lim_n = (avail < max_ng) ? avail : max_ng;
+    uint64_t acc = 0ULL;
+    for (uint32_t len = 1u; len <= lim_n; ++len) {
+      const int32_t t = st.ring_toks[(pos - (len - 1u)) & st.ring_mask];
+      if (t < 0) break;
+      acc = ngram_sam_detail::ng_hash_step(acc, t);
+      if (len >= min_n) {
+        const uint64_t h   = ngram_sam_detail::ng_hash_final(acc, len);
+        const uint32_t b0  = static_cast<uint32_t>(h) & st.ng_mask;
+        const uint32_t tag = ngram_sam_detail::ng_tag(h, len);
+        bool placed = false;
+        uint32_t oldest_idx = b0;
+        uint32_t oldest_pos = 0xFFFFFFFFu;
+        for (uint32_t p = 0u; p < kNgramSamNgProbes; ++p) {
+          const uint32_t idx = (b0 + p) & st.ng_mask;
+          const uint32_t prev = atomicCAS(&st.ng_keys[idx], 0u, tag);
+          if (prev == 0u || prev == tag) {
+            atomicMax(&st.ng_pos[idx], pos);
+            placed = true;
+            break;
+          }
+          const uint32_t ep = st.ng_pos[idx];
+          if (ep < oldest_pos) {
+            oldest_pos = ep;
+            oldest_idx = idx;
+          }
+        }
+        if (!placed) {
+          st.ng_keys[oldest_idx] = tag;
+          atomicMax(&st.ng_pos[oldest_idx], pos);
+        }
+      }
+    }
+  }
+}
+
+// Commit shared-slot `ring_len` after parallel `<<<32, 256>>>` copy + index (`<<<1, 32>>>`).
+__global__ __launch_bounds__(32)
+void k_glimmer_ngram_shared_commit_len(
+    GlimmerNgramSamSlotState st,
+    int32_t                  n_new,
+    int32_t                  insert_sentinel) {
+  if (blockIdx.x != 0 || threadIdx.x != 0 || !st.valid() || n_new <= 0) return;
+  const uint32_t base_len = st.hdr->ring_len;
+  const uint32_t add_sent = (insert_sentinel != 0 && base_len > 0u) ? 1u : 0u;
+  st.hdr->ring_len = base_len + add_sent + static_cast<uint32_t>(n_new);
 }
 
 // Single-warp Hybrid GPU N-Gram + Online Suffix Automaton Proposer & DFlash-2 Bypass Gate!
@@ -770,20 +870,19 @@ void k_glimmer_ngram_sam_propose(
   int32_t  draft_len  = 0;
   uint32_t avail_cont = 0u;
   if (hit) {
-    if (from_shared) {
-      avail_cont = sh_last - win_pos;
-      draft_len  = (static_cast<uint32_t>(eff_max_k) < avail_cont)
-          ? eff_max_k : static_cast<int32_t>(avail_cont);
-      if (d_draft_out != nullptr && static_cast<int32_t>(lane) < draft_len) {
-        d_draft_out[lane] = sh_copy.ring_toks[(win_pos + 1u + lane) & sh_copy.ring_mask];
-      }
-    } else {
-      avail_cont = q_end - win_pos;
-      draft_len  = (static_cast<uint32_t>(eff_max_k) < avail_cont)
-          ? eff_max_k : static_cast<int32_t>(avail_cont);
-      if (d_draft_out != nullptr && static_cast<int32_t>(lane) < draft_len) {
-        d_draft_out[lane] = st.ring_toks[(win_pos + 1u + lane) & st.ring_mask];
-      }
+    const GlimmerNgramSamSlotState& csrc = from_shared ? sh_copy : st;
+    const uint32_t c_end = from_shared ? sh_last : q_end;
+    const uint32_t raw_avail = (c_end > win_pos) ? (c_end - win_pos) : 0u;
+    const int32_t  raw_len   = (static_cast<uint32_t>(eff_max_k) < raw_avail)
+        ? eff_max_k : static_cast<int32_t>(raw_avail);
+    const int32_t  tok_l = (static_cast<int32_t>(lane) < raw_len)
+        ? csrc.ring_toks[(win_pos + 1u + lane) & csrc.ring_mask]
+        : 0;
+    const uint32_t sent_mask = __ballot_sync(0xFFFFFFFFu, (static_cast<int32_t>(lane) < raw_len) && (tok_l < 0));
+    draft_len  = (sent_mask != 0u) ? (__ffs(sent_mask) - 1) : raw_len;
+    avail_cont = (sent_mask != 0u) ? static_cast<uint32_t>(draft_len) : raw_avail;
+    if (d_draft_out != nullptr && static_cast<int32_t>(lane) < draft_len) {
+      d_draft_out[lane] = tok_l;
     }
   }
 
@@ -1023,20 +1122,19 @@ void k_glimmer_ngram_sam_propose_batch(
   int32_t  draft_len  = 0;
   uint32_t avail_cont = 0u;
   if (hit) {
-    if (from_shared) {
-      avail_cont = sh_last - win_pos;
-      draft_len  = (static_cast<uint32_t>(eff_max_k) < avail_cont)
-          ? eff_max_k : static_cast<int32_t>(avail_cont);
-      if (static_cast<int32_t>(lane) < draft_len) {
-        out_row[lane] = sh_copy.ring_toks[(win_pos + 1u + lane) & sh_copy.ring_mask];
-      }
-    } else {
-      avail_cont = q_end - win_pos;
-      draft_len  = (static_cast<uint32_t>(eff_max_k) < avail_cont)
-          ? eff_max_k : static_cast<int32_t>(avail_cont);
-      if (static_cast<int32_t>(lane) < draft_len) {
-        out_row[lane] = st.ring_toks[(win_pos + 1u + lane) & st.ring_mask];
-      }
+    const GlimmerNgramSamSlotState& csrc = from_shared ? sh_copy : st;
+    const uint32_t c_end = from_shared ? sh_last : q_end;
+    const uint32_t raw_avail = (c_end > win_pos) ? (c_end - win_pos) : 0u;
+    const int32_t  raw_len   = (static_cast<uint32_t>(eff_max_k) < raw_avail)
+        ? eff_max_k : static_cast<int32_t>(raw_avail);
+    const int32_t  tok_l = (static_cast<int32_t>(lane) < raw_len)
+        ? csrc.ring_toks[(win_pos + 1u + lane) & csrc.ring_mask]
+        : 0;
+    const uint32_t sent_mask = __ballot_sync(0xFFFFFFFFu, (static_cast<int32_t>(lane) < raw_len) && (tok_l < 0));
+    draft_len  = (sent_mask != 0u) ? (__ffs(sent_mask) - 1) : raw_len;
+    avail_cont = (sent_mask != 0u) ? static_cast<uint32_t>(draft_len) : raw_avail;
+    if (static_cast<int32_t>(lane) < draft_len) {
+      out_row[lane] = tok_l;
     }
   }
 
@@ -1065,12 +1163,15 @@ void k_glimmer_ngram_sam_propose_batch(
 struct GlimmerNgramSamPool {
   GlimmerNgramSamConfig     cfg{};
   GlimmerNgramSamConfig     slot0_cfg{};
-  int32_t                   num_slots        = 0;
-  size_t                    slot0_slab_bytes = 0;
-  size_t                    slab_stride      = 0;
-  size_t                    total_slab_bytes = 0;
-  uint8_t*                  d_slab_base      = nullptr;
-  GlimmerNgramSamSlotState* d_slot_tbl       = nullptr;
+  GlimmerNgramSamConfig     shared_slot_cfg{};
+  int32_t                   num_slots              = 0;
+  int32_t                   shared_slot_id         = -1;
+  size_t                    slot0_slab_bytes       = 0;
+  size_t                    shared_slot_slab_bytes = 0;
+  size_t                    slab_stride            = 0;
+  size_t                    total_slab_bytes       = 0;
+  uint8_t*                  d_slab_base            = nullptr;
+  GlimmerNgramSamSlotState* d_slot_tbl             = nullptr;
 
   static constexpr int32_t kAsyncMaxSlots  = 128;
   static constexpr int32_t kAsyncRingSlots = 4;
@@ -1253,6 +1354,35 @@ struct GlimmerNgramSamPool {
     return s0;
   }
 
+  static inline GlimmerNgramSamConfig resolve_shared_slot_cfg(const GlimmerNgramSamConfig& c) noexcept {
+    // O1 + H1: Shared hint slot uses N-gram lookup only (never online SAM state),
+    // expanded to 131,072-token ring & 131,072-entry table to eliminate wrap eviction.
+    GlimmerNgramSamConfig sh = c;
+    sh.enable_sam     = false;
+    sh.ring_capacity  = (c.ring_capacity < kNgramSamSlot0RingCap) ? kNgramSamSlot0RingCap : c.ring_capacity;
+    sh.ng_table_size  = (c.ng_table_size < kNgramSamSlot0NgTabSize) ? kNgramSamSlot0NgTabSize : c.ng_table_size;
+    sh.sam_max_states = 0u;
+    sh.sam_max_edges  = 0u;
+    sh.sam_hash_size  = 0u;
+    return sh;
+  }
+
+  inline const GlimmerNgramSamConfig& config_for_slot(int32_t sid) const noexcept {
+    if (sid == shared_slot_id && shared_slot_id >= 0) return shared_slot_cfg;
+    if (sid == 0) return slot0_cfg;
+    return cfg;
+  }
+
+  inline size_t slot_offset_bytes(int32_t sid) const noexcept {
+    size_t off = 0;
+    for (int32_t s = 0; s < sid; ++s) {
+      if (s == shared_slot_id && shared_slot_id >= 0) off += shared_slot_slab_bytes;
+      else if (s == 0)                                off += slot0_slab_bytes;
+      else                                            off += slab_stride;
+    }
+    return off;
+  }
+
   static inline size_t compute_slab_bytes(const GlimmerNgramSamConfig& c) noexcept {
     size_t off = 0;
     off += align128(sizeof(GlimmerNgramSamSlotHeader));
@@ -1274,10 +1404,8 @@ struct GlimmerNgramSamPool {
   inline GlimmerNgramSamSlotState make_slot_view(int32_t sid) const noexcept {
     GlimmerNgramSamSlotState st{};
     if (d_slab_base == nullptr || sid < 0 || sid >= num_slots) return st;
-    const GlimmerNgramSamConfig& sc = (sid == 0) ? slot0_cfg : cfg;
-    uint8_t* p = (sid == 0)
-        ? d_slab_base
-        : (d_slab_base + slot0_slab_bytes + static_cast<size_t>(sid - 1) * slab_stride);
+    const GlimmerNgramSamConfig& sc = config_for_slot(sid);
+    uint8_t* p = d_slab_base + slot_offset_bytes(sid);
     size_t off = 0;
     st.hdr       = reinterpret_cast<GlimmerNgramSamSlotHeader*>(p + off);
     off += align128(sizeof(GlimmerNgramSamSlotHeader));
@@ -1307,7 +1435,7 @@ struct GlimmerNgramSamPool {
     st.ng_mask              = sc.ng_table_size - 1u;
     st.sam_max_states       = sc.sam_max_states;
     st.sam_max_edges        = sc.sam_max_edges;
-    st.sam_hash_mask        = sc.sam_hash_size - 1u;
+    st.sam_hash_mask        = (sc.sam_hash_size > 0u) ? (sc.sam_hash_size - 1u) : 0u;
     st.max_draft_k          = sc.max_draft_k;
     st.min_hit_bypass       = sc.min_hit_bypass;
     st.min_match_len        = sc.min_match_len;
@@ -1319,16 +1447,19 @@ struct GlimmerNgramSamPool {
   }
 
   cudaError_t init(int32_t max_slots, const GlimmerNgramSamConfig& config = GlimmerNgramSamConfig{},
-                   cudaStream_t stream = 0) {
+                   cudaStream_t stream = 0, int32_t shared_slot_override = -1) {
     destroy();
     if (max_slots <= 0 || max_slots > 128) return cudaErrorInvalidValue;
-    cfg              = config;
-    slot0_cfg        = resolve_slot0_cfg(config);
-    num_slots        = max_slots;
-    slot0_slab_bytes = compute_slab_bytes(slot0_cfg);
-    slab_stride      = compute_slab_bytes(cfg);
-    total_slab_bytes = slot0_slab_bytes +
-        static_cast<size_t>(num_slots > 1 ? (num_slots - 1) : 0) * slab_stride;
+    cfg                    = config;
+    slot0_cfg              = resolve_slot0_cfg(config);
+    shared_slot_id         = (shared_slot_override >= 0 && shared_slot_override < max_slots)
+                                 ? shared_slot_override : -1;
+    shared_slot_cfg        = resolve_shared_slot_cfg(config);
+    num_slots              = max_slots;
+    slot0_slab_bytes       = compute_slab_bytes(slot0_cfg);
+    shared_slot_slab_bytes = compute_slab_bytes(shared_slot_cfg);
+    slab_stride            = compute_slab_bytes(cfg);
+    total_slab_bytes       = slot_offset_bytes(num_slots);
     cudaError_t ce = cudaMalloc(&d_slab_base, total_slab_bytes);
     if (ce != cudaSuccess) { destroy(); return ce; }
     ce = cudaMalloc(&d_slot_tbl, static_cast<size_t>(num_slots) * sizeof(GlimmerNgramSamSlotState));
@@ -1352,11 +1483,13 @@ struct GlimmerNgramSamPool {
     destroy_async();
     if (d_slab_base) { cudaFree(d_slab_base); d_slab_base = nullptr; }
     if (d_slot_tbl)  { cudaFree(d_slot_tbl);  d_slot_tbl  = nullptr; }
-    num_slots        = 0;
-    slot0_slab_bytes = 0;
-    slab_stride      = 0;
-    total_slab_bytes = 0;
-    async_failed     = false;
+    num_slots              = 0;
+    shared_slot_id         = -1;
+    slot0_slab_bytes       = 0;
+    shared_slot_slab_bytes = 0;
+    slab_stride            = 0;
+    total_slab_bytes       = 0;
+    async_failed           = false;
   }
 
   ~GlimmerNgramSamPool() { destroy(); }
@@ -1448,6 +1581,20 @@ struct GlimmerNgramSamPool {
     if (sid < 0 || sid >= num_slots || n_new <= 0) return;
     wait_async_ingest(sid, stream);
     k_glimmer_ngram_sam_ingest<<<1u, 32u, 0, stream>>>(make_slot_view(sid), d_new_toks, n_new);
+  }
+
+  // Parallel `<<<32, 256>>>` 3..8-gram ingest for `sam_shared_slot` (O1 + H1, zero host sync!).
+  // Inserts a `-1` boundary sentinel before the new hint when `insert_sentinel == true`.
+  inline void enqueue_shared_ingest_parallel(
+      int32_t sid, const int32_t* d_new_toks, int32_t n_new,
+      bool insert_sentinel, cudaStream_t stream = 0) const {
+    if (sid < 0 || sid >= num_slots || d_new_toks == nullptr || n_new <= 0) return;
+    wait_async_ingest(sid, stream);
+    const GlimmerNgramSamSlotState st = make_slot_view(sid);
+    const int32_t sent = insert_sentinel ? 1 : 0;
+    k_glimmer_ngram_shared_copy_ring<<<32u, 256u, 0, stream>>>(st, d_new_toks, n_new, sent);
+    k_glimmer_ngram_shared_index_parallel<<<32u, 256u, 0, stream>>>(st, n_new, sent);
+    k_glimmer_ngram_shared_commit_len<<<1u, 32u, 0, stream>>>(st, n_new, sent);
   }
 
   inline void enqueue_ingest_dev_count(int32_t sid, const int32_t* d_new_toks,

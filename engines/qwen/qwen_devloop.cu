@@ -10496,6 +10496,15 @@ void k_sdl_hist_append_step_batch(
     return -1;
 #endif
   }
+
+  // Hyper-MoE Mode A (0.000000 KL): Coupon-Collector Bellman verify tree-width selector.
+  // Returns M* in {4, 8, 16, 24, 32} bounded by max_m when STRATA_HYPERMOE_TREE_CTRL=1,
+  // or max_m unchanged when disabled (0-bit diff default).
+  inline int32_t hypermoe_select_verify_width(float q_hat, int32_t max_m) const {
+    if (!hypermoe_cfg.tree_ctrl_enabled || max_m <= 0) return max_m;
+    const int32_t m_star = strata::hypermoe::select_bellman_tree_width(q_hat, hypermoe_cfg.bellman, max_m);
+    return (m_star > 0) ? m_star : max_m;
+  }
 };
 #endif  // QWEN_FLASH_SEC_DEVLOOP_VERIFY_BATCH
 

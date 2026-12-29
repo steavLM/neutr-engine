@@ -1,0 +1,954 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// =============================================================================
+// test_glimmer_hyper_suite.cpp — Host C++20 Verification Suite for:
+//   1. Hyper-Flash Policy, Burst-1/ZE Unlock, Shared-SAM Ring & Telemetry EMA
+//   2. Glimmer WarpPDA M=64 Unlock (`kWarpPdaMaxM == 64`)
+//   3. Hyper-LMHead Tier A (0.000000 KL Zero-Mat Online ZE + Single-Row Fallback)
+//   4. Hyper-LMHead Tier B (:8086 Ancestral Tree-Walk Guard, M_fb <= 2 Isolation)
+//   5. Hyper-Prefill Path 1 (0.000000 KL MultiQ-32 Exact) & Path 2 (QSA-4M Certified)
+//
+// Compile & run (zero warnings, zero ASan/UBSan errors):
+//   clang++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+//     -fsanitize=address,undefined -Iengines/common -Iengines/glimmer \
+//     tests/glimmer/test_glimmer_hyper_suite.cpp -o /tmp/test_glimmer_hyper && \
+//     /tmp/test_glimmer_hyper
+// =============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "glimmer_config.h"
+#include "glimmer_hyperflash_policy.h"
+#include "strata_glimmer_hyperlmhead.cuh"
+#include "strata_glimmer_hyperprefill.cuh"
+
+// Include WarpPDA constants directly under host C++20 (GLIMMER_LM0KL_HAS_COND_GRAPH == 0)
+#ifndef GLIMMER_LM0KL_HAS_COND_GRAPH
+#define GLIMMER_LM0KL_HAS_COND_GRAPH 0
+#endif
+namespace glimmer_lmhead_0kl {
+#include "lmhead_0kl_turbo/lmhead_0kl_turbo_constants.cuh"
+}  // namespace glimmer_lmhead_0kl
+
+// Always-evaluated test check (never stripped under -DNDEBUG)
+static int g_tests_run    = 0;
+static int g_tests_failed = 0;
+
+#define TEST_CHECK(cond)                                                        \
+  do {                                                                          \
+    ++g_tests_run;                                                              \
+    if (!(cond)) {                                                              \
+      ++g_tests_failed;                                                         \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+    }                                                                           \
+  } while (0)
+
+namespace {
+
+static uint64_t next_u64(uint64_t& s) noexcept {
+  s += 0x9e3779b97f4a7c15ULL;
+  uint64_t z = s;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+static float rand_f32(uint64_t& s, float lo, float hi) noexcept {
+  const double u = static_cast<double>(next_u64(s) >> 11) * (1.0 / 9007199254740992.0);
+  return static_cast<float>(static_cast<double>(lo) + u * static_cast<double>(hi - lo));
+}
+
+// =============================================================================
+// Test 1: Env Vars Default-OFF + Wave9 Burst-1 / Hint / SAM-Bypass / ZE Unlock
+//         + Non-Shadowing d_hf_lat + drafts_accepted <= drafts_offered
+// =============================================================================
+void test_wave9_and_hyperflash_policy() {
+  // 1a. Verify all 4 new env vars default strictly OFF and parse via glimmer_runtime_config_from_env()
+  unsetenv("STRATA_HYPERLMHEAD_ZERO_MAT");
+  unsetenv("STRATA_HYPERLMHEAD_TIERB");
+  unsetenv("GLIMMER_HYPERPREFILL_MULTIQ32");
+  unsetenv("GLIMMER_HYPERPREFILL_QSA4M");
+  {
+    const GlimmerRuntimeConfig rc = glimmer_runtime_config_from_env();
+    TEST_CHECK(rc.hyperlmhead_zero_mat  == 0);
+    TEST_CHECK(rc.hyperlmhead_tierb     == 0);
+    TEST_CHECK(rc.hyperprefill_multiq32 == 0);
+    TEST_CHECK(rc.hyperprefill_qsa4m    == 0);
+  }
+  setenv("STRATA_HYPERLMHEAD_ZERO_MAT", "1", 1);
+  setenv("STRATA_HYPERLMHEAD_TIERB", "true", 1);
+  setenv("GLIMMER_HYPERPREFILL_MULTIQ32", "on", 1);
+  setenv("GLIMMER_HYPERPREFILL_QSA4M", "1", 1);
+  {
+    const GlimmerRuntimeConfig rc = glimmer_runtime_config_from_env();
+    TEST_CHECK(rc.hyperlmhead_zero_mat  == 1);
+    TEST_CHECK(rc.hyperlmhead_tierb     == 1);
+    TEST_CHECK(rc.hyperprefill_multiq32 == 1);
+    TEST_CHECK(rc.hyperprefill_qsa4m    == 1);
+  }
+  unsetenv("STRATA_HYPERLMHEAD_ZERO_MAT");
+  unsetenv("STRATA_HYPERLMHEAD_TIERB");
+  unsetenv("GLIMMER_HYPERPREFILL_MULTIQ32");
+  unsetenv("GLIMMER_HYPERPREFILL_QSA4M");
+
+  // 1b. Wave9 Burst-1 unlock for GLIMMER_HYPERFLASH_MAX_HOPS >= 3 and shared_sam_seeded
+  // Note: on Burst 1 (rounds_seen == 0), default startup prior (last_root_p1=0.78 < 0.85) sets
+  // is_cold_or_low = true; max_hops >= 3 and shared_sam_seeded MUST still unlock Burst 1!
+  TEST_CHECK(!glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/2,
+      /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+      /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/false));
+
+  TEST_CHECK(glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/3,
+      /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+      /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/false));
+
+  TEST_CHECK(glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/4,
+      /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+      /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/false));
+
+  TEST_CHECK(glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/2,
+      /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+      /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/true));
+
+  TEST_CHECK(!glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/4,
+      /*rounds_seen=*/0, /*effort_none_locked=*/true, /*is_cold_or_low=*/true,
+      /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/true));
+
+  TEST_CHECK(!glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/false, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/4,
+      /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/false,
+      /*is_high_acc=*/true, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/true));
+
+  // Observed cold prose on Burst 2+ (rounds_seen > 0, is_cold_or_low = true) drops back cleanly
+  TEST_CHECK(!glimmer_hf_policy::should_unlock_greedy_hyperflash(
+      /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/4,
+      /*rounds_seen=*/1, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+      /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+      /*skip_cascade_1x_highsm=*/false, /*shared_sam_seeded=*/false));
+
+  TEST_CHECK(glimmer_hf_policy::hyperflash_target_m_for_hops(1) == 16);
+  TEST_CHECK(glimmer_hf_policy::hyperflash_target_m_for_hops(2) == 32);
+  TEST_CHECK(glimmer_hf_policy::hyperflash_target_m_for_hops(3) == 48);
+  TEST_CHECK(glimmer_hf_policy::hyperflash_target_m_for_hops(4) == 64);
+
+  // 1c. SAM bypass rounds (`sam_bypass_rounds > 0`, `d_root_p1 < 0`) -> 0.99f confidence
+  {
+    float ema = 1.5f;
+    float p1  = 0.55f;
+    glimmer_hf_policy::update_wave9_sam_bypass_confidence(
+        ema, p1, /*obs_avg_acc=*/5.0f, /*calibrated_root_p1=*/-1.0f,
+        /*high_acc_ema_thresh=*/5.0f, /*wide_root_p1_thresh=*/0.85f,
+        /*sam_bypass_rounds=*/0);
+    TEST_CHECK(std::fabs(p1 - 0.55f) < 1e-6f);
+    TEST_CHECK(std::fabs(ema - 1.5f) < 1e-6f);
+
+    glimmer_hf_policy::update_wave9_sam_bypass_confidence(
+        ema, p1, /*obs_avg_acc=*/5.0f, /*calibrated_root_p1=*/-1.0f,
+        /*high_acc_ema_thresh=*/5.0f, /*wide_root_p1_thresh=*/0.85f,
+        /*sam_bypass_rounds=*/1);
+    TEST_CHECK(std::fabs(p1 - 0.99f) < 1e-6f);
+    TEST_CHECK(ema >= 5.0f);
+  }
+
+  // 1d. SPEC_SAMPLED_ZE (T > 0) unlocks Hyper-Flash cleanly
+  TEST_CHECK(glimmer_hf_policy::should_unlock_ze_hyperflash(
+      /*is_ze_mode=*/true, /*kv_allows_cascade=*/true, /*max_new_tokens=*/64,
+      /*skip_cascade_1x_highsm=*/false));
+  TEST_CHECK(glimmer_hf_policy::should_unlock_ze_hyperflash(
+      /*is_ze_mode=*/true, /*kv_allows_cascade=*/true, /*max_new_tokens=*/32,
+      /*skip_cascade_1x_highsm=*/false));
+  TEST_CHECK(!glimmer_hf_policy::should_unlock_ze_hyperflash(
+      /*is_ze_mode=*/false, /*kv_allows_cascade=*/true, /*max_new_tokens=*/64,
+      /*skip_cascade_1x_highsm=*/false));
+  TEST_CHECK(!glimmer_hf_policy::should_unlock_ze_hyperflash(
+      /*is_ze_mode=*/true, /*kv_allows_cascade=*/true, /*max_new_tokens=*/16,
+      /*skip_cascade_1x_highsm=*/false));
+
+  // 1e. Non-shadowing `d_hf_lat` vs `cfg.hyperflash_cfg.t_ver*_ms` + `%globaltimer` EMA
+  {
+    const glimmer_hf_policy::EffectiveHyperFlashLatencies cfg_lat{2.2f, 11.5f, 14.5f, 16.0f, 17.5f};
+    glimmer_hf_policy::EffectiveHyperFlashLatencies live_lat{7.0f, 55.4f, 65.0f, 70.0f, 75.0f};
+    uint32_t obs_mask = 0u;
+    // Unmeasured `obs_mask == 0` MUST NOT shadow cfg_lat!
+    const auto r0 = glimmer_hf_policy::resolve_hyperflash_latencies(
+        /*has_live=*/true, obs_mask, /*live_mode_tag=*/0u, /*cfg_mode_tag=*/0u,
+        live_lat.t_flash_ms, live_lat.t_ver16_ms, live_lat.t_ver32_ms,
+        live_lat.t_ver48_ms, live_lat.t_ver64_ms,
+        cfg_lat.t_flash_ms, cfg_lat.t_ver16_ms, cfg_lat.t_ver32_ms,
+        cfg_lat.t_ver48_ms, cfg_lat.t_ver64_ms);
+    TEST_CHECK(std::fabs(r0.t_flash_ms - 2.2f) < 1e-6f);
+    TEST_CHECK(std::fabs(r0.t_ver64_ms - 17.5f) < 1e-6f);
+
+    // Record real %globaltimer observations for flash + ver64 on greedy mode_tag=0
+    glimmer_hf_policy::update_single_lat_ema(
+        live_lat.t_flash_ms, obs_mask, glimmer_hf_policy::kLatObsFlashBit, 2.4f, 0.05f, 500.0f, 0.10f);
+    glimmer_hf_policy::update_single_lat_ema(
+        live_lat.t_ver64_ms, obs_mask, glimmer_hf_policy::kLatObsVer64Bit, 18.0f, 0.5f, 5000.0f, 0.10f);
+    TEST_CHECK(std::fabs(live_lat.t_flash_ms - 2.4f) < 1e-6f);
+    TEST_CHECK(std::fabs(live_lat.t_ver64_ms - 18.0f) < 1e-6f);
+
+    // Second observation applies EMA (0.9 * 18.0 + 0.1 * 20.0 = 18.2)
+    glimmer_hf_policy::update_single_lat_ema(
+        live_lat.t_ver64_ms, obs_mask, glimmer_hf_policy::kLatObsVer64Bit, 20.0f, 0.5f, 5000.0f, 0.10f);
+    TEST_CHECK(std::fabs(live_lat.t_ver64_ms - 18.2f) < 1e-5f);
+
+    // Matching mode_tag uses observed flash & ver64, keeps cfg for unmeasured ver16/32/48!
+    const auto r1 = glimmer_hf_policy::resolve_hyperflash_latencies(
+        /*has_live=*/true, obs_mask, /*live_mode_tag=*/0u, /*cfg_mode_tag=*/0u,
+        live_lat.t_flash_ms, live_lat.t_ver16_ms, live_lat.t_ver32_ms,
+        live_lat.t_ver48_ms, live_lat.t_ver64_ms,
+        cfg_lat.t_flash_ms, cfg_lat.t_ver16_ms, cfg_lat.t_ver32_ms,
+        cfg_lat.t_ver48_ms, cfg_lat.t_ver64_ms);
+    TEST_CHECK(std::fabs(r1.t_flash_ms - 2.4f)  < 1e-6f);
+    TEST_CHECK(std::fabs(r1.t_ver16_ms - 11.5f) < 1e-6f);
+    TEST_CHECK(std::fabs(r1.t_ver32_ms - 14.5f) < 1e-6f);
+    TEST_CHECK(std::fabs(r1.t_ver48_ms - 16.0f) < 1e-6f);
+    TEST_CHECK(std::fabs(r1.t_ver64_ms - 18.2f) < 1e-5f);
+
+    // Mismatched mode_tag (ZE tag=1 vs greedy live tag=0) MUST NOT shadow cfg_lat!
+    const auto r2 = glimmer_hf_policy::resolve_hyperflash_latencies(
+        /*has_live=*/true, obs_mask, /*live_mode_tag=*/0u, /*cfg_mode_tag=*/1u,
+        live_lat.t_flash_ms, live_lat.t_ver16_ms, live_lat.t_ver32_ms,
+        live_lat.t_ver48_ms, live_lat.t_ver64_ms,
+        cfg_lat.t_flash_ms, cfg_lat.t_ver16_ms, cfg_lat.t_ver32_ms,
+        cfg_lat.t_ver48_ms, cfg_lat.t_ver64_ms);
+    TEST_CHECK(std::fabs(r2.t_flash_ms - 2.2f)  < 1e-6f);
+    TEST_CHECK(std::fabs(r2.t_ver64_ms - 17.5f) < 1e-6f);
+  }
+
+  // 1f. `drafts_accepted <= drafts_offered` accounting invariant across M=16..64
+  {
+    const uint64_t off_sam64 = glimmer_hf_policy::compute_burst_drafts_offered(
+        /*rounds=*/1, /*draft_k=*/15, /*active_m=*/64, /*n_accepted=*/58);
+    TEST_CHECK(off_sam64 == 63ULL);
+    TEST_CHECK(58ULL <= off_sam64);
+
+    const uint64_t off_4hop = glimmer_hf_policy::compute_burst_drafts_offered(
+        /*rounds=*/4, /*draft_k=*/15, /*active_m=*/64, /*n_accepted=*/190);
+    TEST_CHECK(off_4hop == 252ULL);
+    TEST_CHECK(190ULL <= off_4hop);
+
+    const uint64_t off_clamp = glimmer_hf_policy::compute_burst_drafts_offered(
+        /*rounds=*/1, /*draft_k=*/15, /*active_m=*/16, /*n_accepted=*/40);
+    TEST_CHECK(off_clamp == 40ULL);
+    TEST_CHECK(40ULL <= off_clamp);
+  }
+
+  // 1g. Critical Fix: kMaxFront == 96 Popped-Slot Recycling + Min-Priority Eviction!
+  //     Proves M64_4HOP (60 steps, KC=16, fanout >= 2) NEVER drops depth 49..60, and
+  //     high-branching ZE/PASTree (all 96 slots live) retains Hop-3/Hop-4 high-priority nodes!
+  {
+    // Case A: M64_4HOP with fanout = 4 on steps 0..1, fanout = 3 on steps 2..4, fanout = 2 on steps 5..59.
+    // Total pushed = 4+4+3+3+3 + 55*2 = 127 > 96!
+    // Append-only 96-slot would stop accepting pushes after depth 45 (dropping depth 46..60!).
+    // Recycled 96-slot MUST reach full depth 60 with ALL 60 primary-spine depths present!
+    glimmer_hf_policy::HyperFlashFrontier96 fr;
+    fr.reset();
+    int32_t max_depth_reached = 0;
+    int32_t popped_nodes      = 1;  // root node 0
+    int32_t cur_nid           = 0;
+    float   cur_lp            = 0.0f;
+
+    auto push_step = [&](int32_t par_nid, int32_t step, float par_lp) {
+      const int32_t fanout = (step <= 1) ? 4 : ((step <= 4) ? 3 : 2);
+      for (int32_t c = 0; c < fanout; ++c) {
+        // Primary child (c == 0) has high prob (~0.95 -> logp -0.05), siblings much lower (-3.0 - c)
+        const float lw = (c == 0) ? -0.05f : (-3.0f - static_cast<float>(c));
+        (void)fr.push(par_lp + lw, /*tok=*/1000 + step * 16 + c, par_nid, step + 1, c == 0);
+      }
+    };
+
+    push_step(cur_nid, /*step=*/0, cur_lp);
+    while (popped_nodes < 64) {
+      const int32_t fi = fr.pop_best();
+      TEST_CHECK(fi >= 0);
+      const auto e = fr.slots[fi];
+      const int32_t nid = popped_nodes++;
+      if (e.dep > max_depth_reached) max_depth_reached = e.dep;
+      if (e.dep < 60) {
+        push_step(nid, e.dep, e.prio);
+      }
+    }
+    TEST_CHECK(max_depth_reached == 60);  // Hop 4 depths 49..60 NEVER amputated!
+    TEST_CHECK(fr.recycled_cnt > 0);      // Popped slots actively recycled!
+    TEST_CHECK(fr.dropped_cnt == 0);      // Zero high-priority drops!
+
+    // Case B: High-branching ZE / PASTree stress — push 140 live candidates BEFORE popping
+    // (exceeds kMaxFront == 96 with ZERO popped slots, forcing min-priority eviction!).
+    // Inject high-priority Hop-3/Hop-4 candidates at indices 100..139; verify top-96 are kept!
+    glimmer_hf_policy::HyperFlashFrontier96 fr_ev;
+    fr_ev.reset();
+    for (int32_t i = 0; i < 96; ++i) {
+      // Low-priority early siblings (-20.0 .. -10.5)
+      TEST_CHECK(fr_ev.push(-20.0f + 0.1f * static_cast<float>(i), 2000 + i, 0, (i % 15) + 1, false));
+    }
+    // Now all 96 slots are LIVE unvisited! Push 24 higher-priority Hop-3/Hop-4 entries (-2.0 .. -0.85)
+    for (int32_t h = 0; h < 24; ++h) {
+      const float hp = -2.0f + 0.05f * static_cast<float>(h);
+      TEST_CHECK(fr_ev.push(hp, 5000 + h, h, 37 + h, true));
+    }
+    TEST_CHECK(fr_ev.evicted_cnt == 24);
+    // Push a worse-than-minimum entry (-50.0) -> MUST be rejected cleanly without corrupting frontier
+    TEST_CHECK(!fr_ev.push(-50.0f, 9999, 0, 10, false));
+    TEST_CHECK(fr_ev.dropped_cnt == 1);
+    // Pop top 24 entries -> MUST be the exact 24 Hop-3/Hop-4 high-priority entries in descending order!
+    for (int32_t k = 0; k < 24; ++k) {
+      const int32_t fi = fr_ev.pop_best();
+      TEST_CHECK(fi >= 0);
+      TEST_CHECK(fr_ev.slots[fi].tok == 5000 + (23 - k));
+      TEST_CHECK(fr_ev.slots[fi].dep == 37 + (23 - k));
+    }
+  }
+
+  // 1h. Minor #1: `sam_shared_seeded` reset across requests + `effort=none` cold-prose guard
+  {
+    // Request 1 with spec_draft_hint -> sam_shared_seeded = true -> unlocks Burst 1 (when effort != none)
+    bool sam_shared_seeded = true;
+    TEST_CHECK(glimmer_hf_policy::should_unlock_greedy_hyperflash(
+        /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/2,
+        /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+        /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+        /*skip_cascade_1x_highsm=*/false, sam_shared_seeded));
+
+    // Same request under effort=none -> MUST STAY LOCKED out of Hyper-Flash!
+    TEST_CHECK(!glimmer_hf_policy::should_unlock_greedy_hyperflash(
+        /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/2,
+        /*rounds_seen=*/0, /*effort_none_locked=*/true, /*is_cold_or_low=*/true,
+        /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+        /*skip_cascade_1x_highsm=*/false, sam_shared_seeded));
+
+    // Request 2 starts after glimmer_slot_reset(0) clears sam_shared_seeded = false (no hint!)
+    sam_shared_seeded = false;
+    TEST_CHECK(!glimmer_hf_policy::should_unlock_greedy_hyperflash(
+        /*kv_allows_cascade=*/true, /*max_new_tokens=*/128, /*hyperflash_max_hops=*/2,
+        /*rounds_seen=*/0, /*effort_none_locked=*/false, /*is_cold_or_low=*/true,
+        /*is_high_acc=*/false, /*prefer_cascade_on_high=*/true,
+        /*skip_cascade_1x_highsm=*/false, sam_shared_seeded));
+  }
+}
+
+// =============================================================================
+// Test 2: Shared-SAM `-1` Boundary Sentinel & 131,072 Ring Capacity
+// =============================================================================
+void test_shared_sam_sentinel_and_capacity() {
+  glimmer_hf_policy::SharedSamHostModel sh;
+  TEST_CHECK(!sh.enable_sam);
+  TEST_CHECK(sh.ring_cap == 131072u);
+  TEST_CHECK(sh.ng_mask  == 131071u);
+
+  // Seed Hint A (40 tokens: 1000..1039) then Hint B (40 tokens: 2000..2039)
+  std::vector<int32_t> hint_a(40), hint_b(40);
+  for (int32_t i = 0; i < 40; ++i) {
+    hint_a[static_cast<size_t>(i)] = 1000 + i;
+    hint_b[static_cast<size_t>(i)] = 2000 + i;
+  }
+  sh.seed_shared(hint_a.data(), static_cast<int32_t>(hint_a.size()));
+  sh.seed_shared(hint_b.data(), static_cast<int32_t>(hint_b.size()));
+
+  TEST_CHECK(sh.ring_len == 81u);  // 40 + 1 sentinel + 40
+  TEST_CHECK(sh.ring_toks[40] == glimmer_hf_policy::kSamBoundarySentinel);
+
+  // Verify ZERO cross-hint 3..8-grams exist spanning Hint A -> Hint B or touching -1!
+  for (int32_t n = 3; n <= 8; ++n) {
+    for (int32_t a_cnt = 1; a_cnt < n; ++a_cnt) {
+      std::vector<int32_t> cross(static_cast<size_t>(n));
+      for (int32_t i = 0; i < a_cnt; ++i) {
+        cross[static_cast<size_t>(i)] = hint_a[static_cast<size_t>(40 - a_cnt + i)];
+      }
+      for (int32_t i = a_cnt; i < n; ++i) {
+        cross[static_cast<size_t>(i)] = hint_b[static_cast<size_t>(i - a_cnt)];
+      }
+      TEST_CHECK(!sh.has_ngram(cross.data(), n));
+
+      // Also verify n-grams containing the -1 sentinel itself are never indexed
+      std::vector<int32_t> with_sent(static_cast<size_t>(n));
+      for (int32_t i = 0; i < n; ++i) {
+        const int32_t pos = 40 - a_cnt + i;
+        with_sent[static_cast<size_t>(i)] = sh.ring_toks[static_cast<size_t>(pos)];
+      }
+      TEST_CHECK(!sh.has_ngram(with_sent.data(), n));
+    }
+  }
+
+  // Verify valid intra-hint n-grams ARE indexed in both hints!
+  TEST_CHECK(sh.has_ngram(hint_a.data() + 10, 6));
+  TEST_CHECK(sh.has_ngram(hint_b.data() + 10, 6));
+
+  // Verify continuation stops strictly BEFORE `-1` (zero bleed from Hint A into Hint B!)
+  {
+    const int32_t query_near_end_a[8] = {1027, 1028, 1029, 1030, 1031, 1032, 1033, 1034};
+    std::vector<int32_t> cont;
+    const int32_t mlen = sh.probe_suffix(query_near_end_a, 8, /*min_match_len=*/3, /*max_cont=*/63, cont);
+    TEST_CHECK(mlen == 8);
+    TEST_CHECK(cont.size() == 5u);  // ONLY 1035..1039 (stops at -1, NEVER sees 2000!)
+    for (size_t i = 0; i < cont.size(); ++i) {
+      TEST_CHECK(cont[i] == 1035 + static_cast<int32_t>(i));
+      TEST_CHECK(cont[i] >= 0);
+    }
+  }
+
+  // Verify 131,072 ring capacity retains >16K tokens without wrap eviction + supports 63-tok continuation
+  {
+    std::vector<int32_t> big_hint(24000);
+    for (int32_t i = 0; i < 24000; ++i) big_hint[static_cast<size_t>(i)] = 50000 + i;
+    sh.seed_shared(big_hint.data(), static_cast<int32_t>(big_hint.size()));
+    TEST_CHECK(sh.ring_len == 81u + 1u + 24000u);
+
+    // Hint A (from >24,000 tokens ago!) MUST STILL BE LIVE in the 131,072 ring!
+    std::vector<int32_t> cont_a;
+    const int32_t mlen_a = sh.probe_suffix(hint_a.data(), 8, /*min_match_len=*/3, /*max_cont=*/63, cont_a);
+    TEST_CHECK(mlen_a == 8);
+    TEST_CHECK(cont_a.size() == 32u);  // 1008..1039
+
+    // Long 63-token continuation inside big_hint (for M64_SAM_EXTEND!)
+    std::vector<int32_t> cont_big;
+    const int32_t mlen_big = sh.probe_suffix(big_hint.data() + 100, 12, /*min_match_len=*/3, /*max_cont=*/63, cont_big);
+    TEST_CHECK(mlen_big == 12);
+    TEST_CHECK(cont_big.size() == 63u);
+    for (int32_t i = 0; i < 63; ++i) {
+      TEST_CHECK(cont_big[static_cast<size_t>(i)] == 50112 + i);
+    }
+  }
+}
+
+// =============================================================================
+// Test 3: #2 Glimmer WarpPDA `kWarpPdaMaxM == 64` Bounds Verification
+// =============================================================================
+void test_warppda_m64_bounds() {
+  static_assert(glimmer_lmhead_0kl::kWarpPdaMaxM == 64, "kWarpPdaMaxM must be 64");
+  TEST_CHECK(glimmer_lmhead_0kl::kWarpPdaMaxM == 64);
+
+  const int32_t test_ms[] = {1, 8, 16, 32, 48, 64};
+  for (int32_t M : test_ms) {
+    TEST_CHECK(M <= glimmer_lmhead_0kl::kWarpPdaMaxM);
+    // Verify 64-bit active row mask handles every row up to M-1 (including bit 63!) without UB
+    uint64_t rm = 0ULL;
+    for (int32_t m = 0; m < M; ++m) rm |= (1ULL << m);
+    int32_t count = 0;
+    int32_t last_m = -1;
+    while (rm != 0ULL) {
+      const int32_t m = __builtin_ctzll(rm);
+      rm &= (rm - 1ULL);
+      TEST_CHECK(m == count);
+      last_m = m;
+      ++count;
+    }
+    TEST_CHECK(count == M);
+    TEST_CHECK(last_m == M - 1);
+
+    // Verify 16-row chunking covers [0..M-1] exactly once with exact m_base_offset
+    std::vector<int32_t> seen(static_cast<size_t>(M), 0);
+    for (int32_t m0 = 0; m0 < M; m0 += 16) {
+      const int32_t mc = std::min<int32_t>(16, M - m0);
+      TEST_CHECK(mc >= 1 && mc <= 16);
+      for (int32_t m = 0; m < mc; ++m) {
+        seen[static_cast<size_t>(m0 + m)] += 1;
+      }
+    }
+    for (int32_t m = 0; m < M; ++m) TEST_CHECK(seen[static_cast<size_t>(m)] == 1);
+  }
+}
+
+// Helper: build a realistic Tree-64 DAG of size M (M in {16, 32, 48, 64})
+static void build_test_tree(
+    int32_t M,
+    uint64_t& rng,
+    int32_t V,
+    std::vector<int32_t>& tokens,
+    std::vector<int32_t>& parent,
+    std::vector<int32_t>& depth) {
+  tokens.assign(static_cast<size_t>(M), 0);
+  parent.assign(static_cast<size_t>(M), -1);
+  depth.assign(static_cast<size_t>(M), 0);
+  tokens[0] = static_cast<int32_t>(next_u64(rng) % static_cast<uint64_t>(V));
+  parent[0] = -1;
+  depth[0]  = 0;
+
+  // Build primary spine of length min(12, M-1) + branching off-path siblings up to M
+  const int32_t spine = std::min<int32_t>(12, M - 1);
+  for (int32_t i = 1; i <= spine; ++i) {
+    parent[static_cast<size_t>(i)] = i - 1;
+    depth[static_cast<size_t>(i)]  = i;
+    tokens[static_cast<size_t>(i)] = static_cast<int32_t>((100 + i * 7) % V);
+  }
+  for (int32_t i = spine + 1; i < M; ++i) {
+    const int32_t p = static_cast<int32_t>(next_u64(rng) % static_cast<uint64_t>(spine));
+    parent[static_cast<size_t>(i)] = p;
+    depth[static_cast<size_t>(i)]  = depth[static_cast<size_t>(p)] + 1;
+    // Guarantee sibling uniqueness vs primary spine child
+    int32_t tok = static_cast<int32_t>((300 + i * 13) % V);
+    if (p + 1 <= spine && tok == tokens[static_cast<size_t>(p + 1)]) tok = (tok + 1) % V;
+    tokens[static_cast<size_t>(i)] = tok;
+  }
+}
+
+// Helper: reference materialized Tree-64 walk using exact materialized_row_ze_draw_cpu
+static glimmer_hyperlmhead::Tree64OnlineZeResult run_materialized_ref_tree64(
+    int32_t M,
+    int32_t V,
+    const std::vector<float>& logits,
+    const std::vector<int32_t>& tree_tokens,
+    const std::vector<int32_t>& tree_parent,
+    const std::vector<int32_t>& tree_depth,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float min_p,
+    uint64_t req_seed,
+    int32_t pos0) {
+  glimmer_hyperlmhead::Tree64OnlineZeResult ref{};
+  for (int32_t i = 0; i < glimmer_hyperlmhead::kMaxM; ++i) ref.accepted_indices[i] = -1;
+
+  std::vector<int32_t> preds(static_cast<size_t>(M), 0);
+  for (int32_t m = 0; m < M; ++m) {
+    const uint32_t abs_pos = static_cast<uint32_t>(pos0 + tree_depth[static_cast<size_t>(m)]);
+    preds[static_cast<size_t>(m)] = glimmer_hyperlmhead::materialized_row_ze_draw_cpu(
+        logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V),
+        V, temperature, top_k, top_p, min_p, req_seed, abs_pos);
+  }
+  bool visited[glimmer_hyperlmhead::kMaxM]{};
+  int32_t cur = 0;
+  visited[0] = true;
+  ref.accepted_indices[0] = 0;
+  int32_t acc = 0;
+  for (int32_t step = 0; step < M; ++step) {
+    const int32_t want = preds[static_cast<size_t>(cur)];
+    int32_t nxt = -1;
+    for (int32_t c = cur + 1; c < M; ++c) {
+      if (!visited[c] && tree_parent[static_cast<size_t>(c)] == cur &&
+          tree_tokens[static_cast<size_t>(c)] == want) {
+        nxt = c;
+        break;
+      }
+    }
+    if (nxt < 0) {
+      ref.out_toks[acc] = want;
+      ref.bonus_tok     = want;
+      break;
+    }
+    ref.out_toks[acc]             = want;
+    visited[nxt]                  = true;
+    ref.accepted_indices[acc + 1] = nxt;
+    ++acc;
+    cur = nxt;
+    if (step == M - 1) {
+      ref.out_toks[acc] = preds[static_cast<size_t>(cur)];
+      ref.bonus_tok     = preds[static_cast<size_t>(cur)];
+    }
+  }
+  ref.n_accepted = acc;
+  return ref;
+}
+
+// =============================================================================
+// Test 4: #5 Tier A Zero-Materialization Online ZE (`0.000000 KL` Bit-Exact)
+//         + Single-Row Accepted-Path Fallback Isolation
+// =============================================================================
+void test_hyperlmhead_tier_a_zero_mat_ze() {
+  uint64_t rng = 0xA1B2C3D4E5F60718ULL;
+  constexpr int32_t V = 2048;
+  const uint64_t req_seed = 0x20261229BEEFCAFEULL;
+  const int32_t  pos0     = 512;
+
+  // 4a. Unfiltered ZE (T=0.8) & Greedy with exact ties (T=0.0) across M = 16, 32, 48, 64
+  const int32_t ms[] = {16, 32, 48, 64};
+  for (int32_t M : ms) {
+    std::vector<int32_t> t_tok, t_par, t_dep;
+    build_test_tree(M, rng, V, t_tok, t_par, t_dep);
+
+    std::vector<float> logits(static_cast<size_t>(M) * V, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t v = 0; v < V; ++v) {
+        logits[static_cast<size_t>(m) * V + static_cast<size_t>(v)] = rand_f32(rng, -6.0f, 2.0f);
+      }
+      // Boost primary child logit so tree accepts several levels deep
+      if (m < 8 && m + 1 < M && t_par[static_cast<size_t>(m + 1)] == m) {
+        logits[static_cast<size_t>(m) * V + static_cast<size_t>(t_tok[static_cast<size_t>(m + 1)])] = 9.5f;
+      }
+    }
+    // Inject exact tie on row 0 for greedy tie-break check
+    logits[42]  = 11.0f;
+    logits[142] = 11.0f;
+
+    auto eval_fn = [&](int32_t m, int32_t v) -> float {
+      return logits[static_cast<size_t>(m) * V + static_cast<size_t>(v)];
+    };
+
+    // Greedy T = 0.0f
+    {
+      const auto online = glimmer_hyperlmhead::run_tree64_online_ze_cpu(
+          M, V, t_tok.data(), t_par.data(), t_dep.data(),
+          /*temperature=*/0.0f, /*top_k=*/0, /*top_p=*/1.0f, /*min_p=*/0.0f,
+          req_seed, pos0, eval_fn, /*tile_v=*/64);
+      const auto ref = run_materialized_ref_tree64(
+          M, V, logits, t_tok, t_par, t_dep,
+          /*temperature=*/0.0f, /*top_k=*/0, /*top_p=*/1.0f, /*min_p=*/0.0f,
+          req_seed, pos0);
+      TEST_CHECK(online.n_accepted == ref.n_accepted);
+      TEST_CHECK(online.bonus_tok  == ref.bonus_tok);
+      TEST_CHECK(online.fallback_rows_executed == 0);
+      for (int32_t i = 0; i <= ref.n_accepted; ++i) {
+        TEST_CHECK(online.out_toks[i]         == ref.out_toks[i]);
+        TEST_CHECK(online.accepted_indices[i] == ref.accepted_indices[i]);
+      }
+    }
+
+    // Unfiltered ZE T = 0.85f
+    {
+      const auto online = glimmer_hyperlmhead::run_tree64_online_ze_cpu(
+          M, V, t_tok.data(), t_par.data(), t_dep.data(),
+          /*temperature=*/0.85f, /*top_k=*/0, /*top_p=*/1.0f, /*min_p=*/0.0f,
+          req_seed, pos0, eval_fn, /*tile_v=*/64);
+      const auto ref = run_materialized_ref_tree64(
+          M, V, logits, t_tok, t_par, t_dep,
+          /*temperature=*/0.85f, /*top_k=*/0, /*top_p=*/1.0f, /*min_p=*/0.0f,
+          req_seed, pos0);
+      TEST_CHECK(online.n_accepted == ref.n_accepted);
+      TEST_CHECK(online.bonus_tok  == ref.bonus_tok);
+      TEST_CHECK(online.fallback_rows_executed == 0);
+      for (int32_t i = 0; i <= ref.n_accepted; ++i) {
+        TEST_CHECK(online.out_toks[i]         == ref.out_toks[i]);
+        TEST_CHECK(online.accepted_indices[i] == ref.accepted_indices[i]);
+      }
+    }
+  }
+
+  // 4b. Filtered Top-64 Certification + Single-Row Fallback Isolation on M = 64!
+  {
+    constexpr int32_t M = 64;
+    std::vector<int32_t> t_tok, t_par, t_dep;
+    build_test_tree(M, rng, V, t_tok, t_par, t_dep);
+
+    std::vector<float> logits(static_cast<size_t>(M) * V, -12.0f);
+    // Make rows 0..4 sharp along spine 0->1->2->3->4->5 (easily certified inside Top-64!)
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t v = 0; v < 16; ++v) {
+        logits[static_cast<size_t>(m) * V + static_cast<size_t>(v)] = -1.0f - 0.1f * static_cast<float>(v);
+      }
+      if (m < 5) {
+        logits[static_cast<size_t>(m) * V + static_cast<size_t>(t_tok[static_cast<size_t>(m + 1)])] = 12.0f;
+      }
+    }
+    // Inject flat-entropy top_p tail (> 64 tokens needed) on 10 OFF-PATH leaves (rows 20..29)!
+    for (int32_t m = 20; m < 30; ++m) {
+      for (int32_t v = 0; v < 200; ++v) {
+        logits[static_cast<size_t>(m) * V + static_cast<size_t>(v)] = 0.0f;
+      }
+    }
+
+    auto eval_fn = [&](int32_t m, int32_t v) -> float {
+      return logits[static_cast<size_t>(m) * V + static_cast<size_t>(v)];
+    };
+
+    // Case 1: Only off-path leaves are flat-entropy -> 0 fallback rows executed, bit-exact!
+    {
+      const auto online = glimmer_hyperlmhead::run_tree64_online_ze_cpu(
+          M, V, t_tok.data(), t_par.data(), t_dep.data(),
+          /*temperature=*/1.0f, /*top_k=*/0, /*top_p=*/0.95f, /*min_p=*/0.0f,
+          req_seed, pos0, eval_fn, /*tile_v=*/64);
+      const auto ref = run_materialized_ref_tree64(
+          M, V, logits, t_tok, t_par, t_dep,
+          /*temperature=*/1.0f, /*top_k=*/0, /*top_p=*/0.95f, /*min_p=*/0.0f,
+          req_seed, pos0);
+      TEST_CHECK(online.n_accepted == ref.n_accepted);
+      TEST_CHECK(online.bonus_tok  == ref.bonus_tok);
+      TEST_CHECK(online.fallback_rows_executed == 0);
+      TEST_CHECK(online.offpath_uncertified == 10);
+      for (int32_t i = 0; i <= ref.n_accepted; ++i) {
+        TEST_CHECK(online.out_toks[i] == ref.out_toks[i]);
+      }
+    }
+
+    // Case 2: Make bonus row 5 (on accepted path!) flat-entropy (> 64 tokens needed) too!
+    // Must trigger EXACTLY 1 single-row fallback (never touching the 10 off-path rows!) and stay bit-exact!
+    for (int32_t v = 0; v < 250; ++v) {
+      logits[static_cast<size_t>(5) * V + static_cast<size_t>(v)] = 0.0f;
+    }
+    {
+      const auto online = glimmer_hyperlmhead::run_tree64_online_ze_cpu(
+          M, V, t_tok.data(), t_par.data(), t_dep.data(),
+          /*temperature=*/1.0f, /*top_k=*/0, /*top_p=*/0.95f, /*min_p=*/0.0f,
+          req_seed, pos0, eval_fn, /*tile_v=*/64);
+      const auto ref = run_materialized_ref_tree64(
+          M, V, logits, t_tok, t_par, t_dep,
+          /*temperature=*/1.0f, /*top_k=*/0, /*top_p=*/0.95f, /*min_p=*/0.0f,
+          req_seed, pos0);
+      TEST_CHECK(online.n_accepted == ref.n_accepted);
+      TEST_CHECK(online.bonus_tok  == ref.bonus_tok);
+      TEST_CHECK(online.fallback_rows_executed == 1);
+      TEST_CHECK(online.offpath_uncertified == 10);
+      for (int32_t i = 0; i <= ref.n_accepted; ++i) {
+        TEST_CHECK(online.out_toks[i] == ref.out_toks[i]);
+      }
+    }
+  }
+}
+
+// =============================================================================
+// Test 5: #5 Tier B (:8086) Ancestral Tree-Walk Fallback Isolation (`M_fb <= 2`)
+// =============================================================================
+void test_hyperlmhead_tier_b_ancestral_guard() {
+  uint64_t rng = 0x5566778899AABBCCULL;
+  constexpr int32_t M = 64;
+  constexpr int32_t V = 202048;
+
+  std::vector<int32_t> t_tok, t_par, t_dep;
+  build_test_tree(M, rng, V, t_tok, t_par, t_dep);
+
+  // Set shortlist argmax so spine 0 -> 1 -> ... -> 12 is accepted (12 accepts + bonus at node 12 => path_len = 13)
+  std::vector<int32_t> short_am(M, 99999);
+  std::vector<float>   short_m1(M, 10.0f);
+  std::vector<float>   short_m2(M, 7.0f);   // margin = 3.0 >= 0.50
+  std::vector<float>   short_lse(M, 10.1f); // exp(-0.1) ~= 0.90 >= 0.15
+  std::vector<uint8_t> child_oov(M, 0u);
+
+  for (int32_t i = 0; i < 12; ++i) {
+    short_am[static_cast<size_t>(i)] = t_tok[static_cast<size_t>(i + 1)];
+  }
+  short_am[12] = 77777;  // bonus token (no child matches -> stop walk at node 12)
+
+  // Corrupt ALL 51 off-path rejected leaves (rows 13..63) with tiny margin, low prob mass, and OOV child!
+  for (int32_t i = 13; i < M; ++i) {
+    short_m1[static_cast<size_t>(i)]  = 5.00f;
+    short_m2[static_cast<size_t>(i)]  = 4.99f;  // margin = 0.01 < 0.50!
+    short_lse[static_cast<size_t>(i)] = 12.0f;  // prob mass ~ 0.0009 < 0.15!
+    child_oov[static_cast<size_t>(i)] = 1u;
+  }
+
+  glimmer_hyperlmhead::TierBTreeGuardConfig cfg{};
+  cfg.margin_thresh    = 0.50f;
+  cfg.min_p1_active    = 0.15f;
+  cfg.max_compacted_fb = 2;
+
+  // Case A: All 51 off-path leaves uncertain, 0 on-path rows uncertain -> 0 fallbacks!
+  {
+    const auto g = glimmer_hyperlmhead::tierb_ancestral_tree_walk_guard(
+        M, t_tok.data(), t_par.data(),
+        short_am.data(), short_m1.data(), short_m2.data(), short_lse.data(), child_oov.data(), cfg);
+    TEST_CHECK(g.path_len == 13);
+    TEST_CHECK(g.fb_count == 0);
+    TEST_CHECK(!g.need_full_fallback);
+  }
+
+  // Case B: Make 2 on-path rows uncertain (row 4 low margin, row 12 OOV child) + 51 off-path uncertain
+  // -> Compacted M_fb == 2 <= 2, NO full 64-row fallback!
+  short_m2[4]  = 9.85f;  // margin = 0.15 < 0.50
+  child_oov[12] = 1u;
+  {
+    const auto g = glimmer_hyperlmhead::tierb_ancestral_tree_walk_guard(
+        M, t_tok.data(), t_par.data(),
+        short_am.data(), short_m1.data(), short_m2.data(), short_lse.data(), child_oov.data(), cfg);
+    TEST_CHECK(g.path_len == 13);
+    TEST_CHECK(g.fb_count == 2);
+    TEST_CHECK(g.fb_rows[0] == 4);
+    TEST_CHECK(g.fb_rows[1] == 12);
+    TEST_CHECK(!g.need_full_fallback);
+  }
+
+  // Case C: Make a 3rd on-path row (row 7) fail active-softmax mass check -> need_full_fallback == true
+  short_lse[7] = 15.0f;  // exp(10 - 15) = 0.0067 < 0.15
+  {
+    const auto g = glimmer_hyperlmhead::tierb_ancestral_tree_walk_guard(
+        M, t_tok.data(), t_par.data(),
+        short_am.data(), short_m1.data(), short_m2.data(), short_lse.data(), child_oov.data(), cfg);
+    TEST_CHECK(g.path_len == 13);
+    TEST_CHECK(g.fb_count == 3);
+    TEST_CHECK(g.need_full_fallback);
+  }
+}
+
+// =============================================================================
+// Test 6: #7 Hyper-Prefill `MultiQ-32` Exact Equivalence + `QSA-4M` Certified Bound
+// =============================================================================
+void test_hyperprefill_multiq32_and_qsa4m() {
+  uint64_t rng = 0x1122334455667788ULL;
+
+  // 6a. MultiQ-32 Global NoPE exact equivalence vs naive dense causal reference
+  constexpr int32_t Hq  = 32;
+  constexpr int32_t Hkv = 2;
+  constexpr int32_t G   = Hq / Hkv;
+  constexpr int32_t Hd  = 16;  // compact head_dim for fast ASan/UBSan runtime
+  const float scale     = 3.87f / std::sqrt(static_cast<float>(Hd));
+
+  const int32_t test_ms[]   = {1, 31, 32, 33, 64, 77};
+  const int32_t test_pos0[] = {0, 17, 128};
+
+  for (int32_t M : test_ms) {
+    for (int32_t pos0 : test_pos0) {
+      const int32_t total_kv = pos0 + M;
+      std::vector<float> q(static_cast<size_t>(M) * Hq * Hd);
+      std::vector<float> gate(static_cast<size_t>(M) * Hq * Hd);
+      std::vector<float> k(static_cast<size_t>(total_kv) * Hkv * Hd);
+      std::vector<float> v(static_cast<size_t>(total_kv) * Hkv * Hd);
+      for (float& x : q)    x = rand_f32(rng, -1.0f, 1.0f);
+      for (float& x : gate) x = rand_f32(rng, -2.0f, 2.0f);
+      for (float& x : k)    x = rand_f32(rng, -1.0f, 1.0f);
+      for (float& x : v)    x = rand_f32(rng, -1.0f, 1.0f);
+
+      for (int use_gate = 0; use_gate < 2; ++use_gate) {
+        std::vector<float> out_mq(static_cast<size_t>(M) * Hq * Hd, 0.0f);
+        std::vector<float> out_ref(static_cast<size_t>(M) * Hq * Hd, 0.0f);
+
+        glimmer_hyperprefill::multiq32_global_nope_attn_cpu(
+            q.data(), k.data(), v.data(),
+            use_gate ? gate.data() : nullptr,
+            out_mq.data(), M, pos0, Hq, Hkv, Hd, scale);
+
+        // Independent naive causal reference
+        for (int32_t t = 0; t < M; ++t) {
+          const int32_t k_lim = pos0 + t + 1;
+          for (int32_t h = 0; h < Hq; ++h) {
+            const int32_t hkv = h / G;
+            const float* qr = q.data() + (static_cast<size_t>(t) * Hq + static_cast<size_t>(h)) * Hd;
+            double m_val = -1.0e300;
+            std::vector<double> scores(static_cast<size_t>(k_lim));
+            for (int32_t j = 0; j < k_lim; ++j) {
+              const float* kr = k.data() + (static_cast<size_t>(j) * Hkv + static_cast<size_t>(hkv)) * Hd;
+              double dot = 0.0;
+              for (int32_t d = 0; d < Hd; ++d) dot += static_cast<double>(qr[d]) * static_cast<double>(kr[d]);
+              scores[static_cast<size_t>(j)] = dot * static_cast<double>(scale);
+              if (scores[static_cast<size_t>(j)] > m_val) m_val = scores[static_cast<size_t>(j)];
+            }
+            double l_val = 0.0;
+            std::vector<double> acc(Hd, 0.0);
+            for (int32_t j = 0; j < k_lim; ++j) {
+              const double p = std::exp(scores[static_cast<size_t>(j)] - m_val);
+              l_val += p;
+              const float* vr = v.data() + (static_cast<size_t>(j) * Hkv + static_cast<size_t>(hkv)) * Hd;
+              for (int32_t d = 0; d < Hd; ++d) acc[static_cast<size_t>(d)] += p * static_cast<double>(vr[d]);
+            }
+            float* dst = out_ref.data() + (static_cast<size_t>(t) * Hq + static_cast<size_t>(h)) * Hd;
+            const float* gr = use_gate ? (gate.data() + (static_cast<size_t>(t) * Hq + static_cast<size_t>(h)) * Hd) : nullptr;
+            for (int32_t d = 0; d < Hd; ++d) {
+              float val = static_cast<float>(acc[static_cast<size_t>(d)] / l_val);
+              if (gr != nullptr) val *= 1.0f / (1.0f + std::exp(-gr[d]));
+              dst[d] = val;
+            }
+          }
+        }
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < out_mq.size(); ++i) {
+          const float diff = std::fabs(out_mq[i] - out_ref[i]);
+          if (diff > max_diff) max_diff = diff;
+        }
+        TEST_CHECK(max_diff < 1.0e-5f);
+      }
+    }
+  }
+
+  // 6b. QSA-4M Certified Sparse Prefill: Sinks [0..256) + Local 4096 + Tail-Mass <= 0.01!
+  {
+    constexpr int32_t pos0_qsa = 12288;  // 192 blocks of 64 tokens
+    constexpr int32_t n_blocks = pos0_qsa / glimmer_hyperprefill::kQsaBlockSize;
+    constexpr int32_t n_q      = 32;
+    constexpr int32_t qsa_hd   = 32;
+    const float qsa_scale      = 3.87f / std::sqrt(static_cast<float>(qsa_hd));
+
+    std::vector<float> k_hist(static_cast<size_t>(pos0_qsa) * qsa_hd, 0.0f);
+    std::vector<float> q_tile(static_cast<size_t>(n_q) * qsa_hd, 0.0f);
+
+    // Query tile tightly clustered around direction e_0 with small jitter
+    for (int32_t i = 0; i < n_q; ++i) {
+      q_tile[static_cast<size_t>(i) * qsa_hd + 0] = 3.5f + rand_f32(rng, -0.05f, 0.05f);
+      for (int32_t d = 1; d < qsa_hd; ++d) {
+        q_tile[static_cast<size_t>(i) * qsa_hd + static_cast<size_t>(d)] = rand_f32(rng, -0.02f, 0.02f);
+      }
+    }
+
+    // Distant distractor blocks point along -e_0 / orthogonal with tight radius;
+    // Needle blocks c=25 & c=80 point strongly along +e_0!
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      const bool is_needle = (c == 25 || c == 80);
+      for (int32_t t = 0; t < glimmer_hyperprefill::kQsaBlockSize; ++t) {
+        const int32_t tok = c * glimmer_hyperprefill::kQsaBlockSize + t;
+        float* kr = k_hist.data() + static_cast<size_t>(tok) * qsa_hd;
+        kr[0] = is_needle ? (4.5f + rand_f32(rng, -0.05f, 0.05f))
+                          : (-2.5f + rand_f32(rng, -0.05f, 0.05f));
+        for (int32_t d = 1; d < qsa_hd; ++d) {
+          kr[d] = rand_f32(rng, -0.03f, 0.03f);
+        }
+      }
+    }
+
+    // Seal all 192 blocks and verify Cauchy-Schwarz upper bound holds for EVERY (q, block)!
+    std::vector<glimmer_hyperprefill::Block64CentroidRadiusF32> metas(static_cast<size_t>(n_blocks));
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      metas[static_cast<size_t>(c)] = glimmer_hyperprefill::seal_block64_meta_f32(
+          k_hist.data() + static_cast<size_t>(c * glimmer_hyperprefill::kQsaBlockSize) * qsa_hd,
+          /*block_idx=*/c, /*valid_tokens=*/glimmer_hyperprefill::kQsaBlockSize, /*head_dim=*/qsa_hd);
+    }
+    const auto q_geom = glimmer_hyperprefill::compute_query_tile_geometry_f32(q_tile.data(), n_q, qsa_hd);
+    for (int32_t c = 0; c < n_blocks; ++c) {
+      const double ub = glimmer_hyperprefill::compute_block_logit_upper_bound(
+          q_geom, metas[static_cast<size_t>(c)], qsa_scale, qsa_hd);
+      double exact_max = -1.0e30;
+      for (int32_t i = 0; i < n_q; ++i) {
+        const float* qr = q_tile.data() + static_cast<size_t>(i) * qsa_hd;
+        for (int32_t t = 0; t < glimmer_hyperprefill::kQsaBlockSize; ++t) {
+          const float* kr = k_hist.data() + static_cast<size_t>(c * glimmer_hyperprefill::kQsaBlockSize + t) * qsa_hd;
+          double dot = 0.0;
+          for (int32_t d = 0; d < qsa_hd; ++d) dot += static_cast<double>(qr[d]) * static_cast<double>(kr[d]);
+          const double sc = dot * static_cast<double>(qsa_scale);
+          if (sc > exact_max) exact_max = sc;
+        }
+      }
+      TEST_CHECK(ub + 1.0e-4 >= exact_max);
+    }
+
+    // Run certified QSA-4M selector with epsilon_attn = 0.01
+    const auto sel = glimmer_hyperprefill::select_qsa4m_certified_blocks_cpu(
+        q_tile.data(), n_q, k_hist.data(), metas.data(), n_blocks, pos0_qsa, qsa_hd, qsa_scale,
+        glimmer_hyperprefill::kQsaDefaultEpsAttn);
+
+    std::vector<int32_t> sorted_sel = sel.selected_blocks;
+    std::sort(sorted_sel.begin(), sorted_sel.end());
+    auto is_selected = [&](int32_t cid) -> bool {
+      return std::binary_search(sorted_sel.begin(), sorted_sel.end(), cid);
+    };
+
+    // Exact sinks [0..256) (blocks 0..3) ALWAYS kept!
+    for (int32_t c = 0; c < 4; ++c) TEST_CHECK(is_selected(c));
+    // Exact local 4096 tokens (blocks 128..191) ALWAYS kept!
+    for (int32_t c = 128; c < 192; ++c) TEST_CHECK(is_selected(c));
+    // Both sharp distant needle blocks (25 and 80) MUST be selected!
+    TEST_CHECK(is_selected(25));
+    TEST_CHECK(is_selected(80));
+    // Distant distractor blocks pruned!
+    TEST_CHECK(sel.pruned_blocks >= 100);
+    // Certified tail-mass upper bound AND actual omitted tail mass <= epsilon_attn (0.01)!
+    TEST_CHECK(sel.certified_tail_ub <= static_cast<double>(glimmer_hyperprefill::kQsaDefaultEpsAttn));
+    TEST_CHECK(sel.actual_tail_mass  <= sel.certified_tail_ub + 1.0e-12);
+    TEST_CHECK(sel.actual_tail_mass  <= static_cast<double>(glimmer_hyperprefill::kQsaDefaultEpsAttn));
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_wave9_and_hyperflash_policy();
+  test_shared_sam_sentinel_and_capacity();
+  test_warppda_m64_bounds();
+  test_hyperlmhead_tier_a_zero_mat_ze();
+  test_hyperlmhead_tier_b_ancestral_guard();
+  test_hyperprefill_multiq32_and_qsa4m();
+
+  std::printf("[test_glimmer_hyper_suite] checks=%d failed=%d\n", g_tests_run, g_tests_failed);
+  return (g_tests_failed == 0) ? 0 : 1;
+}

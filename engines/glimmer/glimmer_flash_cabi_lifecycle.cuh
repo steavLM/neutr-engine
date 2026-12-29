@@ -471,6 +471,7 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         !alloc_sc(h->d_pos_ids_batch, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)) ||
         !alloc_sc(h->d_batch_sample_descs, static_cast<size_t>(kBatchLogitsRows) * sizeof(BatchRowSampleDesc)) ||
         !alloc_sc(h->d_emitted_masked, static_cast<size_t>(glimmer::kSpecTree64Nodes) * sizeof(int32_t)) ||
+        !alloc_sc(h->d_sam_seed_stage, static_cast<size_t>(glimmer_hf_policy::kSamSeedStageTokens) * sizeof(int32_t)) ||
         !alloc_sc(h->d_slot_last_hidden, static_cast<size_t>(h->max_slots) * kHidden * sizeof(__nv_bfloat16)) ||
         !alloc_sc(h->d_tok_ids, M_ch * sizeof(int32_t)) ||
         !alloc_sc(h->d_h, M_ch * kHidden * sizeof(__nv_bfloat16)) ||
@@ -530,6 +531,12 @@ GLIMMER_API GlimmerHandle* glimmer_create(
         h->lm0kl_warppda.destroy();
       }
     }
+    if (h->runtime_cfg.hyperlmhead_zero_mat || h->runtime_cfg.hyperlmhead_tierb) {
+      if (h->hyperlm_ws.init(kHidden, dev_prof.num_sms) != cudaSuccess) {
+        (void)cudaGetLastError();
+        h->hyperlm_ws.destroy();
+      }
+    }
 
   }
 
@@ -546,9 +553,37 @@ GLIMMER_API GlimmerHandle* glimmer_create(
     scfg.max_draft_k    = 15;
     scfg.min_hit_bypass = 6;
     scfg.min_match_len  = 4;
-    if (h->sam_pool.init(h->max_slots + 1, scfg, h->stream) == cudaSuccess) {
-      h->sam_ready       = true;
-      h->sam_shared_slot = h->max_slots;
+    if (h->sam_pool.init(h->max_slots + 1, scfg, h->stream, h->max_slots) == cudaSuccess) {
+      h->sam_ready         = true;
+      h->sam_shared_slot   = h->max_slots;
+      h->sam_shared_seeded = false;
+    }
+    // Event-guarded 4-slot host-pinned bounce ring (128 KiB host, 0 B VRAM) so
+    // glimmer_sam_seed is 100% lifetime-safe for pinned C ABI callers with zero stream sync!
+    if (cudaHostAlloc(
+            &h->h_sam_seed_pinned,
+            static_cast<size_t>(glimmer_hf_policy::kSamSeedPinnedRingSlots) *
+                static_cast<size_t>(glimmer_hf_policy::kSamSeedStageTokens) * sizeof(int32_t),
+            cudaHostAllocDefault) == cudaSuccess) {
+      bool ev_ok = true;
+      for (int32_t i = 0; i < glimmer_hf_policy::kSamSeedPinnedRingSlots; ++i) {
+        h->sam_seed_ring_armed[i] = false;
+        if (cudaEventCreateWithFlags(&h->ev_sam_seed_h2d[i], cudaEventDisableTiming) != cudaSuccess) {
+          ev_ok = false;
+          break;
+        }
+      }
+      if (!ev_ok) {
+        for (int32_t i = 0; i < glimmer_hf_policy::kSamSeedPinnedRingSlots; ++i) {
+          if (h->ev_sam_seed_h2d[i]) { (void)cudaEventDestroy(h->ev_sam_seed_h2d[i]); h->ev_sam_seed_h2d[i] = nullptr; }
+        }
+        (void)cudaFreeHost(h->h_sam_seed_pinned);
+        h->h_sam_seed_pinned = nullptr;
+        (void)cudaGetLastError();
+      }
+    } else {
+      h->h_sam_seed_pinned = nullptr;
+      (void)cudaGetLastError();
     }
   }
 
@@ -1020,6 +1055,7 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
         !alloc_sc(h->d_pos_ids_batch, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)) ||
         !alloc_sc(h->d_batch_sample_descs, static_cast<size_t>(kBatchLogitsRows) * sizeof(BatchRowSampleDesc)) ||
         !alloc_sc(h->d_emitted_masked, static_cast<size_t>(glimmer::kSpecTree64Nodes) * sizeof(int32_t)) ||
+        !alloc_sc(h->d_sam_seed_stage, static_cast<size_t>(glimmer_hf_policy::kSamSeedStageTokens) * sizeof(int32_t)) ||
         !alloc_sc(h->d_slot_last_hidden, static_cast<size_t>(h->max_slots) * kHidden * sizeof(__nv_bfloat16)) ||
         !alloc_sc(h->d_tok_ids, M_ch * sizeof(int32_t)) ||
         !alloc_sc(h->d_h, M_ch * kHidden * sizeof(__nv_bfloat16)) ||
@@ -1061,9 +1097,37 @@ GLIMMER_API GlimmerHandle* glimmer_create_tp(
     scfg.max_draft_k    = 15;
     scfg.min_hit_bypass = 6;
     scfg.min_match_len  = 4;
-    if (h->sam_pool.init(h->max_slots + 1, scfg, h->stream) == cudaSuccess) {
-      h->sam_ready       = true;
-      h->sam_shared_slot = h->max_slots;
+    if (h->sam_pool.init(h->max_slots + 1, scfg, h->stream, h->max_slots) == cudaSuccess) {
+      h->sam_ready         = true;
+      h->sam_shared_slot   = h->max_slots;
+      h->sam_shared_seeded = false;
+    }
+    // Event-guarded 4-slot host-pinned bounce ring (128 KiB host, 0 B VRAM) so
+    // glimmer_sam_seed is 100% lifetime-safe for pinned C ABI callers with zero stream sync!
+    if (cudaHostAlloc(
+            &h->h_sam_seed_pinned,
+            static_cast<size_t>(glimmer_hf_policy::kSamSeedPinnedRingSlots) *
+                static_cast<size_t>(glimmer_hf_policy::kSamSeedStageTokens) * sizeof(int32_t),
+            cudaHostAllocDefault) == cudaSuccess) {
+      bool ev_ok = true;
+      for (int32_t i = 0; i < glimmer_hf_policy::kSamSeedPinnedRingSlots; ++i) {
+        h->sam_seed_ring_armed[i] = false;
+        if (cudaEventCreateWithFlags(&h->ev_sam_seed_h2d[i], cudaEventDisableTiming) != cudaSuccess) {
+          ev_ok = false;
+          break;
+        }
+      }
+      if (!ev_ok) {
+        for (int32_t i = 0; i < glimmer_hf_policy::kSamSeedPinnedRingSlots; ++i) {
+          if (h->ev_sam_seed_h2d[i]) { (void)cudaEventDestroy(h->ev_sam_seed_h2d[i]); h->ev_sam_seed_h2d[i] = nullptr; }
+        }
+        (void)cudaFreeHost(h->h_sam_seed_pinned);
+        h->h_sam_seed_pinned = nullptr;
+        (void)cudaGetLastError();
+      }
+    } else {
+      h->h_sam_seed_pinned = nullptr;
+      (void)cudaGetLastError();
     }
   }
 
@@ -1249,11 +1313,15 @@ GLIMMER_API int32_t glimmer_slot_reset(GlimmerHandle* h, int32_t slot_id) {
     h->slot_last_argmax_tok[static_cast<size_t>(slot_id)] = -1;
   }
   if (h->sleep_level > 0) {
-    if (slot_id == 0) h->ar_tap_count = 0;
+    if (slot_id == 0) {
+      h->ar_tap_count      = 0;
+      h->sam_shared_seeded = false;
+    }
     return GLIMMER_OK;
   }
   if (slot_id == 0) {
-    h->ar_tap_count = 0;
+    h->ar_tap_count      = 0;
+    h->sam_shared_seeded = false;
     if (h->spec_state.calib.view.d_tau_depth != nullptr) {
       (void)h->spec_state.calib.reset(h->stream);
     }

@@ -46,6 +46,7 @@
 #include <cstring>
 
 #include "glimmer_device_profile.cuh"
+#include "glimmer_hyperflash_policy.h"
 #include "strata_glimmer_cascade_df2.cuh"
 
 #if defined(__CUDACC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
@@ -70,7 +71,7 @@ static constexpr int32_t kTree16Nodes            = 16;
 static constexpr int32_t kTree32Nodes            = 32;
 static constexpr int32_t kTree48Nodes            = 48;
 static constexpr int32_t kTree64Nodes            = 64;
-static constexpr int32_t kMaxFront               = 192;  // Best-first frontier capacity
+static constexpr int32_t kMaxFront               = 96;   // Best-first frontier capacity (sized to 96 for SMEM/reg efficiency)
 static constexpr int32_t kVerifySplitMax         = 8;
 static constexpr int32_t kSamMaxExtTokens        = 48;   // 1 anchor + 15 Hop-1 + 48 SAM = 64 nodes
 static constexpr int32_t kSamBypassMaxTokens     = 63;   // 1 anchor + 63 SAM = 64 nodes (0 ms draft!)
@@ -133,34 +134,35 @@ __host__ __device__ __forceinline__ int32_t mode_num_dflash_hops(int32_t mode_in
 // =============================================================================
 
 struct alignas(16) HyperFlashLatencyModel {
-  float t_flash_ms = 7.0f;   // 5L DFlash-2 K=15 draft (GB10 measured ~7.0 ms)
-  float t_ver16_ms = 55.4f;  // 52L Target TMA48 M=16 verify
-  float t_ver32_ms = 65.0f;  // 52L Target TMA48 M=32 verify
-  float t_ver48_ms = 70.0f;  // 52L Target TMA48 M=48 verify
-  float t_ver64_ms = 75.0f;  // 52L Target TMA48 M=64 verify
-  float ema_alpha  = 0.10f;  // Online device-side EMA smoothing factor
-  float pad0       = 0.0f;
-  float pad1       = 0.0f;
+  float    t_flash_ms = 7.0f;   // 5L DFlash-2 K=15 draft (GB10 measured ~7.0 ms)
+  float    t_ver16_ms = 55.4f;  // 52L Target TMA48 M=16 verify
+  float    t_ver32_ms = 65.0f;  // 52L Target TMA48 M=32 verify
+  float    t_ver48_ms = 70.0f;  // 52L Target TMA48 M=48 verify
+  float    t_ver64_ms = 75.0f;  // 52L Target TMA48 M=64 verify
+  float    ema_alpha  = 0.10f;  // Online device-side EMA smoothing factor
+  uint32_t obs_mask   = 0u;     // Bitmask of real observed latencies (0 = unmeasured, do not shadow cfg)
+  uint32_t mode_tag   = 0u;     // Sampling/tier regime tag (0=greedy, 1=ZE)
 };
 static_assert(sizeof(HyperFlashLatencyModel) == 32, "HyperFlashLatencyModel must be 32 bytes");
 
 struct HyperFlashGateConfig {
-  float   t_flash_ms          = 7.0f;   // Fallback / initial 5L DFlash-2 latency (ms)
-  float   t_ver16_ms          = 55.4f;  // Fallback / initial 52L M=16 verify (ms)
-  float   t_ver32_ms          = 65.0f;  // Fallback / initial 52L M=32 verify (ms)
-  float   t_ver48_ms          = 70.0f;  // Fallback / initial 52L M=48 verify (ms)
-  float   t_ver64_ms          = 75.0f;  // Fallback / initial 52L M=64 verify (ms)
-  float   hysteresis_margin   = 0.02f;  // Relative VoI uplift margin (prevents thrash)
-  float   min_p_tail          = 0.75f;  // Tail confidence floor (protects against tail cliffs)
-  float   min_e1              = 4.0f;   // Minimum Hop-1 expected emitted tokens (E[AL_1] + 1)
-  int32_t max_hops            = 4;      // Configured GLIMMER_HYPERFLASH_MAX_HOPS in [1..4]
-  int32_t sam32_min_match_len = 12;     // SAM suffix threshold for M32_SAM_EXTEND
-  int32_t sam64_min_match_len = 24;     // SAM suffix threshold for M64_SAM_EXTEND
-  float   sam_accept_prior    = 0.95f;  // Prior per-token acceptance on SAM suffix
-  int32_t hop_k               = 15;     // Draft positions per hop (<= 15)
-  int32_t tail_window         = 1;      // 1 = exact p_top1[K-1]; >1 = trailing geomean
-  float   temperature         = 1.0f;   // Used only if inputs_are_logits == true
-  bool    inputs_are_logits   = false;  // false: [p_top1, p_top2]; true: [logit1, logit2]
+  float    t_flash_ms          = 7.0f;   // Fallback / initial 5L DFlash-2 latency (ms)
+  float    t_ver16_ms          = 55.4f;  // Fallback / initial 52L M=16 verify (ms)
+  float    t_ver32_ms          = 65.0f;  // Fallback / initial 52L M=32 verify (ms)
+  float    t_ver48_ms          = 70.0f;  // Fallback / initial 52L M=48 verify (ms)
+  float    t_ver64_ms          = 75.0f;  // Fallback / initial 52L M=64 verify (ms)
+  float    hysteresis_margin   = 0.02f;  // Relative VoI uplift margin (prevents thrash)
+  float    min_p_tail          = 0.75f;  // Tail confidence floor (protects against tail cliffs)
+  float    min_e1              = 4.0f;   // Minimum Hop-1 expected emitted tokens (E[AL_1] + 1)
+  int32_t  max_hops            = 4;      // Configured GLIMMER_HYPERFLASH_MAX_HOPS in [1..4]
+  int32_t  sam32_min_match_len = 12;     // SAM suffix threshold for M32_SAM_EXTEND
+  int32_t  sam64_min_match_len = 24;     // SAM suffix threshold for M64_SAM_EXTEND
+  float    sam_accept_prior    = 0.95f;  // Prior per-token acceptance on SAM suffix
+  int32_t  hop_k               = 15;     // Draft positions per hop (<= 15)
+  int32_t  tail_window         = 1;      // 1 = exact p_top1[K-1]; >1 = trailing geomean
+  float    temperature         = 1.0f;   // Used only if inputs_are_logits == true
+  bool     inputs_are_logits   = false;  // false: [p_top1, p_top2]; true: [logit1, logit2]
+  uint32_t latency_mode_tag    = 0u;     // Expected mode_tag for d_live_lat (0=greedy, 1=ZE)
 };
 
 // Persistent per-sequence device state carried cleanly across hops h = 1 -> 2 -> 3
@@ -199,18 +201,77 @@ void k_glimmer_hyperflash_telemetry_update(
     const float keep  = 1.0f - alpha;
     if (obs_flash_ms > 0.05f && obs_flash_ms < 500.0f) {
       d_lat->t_flash_ms = fmaf(keep, d_lat->t_flash_ms, alpha * obs_flash_ms);
+      d_lat->obs_mask |= glimmer_hf_policy::kLatObsFlashBit;
     }
     if (obs_ver16_ms > 0.5f && obs_ver16_ms < 5000.0f) {
       d_lat->t_ver16_ms = fmaf(keep, d_lat->t_ver16_ms, alpha * obs_ver16_ms);
+      d_lat->obs_mask |= glimmer_hf_policy::kLatObsVer16Bit;
     }
     if (obs_ver32_ms > 0.5f && obs_ver32_ms < 5000.0f) {
       d_lat->t_ver32_ms = fmaf(keep, d_lat->t_ver32_ms, alpha * obs_ver32_ms);
+      d_lat->obs_mask |= glimmer_hf_policy::kLatObsVer32Bit;
     }
     if (obs_ver48_ms > 0.5f && obs_ver48_ms < 5000.0f) {
       d_lat->t_ver48_ms = fmaf(keep, d_lat->t_ver48_ms, alpha * obs_ver48_ms);
+      d_lat->obs_mask |= glimmer_hf_policy::kLatObsVer48Bit;
     }
     if (obs_ver64_ms > 0.5f && obs_ver64_ms < 5000.0f) {
       d_lat->t_ver64_ms = fmaf(keep, d_lat->t_ver64_ms, alpha * obs_ver64_ms);
+      d_lat->obs_mask |= glimmer_hf_policy::kLatObsVer64Bit;
+    }
+  }
+}
+
+// Device-side `%globaltimer` nanosecond stamp for Hyper-Flash telemetry (0B spills, Graph safe).
+// Slot layout: d_ts[0] = hop1 draft start, d_ts[1] = hop1 draft end, d_ts[2] = verify start.
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_record_ts(uint64_t* __restrict__ d_ts, int32_t slot_idx) {
+  if (blockIdx.x == 0 && threadIdx.x == 0 && d_ts != nullptr && slot_idx >= 0 && slot_idx < 3) {
+    d_ts[slot_idx] = glimmer_cascade::cascade_read_globaltimer_ns();
+  }
+}
+
+// Device-side `%globaltimer` delta EMA updater wired directly into Hyper-Flash verify paths.
+__global__ __launch_bounds__(32)
+void k_glimmer_hyperflash_telemetry_update_from_ts(
+    HyperFlashLatencyModel* __restrict__ d_lat,
+    const uint64_t*         __restrict__ d_ts,
+    const int32_t*          __restrict__ d_bypass_flag,
+    int32_t                              m_verify,
+    uint32_t                             mode_tag) {
+  if (blockIdx.x != 0 || threadIdx.x != 0 || d_lat == nullptr || d_ts == nullptr) return;
+  const uint64_t t_end = glimmer_cascade::cascade_read_globaltimer_ns();
+  if (t_end == 0ULL) return;
+  if (d_lat->mode_tag != mode_tag) {
+    d_lat->obs_mask = 0u;
+    d_lat->mode_tag = mode_tag;
+  }
+  const float alpha    = fminf(fmaxf(d_lat->ema_alpha, 1.0e-3f), 0.5f);
+  const bool  bypassed = (d_bypass_flag != nullptr && __ldg(d_bypass_flag) != 0);
+  if (!bypassed && d_ts[0] > 0ULL && d_ts[1] > d_ts[0]) {
+    const float obs_flash = static_cast<float>(d_ts[1] - d_ts[0]) * 1.0e-6f;
+    glimmer_hf_policy::update_single_lat_ema(
+        d_lat->t_flash_ms, d_lat->obs_mask, glimmer_hf_policy::kLatObsFlashBit,
+        obs_flash, 0.05f, 500.0f, alpha);
+  }
+  if (d_ts[2] > 0ULL && t_end > d_ts[2]) {
+    const float ver_ms = static_cast<float>(t_end - d_ts[2]) * 1.0e-6f;
+    if (m_verify <= kTree16Nodes) {
+      glimmer_hf_policy::update_single_lat_ema(
+          d_lat->t_ver16_ms, d_lat->obs_mask, glimmer_hf_policy::kLatObsVer16Bit,
+          ver_ms, 0.5f, 5000.0f, alpha);
+    } else if (m_verify <= kTree32Nodes) {
+      glimmer_hf_policy::update_single_lat_ema(
+          d_lat->t_ver32_ms, d_lat->obs_mask, glimmer_hf_policy::kLatObsVer32Bit,
+          ver_ms, 0.5f, 5000.0f, alpha);
+    } else if (m_verify <= kTree48Nodes) {
+      glimmer_hf_policy::update_single_lat_ema(
+          d_lat->t_ver48_ms, d_lat->obs_mask, glimmer_hf_policy::kLatObsVer48Bit,
+          ver_ms, 0.5f, 5000.0f, alpha);
+    } else {
+      glimmer_hf_policy::update_single_lat_ema(
+          d_lat->t_ver64_ms, d_lat->obs_mask, glimmer_hf_policy::kLatObsVer64Bit,
+          ver_ms, 0.5f, 5000.0f, alpha);
     }
   }
 }
@@ -349,11 +410,24 @@ void k_glimmer_hyperflash_gate_eval(
     }
     const float delta_al_next = s_tail * p_tail * g_sum;
 
-    const float t_flash = (d_live_lat != nullptr) ? d_live_lat->t_flash_ms : cfg.t_flash_ms;
-    const float t_ver16 = (d_live_lat != nullptr) ? d_live_lat->t_ver16_ms : cfg.t_ver16_ms;
-    const float t_ver32 = (d_live_lat != nullptr) ? d_live_lat->t_ver32_ms : cfg.t_ver32_ms;
-    const float t_ver48 = (d_live_lat != nullptr) ? d_live_lat->t_ver48_ms : cfg.t_ver48_ms;
-    const float t_ver64 = (d_live_lat != nullptr) ? d_live_lat->t_ver64_ms : cfg.t_ver64_ms;
+    const bool     has_live   = (d_live_lat != nullptr);
+    const uint32_t live_mask  = has_live ? d_live_lat->obs_mask   : 0u;
+    const uint32_t live_tag   = has_live ? d_live_lat->mode_tag   : cfg.latency_mode_tag;
+    const float    l_flash    = has_live ? d_live_lat->t_flash_ms : cfg.t_flash_ms;
+    const float    l_ver16    = has_live ? d_live_lat->t_ver16_ms : cfg.t_ver16_ms;
+    const float    l_ver32    = has_live ? d_live_lat->t_ver32_ms : cfg.t_ver32_ms;
+    const float    l_ver48    = has_live ? d_live_lat->t_ver48_ms : cfg.t_ver48_ms;
+    const float    l_ver64    = has_live ? d_live_lat->t_ver64_ms : cfg.t_ver64_ms;
+    const glimmer_hf_policy::EffectiveHyperFlashLatencies eff_lat =
+        glimmer_hf_policy::resolve_hyperflash_latencies(
+            has_live, live_mask, live_tag, cfg.latency_mode_tag,
+            l_flash, l_ver16, l_ver32, l_ver48, l_ver64,
+            cfg.t_flash_ms, cfg.t_ver16_ms, cfg.t_ver32_ms, cfg.t_ver48_ms, cfg.t_ver64_ms);
+    const float t_flash = eff_lat.t_flash_ms;
+    const float t_ver16 = eff_lat.t_ver16_ms;
+    const float t_ver32 = eff_lat.t_ver32_ms;
+    const float t_ver48 = eff_lat.t_ver48_ms;
+    const float t_ver64 = eff_lat.t_ver64_ms;
 
     // Select T_verify(M_h) and T_verify(M_{h+1}) without stack arrays (0B spills!)
     const float t_ver_cur  = (h == 1) ? t_ver16 : ((h == 2) ? t_ver32 : t_ver48);
@@ -945,18 +1019,62 @@ void k_glimmer_build_hyperflash_tree64(
 
       if (is_dup_in_tree64(par_nid, best_id)) continue;
 
+      // Frontier insertion with slot recycling + min-priority eviction (prevents Hop-4
+      // depth 49..60 truncation when kMaxFront == 96 fills during M64_4HOP / ZE / PASTree!)
+      static_assert(kMaxFront == 96, "3-pass ballot recycle requires kMaxFront == 96");
+      int32_t dst_fi = -1;
       if (f_cnt < kMaxFront) {
-        if (lane == 0) {
-          s_f_prio[f_cnt]  = best_p;
-          s_f_logp[f_cnt]  = best_jlp;
-          s_f_tok[f_cnt]   = best_id;
-          s_f_par[f_cnt]   = par_nid;
-          s_f_dep[f_cnt]   = child_dep;
-          s_f_cidx[f_cnt]  = static_cast<int8_t>(best_c);
-          const bool is_p1 = par_is_primary && (best_id == prim_tok);
-          s_f_flags[f_cnt] = is_p1 ? 2u : 0u;
-        }
+        dst_fi = f_cnt;
         ++f_cnt;
+      } else {
+        // 1. Reuse any already-popped slot (`(s_f_flags[fi] & 1u) != 0u`) via 3x warp ballot
+        const uint32_t u0 = __ballot_sync(0xFFFFFFFFu, (s_f_flags[lane]      & 1u) != 0u);
+        const uint32_t u1 = __ballot_sync(0xFFFFFFFFu, (s_f_flags[lane + 32] & 1u) != 0u);
+        const uint32_t u2 = __ballot_sync(0xFFFFFFFFu, (s_f_flags[lane + 64] & 1u) != 0u);
+        if (u0 != 0u)      dst_fi = __ffs(u0) - 1;
+        else if (u1 != 0u) dst_fi = 32 + (__ffs(u1) - 1);
+        else if (u2 != 0u) dst_fi = 64 + (__ffs(u2) - 1);
+        else {
+          // 2. All 96 slots live & unvisited: warp-reduce minimum-priority slot `worst_fi`,
+          //    evict and overwrite whenever `best_p > s_f_prio[worst_fi]`!
+          float   worst_p  = FLT_MAX;
+          int32_t worst_fi = -1;
+          #pragma unroll
+          for (int32_t slot = 0; slot < (kMaxFront >> 5); ++slot) {
+            const int32_t fi = (slot << 5) + lane;
+            const float   p  = s_f_prio[fi];
+            if (p < worst_p || (p == worst_p && fi > worst_fi)) {
+              worst_p  = p;
+              worst_fi = fi;
+            }
+          }
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            const float   op  = __shfl_xor_sync(0xFFFFFFFFu, worst_p,  off);
+            const int32_t ofi = __shfl_xor_sync(0xFFFFFFFFu, worst_fi, off);
+            if (op < worst_p || (op == worst_p && ofi > worst_fi)) {
+              worst_p  = op;
+              worst_fi = ofi;
+            }
+          }
+          if (worst_fi >= 0 && best_p > worst_p) {
+            dst_fi = worst_fi;
+          }
+        }
+      }
+
+      if (dst_fi >= 0) {
+        if (lane == 0) {
+          s_f_prio[dst_fi]  = best_p;
+          s_f_logp[dst_fi]  = best_jlp;
+          s_f_tok[dst_fi]   = best_id;
+          s_f_par[dst_fi]   = par_nid;
+          s_f_dep[dst_fi]   = child_dep;
+          s_f_cidx[dst_fi]  = static_cast<int8_t>(best_c);
+          const bool is_p1  = par_is_primary && (best_id == prim_tok);
+          s_f_flags[dst_fi] = is_p1 ? 2u : 0u;
+        }
+        __syncwarp();
       }
     }
     __syncwarp();
@@ -1710,6 +1828,28 @@ inline cudaError_t launch_hyperflash_telemetry_update(
   if (!d_lat) return cudaSuccess;
   k_glimmer_hyperflash_telemetry_update<<<1u, 32u, 0, stream>>>(
       d_lat, obs_flash_ms, obs_ver16_ms, obs_ver32_ms, obs_ver48_ms, obs_ver64_ms);
+  return cudaGetLastError();
+}
+
+inline cudaError_t launch_hyperflash_record_ts(
+    uint64_t* d_ts,
+    int32_t slot_idx,
+    cudaStream_t stream = nullptr) {
+  if (!d_ts) return cudaSuccess;
+  k_glimmer_hyperflash_record_ts<<<1u, 32u, 0, stream>>>(d_ts, slot_idx);
+  return cudaGetLastError();
+}
+
+inline cudaError_t launch_hyperflash_telemetry_update_from_ts(
+    HyperFlashLatencyModel* d_lat,
+    const uint64_t* d_ts,
+    const int32_t* d_bypass_flag,
+    int32_t m_verify,
+    uint32_t mode_tag,
+    cudaStream_t stream = nullptr) {
+  if (!d_lat || !d_ts) return cudaSuccess;
+  k_glimmer_hyperflash_telemetry_update_from_ts<<<1u, 32u, 0, stream>>>(
+      d_lat, d_ts, d_bypass_flag, m_verify, mode_tag);
   return cudaGetLastError();
 }
 

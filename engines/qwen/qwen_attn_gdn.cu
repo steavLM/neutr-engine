@@ -4296,6 +4296,8 @@ void k_gdn_recurrence_batch_seqs(
   }
 }
 
+static constexpr int32_t kGdnMaxPendS = 32;  // Hyper-MoE Mode A: covers M=16/24/32 verify bursts with 0 GDN rollback launches
+
 __global__ __launch_bounds__(128)
 void k_gdn_recurrence_rollback_batch_seqs(
     const float* __restrict__ ver_qkv_act, const float* __restrict__ ver_beta, const float* __restrict__ ver_alpha,
@@ -4339,7 +4341,7 @@ void k_gdn_recurrence_rollback_batch_seqs(
   float s_reg[32];
   #pragma unroll
   for (int r = 0; r < 32; ++r) s_reg[r] = __bfloat162float(__ldg(S_bak + (r0 + r) * dv));
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
 
@@ -4588,7 +4590,7 @@ void k_gdn_recurrence_rollback_batch_seqs_v4(
     const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
     s0[r] = f01.x; s1[r] = f01.y; s2[r] = f23.x; s3[r] = f23.y;
   }
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
 
@@ -4658,7 +4660,6 @@ void k_gdn_recurrence_rollback_batch_seqs_v4(
 // V14.4 2-Way dv-Split Batched-Seqs GDN Recurrence & Bit-Exact Rollback (dk=128, dv=128!)
 // Grid: dim3(Hv, 2, B) -> 96 CTAs at B=1 (2 CTAs/SM), 384 CTAs at B=4 (8 CTAs/SM), HALF registers (s0[16], s1[16]), 0 spills!
 // 100% bit-for-bit identical to k_gdn_recurrence_batch_seqs_v4 (same wid=0..7 reduction order & exact_step_round).
-static constexpr int32_t kGdnMaxPendS = 16;  // Wave 2B / v10: covers S=12 and S=16 verify bursts (0 rollback spikes!)
 
 __global__ __launch_bounds__(256)
 void k_gdn_recurrence_batch_seqs_v4_s2(
@@ -4816,7 +4817,7 @@ void k_gdn_recurrence_batch_seqs_v4_s2(
     }
   }
 
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   constexpr float q_scale = 0.08838834764831845f;  // rsqrtf(128.0f)
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
@@ -5162,7 +5163,7 @@ void k_gdn_recurrence_batch_seqs_v4_s4(
     }
   }
 
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   constexpr float q_scale = 0.08838834764831845f;  // rsqrtf(128.0f)
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
@@ -7052,7 +7053,7 @@ void k_gdn_recurrence_rollback_batch_seqs_v4_s2(
     const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
     s0[r] = f01.x; s1[r] = f01.y;
   }
-  const bool exact_step_round = (sb > 1 && sb <= kMaxVerifyM);
+  const bool exact_step_round = (sb > 1 && sb <= kGdnMaxPendS);
   const float dt_hv = ssm_dt[hv];
   const float a_hv = ssm_a[hv];
 
@@ -11638,6 +11639,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
           }
         } else {
           const bool use_qsa_layer = want_single_qsa_layer;
+          bool qsa_single_per_tok_valid = false;
           const bool use_single_qsa_grp10 =
               (use_qsa_layer && qsa_sparse_prefill && M >= 16 && !save_verify_bufs &&
                v134_fp8_prefill && v134_qsa_grp10 && has_blackwell_fp4_tc && (use_fp8_kv || use_nvfp4_kv) &&
@@ -11715,6 +11717,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
               }
               k_qsa_topk_from_u16_fp16<<<dim3(M, 1), 256, kQsaTopkSmemBytes, stream>>>(
                   d_qsa_scores_u, d_qsa_sel_blks, d_qsa_n_sel, d_step_pos, max_blks, 0);
+              qsa_single_per_tok_valid = true;
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD)
               if (orbital_c2c.armed) {
                 orbital_c2c.launch_inject(
@@ -11768,6 +11771,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 }
                 prof_mark(p_qsa_tk);
               }
+              qsa_single_per_tok_valid = !use_hip_qsa_grp16_sc;
               const int32_t guide_l_sp = (mtp_qsa_guide_layer >= 0) ? mtp_qsa_guide_layer : (cfg.n_layers - 1);
               if (il == guide_l_sp && save_mtp_rin && has_mtp && mtp_qsa_share_enabled && d_mtp_qsa_sel_blks) {
                 k_mtp_qsa_snapshot_single<<<1, 256, 0, stream>>>(
@@ -11843,6 +11847,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                   prof_mark(p_qsa_tk);
                 }
               }
+              qsa_single_per_tok_valid = !use_single_qsa_grp10;
               const int32_t guide_l_sp = (mtp_qsa_guide_layer >= 0) ? mtp_qsa_guide_layer : (cfg.n_layers - 1);
               if (il == guide_l_sp && save_mtp_rin && has_mtp && mtp_qsa_share_enabled && d_mtp_qsa_sel_blks) {
                 k_mtp_qsa_snapshot_single<<<1, 256, 0, stream>>>(
@@ -12035,9 +12040,11 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                       d_kv_ksc_f4[L.state_index], d_kv_vsc_f4[L.state_index]);
                 }
               } else {
+                // Guard single-seq split-K USE_QSA so cold-start or grouped prefill never reads stale/uninitialized d_qsa_n_sel
+                const bool use_qsa_splitk = (use_qsa_layer && qsa_single_per_tok_valid);
                 const bool gqa8_base_ok = (strata_gqa8_nvfp4_attn_enabled() && hd == 256 && Hkv > 0 && Hq == Hkv * 8);
                 const bool gqa8_mshared_tc_cand =
-                    (strata_gqa8_mshared_tc_enabled() && gqa8_base_ok && M >= 1 && !use_qsa_layer);
+                    (strata_gqa8_mshared_tc_enabled() && gqa8_base_ok && M >= 1 && !use_qsa_splitk);
                 const int32_t ns = (gqa8_base_ok && d_splitk_ml && M <= kMaxSplitKM)
                     ? strata_gqa8_nvfp4_splitk(M, Hkv, gqa8_mshared_tc_cand)
                     : ((d_splitk_ml && M <= 8 && cfg.max_context > 4096) ? kStrataSplitK : 1);
@@ -12056,7 +12063,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 } else
 #endif
                 if (use_gqa8) {
-                  if (use_qsa_layer) {
+                  if (use_qsa_splitk) {
                     k_attn_gqa8_splitk_stage1_nvfp4<false, true><<<dim3(Hkv, M, ns), 256, 0, stream>>>(
                         d_attn_qrot, d_attn_qfull, d_kv_k_f8[L.state_index], d_kv_v_f8[L.state_index],
                         d_kv_ksc_f4[L.state_index], d_kv_vsc_f4[L.state_index],
@@ -12073,7 +12080,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                         cfg.is_neutr, d_tbl, d_splitk_ml, d_splitk_o, d_attn_ctx, Q8_1Mat{},
                         d_excess, d_tail);
                   }
-                } else if (use_qsa_layer) {
+                } else if (use_qsa_splitk) {
                   k_attn_gqa_splitk_stage1_nvfp4<false, true><<<dim3(Hq, M, ns), 256, 0, stream>>>(
                       d_attn_qrot, d_attn_qfull, d_kv_k_f8[L.state_index], d_kv_v_f8[L.state_index],
                       d_kv_ksc_f4[L.state_index], d_kv_vsc_f4[L.state_index],
@@ -12321,6 +12328,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 }
               } else {
 #endif
+                const bool use_qsa_splitk_fp8 = (use_qsa_layer && qsa_single_per_tok_valid);
                 const int32_t ns = (d_splitk_ml && M <= 8 && cfg.max_context > 4096) ? kStrataSplitK : 1;
 #ifdef STRATA_HIP_AMD
                 const int G_dec = (Hkv > 0) ? (Hq / Hkv) : 0;
@@ -12330,7 +12338,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 if (use_hip_gqa_dec) {
                   const int32_t ns_gqa = (M == 1) ? std::min<int32_t>(kStrataSplitK, 16) : std::min<int32_t>(kStrataSplitK, 8);
                   if (G_dec == 12) {
-                    if (use_qsa_layer) {
+                    if (use_qsa_splitk_fp8) {
                       k_rdna35_attn_gqa_splitk_decode<true, 12, true, false><<<dim3(Hkv, M, ns_gqa), 256, 0, stream>>>(
                           d_attn_qrot, d_attn_qfull, nullptr, nullptr,
                           d_kv_k_f8[L.state_index], d_kv_v_f8[L.state_index], d_kv_ks_f8[L.state_index], d_kv_vs_f8[L.state_index],
@@ -12352,7 +12360,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                           d_kv_k_f8[L.state_index], d_kv_v_f8[L.state_index], d_kv_ks_f8[L.state_index], d_kv_vs_f8[L.state_index],
                           d_step_pos, M, Hq, Hkv, ns_gqa, cfg.is_neutr, d_tbl, d_splitk_ml, d_splitk_o, d_excess, d_tail);
                     }
-                  } else if (use_qsa_layer) {
+                  } else if (use_qsa_splitk_fp8) {
                     k_rdna35_attn_gqa_splitk_decode<true, 4, true><<<dim3(Hkv, M, ns_gqa), 256, 0, stream>>>(
                         d_attn_qrot, d_attn_qfull, nullptr, nullptr,
                         d_kv_k_f8[L.state_index], d_kv_v_f8[L.state_index], d_kv_ks_f8[L.state_index], d_kv_vs_f8[L.state_index],
@@ -12384,7 +12392,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                       cfg.is_neutr, d_tbl, d_attn_ctx, need_q_attn ? q_attn_u : Q8_1Mat{}, d_excess, d_tail);
                 } else
 #endif
-                if (use_qsa_layer) {
+                if (use_qsa_splitk_fp8) {
                   k_attn_gqa_splitk_stage1_fp8<false, true><<<dim3(Hq, M, ns), 256, 0, stream>>>(
                       d_attn_qrot, d_attn_qfull, d_kv_k_f8[L.state_index], d_kv_v_f8[L.state_index],
                       d_kv_ks_f8[L.state_index], d_kv_vs_f8[L.state_index], 0, 0, 0, 0,
@@ -12669,6 +12677,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
 #endif
                 }
               } else {
+                const bool use_qsa_splitk_fp16 = (use_qsa_layer && qsa_single_per_tok_valid);
                 const int32_t ns = (d_splitk_ml && M <= 8 && cfg.max_context > 4096) ? kStrataSplitK : 1;
 #ifdef STRATA_HIP_AMD
                 const int G_dec = (Hkv > 0) ? (Hq / Hkv) : 0;
@@ -12678,7 +12687,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                 if (use_hip_gqa_dec) {
                   const int32_t ns_gqa = (M == 1) ? std::min<int32_t>(kStrataSplitK, 16) : std::min<int32_t>(kStrataSplitK, 8);
                   if (G_dec == 12) {
-                    if (use_qsa_layer) {
+                    if (use_qsa_splitk_fp16) {
                       k_rdna35_attn_gqa_splitk_decode<false, 12, true, false><<<dim3(Hkv, M, ns_gqa), 256, 0, stream>>>(
                           d_attn_qrot, d_attn_qfull, d_kv_k_h[L.state_index], d_kv_v_h[L.state_index],
                           nullptr, nullptr, nullptr, nullptr,
@@ -12700,7 +12709,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                           nullptr, nullptr, nullptr, nullptr,
                           d_step_pos, M, Hq, Hkv, ns_gqa, cfg.is_neutr, d_tbl, d_splitk_ml, d_splitk_o, d_excess, d_tail);
                     }
-                  } else if (use_qsa_layer) {
+                  } else if (use_qsa_splitk_fp16) {
                     k_rdna35_attn_gqa_splitk_decode<false, 4, true><<<dim3(Hkv, M, ns_gqa), 256, 0, stream>>>(
                         d_attn_qrot, d_attn_qfull, d_kv_k_h[L.state_index], d_kv_v_h[L.state_index],
                         nullptr, nullptr, nullptr, nullptr,
@@ -12732,7 +12741,7 @@ void k_gather_last_toks_hc(const float* __restrict__ src_hc, float* __restrict__
                       cfg.is_neutr, d_tbl, d_attn_ctx, need_q_attn ? q_attn_u : Q8_1Mat{}, d_excess, d_tail);
                 } else
 #endif
-                if (use_qsa_layer) {
+                if (use_qsa_splitk_fp16) {
                   k_attn_gqa_splitk_stage1<__half, false, true><<<dim3(Hq, M, ns), 256, 0, stream>>>(
                       d_attn_qrot, d_attn_qfull, d_kv_k_h[L.state_index], d_kv_v_h[L.state_index], 0, 0,
                       d_step_pos, nullptr, Hq, Hkv, hd, ns, 1, tree_alt_start,

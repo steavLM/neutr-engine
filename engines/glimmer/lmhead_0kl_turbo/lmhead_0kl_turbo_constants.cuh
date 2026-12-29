@@ -14,7 +14,7 @@ static constexpr int32_t kFrSpecMaxTopK            = 16;
 static constexpr int32_t kFrSpecMaxM               = 16;
 
 static constexpr int32_t kWarpPdaMaxActiveRows     = 4096;
-static constexpr int32_t kWarpPdaMaxM              = 16;
+static constexpr int32_t kWarpPdaMaxM              = 64;          // Expanded 16 -> 64 for Tree-32/48/64 Hyper-Flash!
 static constexpr int32_t kWarpPdaFilterTopK        = 64;          // Exact certified Top-64 support for 0-spill filtered sampling
 static constexpr int32_t kWarpPdaFilterMaxCtas     = 170;         // <= 256 so Stage-2 runs 1 thread/CTA (64 loads total, <3 us!)
 static constexpr int32_t kWarpPdaSampleMaxCtas     = 512;         // Exact 2 CTAs/SM on 170-SM RTX 5090 (340 CTAs, 0 wave tail!)

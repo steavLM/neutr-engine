@@ -184,6 +184,11 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `--vision-cache-mb <0..16384>` / `NEUTR_VISION_CACHE_MB` | `0` (off) | Opt-in host-RAM SHA-256 VisionCache (`0 B` persistent GPU VRAM); skips dynamic ViT staging and 50L ViT-G/14 encode on repeat media with bit-exact `0.000000 KL` BF16 output. |
 | `--lossless-kv-compression off\|cpu\|gpu` / `NEUTR_KV_CODEC` | `off` | Bit-exact `0.000000 KL` `NTLK` lossless KV and GDN recurrent-state prefix codec (permitted on `:8085` and `:8086`); pair GPU mode with `--kv-codec-green-ctx` (`NEUTR_KV_CODEC_GREEN_CTX`) and `--kv-codec-sms <1..256>` (`NEUTR_KV_CODEC_SMS`, default `8`) for disjoint CUDA 13 Green Context SM partitioning. |
 | `--async-grammar off\|auto\|on` / `NEUTR_ASYNC_GRAMMAR` | `auto` | Async mid-graph `MappedHost` grammar delivery at full `W > 1` speculative width for arbitrary regex, Lark/GBNF CFG, and JSON Schema constraints with zero prompt mutation (`on` also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through the mailbox; fail-closed watchdog via `NEUTR_GRAMMAR_TIMEOUT_MS`). |
+| `NEUTR_HYPER_GRAMMAR=1` / `NEUTR_HYPER_GRAMMAR_SINGLETON=1` | `0` (off) | Lossless (`0.000000 KL`) Hyper-Grammar forced-run prefix splicing (up to `NEUTR_HYPER_GRAMMAR_MAX_RUN=32` tokens) and zero-byte mailbox singleton sentinels (`-(3 + tok_id)`), paired with `WarpPDA M=64` on Glimmer. |
+| `NEUTR_HYPER_PREFIX_PREFETCH=1` | `0` (off) | Lossless (`0.000000 KL`) Value-of-Information (VoI)-gated tool-turn `O_DIRECT` NVMe prefix prefetch with background `NTLK` staging and strict `1.25x` VMM headroom guard. |
+| `GLIMMER_HYPERFLASH_MAX_HOPS=<1..4>` | `2` | Bellman-gated Reflexive Multi-Hop Hyper-Flash cascade (`3`/`4` opts into `Tree-64` 3/4-hop cascade + `M64_SAM_EXTEND` + `spec_draft_hint` shared-SAM seeding; `0.000000 KL` across greedy and `T > 0` ZE). |
+| `STRATA_HYPERLMHEAD_ZERO_MAT=1` / `GLIMMER_HYPERPREFILL_MULTIQ32=1` | `0` (off) | Lossless (`0.000000 KL`) Glimmer Hyper-LMHead Tier A zero-materialization `Tree-64` online ZE epilogue and `MultiQ-32` (`32 Q/CTA`) Global NoPE prefill (`8x` lower Global KV DRAM traffic). |
+| `STRATA_HYPERMOE_TREE_CTRL=1` | `0` (off) | Lossless (`0.000000 KL`) Qwen4 Hyper-MoE Mode A Coupon-Collector Bellman tree-width controller (`M* in {4, 8, 16, 24, 32}`) paired with `kGdnMaxPendS=32` deferred GDN ring. |
 | `require_exact_prefix` / `parent_prefix_id` / `require_exact_prefix_tokens` (JSON) | `false` / unset | Fail-closed KV prefix reuse contract across OpenAI and Anthropic routes: guarantees cached prefix reuse or returns HTTP `409 Conflict` without burning redundant prefill compute. |
 
 ### `:8086` Superluminal (`--hyperdrive superluminal`, rejected on `:8085`)
@@ -201,6 +206,9 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `STRATA_SPERLING_RING=1` | Retroactive KV rescue | Opt-in Sperling ring buffer (`STRATA_SPERLING_RING_TOK`, `STRATA_SPERLING_TTL`, `STRATA_SPERLING_KEEP_PCT`). | Default OFF; hard-rejected (`-8085`) on lossless port. |
 | `STRATA_PROV_BIAS_PATH=<file>` | Provenance attention bias | Loads `"NEUTRPRV"` binary table (`v1`: `n_tags=5`, `33,280 B`; `v2`: `n_tags=6`, `39,936 B`, tag `5 = PROV_RECALLED_STALE_KV`). | Default OFF; hard-rejected (`-8085`) on lossless port; strict CRC32 check. |
 | `--enable-somatic-telemetry` | Per-step confidence telemetry | Emits opt-in `choices[0].message.somatic_signals` (also request-level `include_somatic_signals: true`). | Default OFF; adds response payload metadata only when enabled. |
+| `--vision-budget full\|reflexive` / `NEUTR_VISION_BUDGET` | Multi-image ViT prefill TTFT | Post-adapter dual-gate (`pixel-grad` + cosine) `4->1` macro-tile token merge preserving bit-exact OCR on dense text tiles (`full` = bit-exact default). | Default `full` (off); `:8086`/opt-in lossy merge on low-detail background patches only. |
+| `STRATA_HYPERMOE_MASS_EPS=<F>` / `STRATA_HYPERLOOP=1` | Qwen4 MoE bandwidth & adaptive loop depth | Depth-aware router-mass expert pruning restricted to the 24 audited safe middle GDN layers (`STRATA_HYPERMOE_MIN_K`), plus Bellman reflexive loop depth, U-Loop suffix spans, and LatentLoop early-visit thinning (`STRATA_HYPERLOOP_*`). | Default OFF; experimental bounded-KL path with hole-free multi-bank floor and lockstep batch safety. |
+| `STRATA_HYPERLMHEAD_SHORTLIST=1` / `STRATA_HYPERLMHEAD_TIERB=1` / `GLIMMER_HYPERPREFILL_QSA4M=1` | Large-vocab LM-head & sparse 4M prefill | Ancestral tree-walk `32K + 1K DynCtx` shortlist with row-compacted complement fallback (`Qwen4` & `Glimmer`) and Centroid-Radius Cauchy-Schwarz mass-certified `QSA-4M` sparse Global NoPE prefill (`Glimmer`). | Default OFF; strictly isolated to `:8086` fast mode. |
 | `STRATA_SHEXP_PARITY_UNFUSED=1` | Shared-expert numeric parity (`Qwen`) | Forces unfused shared-expert dispatch for `M < 256` to remove the fused-vs-unfused cliff (`engines/qwen/qwen_moe.cu`). | Default OFF; slower than fused Qwen dispatch. |
 
 ### Launch Examples
@@ -376,7 +384,7 @@ make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal header
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 26 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 28 host C++20 tests, Zig, Lean 4)
 make preflight
 
 # Build and self-test the standalone C++20 Knowledge Cartridge CLI

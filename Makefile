@@ -11,7 +11,7 @@ help:
 	@echo "  make preflight            Run full local gate (hygiene + audit + test-host + zig-test + zig-build)"
 	@echo "  make hygiene              Run SPDX, license, path, slang, link, secret, and syntax checks"
 	@echo "  make audit                Run env-var doc sync, arch-macro, and split-plan structural audits"
-	@echo "  make test-host            Build and run all 26 host C++20 unit tests + Python tooling/packer tests"
+	@echo "  make test-host            Build and run all 28 host C++20 unit tests + Python tooling/packer tests"
 	@echo "  make zig-build            Build native Zig server (ReleaseFast; override ISA with ZIG_CPU=x86_64_v3|baseline)"
 	@echo "  make zig-test             Run native Zig unit tests"
 	@echo "  make verify-lean          Verify all 6 Lean 4 formal certificates (-DwarningAsError=true)"
@@ -91,6 +91,8 @@ test-host:
 	run_cpp test_nvfp4_precision -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_nvfp4_precision.cpp; \
 	run_cpp test_loop_spec -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_loop_spec.cpp; \
 	run_cpp test_param_graph_locality -Wall -Wextra -Wpedantic -Werror -DNDEBUG -DSTRATA_HOST_ONLY_TEST -Iengines/common -x c++ tests/common/test_param_graph_locality.cu; \
+	run_cpp test_qwen_hyper_suite -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen tests/qwen/test_qwen_hyper_suite.cpp; \
+	run_cpp test_glimmer_hyper_suite -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/glimmer tests/glimmer/test_glimmer_hyper_suite.cpp; \
 	run_cpp neutr_precision_cli -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tools/neutr_precision_cli.cpp
 
 verify-lean:

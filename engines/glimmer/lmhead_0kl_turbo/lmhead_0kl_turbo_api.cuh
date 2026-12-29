@@ -946,9 +946,30 @@ struct WarpPdaSparseLmWorkspace {
             w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
             w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
             d_row_needs_mask, d_valid_cls_masks, d_token_trans_cls, d_partials);
+      } else if (M <= 16) {
+        return detail::launch_pdl(
+            detail::k_warppda_fused_masked_argmax_mma_stage1<L, 2>,
+            dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
+            w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+            w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
+            d_row_needs_mask, d_valid_cls_masks, d_token_trans_cls, d_partials);
+      } else if (M <= 32) {
+        return detail::launch_pdl(
+            detail::k_warppda_fused_masked_argmax_mma_stage1<L, 4>,
+            dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
+            w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+            w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
+            d_row_needs_mask, d_valid_cls_masks, d_token_trans_cls, d_partials);
+      } else if (M <= 48) {
+        return detail::launch_pdl(
+            detail::k_warppda_fused_masked_argmax_mma_stage1<L, 6>,
+            dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
+            w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+            w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
+            d_row_needs_mask, d_valid_cls_masks, d_token_trans_cls, d_partials);
       }
       return detail::launch_pdl(
-          detail::k_warppda_fused_masked_argmax_mma_stage1<L, 2>,
+          detail::k_warppda_fused_masked_argmax_mma_stage1<L, 8>,
           dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
           w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
           w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
@@ -1004,33 +1025,47 @@ struct WarpPdaSparseLmWorkspace {
         d_x_bf16, d_x_norm_f16, d_x_row_scale, M, w.K, d_row_needs_mask);
     if (err != cudaSuccess) return err;
 
-    auto dispatch = [&](auto layout_tag) -> cudaError_t {
-      constexpr WeightLayout L = decltype(layout_tag)::value;
-      if (M <= 8) {
+    // Process in 16-row chunks (keeps SMEM <= 42 KiB while supporting full M = 1..64!)
+    for (int32_t m0 = 0; m0 < M; m0 += 16) {
+      const int32_t mc = std::min<int32_t>(16, M - m0);
+      auto dispatch = [&](auto layout_tag) -> cudaError_t {
+        constexpr WeightLayout L = decltype(layout_tag)::value;
+        if (mc <= 8) {
+          return detail::launch_pdl(
+              detail::k_warppda_fused_masked_sample_mma_stage1<L, 1>,
+              dim3(static_cast<unsigned>(num_ctas)), dim3(128), 0, stream,
+              w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+              w.p6_base_off, scale_mult, softcap,
+              d_x_norm_f16 + static_cast<size_t>(m0) * static_cast<size_t>(w.K),
+              d_x_row_scale + m0, mc,
+              d_row_needs_mask + m0, d_valid_cls_masks + static_cast<size_t>(m0) * 8u,
+              d_plan_tokens + m0, d_token_trans_cls,
+              d_rng_seed, d_pos0, d_temperature,
+              d_fused_samp_parts + static_cast<size_t>(m0) * static_cast<size_t>(num_ctas),
+              d_row_depth ? (d_row_depth + m0) : nullptr, m0);
+        }
         return detail::launch_pdl(
-            detail::k_warppda_fused_masked_sample_mma_stage1<L, 1>,
+            detail::k_warppda_fused_masked_sample_mma_stage1<L, 2>,
             dim3(static_cast<unsigned>(num_ctas)), dim3(128), 0, stream,
             w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
-            w.p6_base_off, scale_mult, softcap, d_x_norm_f16, d_x_row_scale, M,
-            d_row_needs_mask, d_valid_cls_masks, d_plan_tokens, d_token_trans_cls,
-            d_rng_seed, d_pos0, d_temperature, d_fused_samp_parts, d_row_depth);
+            w.p6_base_off, scale_mult, softcap,
+            d_x_norm_f16 + static_cast<size_t>(m0) * static_cast<size_t>(w.K),
+            d_x_row_scale + m0, mc,
+            d_row_needs_mask + m0, d_valid_cls_masks + static_cast<size_t>(m0) * 8u,
+            d_plan_tokens + m0, d_token_trans_cls,
+            d_rng_seed, d_pos0, d_temperature,
+            d_fused_samp_parts + static_cast<size_t>(m0) * static_cast<size_t>(num_ctas),
+            d_row_depth ? (d_row_depth + m0) : nullptr, m0);
+      };
+      if (w.layout == WeightLayout::TILED_P6) {
+        err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P6>{});
+      } else if (w.layout == WeightLayout::TILED_P8) {
+        err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P8>{});
+      } else {
+        err = dispatch(std::integral_constant<WeightLayout, WeightLayout::ROW_MAJOR>{});
       }
-      return detail::launch_pdl(
-          detail::k_warppda_fused_masked_sample_mma_stage1<L, 2>,
-          dim3(static_cast<unsigned>(num_ctas)), dim3(128), 0, stream,
-          w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
-          w.p6_base_off, scale_mult, softcap, d_x_norm_f16, d_x_row_scale, M,
-          d_row_needs_mask, d_valid_cls_masks, d_plan_tokens, d_token_trans_cls,
-          d_rng_seed, d_pos0, d_temperature, d_fused_samp_parts, d_row_depth);
-    };
-    if (w.layout == WeightLayout::TILED_P6) {
-      err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P6>{});
-    } else if (w.layout == WeightLayout::TILED_P8) {
-      err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P8>{});
-    } else {
-      err = dispatch(std::integral_constant<WeightLayout, WeightLayout::ROW_MAJOR>{});
+      if (err != cudaSuccess) return err;
     }
-    if (err != cudaSuccess) return err;
 
     return detail::launch_pdl(
         detail::k_warppda_fused_sample_reduce_partials,
@@ -1081,42 +1116,60 @@ struct WarpPdaSparseLmWorkspace {
         d_x_bf16, d_x_norm_f16, d_x_row_scale, M, w.K, d_row_needs_mask);
     if (err != cudaSuccess) return err;
 
-    auto dispatch = [&](auto layout_tag) -> cudaError_t {
-      constexpr WeightLayout L = decltype(layout_tag)::value;
-      if (M <= 8) {
+    // Process in 16-row chunks (s_wtop[4][16][64] = 32 KiB SMEM, 0 spills across M = 1..64!)
+    for (int32_t m0 = 0; m0 < M; m0 += 16) {
+      const int32_t mc = std::min<int32_t>(16, M - m0);
+      const int32_t reset_uncert = (m0 == 0) ? 1 : 0;
+      ValIdx* topk_chunk = d_filter_topk_parts +
+          static_cast<size_t>(m0) * static_cast<size_t>(num_ctas) * static_cast<size_t>(kWarpPdaFilterTopK);
+      WarpPdaFilterLsePartial* lse_chunk = d_filter_lse_parts +
+          static_cast<size_t>(m0) * static_cast<size_t>(num_ctas);
+
+      auto dispatch = [&](auto layout_tag) -> cudaError_t {
+        constexpr WeightLayout L = decltype(layout_tag)::value;
+        if (mc <= 8) {
+          return detail::launch_pdl(
+              detail::k_warppda_fused_masked_topk_lse_mma_stage1<L, 1>,
+              dim3(static_cast<unsigned>(num_ctas)), dim3(128), 0, stream,
+              w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+              w.p6_base_off, scale_mult, softcap,
+              d_x_norm_f16 + static_cast<size_t>(m0) * static_cast<size_t>(w.K),
+              d_x_row_scale + m0, mc,
+              d_row_needs_mask + m0, d_valid_cls_masks + static_cast<size_t>(m0) * 8u,
+              d_plan_tokens + m0, d_token_trans_cls,
+              d_temperature, topk_chunk, lse_chunk, d_any_uncertified, reset_uncert);
+        }
         return detail::launch_pdl(
-            detail::k_warppda_fused_masked_topk_lse_mma_stage1<L, 1>,
+            detail::k_warppda_fused_masked_topk_lse_mma_stage1<L, 2>,
             dim3(static_cast<unsigned>(num_ctas)), dim3(128), 0, stream,
             w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
-            w.p6_base_off, scale_mult, softcap, d_x_norm_f16, d_x_row_scale, M,
-            d_row_needs_mask, d_valid_cls_masks, d_plan_tokens, d_token_trans_cls,
-            d_temperature, d_filter_topk_parts, d_filter_lse_parts, d_any_uncertified);
+            w.p6_base_off, scale_mult, softcap,
+            d_x_norm_f16 + static_cast<size_t>(m0) * static_cast<size_t>(w.K),
+            d_x_row_scale + m0, mc,
+            d_row_needs_mask + m0, d_valid_cls_masks + static_cast<size_t>(m0) * 8u,
+            d_plan_tokens + m0, d_token_trans_cls,
+            d_temperature, topk_chunk, lse_chunk, d_any_uncertified, reset_uncert);
+      };
+      if (w.layout == WeightLayout::TILED_P6) {
+        err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P6>{});
+      } else if (w.layout == WeightLayout::TILED_P8) {
+        err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P8>{});
+      } else {
+        err = dispatch(std::integral_constant<WeightLayout, WeightLayout::ROW_MAJOR>{});
       }
-      return detail::launch_pdl(
-          detail::k_warppda_fused_masked_topk_lse_mma_stage1<L, 2>,
-          dim3(static_cast<unsigned>(num_ctas)), dim3(128), 0, stream,
-          w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
-          w.p6_base_off, scale_mult, softcap, d_x_norm_f16, d_x_row_scale, M,
-          d_row_needs_mask, d_valid_cls_masks, d_plan_tokens, d_token_trans_cls,
-          d_temperature, d_filter_topk_parts, d_filter_lse_parts, d_any_uncertified);
-    };
-    if (w.layout == WeightLayout::TILED_P6) {
-      err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P6>{});
-    } else if (w.layout == WeightLayout::TILED_P8) {
-      err = dispatch(std::integral_constant<WeightLayout, WeightLayout::TILED_P8>{});
-    } else {
-      err = dispatch(std::integral_constant<WeightLayout, WeightLayout::ROW_MAJOR>{});
-    }
-    if (err != cudaSuccess) return err;
+      if (err != cudaSuccess) return err;
 
-    err = detail::launch_pdl(
-        detail::k_warppda_fused_filter_certify_m16,
-        dim3(static_cast<unsigned>(M)), dim3(256), 0, stream,
-        d_filter_topk_parts, d_filter_lse_parts,
-        d_row_needs_mask, d_plan_tokens,
-        d_rng_seed, d_pos0, d_temperature, d_top_p, d_min_p, d_top_k,
-        M, num_ctas, partials_stride, d_out_sample_partials, d_any_uncertified, d_row_depth);
-    if (err != cudaSuccess) return err;
+      err = detail::launch_pdl(
+          detail::k_warppda_fused_filter_certify_m16,
+          dim3(static_cast<unsigned>(mc)), dim3(256), 0, stream,
+          topk_chunk, lse_chunk,
+          d_row_needs_mask + m0, d_plan_tokens + m0,
+          d_rng_seed, d_pos0, d_temperature, d_top_p, d_min_p, d_top_k,
+          mc, num_ctas, partials_stride,
+          d_out_sample_partials + static_cast<size_t>(m0) * static_cast<size_t>(partials_stride),
+          d_any_uncertified, d_row_depth ? (d_row_depth + m0) : nullptr, m0);
+      if (err != cudaSuccess) return err;
+    }
 
 #if GLIMMER_LM0KL_HAS_COND_GRAPH
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -1317,9 +1370,30 @@ struct OnlineVerifyWorkspace {
             w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
             w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
             d_valid_bitmask, bitmask_V, d_partials);
+      } else if (M <= 16) {
+        return detail::launch_pdl(
+            detail::k_fused_bitmask_argmax_mma_stage1<L, 2>,
+            dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
+            w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+            w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
+            d_valid_bitmask, bitmask_V, d_partials);
+      } else if (M <= 32) {
+        return detail::launch_pdl(
+            detail::k_fused_bitmask_argmax_mma_stage1<L, 4>,
+            dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
+            w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+            w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
+            d_valid_bitmask, bitmask_V, d_partials);
+      } else if (M <= 48) {
+        return detail::launch_pdl(
+            detail::k_fused_bitmask_argmax_mma_stage1<L, 6>,
+            dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
+            w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
+            w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,
+            d_valid_bitmask, bitmask_V, d_partials);
       }
       return detail::launch_pdl(
-          detail::k_fused_bitmask_argmax_mma_stage1<L, 2>,
+          detail::k_fused_bitmask_argmax_mma_stage1<L, 8>,
           dim3(static_cast<unsigned>(num_n_tiles)), dim3(128), 0, stream,
           w.q_ptr, w.s_ptr, w.V, w.K, w.n_row_tiles, w.n_k128_tiles, w.n_k256_tiles,
           w.p6_base_off, scale_mult, d_x_norm_f16, d_x_row_scale, M,

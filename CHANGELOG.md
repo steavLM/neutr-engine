@@ -3,6 +3,43 @@
 All notable changes to **NeuTR Engine** are documented in this file.
 This project uses [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - Unreleased
+
+### Added
+
+- **Reflexive Multi-Hop Hyper-Flash (`1x..4x` Bellman-Gated Tree-64 Cascade, `M64_SAM_EXTEND`, `PASTree`, & `"spec_draft_hint"` GPU SAM Seeding — `0.000000 KL`):**
+  - Added `engines/glimmer/strata_glimmer_hyperflash.cuh` and `engines/glimmer/glimmer_hyperflash_policy.h`, implementing Bellman-gated 1x/2x/3x/4x speculative cascades (`GLIMMER_HYPERFLASH_MAX_HOPS=1..4`, default `2`), `M32`/`M64_SAM_EXTEND`, `PASTree` pairwise branch coupling, `%globaltimer` online latency EMA (non-shadowing until observed on matching mode tag), `kMaxFront=96` best-first frontier recycling, and `drafts_accepted <= drafts_offered` accounting across greedy and `T > 0` (`SPEC_SAMPLED_ZE`) verification.
+  - Added `"spec_draft_hint"` request-level GPU shared-SAM seeding via a pinned-host bounce ring and parallel `<<<32,256>>>` 131,072-token ring ingest with `-1` boundary sentinels, unlocked Wave9 Burst-1 and SAM-bypass confidence (`0.99f`), and exposed `glimmer_get_hyperflash_stats` through C ABI (`engines/glimmer/glimmer_cabi.h`), `zig/src/cabi.zig`, and `zig/src/glimmer_server.zig` `/health` telemetry.
+- **Hyper-Grammar (`0.000000 KL` Forced-Run Prefix Splicing, Zero-Byte Mailbox Singletons, & Glimmer `WarpPDA M=64`):**
+  - Upgraded Glimmer `WarpPDA` speculative batch capacity from `M=16` to `M=64` (`kWarpPdaMaxM = 64` in `engines/glimmer/lmhead_0kl_turbo/`) so `Tree-64` and `M64_SAM_EXTEND` execute natively under constrained tool-calling grammars.
+  - Added opt-in lossless deterministic forced-run prefix splicing (`NEUTR_HYPER_GRAMMAR=1`, `NEUTR_HYPER_GRAMMAR_MAX_RUN=32`) and zero-byte `MappedHost` mailbox singleton sentinels (`NEUTR_HYPER_GRAMMAR_SINGLETON=1`, encoding `row_idx = -(3 + forced_tok_id)` to skip 25-31 KiB 1-hot bitmask DMA) across `zig/src/grammar_mailbox_worker.zig`, `zig/src/glimmer_grammar_pda.zig`, `zig/src/tool_grammar.zig`, and `zig/src/glimmer_server.zig`.
+- **Qwen4 Hyper-MoE, Hyper-Loop, & QSA Cold-Start Hardening (`engines/qwen/`):**
+  - Added `engines/qwen/strata_qwen_hypermoe.cuh` with **Mode A (`0.000000 KL`)** `kGdnMaxPendS = 32` deferred GDN ring expansion + Coupon-Collector Bellman speculative tree-width controller (`STRATA_HYPERMOE_TREE_CTRL=1`, `STRATA_HYPERMOE_DRAM_BW_GBPS`, selecting `M* in {4, 8, 16, 24, 32}`) and **Mode B (opt-in `:8086`)** depth-aware router-mass expert pruning (`STRATA_HYPERMOE_MASS_EPS`, `STRATA_HYPERMOE_DEPTH_GAMMA`, `STRATA_HYPERMOE_MIN_K`) strictly restricted to the 24 audited safe middle GDN layers with safe `M==1` GGML dp4a negative-sentinel routing.
+  - Added desktop-only `engines/qwen/strata_qwen_hyperloop.cuh` (`STRATA_HYPERLOOP=1`, `STRATA_HYPERLOOP_MAX_T`, `STRATA_HYPERLOOP_COST_LAMBDA`, `STRATA_HYPERLOOP_ULOOP`, `STRATA_HYPERLOOP_EARLY_TOPK`) implementing Bellman reflexive loop depth, hole-free multi-bank minimum pass floors, lockstep `M > 1` batch/verify halting, safety-capped U-Loop non-uniform suffix spans with anchored re-entry (`arXiv:2612.41726`), and LatentLoop early-visit MoE thinning (always full `K=8` on final pass).
+  - Hardened Qwen4 QSA cold-start boundary handling in `engines/qwen/qwen_attn_gdn.cu` and `engines/qwen/qwen_runtime_impl.cuh`.
+- **Hyper-LMHead Dual-Tier Accelerator (`engines/glimmer/strata_glimmer_hyperlmhead.cuh`, `engines/qwen/strata_qwen_hyperlmhead.cuh`):**
+  - **Tier A (`STRATA_HYPERLMHEAD_ZERO_MAT=1`, strictly `0.000000 KL`, `:8085` & `:8086` on Glimmer):** Zero-materialization `Tree-64` online Philox-4x32-10 Exponential-Race ZE epilogue with exact single-row fallback when `top_p`/`top_k`/`min_p` reaches rank 64 on an accepted-path node (`0 B` `[M, V]` `d_logits` DRAM traffic).
+  - **Tier B (`STRATA_HYPERLMHEAD_TIERB=1` on Glimmer, `STRATA_HYPERLMHEAD_SHORTLIST=1` on Qwen4, `:8086` fast mode only):** Ancestral tree-walk `32K + 1K DynCtx` shortlist checking margin (`STRATA_HYPERLMHEAD_MARGIN`), LSE probability (`STRATA_HYPERLMHEAD_PTOP1`), and OOV guards strictly on accepted path rows with row-compacted complement fallback (`STRATA_HYPERLMHEAD_MAX_FB_ROWS`).
+- **Hyper-Prefill Global NoPE Accelerator (`engines/glimmer/strata_glimmer_hyperprefill.cuh`):**
+  - **Path 1 (`GLIMMER_HYPERPREFILL_MULTIQ32=1`, strictly `0.000000 KL`, `:8085` & `:8086`):** `MultiQ-32` (`8 warps/CTA`, `32 Q/CTA`) Global NoPE FlashAttention-2 prefill sharing each `Bc=64` NVFP4 KV tile across 32 Q tokens (`8x` Global KV DRAM traffic reduction, `32 KiB` SMEM).
+  - **Path 2 (`GLIMMER_HYPERPREFILL_QSA4M=1`, `:8086` only):** Centroid-Radius Cauchy-Schwarz mass-certified `QSA-4M` sparse Global NoPE prefill preserving exact anchor sinks `[0..256)` and local window `[pos0-4096..pos0+M)`.
+- **Hyper-ViT Reflexive Macro-Tile Merge & Hyper-Prefix VoI Prefetch (`zig/src/`):**
+  - Added `--vision-budget full|reflexive` (`NEUTR_VISION_BUDGET`, default `full` bit-exact) in `zig/src/cli_config.zig`, `zig/src/vision.zig`, and `zig/src/main.zig`: post-adapter dual-gate (`pixel-grad` + cosine) `4->1` macro-tile merging for low-detail visual patches while preserving 100% bit-exact dense-text/OCR tiles.
+  - Added opt-in lossless Hyper-Prefix (`NEUTR_HYPER_PREFIX_PREFETCH=1`) in `zig/src/nvme_prefix_cache.zig` and `zig/src/glimmer_server.zig`: Value-of-Information (VoI)-gated tool-turn `O_DIRECT` NVMe prefetch with bounded pinned staging (`1.5 GiB` cap), strict `1.25x` VMM headroom guard, and background `NTLK` staging.
+- **1T Rolling Circular `ORB1` Era Compaction & Per-User Segments (`:8086`, `zig/src/glimmer_orbital_*`, `docs/THREE_TIER_ORBITAL.md`):**
+  - Added bounded circular era ring segments (`ring/seg_*.orb1`) with automatic era compaction, per-owner segment isolation, pinned-fact preservation exempt from circular roll-off, and restart-safe CRC-verified replay.
+- **Desktop Blackwell (`sm_120a`/`sm_121a`) 1-Wave TMA Split-K BF16 GEMM, CUDA 13.5 ParamGraph, & Locality-Domain SM Partitioning (`engines/common/`):**
+  - Added `engines/common/cuda_cond_graph_compat.cuh`, `engines/common/strata_locality_domain_compat.cuh`, and `engines/common/strata_blackwell_tma_splitk.cuh`, wired into Glimmer, Qwen4, and `engines/common/quant/quant_dispatch.cuh` (`STRATA_TMA_SPLITK_REDUCE=1`, default OFF, disabled under `STRATA_DETERMINISTIC=1`; SM quota / locality-domain env controls `STRATA_SM_QUOTA_*` and `STRATA_LOCALITY_DOMAIN_ID`).
+- **NVFP4 Precision Recovery & Looped/Speculative Decoding Primitives (`engines/common/`, `tools/neutr_precision_cli.cpp`):**
+  - Added zero-dependency header-only `engines/common/neutr_nvfp4_precision.hpp` + CUDA kernels `engines/common/neutr_nvfp4_precision_kernels.cuh` (`ResServe` M-Ext/K-Ext/ResAttn `arXiv:2611.08713`, `FlipQuant` `16x64` E2M1/E0M3 MixFP4 `arXiv:2611.18769`, `SpliceGEMM` sparse BF16 hot-channel compensation `arXiv:2611.04887`, exact OCP E2M1/E0M3/UE4M3/FourOverSix codecs) with opt-in live `GGML_NVFP4` dispatch via `STRATA_RESSERVE_MEXT=1` in `engines/common/quant/quant_dispatch.cuh`.
+  - Added zero-dependency `engines/common/neutr_loop_spec.hpp` (`U-Loop+EARS`, `LatentLoop`, `LoopKV`, `LoopVQ`, `PASTree`, `DraftPort`, `DSpine2+SpecDiag`) and standalone CLI/self-test driver `tools/neutr_precision_cli.cpp`.
+- **Host C++20 & CUDA Test Coverage:**
+  - Added `tests/qwen/test_qwen_hyper_suite.cpp`, `tests/glimmer/test_glimmer_hyper_suite.cpp`, `tests/common/test_nvfp4_precision.{cpp,cu}`, `tests/common/test_loop_spec.cpp`, `tests/common/test_blackwell_tma_splitk.cu`, `tests/common/test_param_graph_locality.cu`, and `tests/glimmer/test_hyperflash.cu`, wired into `Makefile` (`28` host C++20 checks) and `.github/workflows/ci.yml` (host + 4-arch CUDA matrix).
+
+### Benchmarks
+
+- **Multi-Architecture Max-Watt GPU Benchmarks (`RTX 5090 sm_120a`, `DGX Spark GB10 sm_121a`, `RTX 4090 sm_89`, `RTX 3090 sm_86`):** `[PENDING MULTI-ARCH VAST REBENCH]`
+
 ## [1.6.0] - 2026-12-27
 
 ### Added

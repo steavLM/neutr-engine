@@ -1186,6 +1186,7 @@ fn runGlimmerBackend(
             .resident => "eager",
             .dynamic => "dynamic",
         },
+        .vision_budget = opts.vision_budget,
         .vision_cache_mb = opts.vision_cache_mb,
         .no_sam = !opts.suffix_lookup,
         .no_graphs = !opts.use_cuda_graph,
@@ -1924,9 +1925,10 @@ fn loadOptionalVision(
             opts.vision_mode
         else
             .resident;
-        std.log.info("[ZIG-STRATA] Vision FP32 ViT ready from {s} (mode={s}, idle_vram={d:.1} MiB, max_pixels={d}, video_max_tokens={d})", .{
+        std.log.info("[ZIG-STRATA] Vision FP32 ViT ready from {s} (mode={s}, budget={s}, idle_vram={d:.1} MiB, max_pixels={d}, video_max_tokens={d})", .{
             vdir,
             eff_mode.asStr(),
+            opts.vision_budget.asStr(),
             @as(f64, @floatFromInt(vis_vram_b)) / (1024.0 * 1024.0),
             opts.vision_max_pixels,
             opts.video_max_tokens,

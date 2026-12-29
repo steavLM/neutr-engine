@@ -73,6 +73,21 @@ void GlimmerBaseVerifyCallback::operator()(
 #endif
   if (cb_cap) h->wave8_capturing_verify = false;
 
+  // Tier A (0.000000 KL): Zero-materialization Tree-64 online ZE epilogue (STRATA_HYPERLMHEAD_ZERO_MAT=1)
+  if (req.ze_online_zero_mat && !req.need_logits && h->hyperlm_ws.initialized &&
+      req.d_verify_argmax != nullptr && M >= 1 && M <= glimmer_hyperlmhead::kMaxM &&
+      h->lm_head.K == h->hyperlm_ws.K) {
+    const cudaError_t ze_err = h->hyperlm_ws.run_online_ze_unfiltered(
+        glimmer_lmhead_0kl::LmWeightView::from_nvfp4_matrix(h->lm_head),
+        h->d_x_norm, M,
+        req.d_tree_depth, req.d_pos0, /*pos0_imm=*/0,
+        req.d_ze_req_seeds, req.ze_req_seed_imm,
+        req.ze_temperature, req.d_verify_argmax, s,
+        static_cast<float>(h->cfg.output_multiplier), h->cfg.final_logit_softcapping);
+    if (ze_err == cudaSuccess) return;
+    (void)cudaGetLastError();
+  }
+
   // Use :8086 DynCtx + Cond-IF ONLY on greedy argmax when hyperdrive_mode >= TURBO!
   // On :8085 (SAFE/OFF), ALWAYS calls direct TMA48 full-202K lm_head with fused pre_f16!
   const __half* pre_f16 = (M >= 2 && M <= 64) ? h->tma_f16_ws.d_x_f16 : nullptr;
@@ -86,8 +101,9 @@ void GlimmerBaseVerifyCallback::operator()(
       req.d_verify_argmax,
       allow_short,
       pre_f16,
-      /*d_draft_toks_opt=*/nullptr,
-      root_g);
+      /*d_draft_toks_opt=*/req.d_verify_tokens,
+      root_g,
+      /*d_tree_parent_opt=*/req.is_tree ? req.d_tree_parent : nullptr);
 }
 
 void GlimmerBaseInjectCallback::operator()(
@@ -172,19 +188,13 @@ void GlimmerBaseInjectCallback::operator()(
         cctx.d_accepted_tree_indices, h->df2_is_neutr, h->df2_spline_tbl, s);
   }
 
-  // 4. Keep :8086 DynCtx OOV cache updated with emitted tokens (100% WHILE-graph safe; chunked <= 32 for W=64!)
+  // 4. Keep :8086 DynCtx OOV cache updated with emitted tokens (100% WHILE-graph safe; single M<=64 clamp)
   if (h->is_superluminal_tier() && h->dynctx.active &&
       cctx.d_round_emitted != nullptr && h->d_emitted_masked != nullptr) {
-    const int32_t total_n = std::min<int32_t>(cctx.n_verify_tokens, glimmer::kSpecMaxVerifyNodes);
-    for (int32_t off = 0; off < total_n; off += kMaxCascadeBlock) {
-      const int32_t chunk = std::min<int32_t>(kMaxCascadeBlock, total_n - off);
-      if (off == 0) {
-        k_glimmer_mask_emitted_tail<<<1u, 32u, 0, s>>>(
-            cctx.d_round_emitted, cctx.d_n_committed, h->d_emitted_masked, chunk);
-      } else {
-        k_glimmer_mask_emitted_tail_offset<<<1u, 32u, 0, s>>>(
-            cctx.d_round_emitted, cctx.d_n_committed, h->d_emitted_masked, off, chunk);
-      }
+    const int32_t chunk = std::min<int32_t>(cctx.n_verify_tokens, kMaxHyperFlashBlock);
+    if (chunk > 0) {
+      k_glimmer_mask_emitted_tail<<<1u, 64u, 0, s>>>(
+          cctx.d_round_emitted, cctx.d_n_committed, h->d_emitted_masked, chunk);
       h->dynctx.ingest_and_pack_gpu(
           h->lm_weight_view(), sid, h->d_emitted_masked, chunk, s, 64);
     }

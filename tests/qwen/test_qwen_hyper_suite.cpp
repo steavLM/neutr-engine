@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// =============================================================================
+// test_qwen_hyper_suite.cpp — Host C++20 Unit Test Suite for Qwen4 Hyper-MoE,
+//                             Hyper-Loop, Hyper-LMHead Tier B, and QSA Cold-Start
+//                             Guard (ASan + UBSan + -Wall -Wextra -Wpedantic -Werror)
+//
+// Compile & run from repo root:
+//   clang++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+//     -fsanitize=address,undefined -Iengines/common -Iengines/qwen \
+//     tests/qwen/test_qwen_hyper_suite.cpp -o /tmp/test_qwen_hyper && /tmp/test_qwen_hyper
+// =============================================================================
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "qwen_config.h"
+#include "strata_qwen_hyperlmhead.cuh"
+#include "strata_qwen_hyperloop.cuh"
+#include "strata_qwen_hypermoe.cuh"
+
+namespace {
+
+int g_checks_passed = 0;
+int g_checks_failed = 0;
+
+#define TEST_CHECK(cond)                                                            \
+  do {                                                                              \
+    if (cond) {                                                                     \
+      ++g_checks_passed;                                                            \
+    } else {                                                                        \
+      ++g_checks_failed;                                                            \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);        \
+    }                                                                               \
+  } while (0)
+
+#define TEST_NEAR(a, b, tol)                                                        \
+  do {                                                                              \
+    const double _va = static_cast<double>(a);                                      \
+    const double _vb = static_cast<double>(b);                                      \
+    if (std::isfinite(_va) && std::isfinite(_vb) && std::fabs(_va - _vb) <= (tol)) { \
+      ++g_checks_passed;                                                            \
+    } else {                                                                        \
+      ++g_checks_failed;                                                            \
+      std::fprintf(stderr, "FAIL [%s:%d]: |%g - %g| > %g\n",                        \
+                   __FILE__, __LINE__, _va, _vb, static_cast<double>(tol));         \
+    }                                                                               \
+  } while (0)
+
+// -----------------------------------------------------------------------------
+// 1. Hyper-MoE Mode A (0.000000 KL): Coupon-Collector U_hat(M) & Bellman M*
+// -----------------------------------------------------------------------------
+void test_hypermoe_mode_a_coupon_collector_and_bellman() {
+  using namespace strata::hypermoe;
+
+  // Verify deferred GDN ring capacity matches kGdnMaxPendS == 32
+  TEST_CHECK(kHyperMoeGdnMaxPendS == 32);
+  TEST_NEAR(kQwen4ExpertMBP6, 1.72032, 1e-6);
+
+  // Exact Coupon-Collector formula U_hat(M) = E * (1 - (1 - K / E)^M) on Qwen4 (E=256, K=8)
+  const auto exact_ref = [](int32_t m) {
+    return 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, static_cast<double>(m)));
+  };
+  TEST_NEAR(expected_unique_experts_exact(1),  8.0,            1e-9);
+  TEST_NEAR(expected_unique_experts_exact(4),  exact_ref(4),   1e-9);
+  TEST_NEAR(expected_unique_experts_exact(8),  exact_ref(8),   1e-9);
+  TEST_NEAR(expected_unique_experts_exact(16), exact_ref(16),  1e-9);
+  TEST_NEAR(expected_unique_experts_exact(24), exact_ref(24),  1e-9);
+  TEST_NEAR(expected_unique_experts_exact(32), exact_ref(32),  1e-9);
+  TEST_NEAR(expected_unique_experts_exact(64), exact_ref(64),  1e-9);
+  // Sanity bounds matching GB10 bandwidth reality: U(8)~57.5, U(32)~163.3, U(64)~222.4
+  TEST_CHECK(expected_unique_experts_exact(8)  > 56.0  && expected_unique_experts_exact(8)  < 59.0);
+  TEST_CHECK(expected_unique_experts_exact(32) > 162.0 && expected_unique_experts_exact(32) < 165.0);
+  TEST_CHECK(expected_unique_experts_exact(64) > 220.0 && expected_unique_experts_exact(64) < 225.0);
+  TEST_CHECK(expected_unique_experts_exact(0) == 0.0);
+
+  // Bellman M* selection on Qwen4 Planar-P6 (1.72 MB/expert, 40L, 240 GB/s)
+  HyperMoeBellmanParams bp{};
+  bp.dram_bw_gbps = 240.0f;
+
+  // (a) Medium-entropy prose (q_hat = 0.55): must contract to M* = 4 and strictly beat blind M=64 blowup!
+  HyperMoeBellmanDecision dec_prose{};
+  const int32_t m_prose = select_bellman_tree_width(0.55f, bp, 32, &dec_prose);
+  const double j_prose_64 = evaluate_bellman_throughput(64, 0.55f, bp);
+  TEST_CHECK(m_prose == 4);
+  TEST_CHECK(dec_prose.best_tok_per_ms > j_prose_64 * 2.0);
+
+  // (b) Moderate-high acceptance (q_hat = 0.90): climbs from M* = 4 to M* = 8
+  HyperMoeBellmanDecision dec_mod{};
+  const int32_t m_mod = select_bellman_tree_width(0.90f, bp, 32, &dec_mod);
+  TEST_CHECK(m_mod == 8);
+  TEST_CHECK(dec_mod.best_tok_per_ms > evaluate_bellman_throughput(4, 0.90f, bp));
+  TEST_CHECK(dec_mod.best_tok_per_ms > evaluate_bellman_throughput(64, 0.90f, bp));
+
+  // (c) High-confidence code/JSON (q_hat = 0.96 -> M* = 24, q_hat = 0.985 -> M* = 32)
+  HyperMoeBellmanDecision dec_code{};
+  const int32_t m_code = select_bellman_tree_width(0.96f, bp, 32, &dec_code);
+  TEST_CHECK(m_code == 24 || m_code == 32);
+  TEST_CHECK(dec_code.best_tok_per_ms > evaluate_bellman_throughput(4, 0.96f, bp));
+  TEST_CHECK(dec_code.best_tok_per_ms > evaluate_bellman_throughput(8, 0.96f, bp));
+
+  HyperMoeBellmanDecision dec_json{};
+  const int32_t m_json = select_bellman_tree_width(0.985f, bp, 32, &dec_json);
+  TEST_CHECK(m_json == 32);
+  TEST_CHECK(dec_json.best_tok_per_ms > evaluate_bellman_throughput(8, 0.985f, bp));
+
+  // Cap respected (max_allowed_m = 16 prevents selecting 24/32)
+  TEST_CHECK(select_bellman_tree_width(0.985f, bp, 16) == 16);
+
+  // EMA -> q_hat edge cases (NaN, Inf, low/high bounds)
+  TEST_NEAR(q_hat_from_ema_acc(4.0f), 0.75f, 1e-6);
+  TEST_CHECK(q_hat_from_ema_acc(std::numeric_limits<float>::quiet_NaN()) == 0.05f);
+  TEST_CHECK(q_hat_from_ema_acc(std::numeric_limits<float>::infinity()) == 0.05f);
+  TEST_CHECK(q_hat_from_ema_acc(500.0f) == 0.99f);
+
+  // Default config must be OFF (0-bit diff baseline)
+  const HyperMoeConfig def = HyperMoeConfig::defaults();
+  TEST_CHECK(!def.tree_ctrl_enabled);
+  TEST_CHECK(!def.mode_b_enabled());
+  TEST_CHECK(def.mass_eps == 0.0f);
+}
+
+// -----------------------------------------------------------------------------
+// 2. Hyper-MoE Mode B: Safe 24 Middle GDN Layer Mask, Depth Scaling & Parseval Renorm
+// -----------------------------------------------------------------------------
+void test_hypermoe_mode_b_safe_mask_and_parseval_renorm() {
+  using namespace strata::hypermoe;
+
+  // Verify exact 24 safe middle GDN layers on Qwen4 (L=40)
+  TEST_CHECK(popcount_u64(kQwen4SafeMiddleGdnMask) == 24);
+
+  HyperMoeConfig cfg = HyperMoeConfig::defaults(40);
+  cfg.mass_eps = 0.08f;
+  cfg.depth_gamma = 0.15f;
+  cfg.min_k = 2;
+  TEST_CHECK(cfg.mode_b_enabled());
+
+  int32_t eligible_cnt = 0;
+  for (int32_t il = 0; il < 40; ++il) {
+    const bool is_full = ((il & 3) == 3);
+    const bool elig = cfg.is_mode_b_layer_eligible(il, is_full, 40);
+    if (il < 4 || il >= 36 || is_full) {
+      // L0..3, L36..39, and ALL 10 Full-Attn layers MUST stay at exact K=8!
+      TEST_CHECK(!elig);
+    } else {
+      TEST_CHECK(elig);
+      ++eligible_cnt;
+    }
+  }
+  TEST_CHECK(eligible_cnt == 24);
+  // Explicit is_full_attn=true flag also protects even a non-(il%4==3) index
+  TEST_CHECK(!cfg.is_mode_b_layer_eligible(12, /*is_full_attn=*/true, 40));
+
+  // Verify target mass tightens monotonically with speculative tree depth d_m
+  const float tau_d0 = cfg.target_mass_for_depth(0);
+  const float tau_d4 = cfg.target_mass_for_depth(4);
+  const float tau_d8 = cfg.target_mass_for_depth(8);
+  TEST_NEAR(tau_d0, 1.0f - 0.08f, 1e-6);
+  TEST_NEAR(tau_d4, 1.0f - 0.08f * (1.0f + 0.15f * 4.0f), 1e-6);
+  TEST_CHECK(tau_d0 > tau_d4 && tau_d4 > tau_d8);
+
+  // Skewed router distribution (top-3 cover 0.90, top-4 cover 0.94, top-8 cover 1.00)
+  const int32_t base_ids[8] = {10, 22, 35, 48, 61, 74, 89, 102};
+  const float   base_w[8]   = {0.42f, 0.30f, 0.18f, 0.04f, 0.025f, 0.015f, 0.012f, 0.008f};
+
+  // (a) Protected boundary layer L0 -> 0-bit identity (all 8 experts untouched)
+  {
+    int32_t ids[8]; float w[8];
+    std::memcpy(ids, base_ids, sizeof(ids));
+    std::memcpy(w, base_w, sizeof(w));
+    const auto r = prune_token_depth_mass_host(ids, w, 8, /*layer=*/0, false, 6, cfg);
+    TEST_CHECK(!r.pruned && r.kept_k == 8);
+    for (int i = 0; i < 8; ++i) {
+      TEST_CHECK(ids[i] == base_ids[i]);
+      TEST_NEAR(w[i], base_w[i], 1e-7);
+    }
+  }
+
+  // (b) Protected Full-Attn layer L15 -> 0-bit identity
+  {
+    int32_t ids[8]; float w[8];
+    std::memcpy(ids, base_ids, sizeof(ids));
+    std::memcpy(w, base_w, sizeof(w));
+    const auto r = prune_token_depth_mass_host(ids, w, 8, /*layer=*/15, true, 6, cfg);
+    TEST_CHECK(!r.pruned && r.kept_k == 8);
+  }
+
+  // (c) Safe middle GDN layer L12 at root d_m=0 (tau = 0.92 -> needs 4 experts: 0.42+0.30+0.18+0.04 = 0.94 >= 0.92)
+  {
+    int32_t ids[8]; float w[8];
+    std::memcpy(ids, base_ids, sizeof(ids));
+    std::memcpy(w, base_w, sizeof(w));
+    const auto r = prune_token_depth_mass_host(ids, w, 8, /*layer=*/12, false, /*depth=*/0, cfg);
+    TEST_CHECK(r.pruned && r.kept_k == 4);
+    TEST_NEAR(r.renorm_sum, 1.0f, 1e-6);
+    float sum_w = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+      TEST_CHECK(ids[i] == base_ids[i]);
+      sum_w += w[i];
+    }
+    TEST_NEAR(sum_w, 1.0f, 1e-6);
+    for (int i = 4; i < 8; ++i) {
+      TEST_CHECK(ids[i] == -1);
+      TEST_CHECK(w[i] == 0.0f);
+    }
+  }
+
+  // (d) Safe middle GDN layer L12 at deeper speculative node d_m=4 (tau = 0.872 -> needs 3 experts: 0.90 >= 0.872)
+  {
+    int32_t ids[8]; float w[8];
+    std::memcpy(ids, base_ids, sizeof(ids));
+    std::memcpy(w, base_w, sizeof(w));
+    const auto r = prune_token_depth_mass_host(ids, w, 8, /*layer=*/12, false, /*depth=*/4, cfg);
+    TEST_CHECK(r.pruned && r.kept_k == 3);
+    TEST_NEAR(r.renorm_sum, 1.0f, 1e-6);
+    TEST_CHECK(ids[3] == -1 && w[3] == 0.0f);
+  }
+
+  // (e) Disabled config (mass_eps == 0.0) -> exact identity on safe layer L12
+  {
+    HyperMoeConfig off_cfg = HyperMoeConfig::defaults(40);
+    int32_t ids[8]; float w[8];
+    std::memcpy(ids, base_ids, sizeof(ids));
+    std::memcpy(w, base_w, sizeof(w));
+    const auto r = prune_token_depth_mass_host(ids, w, 8, 12, false, 4, off_cfg);
+    TEST_CHECK(!r.pruned && r.kept_k == 8);
+  }
+
+  // (f) M==1 negative sel_ids kernel safety truth table (GGML dp4a M==1 kernels MUST bypass M==1 to grouped)
+  TEST_CHECK( m1_qtype_supports_neg_sel_ids(kHmQtypeNvfp4, kHmQtypeNvfp4, kHmQtypeNvfp4));
+  TEST_CHECK( m1_qtype_supports_neg_sel_ids(kHmQtypeQ3_32, kHmQtypeQ3_32, kHmQtypeQ3_32));
+  TEST_CHECK( m1_qtype_supports_neg_sel_ids(kHmQtypeQ2_16, kHmQtypeQ2_16, kHmQtypeQ2_16));
+  TEST_CHECK( m1_qtype_supports_neg_sel_ids(kHmQtypeI4_H,  kHmQtypeI4_H,  kHmQtypeI4_H));
+  TEST_CHECK( m1_qtype_supports_neg_sel_ids(kHmQtypeQ3_H,  kHmQtypeQ3_H,  kHmQtypeQ3_H));
+  TEST_CHECK( m1_qtype_supports_neg_sel_ids(kHmQtypeQ2_H,  kHmQtypeQ2_H,  kHmQtypeQ2_H));
+  // GGML dp4a quantized MoE types (Q4_0=2, Q5_0=6, Q8_0=8, Q4_K=12, Q6_K=14, IQ2_S=22, IQ3_XXS=18, IQ3_S=21, IQ4_NL=20, IQ4_XS=23)
+  for (int32_t ggml_qt : {2, 6, 8, 12, 14, 18, 20, 21, 22, 23}) {
+    TEST_CHECK(!m1_qtype_supports_neg_sel_ids(ggml_qt, ggml_qt, ggml_qt));
+  }
+  // Mixed gate/up/down qtypes conservatively reject unguarded M==1 path
+  TEST_CHECK(!m1_qtype_supports_neg_sel_ids(kHmQtypeNvfp4, kHmQtypeNvfp4, 12));
+}
+
+// -----------------------------------------------------------------------------
+// 3. Hyper-Loop: Bellman Depth, U-Loop Spans & Anchored Re-Entry, LatentLoop Final-Pass K=8
+// -----------------------------------------------------------------------------
+void test_hyperloop_bellman_uloop_and_latentloop() {
+  using namespace strata::hyperloop;
+
+  // Default OFF -> always T=1 and full K=8
+  const HyperLoopConfig off = HyperLoopConfig::defaults();
+  TEST_CHECK(!off.enabled);
+  TEST_CHECK(select_bellman_loop_depth(0.10f, 0.05f, off, 4) == 1);
+  TEST_CHECK(effective_latentloop_topk(0, 4, 12, 4, 36, 8, off) == 8);
+
+  HyperLoopConfig cfg = HyperLoopConfig::defaults();
+  cfg.enabled = true;
+  cfg.max_T = 4;
+  cfg.cost_lambda = 0.15f;
+  cfg.uloop_enabled = true;
+  cfg.early_top_k = 4;
+
+  // (a) Reflexive Bellman depth T(t) in {1..T_max}
+  const int32_t t_easy = select_bellman_loop_depth(0.96f, 6.0f, cfg, 4);
+  const int32_t t_hard = select_bellman_loop_depth(0.15f, 0.10f, cfg, 4);
+  TEST_CHECK(t_easy == 1);
+  TEST_CHECK(t_hard >= 2 && t_hard <= 4);
+  // NaN / Inf resilience
+  const int32_t t_nan = select_bellman_loop_depth(
+      std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), cfg, 4);
+  TEST_CHECK(t_nan >= 1 && t_nan <= 4);
+
+  // Monotonic velocity continuation gate
+  TEST_CHECK(should_continue_loop_pass(0, 4, 0.40f, 0.25f, cfg));
+  TEST_CHECK(!should_continue_loop_pass(0, 4, 0.005f, 0.90f, cfg));
+  TEST_CHECK(!should_continue_loop_pass(3, 4, 0.90f, 0.10f, cfg));
+  TEST_CHECK(!should_continue_loop_pass(0, 4, std::numeric_limits<float>::quiet_NaN(), 0.20f, cfg));
+
+  // (b) U-Loop non-uniform suffix spans on Qwen4 core [4, 36) for T = 4
+  // Default uncertified / multi-bank caps MUST refuse span contraction
+  // (preventing KV/GDN holes on [4..span_start), ep=1 layer-phase desync, and L3->L20 manifold mismatch)
+  {
+    const ULoopSafetyCaps unsafe_default{};
+    const ULoopSafetyCaps multi_bank_no_clone{/*kv_gdn_hole_free_bank=*/false, /*anchor_manifold_aligned=*/true};
+    const ULoopSafetyCaps unaligned_anchor{/*kv_gdn_hole_free_bank=*/true, /*anchor_manifold_aligned=*/false};
+    for (int32_t p = 0; p < 4; ++p) {
+      const auto s_def = build_uloop_span(p, 4, 4, 36, true, /*num_state_slots=*/2, unsafe_default);
+      const auto s_mb  = build_uloop_span(p, 4, 4, 36, true, /*num_state_slots=*/2, multi_bank_no_clone);
+      const auto s_una = build_uloop_span(p, 4, 4, 36, true, /*num_state_slots=*/0, unaligned_anchor);
+      TEST_CHECK(s_def.span_start == 4 && s_def.span_end == 36 && !s_def.contracted);
+      TEST_CHECK(s_mb.span_start  == 4 && s_mb.span_end  == 36 && !s_mb.contracted);
+      TEST_CHECK(s_una.span_start == 4 && s_una.span_end == 36 && !s_una.contracted);
+    }
+  }
+  // When BOTH hole-free KV/GDN bank AND anchor manifold alignment are certified, intermediate passes contract!
+  const ULoopSafetyCaps certified_caps{/*kv_gdn_hole_free_bank=*/true, /*anchor_manifold_aligned=*/true};
+  const auto sp0 = build_uloop_span(0, 4, 4, 36, true, 2, certified_caps);
+  const auto sp1 = build_uloop_span(1, 4, 4, 36, true, 2, certified_caps);
+  const auto sp2 = build_uloop_span(2, 4, 4, 36, true, 2, certified_caps);
+  const auto sp3 = build_uloop_span(3, 4, 4, 36, true, 2, certified_caps);
+  // Pass 0 & final pass 3 MUST execute full core [4, 36); span_end == core_end ALWAYS!
+  TEST_CHECK(sp0.span_start == 4 && sp0.span_end == 36 && !sp0.anchored_reentry && !sp0.is_final_pass && !sp0.contracted);
+  TEST_CHECK(sp3.span_start == 4 && sp3.span_end == 36 && sp3.anchored_reentry && sp3.is_final_pass && !sp3.contracted);
+  // Intermediate passes 1 & 2 MUST be contracted suffix spans aligned to Qwen4 4-layer block phase
+  TEST_CHECK(sp1.span_start > 4 && sp1.span_end == 36 && ((sp1.span_start - 4) % 4) == 0 && sp1.contracted);
+  TEST_CHECK(sp2.span_start > 4 && sp2.span_end == 36 && ((sp2.span_start - 4) % 4) == 0 && sp2.contracted);
+  TEST_CHECK(sp1.width() <= sp2.width() && sp2.width() < 32);
+  TEST_CHECK(sp1.anchored_reentry && sp2.anchored_reentry);
+  TEST_NEAR(sp1.reentry_eta, 0.25f, 1e-6);
+
+  // (b2) Multi-Bank Hole-Free Floor: persistent loop banks (num_state_slots=2, no bank clone)
+  // MUST NEVER drop below min_T = 3 on avail_T >= 3, even for p1 = 0.999 / margin = 10.0!
+  TEST_CHECK(hole_free_min_loop_passes(/*avail_T=*/1, /*n_slots=*/2, false) == 1);
+  TEST_CHECK(hole_free_min_loop_passes(/*avail_T=*/2, /*n_slots=*/2, false) == 2);
+  TEST_CHECK(hole_free_min_loop_passes(/*avail_T=*/3, /*n_slots=*/2, false) == 3);
+  TEST_CHECK(hole_free_min_loop_passes(/*avail_T=*/4, /*n_slots=*/2, false) == 3);
+  TEST_CHECK(hole_free_min_loop_passes(/*avail_T=*/4, /*n_slots=*/2, /*has_bank_clone=*/true) == 1);
+  TEST_CHECK(hole_free_min_loop_passes(/*avail_T=*/4, /*n_slots=*/0, false) == 1);
+  {
+    const int32_t min_T = hole_free_min_loop_passes(4, 2, false);
+    const int32_t t_easy_mb = select_bellman_loop_depth(0.999f, 10.0f, cfg, 4, 4, 36, 8, nullptr, min_T, 2);
+    TEST_CHECK(t_easy_mb == 3);  // Strictly refuses T=1/T=2 holes in ep=0/ep=1!
+    // Mid-loop gate MUST NOT exit after pass 0 (only base bank written) or pass 1 (only ep=0 written)
+    TEST_CHECK(should_continue_loop_pass(/*completed_pass=*/0, /*target_T=*/4, 0.0001f, 0.999f, cfg, min_T));
+    TEST_CHECK(should_continue_loop_pass(/*completed_pass=*/1, /*target_T=*/4, 0.0001f, 0.999f, cfg, min_T));
+    // After pass 2 (all 3 banks ep=-1,0,1 populated!), converged token MAY halt before pass 3!
+    TEST_CHECK(!should_continue_loop_pass(/*completed_pass=*/2, /*target_T=*/4, 0.0001f, 0.999f, cfg, min_T));
+  }
+
+  // (b3) Lockstep M > 1 Batch/Verify Protection (zero mixed halted/active KV/GDN or LoopCD clobber)
+  {
+    const float batch_p1[4]  = {0.98f, 0.97f, 0.12f, 0.95f};  // 3 easy tokens + 1 hard token
+    const float batch_mrg[4] = {6.0f,  5.5f,  0.08f, 5.0f};
+    const int32_t t_batch_free = select_bellman_loop_depth_batch(batch_p1, batch_mrg, 4, cfg, 4, 4, 36, 8, /*min_T=*/1);
+    TEST_CHECK(t_batch_free >= 2);  // Hard token forces uniform lockstep T_batch >= 2 for all 4 rows!
+    const float batch_easy_p1[4]  = {0.98f, 0.97f, 0.96f, 0.99f};
+    const float batch_easy_mrg[4] = {6.0f,  5.5f,  5.0f,  7.0f};
+    const int32_t t_batch_mb = select_bellman_loop_depth_batch(
+        batch_easy_p1, batch_easy_mrg, 4, cfg, 4, 4, 36, 8, /*min_T=*/3, /*n_slots=*/2);
+    TEST_CHECK(t_batch_mb == 3);  // Respects multi-bank hole-free floor across batch
+
+    // Lockstep velocity continuation: 3 converged + 1 active -> ALL continue!
+    const float vel_mixed[4] = {0.001f, 0.001f, 0.45f, 0.001f};
+    TEST_CHECK(should_continue_loop_pass_batch(2, 4, vel_mixed, batch_p1, 4, cfg, 3));
+    // NaN on any row -> fail-safe lockstep continue!
+    const float vel_nan[4] = {0.001f, std::numeric_limits<float>::quiet_NaN(), 0.001f, 0.001f};
+    TEST_CHECK(should_continue_loop_pass_batch(2, 4, vel_nan, batch_easy_p1, 4, cfg, 3));
+    // ALL 4 converged AND past bank floor -> clean uniform halt!
+    const float vel_all_done[4] = {0.001f, 0.002f, 0.001f, 0.0005f};
+    TEST_CHECK(!should_continue_loop_pass_batch(2, 4, vel_all_done, batch_easy_p1, 4, cfg, 3));
+  }
+
+  // (c) U-Loop Anchored Re-Entry exact deviation identity: ||h_reentry - a||_2 == eta * ||y_prev - a||_2
+  std::vector<float> anchor(256), y_prev(256), h_out(256);
+  for (size_t i = 0; i < anchor.size(); ++i) {
+    anchor[i] = std::sin(0.13f * static_cast<float>(i));
+    y_prev[i] = anchor[i] + 1.75f * std::cos(0.29f * static_cast<float>(i));
+  }
+  for (int32_t T : {2, 3, 4}) {
+    double dev_norm = 0.0, exp_norm = 0.0;
+    anchored_reentry_mix_host(anchor.data(), y_prev.data(), h_out.data(),
+                              anchor.size(), T, &dev_norm, &exp_norm);
+    TEST_CHECK(exp_norm > 1.0);
+    TEST_NEAR(dev_norm, exp_norm, 1e-5);
+  }
+
+  // (d) LatentLoop asymmetric early-visit thinning + HARD FINAL-PASS K=8 GUARANTEE
+  // Non-final core passes (p = 0, 1, 2 of T = 4) thin to early_top_k = 4
+  TEST_CHECK(effective_latentloop_topk(0, 4, 12, 4, 36, 8, cfg) == 4);
+  TEST_CHECK(effective_latentloop_topk(1, 4, 20, 4, 36, 8, cfg) == 4);
+  TEST_CHECK(effective_latentloop_topk(2, 4, 35, 4, 36, 8, cfg) == 4);
+  // Final pass (p = 3 of T = 4) ALWAYS restores full K = 8 across entire core!
+  for (int32_t il = 4; il < 36; ++il) {
+    TEST_CHECK(effective_latentloop_topk(3, 4, il, 4, 36, 8, cfg) == 8);
+  }
+  // Prelude (L0..3) and Coda (L36..39) ALWAYS stay full K = 8 even on pass 0!
+  TEST_CHECK(effective_latentloop_topk(0, 4, 0,  4, 36, 8, cfg) == 8);
+  TEST_CHECK(effective_latentloop_topk(0, 4, 3,  4, 36, 8, cfg) == 8);
+  TEST_CHECK(effective_latentloop_topk(0, 4, 36, 4, 36, 8, cfg) == 8);
+  TEST_CHECK(effective_latentloop_topk(0, 4, 39, 4, 36, 8, cfg) == 8);
+
+  // Verify host LatentLoop top-K thinning preserves exact L1 weight sum = 1.0 and -1 sentinels
+  int32_t ll_ids[8] = {5, 19, 31, 44, 58, 77, 99, 120};
+  float   ll_w[8]   = {0.05f, 0.30f, 0.10f, 0.25f, 0.02f, 0.15f, 0.08f, 0.05f};
+  const int32_t kept = apply_latentloop_topk_host(ll_ids, ll_w, 8, 4);
+  TEST_CHECK(kept == 4);
+  // Top-4 should be ids {19 (0.30), 44 (0.25), 77 (0.15), 31 (0.10)} renormalized to sum 1.0
+  TEST_CHECK(ll_ids[0] == 19 && ll_ids[1] == 44 && ll_ids[2] == 77 && ll_ids[3] == 31);
+  TEST_NEAR(ll_w[0] + ll_w[1] + ll_w[2] + ll_w[3], 1.0f, 1e-6);
+  for (int i = 4; i < 8; ++i) {
+    TEST_CHECK(ll_ids[i] == -1 && ll_w[i] == 0.0f);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Hyper-LMHead Tier B: 32K + 1K DynCtx Budget & Ancestral Tree-Walk Isolation
+// -----------------------------------------------------------------------------
+void test_hyperlmhead_ancestral_tree_walk_and_complement_isolation() {
+  using namespace strata::hyperlmhead;
+
+  // Byte budget verification: 278.12 MB full vs 37.80 MB shortlist+dynctx (-86.4%)
+  const double full_mb = qwen4_full_lmhead_mb();
+  const double short_mb = qwen4_shortlist_dynctx_mb();
+  const double pct_saved = 100.0 * (1.0 - short_mb / full_mb);
+  TEST_NEAR(full_mb,  278.1184, 1e-2);
+  TEST_NEAR(short_mb,  37.84704, 1e-2);
+  TEST_CHECK(pct_saved > 86.3 && pct_saved < 86.5);
+
+  // Default config OFF
+  const HyperLmHeadConfig def = HyperLmHeadConfig::defaults();
+  TEST_CHECK(!def.enabled);
+
+  HyperLmHeadConfig cfg = HyperLmHeadConfig::defaults();
+  cfg.enabled = true;
+  cfg.margin_thresh = 0.50f;
+  cfg.ptop1_thresh = 0.15f;
+  cfg.max_fb_rows = 2;
+
+  // Build a 32-node speculative tree:
+  //   Accepted path P = {0 -> 1 -> 2 -> 3 -> 4} (4 accepted edges, path_len = 5)
+  //   Remaining 27 nodes {5..31} are rejected off-path sibling leaves hanging off nodes 0..4,
+  //   ALL heavily poisoned with OOV flags, tiny margins (0.01), and tiny p_top1 (0.01)!
+  std::vector<AncestralNodeSummary> nodes(32);
+  const int32_t path_toks[5] = {100, 101, 102, 103, 104};
+  for (int32_t i = 0; i < 5; ++i) {
+    nodes[i].parent_idx      = (i == 0) ? -1 : (i - 1);
+    nodes[i].proposed_tok    = path_toks[i];
+    nodes[i].proposed_in_act = true;
+    // Nodes 0..3 match their child (path_toks[i+1]); bonus node 4 predicts 999 (no matching child)
+    nodes[i].active_argmax   = (i < 4) ? path_toks[i + 1] : 999;
+    nodes[i].max1            = 12.0f;
+    nodes[i].max2            = 8.0f;    // margin = 4.0 >> 0.50
+    nodes[i].log_z_active    = 12.2f;   // p_top1 = exp(-0.2) ~ 0.819 >> 0.15
+    nodes[i].row_oov_flag    = 0u;
+  }
+  for (int32_t i = 5; i < 32; ++i) {
+    // Attach sibling leaves under nodes 0..3 with non-matching tokens, and make them ALL uncertain!
+    nodes[i].parent_idx      = (i - 5) % 4;
+    nodes[i].proposed_tok    = 5000 + i;
+    nodes[i].proposed_in_act = true;  // off-path sibling token in V_active, but leaf itself is poisoned
+    nodes[i].active_argmax   = 7000 + i;
+    nodes[i].max1            = 3.01f;
+    nodes[i].max2            = 3.00f;  // poisoned margin 0.01 < 0.50
+    nodes[i].log_z_active    = 9.0f;   // poisoned p_top1 ~ 0.0025 < 0.15
+    nodes[i].row_oov_flag    = 1u;     // poisoned OOV flag on off-path leaf!
+  }
+
+  // Case A: All 5 accepted-path nodes are confident; 27 off-path leaves are poisoned -> MUST have m_fb == 0!
+  {
+    const auto res = ancestral_tree_walk_guard_host(nodes.data(), 32, cfg);
+    TEST_CHECK(res.path_len == 5);
+    TEST_CHECK(res.n_accepted == 4);
+    TEST_CHECK(res.m_fb == 0);
+    TEST_CHECK(!res.need_full_fallback);
+    for (int i = 0; i < 5; ++i) TEST_CHECK(res.path_rows[i] == i);
+  }
+
+  // Case B: Poison ONLY 2 accepted-path rows (node 2 low margin; node 4 OOV flag) alongside 27 poisoned leaves
+  {
+    std::vector<AncestralNodeSummary> nodes_b = nodes;
+    nodes_b[2].max1 = 11.20f;
+    nodes_b[2].max2 = 10.95f;         // margin = 0.25 < 0.50 -> kUncertainLowMargin
+    nodes_b[2].log_z_active = 12.0f;  // p_top1 = exp(-0.8) ~ 0.45 >= 0.15
+    nodes_b[4].row_oov_flag = 1u;     // OOV unresolved -> kUncertainOovChild
+
+    const auto res = ancestral_tree_walk_guard_host(nodes_b.data(), 32, cfg);
+    TEST_CHECK(res.path_len == 5);
+    TEST_CHECK(res.m_fb == 2);
+    TEST_CHECK(!res.need_full_fallback);  // 2 <= max_fb_rows (2): stays on row-compacted complement!
+    TEST_CHECK(res.fb_row_ids[0] == 2 && (res.fb_reasons[0] & kUncertainLowMargin) != 0u);
+    TEST_CHECK(res.fb_row_ids[1] == 4 && (res.fb_reasons[1] & kUncertainOovChild) != 0u);
+
+    // Score complement V \ V_short ONLY on compacted rows {2, 4} and verify 0 OOV exact recovery!
+    const float comp_logits_row2[3] = {10.5f, 14.5f, 9.0f};
+    const int32_t comp_ids_row2[3]  = {190000, 200123, 210000};
+    merge_complement_row_host(nodes_b[res.fb_row_ids[0]], comp_logits_row2, comp_ids_row2, 3);
+    TEST_CHECK(nodes_b[2].active_argmax == 200123);
+    TEST_NEAR(nodes_b[2].max1, 14.5f, 1e-6);
+    TEST_NEAR(nodes_b[2].max2, 11.20f, 1e-6);
+    TEST_CHECK(nodes_b[2].row_oov_flag == 0u);
+
+    // Duplicate V_dyn winner guard: if complement re-evaluates the existing winner id=200123,
+    // max2 MUST NOT be clobbered to max1!
+    const float dup_logits[2] = {14.5f, 12.1f};
+    const int32_t dup_ids[2]  = {200123, 220000};
+    merge_complement_row_host(nodes_b[2], dup_logits, dup_ids, 2);
+    TEST_CHECK(nodes_b[2].active_argmax == 200123);
+    TEST_NEAR(nodes_b[2].max1, 14.5f, 1e-6);
+    TEST_NEAR(nodes_b[2].max2, 12.1f, 1e-6);
+  }
+
+  // Case C: OOV child on accepted-path node 1 plus uncertain nodes 2 & 4 -> 3 rows > max_fb_rows (2) escalates cleanly
+  {
+    std::vector<AncestralNodeSummary> nodes_c = nodes;
+    nodes_c[2].max1 = 11.20f;
+    nodes_c[2].max2 = 10.95f;
+    nodes_c[2].log_z_active = 12.0f;
+    nodes_c[4].row_oov_flag = 1u;
+    nodes_c[5].parent_idx = 1;
+    nodes_c[5].proposed_in_act = false;  // Unshortlisted child of node 1
+    const auto res = ancestral_tree_walk_guard_host(nodes_c.data(), 32, cfg);
+    TEST_CHECK(res.m_fb == 3);  // nodes {1, 2, 4} -> exceeds max_fb_rows (2) -> escalates cleanly
+    TEST_CHECK(res.need_full_fallback);
+    TEST_CHECK(res.fb_row_ids[0] == 1 && (res.fb_reasons[0] & kUncertainOovChild) != 0u);
+    TEST_CHECK(res.fb_row_ids[1] == 2 && (res.fb_reasons[1] & kUncertainLowMargin) != 0u);
+    TEST_CHECK(res.fb_row_ids[2] == 4 && (res.fb_reasons[2] & kUncertainOovChild) != 0u);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 5. QSA Cold-Start Split-K Guard Truth Table & QwenEngineConfig Default-OFF Check
+// -----------------------------------------------------------------------------
+void test_qsa_cold_start_guard_and_config_defaults() {
+  // Mirror exact guard semantics from engines/qwen/qwen_attn_gdn.cu and qwen_loader.cu:
+  //   1. cudaMemset(d_qsa_n_sel, 0xFF, ...) initializes all int32 entries to -1 (never uninitialized garbage).
+  int32_t buf[8];
+  std::memset(buf, 0xFF, sizeof(buf));
+  for (int32_t v : buf) TEST_CHECK(v == -1);
+
+  //   2. Single-seq split-K USE_QSA is valid ONLY when per-token d_qsa_n_sel was freshly populated
+  //      on this layer (i.e., !qsa_sparse_prefill && (M < 16 || save_verify_bufs)).
+  auto qsa_single_per_tok_valid = [](bool use_qsa_layer, bool qsa_sparse_prefill,
+                                     int32_t M, bool save_verify_bufs) -> bool {
+    if (!use_qsa_layer) return false;
+    if (qsa_sparse_prefill) return false;  // grp10/grp16 writes grouped indices, not per-token!
+    return (M < 16) || save_verify_bufs;
+  };
+  TEST_CHECK(!qsa_single_per_tok_valid(true, false, /*M=*/32, /*save_verify_bufs=*/false));  // Cold-start bug case!
+  TEST_CHECK(!qsa_single_per_tok_valid(true, true,  /*M=*/64, /*save_verify_bufs=*/false));  // Grouped prefill case!
+  TEST_CHECK( qsa_single_per_tok_valid(true, false, /*M=*/1,  /*save_verify_bufs=*/false));  // Decode M=1 OK
+  TEST_CHECK( qsa_single_per_tok_valid(true, false, /*M=*/8,  /*save_verify_bufs=*/false));  // Verify M=8 OK
+  TEST_CHECK( qsa_single_per_tok_valid(true, false, /*M=*/32, /*save_verify_bufs=*/true));   // Verify M=32 OK
+
+  // Verify QwenEngineConfig registers all new Hyper-* toggles default-OFF and serializes cleanly
+  const QwenEngineConfig qcfg{};
+  TEST_CHECK(!qcfg.hypermoe_tree_ctrl);
+  TEST_NEAR(qcfg.hypermoe_dram_bw_gbps, 240.0, 1e-6);
+  TEST_NEAR(qcfg.hypermoe_mass_eps, 0.0, 1e-6);
+  TEST_CHECK(!qcfg.hyperloop);
+  TEST_CHECK(qcfg.hyperloop_max_t == 4);
+  TEST_CHECK(qcfg.hyperloop_early_topk == 4);
+  TEST_CHECK(!qcfg.hyperlmhead_shortlist);
+  TEST_CHECK(qcfg.hyperlmhead_max_fb_rows == 2);
+
+  const std::string json = qwen_config_to_json(qcfg);
+  TEST_CHECK(json.find("\"STRATA_HYPERMOE_TREE_CTRL\":false") != std::string::npos);
+  TEST_CHECK(json.find("\"STRATA_HYPERLOOP\":false") != std::string::npos);
+  TEST_CHECK(json.find("\"STRATA_HYPERLMHEAD_SHORTLIST\":false") != std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+  test_hypermoe_mode_a_coupon_collector_and_bellman();
+  test_hypermoe_mode_b_safe_mask_and_parseval_renorm();
+  test_hyperloop_bellman_uloop_and_latentloop();
+  test_hyperlmhead_ancestral_tree_walk_and_complement_isolation();
+  test_qsa_cold_start_guard_and_config_defaults();
+
+  if (g_checks_failed != 0) {
+    std::fprintf(stderr, "test_qwen_hyper_suite FAILED: %d passed, %d failed\n",
+                 g_checks_passed, g_checks_failed);
+    return 1;
+  }
+  std::printf("test_qwen_hyper_suite PASS: %d/%d checks passed\n",
+              g_checks_passed, g_checks_passed);
+  return 0;
+}

@@ -205,38 +205,110 @@ struct QwenEngineConfig {
    *   deduplicated bitmask rows per MappedHost staging frame.
    *   Safety: LOSSLESS. */
   int32_t grammar_max_compact_rows = 128;
+
+  /* Hyper-MoE, Hyper-Loop, and Hyper-LMHead (all opt-in, default OFF)
+   * STRATA_HYPERMOE_TREE_CTRL: default 0 (false). Mode A lossless Coupon-Collector
+   *   Bellman tree-width controller (M* in {4, 8, 16, 24, 32}). Safety: LOSSLESS. */
+  bool hypermoe_tree_ctrl = false;
+
+  /* STRATA_HYPERMOE_DRAM_BW_GBPS: default 240.0f. Sustained DRAM bandwidth (GB/s)
+   *   used by the Hyper-MoE Mode A Bellman cost model. Safety: PERF_TUNING. */
+  float hypermoe_dram_bw_gbps = 240.0f;
+
+  /* STRATA_HYPERMOE_MASS_EPS: default 0.0f (disabled). Mode B depth-aware router-mass
+   *   pruning epsilon on the 24 audited safe middle GDN layers. Safety: EXPERIMENTAL. */
+  float hypermoe_mass_eps = 0.0f;
+
+  /* STRATA_HYPERMOE_DEPTH_GAMMA: default 0.12f. Mode B speculative depth slope.
+   *   Safety: EXPERIMENTAL. */
+  float hypermoe_depth_gamma = 0.12f;
+
+  /* STRATA_HYPERMOE_MIN_K: default 2 (clamped [2, 8]). Mode B minimum kept experts
+   *   per token on eligible middle GDN layers. Safety: EXPERIMENTAL. */
+  int32_t hypermoe_min_k = 2;
+
+  /* STRATA_HYPERLOOP: default 0 (false). Master toggle for reflexive Bellman loop
+   *   depth, U-Loop suffix spans, and LatentLoop early-visit MoE thinning.
+   *   Safety: EXPERIMENTAL. */
+  bool hyperloop = false;
+
+  /* STRATA_HYPERLOOP_MAX_T: default 4 (clamped [1, 8]). Maximum reflexive loop
+   *   depth when STRATA_HYPERLOOP=1. Safety: EXPERIMENTAL. */
+  int32_t hyperloop_max_t = 4;
+
+  /* STRATA_HYPERLOOP_COST_LAMBDA: default 0.15f. Bellman marginal loop-step cost.
+   *   Safety: EXPERIMENTAL. */
+  float hyperloop_cost_lambda = 0.15f;
+
+  /* STRATA_HYPERLOOP_ULOOP: default 1 (true when STRATA_HYPERLOOP=1). Enable U-Loop
+   *   non-uniform suffix spans with anchored re-entry. Safety: EXPERIMENTAL. */
+  bool hyperloop_uloop = true;
+
+  /* STRATA_HYPERLOOP_EARLY_TOPK: default 4 (clamped [2, 8]). LatentLoop early-visit
+   *   MoE expert count on non-final passes (final pass always K=8). Safety: EXPERIMENTAL. */
+  int32_t hyperloop_early_topk = 4;
+
+  /* STRATA_HYPERLMHEAD_SHORTLIST: default 0 (false). Qwen4 Tier B Ancestral Tree-Walk
+   *   32K + 1K DynCtx shortlist with row-compacted complement fallback. Safety: EXPERIMENTAL. */
+  bool hyperlmhead_shortlist = false;
+
+  /* STRATA_HYPERLMHEAD_MARGIN: default 0.50f. Ancestral-path top1-top2 margin threshold.
+   *   Safety: EXPERIMENTAL. */
+  float hyperlmhead_margin = 0.50f;
+
+  /* STRATA_HYPERLMHEAD_PTOP1: default 0.15f. Ancestral-path LSE top-1 prob threshold.
+   *   Safety: EXPERIMENTAL. */
+  float hyperlmhead_ptop1 = 0.15f;
+
+  /* STRATA_HYPERLMHEAD_MAX_FB_ROWS: default 2 (clamped [1, 16]). Maximum compacted
+   *   uncertain accepted-path rows before full 248K fallback. Safety: EXPERIMENTAL. */
+  int32_t hyperlmhead_max_fb_rows = 2;
 };
 
-inline constexpr size_t kQwenConfigFieldCount = 27;
+inline constexpr size_t kQwenConfigFieldCount = 41;
 
 inline constexpr QwenConfigFieldMeta kQwenConfigFields[kQwenConfigFieldCount] = {
-  { "STRATA_DF2_FULL_VOCAB",          "df2_full_vocab",           "0",   QwenConfigSafety::LOSSLESS,     true  },
-  { "STRATA_DF2_P6",                  "df2_p6",                   "0",   QwenConfigSafety::EXPERIMENTAL, true  },
-  { "STRATA_B32_TC_MIN_CNT",          "b32_tc_min_cnt",           "3",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_OVERLAP_DRAFT",           "overlap_draft",            "0",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_NO_DF2_OVERLAP",          "no_df2_overlap",           "0",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_FUSED_COMBINE",           "fused_combine",            "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_NO_GDN_CONV_L2_FUSE",     "no_gdn_conv_l2_fuse",      "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_ROUTER_FUSE_BATCH",       "router_fuse_batch",        "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_ROUTER_BLK",              "router_blk",               "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_HC_DOWN_1PASS",           "hc_down_1pass",            "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_SHEXP_KS4",               "shexp_ks4",                "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_SHEXP_LATE_JOIN",         "shexp_late_join",          "1",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_V7_DENSE_KS4",            "v7_dense_ks4",             "0",   QwenConfigSafety::PERF_TUNING,  false },
-  { "STRATA_GQA8_SPLITK",             "gqa8_splitk",              "0",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_PREFILL_CHUNK",           "prefill_chunk",            "0",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_VER_SWITCH_PMIN",         "ver_switch_pmin",          "0.58",QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_ADAPTIVE_DEVLOOP_K",      "adaptive_devloop_k",       "2",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_DECODE_PROFILE",          "decode_profile",           "0",   QwenConfigSafety::DEBUG,        true  },
-  { "STRATA_DEVLOOP_TIMING",          "devloop_timing",           "0",   QwenConfigSafety::DEBUG,        true  },
-  { "STRATA_TREE_STATS",              "tree_stats",               "0",   QwenConfigSafety::DEBUG,        true  },
-  { "NEUTR_QWEN_FUSED_LM_M1",         "fused_lm_m1",              "1",   QwenConfigSafety::PERF_TUNING,  true  },
-  { "STRATA_NO_FUSED_LM",             "no_fused_lm",              "-1",  QwenConfigSafety::LOSSLESS,     true  },
-  { "NEUTR_KV_CODEC",                 "kv_codec_mode",            "off", QwenConfigSafety::LOSSLESS,     true  },
-  { "NEUTR_KV_CODEC_GREEN_CTX",       "kv_codec_green_ctx",       "0",   QwenConfigSafety::LOSSLESS,     true  },
-  { "NEUTR_KV_CODEC_SMS",             "kv_codec_sms",             "8",   QwenConfigSafety::LOSSLESS,     true  },
-  { "NEUTR_GRAMMAR_TIMEOUT_MS",       "grammar_timeout_ms",       "500", QwenConfigSafety::LOSSLESS,     true  },
-  { "NEUTR_GRAMMAR_MAX_COMPACT_ROWS", "grammar_max_compact_rows", "128", QwenConfigSafety::LOSSLESS,     true  },
+  { "STRATA_DF2_FULL_VOCAB",          "df2_full_vocab",           "0",     QwenConfigSafety::LOSSLESS,     true  },
+  { "STRATA_DF2_P6",                  "df2_p6",                   "0",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_B32_TC_MIN_CNT",          "b32_tc_min_cnt",           "3",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_OVERLAP_DRAFT",           "overlap_draft",            "0",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_NO_DF2_OVERLAP",          "no_df2_overlap",           "0",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_FUSED_COMBINE",           "fused_combine",            "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_NO_GDN_CONV_L2_FUSE",     "no_gdn_conv_l2_fuse",      "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_ROUTER_FUSE_BATCH",       "router_fuse_batch",        "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_ROUTER_BLK",              "router_blk",               "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_HC_DOWN_1PASS",           "hc_down_1pass",            "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_SHEXP_KS4",               "shexp_ks4",                "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_SHEXP_LATE_JOIN",         "shexp_late_join",          "1",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_V7_DENSE_KS4",            "v7_dense_ks4",             "0",     QwenConfigSafety::PERF_TUNING,  false },
+  { "STRATA_GQA8_SPLITK",             "gqa8_splitk",              "0",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_PREFILL_CHUNK",           "prefill_chunk",            "0",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_VER_SWITCH_PMIN",         "ver_switch_pmin",          "0.58",  QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_ADAPTIVE_DEVLOOP_K",      "adaptive_devloop_k",       "2",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_DECODE_PROFILE",          "decode_profile",           "0",     QwenConfigSafety::DEBUG,        true  },
+  { "STRATA_DEVLOOP_TIMING",          "devloop_timing",           "0",     QwenConfigSafety::DEBUG,        true  },
+  { "STRATA_TREE_STATS",              "tree_stats",               "0",     QwenConfigSafety::DEBUG,        true  },
+  { "NEUTR_QWEN_FUSED_LM_M1",         "fused_lm_m1",              "1",     QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_NO_FUSED_LM",             "no_fused_lm",              "-1",    QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_KV_CODEC",                 "kv_codec_mode",            "off",   QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_KV_CODEC_GREEN_CTX",       "kv_codec_green_ctx",       "0",     QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_KV_CODEC_SMS",             "kv_codec_sms",             "8",     QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_GRAMMAR_TIMEOUT_MS",       "grammar_timeout_ms",       "500",   QwenConfigSafety::LOSSLESS,     true  },
+  { "NEUTR_GRAMMAR_MAX_COMPACT_ROWS", "grammar_max_compact_rows", "128",   QwenConfigSafety::LOSSLESS,     true  },
+  { "STRATA_HYPERMOE_TREE_CTRL",      "hypermoe_tree_ctrl",       "0",     QwenConfigSafety::LOSSLESS,     true  },
+  { "STRATA_HYPERMOE_DRAM_BW_GBPS",   "hypermoe_dram_bw_gbps",    "240.0", QwenConfigSafety::PERF_TUNING,  true  },
+  { "STRATA_HYPERMOE_MASS_EPS",       "hypermoe_mass_eps",        "0.0",   QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERMOE_DEPTH_GAMMA",    "hypermoe_depth_gamma",     "0.12",  QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERMOE_MIN_K",          "hypermoe_min_k",           "2",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLOOP",               "hyperloop",                "0",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLOOP_MAX_T",         "hyperloop_max_t",          "4",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLOOP_COST_LAMBDA",   "hyperloop_cost_lambda",    "0.15",  QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLOOP_ULOOP",         "hyperloop_uloop",          "1",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLOOP_EARLY_TOPK",    "hyperloop_early_topk",     "4",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLMHEAD_SHORTLIST",   "hyperlmhead_shortlist",    "0",     QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLMHEAD_MARGIN",      "hyperlmhead_margin",       "0.50",  QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLMHEAD_PTOP1",       "hyperlmhead_ptop1",        "0.15",  QwenConfigSafety::EXPERIMENTAL, true  },
+  { "STRATA_HYPERLMHEAD_MAX_FB_ROWS", "hyperlmhead_max_fb_rows",  "2",     QwenConfigSafety::EXPERIMENTAL, true  },
 };
 
 inline QwenEngineConfig qwen_config_default() {
@@ -324,6 +396,21 @@ inline QwenEngineConfig qwen_config_load_from_env() {
   cfg.grammar_timeout_ms       = strata_env_int("NEUTR_GRAMMAR_TIMEOUT_MS", cfg.grammar_timeout_ms, 10, 30000);
   cfg.grammar_max_compact_rows = strata_env_int("NEUTR_GRAMMAR_MAX_COMPACT_ROWS", cfg.grammar_max_compact_rows, 16, 512);
 
+  cfg.hypermoe_tree_ctrl       = strata_env_bool("STRATA_HYPERMOE_TREE_CTRL", cfg.hypermoe_tree_ctrl);
+  cfg.hypermoe_dram_bw_gbps    = strata_env_float("STRATA_HYPERMOE_DRAM_BW_GBPS", cfg.hypermoe_dram_bw_gbps, 40.0f, 4000.0f);
+  cfg.hypermoe_mass_eps        = strata_env_float("STRATA_HYPERMOE_MASS_EPS", cfg.hypermoe_mass_eps, 0.0f, 0.40f);
+  cfg.hypermoe_depth_gamma     = strata_env_float("STRATA_HYPERMOE_DEPTH_GAMMA", cfg.hypermoe_depth_gamma, 0.0f, 0.50f);
+  cfg.hypermoe_min_k           = strata_env_int("STRATA_HYPERMOE_MIN_K", cfg.hypermoe_min_k, 2, 8);
+  cfg.hyperloop                = strata_env_bool("STRATA_HYPERLOOP", cfg.hyperloop);
+  cfg.hyperloop_max_t          = strata_env_int("STRATA_HYPERLOOP_MAX_T", cfg.hyperloop_max_t, 1, 8);
+  cfg.hyperloop_cost_lambda    = strata_env_float("STRATA_HYPERLOOP_COST_LAMBDA", cfg.hyperloop_cost_lambda, 0.0f, 10.0f);
+  cfg.hyperloop_uloop          = strata_env_bool("STRATA_HYPERLOOP_ULOOP", cfg.hyperloop_uloop);
+  cfg.hyperloop_early_topk     = strata_env_int("STRATA_HYPERLOOP_EARLY_TOPK", cfg.hyperloop_early_topk, 2, 8);
+  cfg.hyperlmhead_shortlist    = strata_env_bool("STRATA_HYPERLMHEAD_SHORTLIST", cfg.hyperlmhead_shortlist);
+  cfg.hyperlmhead_margin       = strata_env_float("STRATA_HYPERLMHEAD_MARGIN", cfg.hyperlmhead_margin, 0.0f, 10.0f);
+  cfg.hyperlmhead_ptop1        = strata_env_float("STRATA_HYPERLMHEAD_PTOP1", cfg.hyperlmhead_ptop1, 0.0f, 1.0f);
+  cfg.hyperlmhead_max_fb_rows  = strata_env_int("STRATA_HYPERLMHEAD_MAX_FB_ROWS", cfg.hyperlmhead_max_fb_rows, 1, 16);
+
   return cfg;
 }
 
@@ -361,7 +448,21 @@ inline int qwen_config_to_json(const QwenEngineConfig& cfg, char* buf, size_t ca
       "\"NEUTR_KV_CODEC_GREEN_CTX\":%s,"
       "\"NEUTR_KV_CODEC_SMS\":%d,"
       "\"NEUTR_GRAMMAR_TIMEOUT_MS\":%d,"
-      "\"NEUTR_GRAMMAR_MAX_COMPACT_ROWS\":%d"
+      "\"NEUTR_GRAMMAR_MAX_COMPACT_ROWS\":%d,"
+      "\"STRATA_HYPERMOE_TREE_CTRL\":%s,"
+      "\"STRATA_HYPERMOE_DRAM_BW_GBPS\":%.2f,"
+      "\"STRATA_HYPERMOE_MASS_EPS\":%.4f,"
+      "\"STRATA_HYPERMOE_DEPTH_GAMMA\":%.4f,"
+      "\"STRATA_HYPERMOE_MIN_K\":%d,"
+      "\"STRATA_HYPERLOOP\":%s,"
+      "\"STRATA_HYPERLOOP_MAX_T\":%d,"
+      "\"STRATA_HYPERLOOP_COST_LAMBDA\":%.4f,"
+      "\"STRATA_HYPERLOOP_ULOOP\":%s,"
+      "\"STRATA_HYPERLOOP_EARLY_TOPK\":%d,"
+      "\"STRATA_HYPERLMHEAD_SHORTLIST\":%s,"
+      "\"STRATA_HYPERLMHEAD_MARGIN\":%.4f,"
+      "\"STRATA_HYPERLMHEAD_PTOP1\":%.4f,"
+      "\"STRATA_HYPERLMHEAD_MAX_FB_ROWS\":%d"
       "}",
       cfg.df2_full_vocab ? "true" : "false",
       cfg.df2_p6 ? "true" : "false",
@@ -390,7 +491,21 @@ inline int qwen_config_to_json(const QwenEngineConfig& cfg, char* buf, size_t ca
       cfg.kv_codec_green_ctx ? "true" : "false",
       static_cast<int>(cfg.kv_codec_sms),
       static_cast<int>(cfg.grammar_timeout_ms),
-      static_cast<int>(cfg.grammar_max_compact_rows));
+      static_cast<int>(cfg.grammar_max_compact_rows),
+      cfg.hypermoe_tree_ctrl ? "true" : "false",
+      static_cast<double>(cfg.hypermoe_dram_bw_gbps),
+      static_cast<double>(cfg.hypermoe_mass_eps),
+      static_cast<double>(cfg.hypermoe_depth_gamma),
+      static_cast<int>(cfg.hypermoe_min_k),
+      cfg.hyperloop ? "true" : "false",
+      static_cast<int>(cfg.hyperloop_max_t),
+      static_cast<double>(cfg.hyperloop_cost_lambda),
+      cfg.hyperloop_uloop ? "true" : "false",
+      static_cast<int>(cfg.hyperloop_early_topk),
+      cfg.hyperlmhead_shortlist ? "true" : "false",
+      static_cast<double>(cfg.hyperlmhead_margin),
+      static_cast<double>(cfg.hyperlmhead_ptop1),
+      static_cast<int>(cfg.hyperlmhead_max_fb_rows));
 }
 
 inline std::string qwen_config_to_json(const QwenEngineConfig& cfg) {

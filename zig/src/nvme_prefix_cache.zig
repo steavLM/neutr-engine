@@ -25,8 +25,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cabi = @import("cabi.zig");
 const vision = @import("vision.zig");
+const http_common = @import("server_http_common.zig");
 
 extern "c" fn geteuid() std.posix.uid_t;
+
+const LinuxFadvise = struct {
+    extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+    const POSIX_FADV_DONTNEED: c_int = 4;
+};
 
 fn currentEuid() std.posix.uid_t {
     if (builtin.os.tag == .linux) return std.os.linux.geteuid();
@@ -103,7 +109,148 @@ fn openRegularFileInDir(dir_fd: std.posix.fd_t, file_name: []const u8) !std.fs.F
 
     const st = try std.posix.fstat(fd);
     if (!std.posix.S.ISREG(st.mode)) return error.InvalidCacheFile;
+    if (st.uid != currentEuid()) return error.InsecureCacheFileOwner;
     return std.fs.File{ .handle = fd };
+}
+
+pub const DirectReadMode = enum(u8) {
+    o_direct = 0,
+    fadvise_dontneed = 1,
+    f_nocache = 2,
+    buffered_fallback = 3,
+};
+
+const DIRECT_STRIPE_BYTES: usize = 4 * 1024 * 1024;
+
+const DirectOpenedFile = struct {
+    file: std.fs.File,
+    mode: DirectReadMode,
+};
+
+/// Opens a regular `.ntrpck` file inside a verified directory using `O_DIRECT` when
+/// available and requested, falling back cleanly to `POSIX_FADV_DONTNEED` (Linux) or
+/// `F_NOCACHE` (macOS) so unified-RAM page cache double-buffering is prevented.
+fn openRegularFileDirectOrFallback(
+    dir_fd: std.posix.fd_t,
+    file_name: []const u8,
+    prefer_o_direct: bool,
+) !DirectOpenedFile {
+    if (prefer_o_direct and @hasField(std.posix.O, "DIRECT")) {
+        var flags: std.posix.O = .{
+            .ACCMODE = .RDONLY,
+            .NONBLOCK = true,
+            .DIRECT = true,
+        };
+        if (@hasField(std.posix.O, "NOFOLLOW")) flags.NOFOLLOW = true;
+        if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+
+        if (std.posix.openat(dir_fd, file_name, flags, 0)) |fd| {
+            errdefer std.posix.close(fd);
+            const st = try std.posix.fstat(fd);
+            if (!std.posix.S.ISREG(st.mode)) return error.InvalidCacheFile;
+            if (st.uid != currentEuid()) return error.InsecureCacheFileOwner;
+            return .{
+                .file = std.fs.File{ .handle = fd },
+                .mode = .o_direct,
+            };
+        } else |err| switch (err) {
+            error.SymLinkLoop => return error.InvalidCacheFile,
+            error.FileNotFound, error.AccessDenied => return err,
+            // Filesystems without O_DIRECT (e.g. tmpfs/FUSE) return EINVAL/NotSupported; fall back cleanly.
+            else => {},
+        }
+    }
+
+    var file = try openRegularFileInDir(dir_fd, file_name);
+    errdefer file.close();
+
+    if (comptime builtin.os.tag == .macos) {
+        if (@hasDecl(std.posix.F, "NOCACHE")) {
+            _ = std.posix.fcntl(file.handle, std.posix.F.NOCACHE, 1) catch {
+                return .{ .file = file, .mode = .buffered_fallback };
+            };
+            return .{ .file = file, .mode = .f_nocache };
+        }
+        return .{ .file = file, .mode = .buffered_fallback };
+    } else if (comptime builtin.os.tag == .linux) {
+        return .{ .file = file, .mode = .fadvise_dontneed };
+    } else {
+        return .{ .file = file, .mode = .buffered_fallback };
+    }
+}
+
+fn adviseDontNeed(fd: std.posix.fd_t, offset: u64, len: u64) void {
+    if (comptime builtin.os.tag == .linux) {
+        _ = LinuxFadvise.posix_fadvise(
+            fd,
+            @intCast(@min(offset, @as(u64, std.math.maxInt(i64)))),
+            @intCast(@min(len, @as(u64, std.math.maxInt(i64)))),
+            LinuxFadvise.POSIX_FADV_DONTNEED,
+        );
+    }
+}
+
+/// Reads `[offset .. offset + exact_len)` into a `PAGE_ALIGN`-aligned buffer using
+/// `O_DIRECT` (page-aligned read length) or striped `pread` + `POSIX_FADV_DONTNEED` /
+/// `F_NOCACHE`. If `O_DIRECT` `pread` fails at runtime (e.g. backing FS restriction),
+/// seamlessly reopens without `O_DIRECT` and uses `POSIX_FADV_DONTNEED`.
+pub fn readRangeDirectNoDoubleBuffer(
+    allocator: std.mem.Allocator,
+    dir_fd: std.posix.fd_t,
+    file_name: []const u8,
+    offset: u64,
+    exact_len: usize,
+    prefer_o_direct: bool,
+) !struct { buf: []align(PAGE_ALIGN) u8, mode: DirectReadMode } {
+    if (exact_len == 0) return error.EmptyPayload;
+    if ((offset % PAGE_ALIGN) != 0) return error.InvalidPayloadOffset;
+
+    var opened = try openRegularFileDirectOrFallback(dir_fd, file_name, prefer_o_direct);
+    defer opened.file.close();
+
+    const aligned_len: usize = @intCast(alignPage(@intCast(exact_len)));
+    const read_buf = try allocator.alignedAlloc(u8, PAGE_ALIGN, aligned_len);
+    var owns_read_buf = true;
+    errdefer if (owns_read_buf) allocator.free(read_buf);
+
+    var cur_off: u64 = offset;
+    var done: usize = 0;
+
+    while (done < exact_len) {
+        const rem_aligned = aligned_len - done;
+        const want_chunk = @min(rem_aligned, DIRECT_STRIPE_BYTES);
+        const dst = read_buf[done .. done + want_chunk];
+
+        const n_got = std.posix.pread(opened.file.handle, dst, cur_off) catch |err| blk_retry: {
+            if (opened.mode == .o_direct) {
+                opened.file.close();
+                opened = try openRegularFileDirectOrFallback(dir_fd, file_name, false);
+                break :blk_retry try std.posix.pread(opened.file.handle, dst, cur_off);
+            }
+            return err;
+        };
+        if (n_got == 0) return error.TruncatedPayload;
+        if (opened.mode == .fadvise_dontneed) {
+            adviseDontNeed(opened.file.handle, cur_off, @intCast(n_got));
+        }
+        done += n_got;
+        cur_off += @intCast(n_got);
+    }
+
+    if (opened.mode == .fadvise_dontneed) {
+        adviseDontNeed(opened.file.handle, 0, 0);
+    }
+
+    if (exact_len == aligned_len) {
+        owns_read_buf = false;
+        return .{ .buf = read_buf, .mode = opened.mode };
+    }
+
+    const exact_buf = try allocator.alignedAlloc(u8, PAGE_ALIGN, exact_len);
+    @memcpy(exact_buf, read_buf[0..exact_len]);
+    allocator.free(read_buf);
+    owns_read_buf = false;
+    return .{ .buf = exact_buf, .mode = opened.mode };
 }
 
 pub const MAGIC: [8]u8 = "NTRPCK01".*;
@@ -1102,6 +1249,193 @@ pub const NvmePrefixCache = struct {
         };
     }
 
+    pub const DirectVerifiedPayload = struct {
+        payload: []align(PAGE_ALIGN) u8,
+        header_flags: u32,
+        read_mode: DirectReadMode,
+    };
+
+    /// Reads and cryptographically verifies an `.ntrpck` checkpoint using `O_DIRECT`
+    /// (with `PAGE_ALIGN` buffers) or `POSIX_FADV_DONTNEED` / `F_NOCACHE` fallback to
+    /// prevent unified-RAM page-cache double-buffering. Strictly fail-closed on header
+    /// CRC-64, model fingerprint, tokens BLAKE3, payload BLAKE3-256 + XXH64, and NTLK magic.
+    pub fn readAndVerifyFileDirect(
+        self: *NvmePrefixCache,
+        file_name: []const u8,
+        id: *const ModelIdentity,
+        expected_fp: *const [32]u8,
+        expected_n_tokens: usize,
+        expected_tb3: *const [32]u8,
+        expected_vh: *const [32]u8,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        prefer_o_direct: bool,
+    ) !DirectVerifiedPayload {
+        const dir_fd = try openSecureCacheDir(self.dir_path, false);
+        defer std.posix.close(dir_fd);
+
+        // 1. Read 4096-byte page-aligned header using direct / no-double-buffer path
+        const hdr_read = try readRangeDirectNoDoubleBuffer(
+            self.allocator,
+            dir_fd,
+            file_name,
+            0,
+            HEADER_SIZE,
+            prefer_o_direct,
+        );
+        defer self.allocator.free(hdr_read.buf);
+        if (hdr_read.buf.len != HEADER_SIZE) return error.TruncatedHeader;
+
+        const hdr = try CheckpointHeader.deserializeAndVerify(hdr_read.buf[0..HEADER_SIZE]);
+        if (!hdr.matchesIdentity(id, expected_fp)) return error.FingerprintMismatch;
+        if (hdr.n_tokens != expected_n_tokens) return error.TokenCountMismatch;
+        if (hdr.yarn_tier != yarn_tier or hdr.loop_passes != loop_passes or hdr.loop_cd_key != loop_cd_key) return error.MetadataMismatch;
+        if (!std.mem.eql(u8, &hdr.tokens_blake3, expected_tb3)) return error.TokensDigestMismatch;
+        if (!std.mem.eql(u8, &hdr.vision_hash, expected_vh)) return error.VisionHashMismatch;
+
+        // 2. Read payload directly from `payload_offset` (guaranteed 4096B aligned)
+        const payload_len: usize = @intCast(hdr.payload_bytes);
+        const pay_read = try readRangeDirectNoDoubleBuffer(
+            self.allocator,
+            dir_fd,
+            file_name,
+            hdr.payload_offset,
+            payload_len,
+            prefer_o_direct,
+        );
+        errdefer self.allocator.free(pay_read.buf);
+
+        const digests = hashPayloadDigests(pay_read.buf);
+        if (digests.xxh64 != hdr.payload_xxh64 or !std.mem.eql(u8, &digests.blake3, &hdr.payload_blake3)) {
+            return error.PayloadChecksumMismatch;
+        }
+        if ((hdr.flags & HEADER_FLAG_COMPRESSED_NTLK) != 0 and !isNtlkPayload(pay_read.buf)) {
+            return error.InvalidCompressedPayload;
+        }
+
+        return .{
+            .payload = pay_read.buf,
+            .header_flags = hdr.flags,
+            .read_mode = pay_read.mode,
+        };
+    }
+
+    const CatalogMatch = struct {
+        file_name: []u8,
+        tokens: []i32,
+        n_tokens: usize,
+        tokens_blake3: [32]u8,
+        vision_hash: [32]u8,
+        header_flags: u32,
+        payload_bytes: u64,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        identity: ModelIdentity,
+        salt_copy: []u8,
+        fingerprint: [32]u8,
+
+        fn deinit(self: *CatalogMatch, allocator: std.mem.Allocator) void {
+            allocator.free(self.file_name);
+            allocator.free(self.tokens);
+            allocator.free(self.salt_copy);
+        }
+    };
+
+    /// Non-blocking metadata-only catalog lookup for the longest prefix matching `tokens`.
+    /// Performs zero disk I/O so VoI prefetch gating can run directly on HTTP/scheduler threads.
+    fn lookupLongestCatalogEntryVis(
+        self: *NvmePrefixCache,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        allow_exact: bool,
+        min_len_gt: usize,
+    ) ?CatalogMatch {
+        if (tokens.len == 0 or (!allow_exact and tokens.len < 2)) return null;
+        var query_xxh64: ?u64 = null;
+
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        var best_idx: ?usize = null;
+        var best_len: usize = min_len_gt;
+        for (self.entries.items, 0..) |e, idx| {
+            if (e.yarn_tier != yarn_tier or e.loop_passes != loop_passes or e.loop_cd_key != loop_cd_key) continue;
+            const klen = e.tokens.len;
+            if (allow_exact) {
+                if (klen > tokens.len) continue;
+            } else {
+                if (klen >= tokens.len) continue;
+            }
+            if (klen == 0 or klen <= best_len) continue;
+            if (tokens[klen - 1] != e.last_tok or tokens[klen >> 1] != e.mid_tok) continue;
+            const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+            if (!std.mem.eql(u8, &e.vision_hash, &vh)) continue;
+            if (klen == tokens.len) {
+                if (query_xxh64 == null) query_xxh64 = hashTokensXxh64(tokens);
+                if (e.exact_tok_xxh64 != query_xxh64.?) continue;
+            }
+            if (std.mem.eql(i32, tokens[0..klen], e.tokens)) {
+                best_idx = idx;
+                best_len = klen;
+            }
+        }
+        const bi = best_idx orelse return null;
+        const ent = self.entries.items[bi];
+
+        const fname = self.allocator.dupe(u8, ent.file_name) catch return null;
+        const toks_copy = self.allocator.dupe(i32, ent.tokens) catch {
+            self.allocator.free(fname);
+            return null;
+        };
+        const salt_copy = self.allocator.dupe(u8, self.identity_salt_buf) catch {
+            self.allocator.free(fname);
+            self.allocator.free(toks_copy);
+            return null;
+        };
+        var id_copy = self.identity;
+        id_copy.model_salt = salt_copy;
+
+        return .{
+            .file_name = fname,
+            .tokens = toks_copy,
+            .n_tokens = ent.tokens.len,
+            .tokens_blake3 = ent.tokens_blake3,
+            .vision_hash = ent.vision_hash,
+            .header_flags = ent.header_flags,
+            .payload_bytes = ent.payload_bytes,
+            .yarn_tier = yarn_tier,
+            .loop_passes = loop_passes,
+            .loop_cd_key = loop_cd_key,
+            .identity = id_copy,
+            .salt_copy = salt_copy,
+            .fingerprint = self.fingerprint,
+        };
+    }
+
+    fn purgeCorruptEntryByName(self: *NvmePrefixCache, file_name: []const u8, is_fingerprint: bool) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (is_fingerprint) {
+            self.fingerprint_rejects += 1;
+        } else {
+            self.corrupt_rejects += 1;
+        }
+        for (self.entries.items, 0..) |e, idx| {
+            if (std.mem.eql(u8, e.file_name, file_name)) {
+                const bad = self.entries.orderedRemove(idx);
+                self.total_disk_bytes -|= bad.file_bytes;
+                self.allocator.free(bad.file_name);
+                self.allocator.free(bad.tokens);
+                break;
+            }
+        }
+    }
+
     fn makeFileName(
         allocator: std.mem.Allocator,
         tokens_b3: *const [32]u8,
@@ -1467,6 +1801,652 @@ pub const NvmePrefixCache = struct {
             .corrupt_rejects = self.corrupt_rejects,
             .fingerprint_rejects = self.fingerprint_rejects,
             .score_guided_evictions = self.score_guided_evictions,
+        };
+    }
+};
+
+// =============================================================================
+// Hyper-Prefix: VoI-Gated Asynchronous Tool-Turn NVMe Prefetch Controller
+// =============================================================================
+
+pub const PrefetchTrigger = enum(u8) {
+    tool_calls = 0,
+    tool_use = 1,
+    session_header = 2,
+    normal_stop = 3,
+
+    pub fn baseReturnProb(self: PrefetchTrigger) f64 {
+        return switch (self) {
+            .tool_calls, .tool_use => 0.90,
+            .session_header => 0.95,
+            .normal_stop => 0.15,
+        };
+    }
+};
+
+pub const HyperPrefixConfig = struct {
+    /// Default OFF per repository default-OFF policy; opt-in via `NEUTR_HYPER_PREFIX_PREFETCH=1`.
+    enabled: bool = false,
+    /// Strict UMA/VMM headroom multiplier (`free_vmm >= 1.25 * raw_bytes`).
+    min_vmm_headroom_ratio: f64 = 1.25,
+    /// Estimated sequential NVMe bandwidth in bytes/sec (default ~5 GiB/s).
+    nvme_bandwidth_bytes_per_sec: f64 = 5.0 * 1024.0 * 1024.0 * 1024.0,
+    /// UMA memory-pressure penalty (seconds per byte of headroom deficit).
+    uma_pressure_cost_sec_per_byte: f64 = 1.0e-9,
+    /// Minimum return probability below which speculative I/O VoI becomes <= 0.
+    min_return_prob: f64 = 0.35,
+    /// Exponential decay time constant (seconds) for turn return probability.
+    decay_tau_sec: f64 = 30.0,
+    /// Conservative decompression expansion multiplier for NTLK payloads when raw size is unknown.
+    ntlk_raw_expansion_factor: f64 = 2.0,
+    /// Bounded pinned staged ring cap in bytes (default 1.5 GiB).
+    max_staged_bytes: usize = 1536 * 1024 * 1024,
+    max_staged_entries: usize = 8,
+    max_queue_depth: usize = 8,
+    prefer_o_direct: bool = true,
+    spawn_worker_thread: bool = true,
+
+    pub fn fromEnv() HyperPrefixConfig {
+        return .{
+            .enabled = http_common.envBool("NEUTR_HYPER_PREFIX_PREFETCH", false),
+        };
+    }
+};
+
+pub const VoIRejectReason = enum(u8) {
+    none = 0,
+    disabled = 1,
+    empty_payload = 2,
+    exceeds_ring_budget = 3,
+    insufficient_vmm_headroom = 4,
+    low_voi = 5,
+};
+
+pub const VoIInput = struct {
+    trigger: PrefetchTrigger,
+    elapsed_sec: f64 = 0.0,
+    io_bytes: u64,
+    raw_bytes: u64,
+    free_vmm_bytes: u64,
+    override_return_prob: ?f64 = null,
+};
+
+pub const VoIDecision = struct {
+    should_prefetch: bool = false,
+    voi_sec: f64 = 0.0,
+    return_prob: f64 = 0.0,
+    required_vmm_bytes: u64 = 0,
+    has_vmm_headroom: bool = false,
+    reject_reason: VoIRejectReason = .none,
+};
+
+/// Evaluates `VoI_prefetch > 0 && free_vmm >= 1.25 * raw_bytes` cleanly without blocking.
+pub fn evaluatePrefetchVoI(cfg: HyperPrefixConfig, in: VoIInput) VoIDecision {
+    if (!cfg.enabled) {
+        return .{ .reject_reason = .disabled };
+    }
+    if (in.raw_bytes == 0 or in.io_bytes == 0) {
+        return .{ .reject_reason = .empty_payload };
+    }
+    if (in.io_bytes > cfg.max_staged_bytes) {
+        return .{ .reject_reason = .exceeds_ring_budget };
+    }
+
+    const ratio = if (std.math.isFinite(cfg.min_vmm_headroom_ratio) and cfg.min_vmm_headroom_ratio >= 1.0)
+        cfg.min_vmm_headroom_ratio
+    else
+        1.25;
+    const req_vmm_f = @ceil(@as(f64, @floatFromInt(in.raw_bytes)) * ratio);
+    const req_vmm: u64 = if (req_vmm_f >= @as(f64, @floatFromInt(std.math.maxInt(u64))))
+        std.math.maxInt(u64)
+    else
+        @intFromFloat(req_vmm_f);
+    const has_headroom = (in.free_vmm_bytes >= req_vmm);
+
+    const base_p = std.math.clamp(in.override_return_prob orelse in.trigger.baseReturnProb(), 0.0, 1.0);
+    const dt = if (std.math.isFinite(in.elapsed_sec) and in.elapsed_sec > 0.0) in.elapsed_sec else 0.0;
+    const tau = if (std.math.isFinite(cfg.decay_tau_sec) and cfg.decay_tau_sec > 0.0) cfg.decay_tau_sec else 30.0;
+    const p_ret = base_p * @exp(-dt / tau);
+
+    const bw = if (std.math.isFinite(cfg.nvme_bandwidth_bytes_per_sec) and cfg.nvme_bandwidth_bytes_per_sec > 0.0)
+        cfg.nvme_bandwidth_bytes_per_sec
+    else
+        5.0 * 1024.0 * 1024.0 * 1024.0;
+    const t_io = @as(f64, @floatFromInt(in.io_bytes)) / bw;
+    const p_min = std.math.clamp(cfg.min_return_prob, 0.01, 0.99);
+    const waste_weight = p_min / (1.0 - p_min);
+    const deficit_bytes: f64 = if (in.free_vmm_bytes < req_vmm)
+        @floatFromInt(req_vmm - in.free_vmm_bytes)
+    else
+        0.0;
+    const uma_penalty = @max(0.0, cfg.uma_pressure_cost_sec_per_byte) * deficit_bytes;
+    const voi = p_ret * t_io - (1.0 - p_ret) * waste_weight * t_io - uma_penalty;
+
+    if (!has_headroom) {
+        return .{
+            .should_prefetch = false,
+            .voi_sec = voi,
+            .return_prob = p_ret,
+            .required_vmm_bytes = req_vmm,
+            .has_vmm_headroom = false,
+            .reject_reason = .insufficient_vmm_headroom,
+        };
+    }
+    if (!(voi > 0.0)) {
+        return .{
+            .should_prefetch = false,
+            .voi_sec = voi,
+            .return_prob = p_ret,
+            .required_vmm_bytes = req_vmm,
+            .has_vmm_headroom = true,
+            .reject_reason = .low_voi,
+        };
+    }
+    return .{
+        .should_prefetch = true,
+        .voi_sec = voi,
+        .return_prob = p_ret,
+        .required_vmm_bytes = req_vmm,
+        .has_vmm_headroom = true,
+        .reject_reason = .none,
+    };
+}
+
+pub const PrefetchStats = struct {
+    enabled: bool = false,
+    scheduled: u64 = 0,
+    completed: u64 = 0,
+    staged_hits: u64 = 0,
+    staged_entries: usize = 0,
+    staged_bytes: usize = 0,
+    blocked_vmm_headroom: u64 = 0,
+    blocked_low_voi: u64 = 0,
+    blocked_queue_full: u64 = 0,
+    dedup_skips: u64 = 0,
+    corrupt_rejects: u64 = 0,
+    fingerprint_rejects: u64 = 0,
+    o_direct_reads: u64 = 0,
+    fadvise_dontneed_reads: u64 = 0,
+    f_nocache_reads: u64 = 0,
+    buffered_fallback_reads: u64 = 0,
+};
+
+pub const ScheduleOutcome = enum(u8) {
+    enqueued = 0,
+    not_found = 1,
+    already_staged_or_queued = 2,
+    blocked_vmm_headroom = 3,
+    blocked_low_voi = 4,
+    blocked_queue_full = 5,
+    disabled = 6,
+};
+
+const StagedPrefetch = struct {
+    tokens: []i32,
+    last_tok: i32,
+    mid_tok: i32,
+    exact_tok_xxh64: u64,
+    tokens_blake3: [32]u8,
+    vision_hash: [32]u8,
+    yarn_tier: u16,
+    loop_passes: u8,
+    loop_cd_key: u16,
+    header_flags: u32,
+    payload: []align(PAGE_ALIGN) u8,
+    staged_clock: u64,
+};
+
+pub const HyperPrefixPrefetcher = struct {
+    allocator: std.mem.Allocator,
+    cache: *NvmePrefixCache,
+    cfg: HyperPrefixConfig,
+
+    // Staged verified payloads ring (bounded by `cfg.max_staged_bytes` & `cfg.max_staged_entries`)
+    staged_mu: std.Thread.Mutex = .{},
+    staged: std.ArrayList(StagedPrefetch),
+    staged_bytes: usize = 0,
+    staged_clock: u64 = 0,
+
+    // Bounded non-blocking background prefetch queue
+    q_mu: std.Thread.Mutex = .{},
+    q_cond: std.Thread.Condition = .{},
+    q_done_cond: std.Thread.Condition = .{},
+    q_stop: bool = false,
+    q_in_flight: bool = false,
+    q_in_flight_b3: [32]u8 = [_]u8{0} ** 32,
+    q_jobs: std.ArrayList(NvmePrefixCache.CatalogMatch),
+    worker_thread: ?std.Thread = null,
+
+    // Telemetry counters
+    scheduled: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    staged_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    blocked_vmm_headroom: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    blocked_low_voi: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    blocked_queue_full: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    dedup_skips: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    corrupt_rejects: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    fingerprint_rejects: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    o_direct_reads: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    fadvise_dontneed_reads: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    f_nocache_reads: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    buffered_fallback_reads: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        cache: *NvmePrefixCache,
+        cfg: HyperPrefixConfig,
+    ) !*HyperPrefixPrefetcher {
+        const self = try allocator.create(HyperPrefixPrefetcher);
+        errdefer allocator.destroy(self);
+
+        self.* = .{
+            .allocator = allocator,
+            .cache = cache,
+            .cfg = cfg,
+            .staged = std.ArrayList(StagedPrefetch).init(allocator),
+            .q_jobs = std.ArrayList(NvmePrefixCache.CatalogMatch).init(allocator),
+        };
+        errdefer {
+            self.staged.deinit();
+            self.q_jobs.deinit();
+        }
+
+        if (cfg.spawn_worker_thread) {
+            self.worker_thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *HyperPrefixPrefetcher) void {
+        if (self.worker_thread) |th| {
+            {
+                self.q_mu.lock();
+                self.q_stop = true;
+                self.q_cond.broadcast();
+                self.q_mu.unlock();
+            }
+            th.join();
+            self.worker_thread = null;
+        }
+
+        self.q_mu.lock();
+        for (self.q_jobs.items) |*j| j.deinit(self.allocator);
+        self.q_jobs.deinit();
+        self.q_mu.unlock();
+
+        self.staged_mu.lock();
+        for (self.staged.items) |s| {
+            self.allocator.free(s.tokens);
+            self.allocator.free(s.payload);
+        }
+        self.staged.deinit();
+        self.staged_bytes = 0;
+        self.staged_mu.unlock();
+
+        self.allocator.destroy(self);
+    }
+
+    pub fn flushPending(self: *HyperPrefixPrefetcher) void {
+        if (self.worker_thread == null) {
+            while (self.processOnePending()) {}
+            return;
+        }
+        self.q_mu.lock();
+        defer self.q_mu.unlock();
+        while (self.q_jobs.items.len > 0 or self.q_in_flight) {
+            self.q_done_cond.wait(&self.q_mu);
+        }
+    }
+
+    /// Evaluates VoI and schedules a non-blocking background NVMe `.ntrpck` prefetch
+    /// on `tool_calls` / `tool_use` turn completion or incoming session header.
+    pub fn schedulePrefetchVis(
+        self: *HyperPrefixPrefetcher,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        trigger: PrefetchTrigger,
+        elapsed_sec: f64,
+        free_vmm_bytes: u64,
+        raw_bytes_override: ?u64,
+    ) ScheduleOutcome {
+        if (!self.cfg.enabled) return .disabled;
+        var match = self.cache.lookupLongestCatalogEntryVis(
+            tokens,
+            yarn_tier,
+            loop_passes,
+            loop_cd_key,
+            vis_spans,
+            true,
+            0,
+        ) orelse return .not_found;
+
+        const is_ntlk = (match.header_flags & HEADER_FLAG_COMPRESSED_NTLK) != 0;
+        const est_raw_bytes: u64 = raw_bytes_override orelse blk_raw: {
+            if (is_ntlk) {
+                const fac = @max(1.0, self.cfg.ntlk_raw_expansion_factor);
+                break :blk_raw @intFromFloat(@ceil(@as(f64, @floatFromInt(match.payload_bytes)) * fac));
+            }
+            break :blk_raw match.payload_bytes;
+        };
+
+        const voi = evaluatePrefetchVoI(self.cfg, .{
+            .trigger = trigger,
+            .elapsed_sec = elapsed_sec,
+            .io_bytes = match.payload_bytes,
+            .raw_bytes = est_raw_bytes,
+            .free_vmm_bytes = free_vmm_bytes,
+        });
+        if (!voi.should_prefetch) {
+            match.deinit(self.allocator);
+            switch (voi.reject_reason) {
+                .insufficient_vmm_headroom => {
+                    _ = self.blocked_vmm_headroom.fetchAdd(1, .monotonic);
+                    return .blocked_vmm_headroom;
+                },
+                else => {
+                    _ = self.blocked_low_voi.fetchAdd(1, .monotonic);
+                    return .blocked_low_voi;
+                },
+            }
+        }
+
+        // Skip if already staged with identical token digest + tier
+        {
+            self.staged_mu.lock();
+            defer self.staged_mu.unlock();
+            for (self.staged.items) |s| {
+                if (s.yarn_tier == yarn_tier and
+                    s.loop_passes == loop_passes and
+                    s.loop_cd_key == loop_cd_key and
+                    std.mem.eql(u8, &s.tokens_blake3, &match.tokens_blake3) and
+                    std.mem.eql(u8, &s.vision_hash, &match.vision_hash))
+                {
+                    match.deinit(self.allocator);
+                    _ = self.dedup_skips.fetchAdd(1, .monotonic);
+                    return .already_staged_or_queued;
+                }
+            }
+        }
+
+        // Enqueue non-blocking onto background worker
+        {
+            self.q_mu.lock();
+            defer self.q_mu.unlock();
+            if (self.q_stop) {
+                match.deinit(self.allocator);
+                return .disabled;
+            }
+            if (self.q_in_flight and std.mem.eql(u8, &self.q_in_flight_b3, &match.tokens_blake3)) {
+                match.deinit(self.allocator);
+                _ = self.dedup_skips.fetchAdd(1, .monotonic);
+                return .already_staged_or_queued;
+            }
+            for (self.q_jobs.items) |j| {
+                if (std.mem.eql(u8, &j.tokens_blake3, &match.tokens_blake3) and
+                    j.yarn_tier == yarn_tier and
+                    j.loop_passes == loop_passes and
+                    j.loop_cd_key == loop_cd_key)
+                {
+                    match.deinit(self.allocator);
+                    _ = self.dedup_skips.fetchAdd(1, .monotonic);
+                    return .already_staged_or_queued;
+                }
+            }
+            if (self.q_jobs.items.len >= self.cfg.max_queue_depth) {
+                match.deinit(self.allocator);
+                _ = self.blocked_queue_full.fetchAdd(1, .monotonic);
+                return .blocked_queue_full;
+            }
+            self.q_jobs.append(match) catch {
+                match.deinit(self.allocator);
+                _ = self.blocked_queue_full.fetchAdd(1, .monotonic);
+                return .blocked_queue_full;
+            };
+            _ = self.scheduled.fetchAdd(1, .monotonic);
+            self.q_cond.signal();
+        }
+        return .enqueued;
+    }
+
+    pub fn schedulePrefetch(
+        self: *HyperPrefixPrefetcher,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        trigger: PrefetchTrigger,
+        elapsed_sec: f64,
+        free_vmm_bytes: u64,
+    ) ScheduleOutcome {
+        return self.schedulePrefetchVis(tokens, yarn_tier, loop_passes, loop_cd_key, &.{}, trigger, elapsed_sec, free_vmm_bytes, null);
+    }
+
+    /// Pops the longest verified staged payload matching `tokens` (zero disk I/O).
+    pub fn takeStagedLongestPrefixVis(
+        self: *HyperPrefixPrefetcher,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        vis_spans: []const vision.ImageSpanHash,
+        allow_exact: bool,
+        min_len_gt: usize,
+    ) ?DiskHit {
+        if (tokens.len == 0 or (!allow_exact and tokens.len < 2)) return null;
+        var query_xxh64: ?u64 = null;
+
+        self.staged_mu.lock();
+        defer self.staged_mu.unlock();
+
+        var best_idx: ?usize = null;
+        var best_len: usize = min_len_gt;
+        for (self.staged.items, 0..) |s, idx| {
+            if (s.yarn_tier != yarn_tier or s.loop_passes != loop_passes or s.loop_cd_key != loop_cd_key) continue;
+            const klen = s.tokens.len;
+            if (allow_exact) {
+                if (klen > tokens.len) continue;
+            } else {
+                if (klen >= tokens.len) continue;
+            }
+            if (klen == 0 or klen <= best_len) continue;
+            if (tokens[klen - 1] != s.last_tok or tokens[klen >> 1] != s.mid_tok) continue;
+            const vh = vision.computeVisionPrefixHash(vis_spans, klen) orelse continue;
+            if (!std.mem.eql(u8, &s.vision_hash, &vh)) continue;
+            if (klen == tokens.len) {
+                if (query_xxh64 == null) query_xxh64 = hashTokensXxh64(tokens);
+                if (s.exact_tok_xxh64 != query_xxh64.?) continue;
+            }
+            if (std.mem.eql(i32, tokens[0..klen], s.tokens)) {
+                best_idx = idx;
+                best_len = klen;
+            }
+        }
+        const bi = best_idx orelse return null;
+        const entry = self.staged.orderedRemove(bi);
+        self.staged_bytes -|= entry.payload.len;
+        const n_tok = entry.tokens.len;
+        self.allocator.free(entry.tokens);
+        _ = self.staged_hits.fetchAdd(1, .monotonic);
+        return .{
+            .n_tokens = n_tok,
+            .payload = entry.payload,
+            .restore_ms = 0.0,
+            .header_flags = entry.header_flags,
+        };
+    }
+
+    pub fn takeStagedLongestPrefix(
+        self: *HyperPrefixPrefetcher,
+        tokens: []const i32,
+        yarn_tier: u16,
+        loop_passes: u8,
+        loop_cd_key: u16,
+        allow_exact: bool,
+    ) ?DiskHit {
+        return self.takeStagedLongestPrefixVis(tokens, yarn_tier, loop_passes, loop_cd_key, &.{}, allow_exact, 0);
+    }
+
+    fn executeJob(self: *HyperPrefixPrefetcher, job: *NvmePrefixCache.CatalogMatch) void {
+        const res = self.cache.readAndVerifyFileDirect(
+            job.file_name,
+            &job.identity,
+            &job.fingerprint,
+            job.n_tokens,
+            &job.tokens_blake3,
+            &job.vision_hash,
+            job.yarn_tier,
+            job.loop_passes,
+            job.loop_cd_key,
+            self.cfg.prefer_o_direct,
+        ) catch |err| {
+            const is_fp = (err == error.FingerprintMismatch);
+            if (is_fp) {
+                _ = self.fingerprint_rejects.fetchAdd(1, .monotonic);
+            } else {
+                _ = self.corrupt_rejects.fetchAdd(1, .monotonic);
+            }
+            self.cache.purgeCorruptEntryByName(job.file_name, is_fp);
+            return;
+        };
+
+        switch (res.read_mode) {
+            .o_direct => _ = self.o_direct_reads.fetchAdd(1, .monotonic),
+            .fadvise_dontneed => _ = self.fadvise_dontneed_reads.fetchAdd(1, .monotonic),
+            .f_nocache => _ = self.f_nocache_reads.fetchAdd(1, .monotonic),
+            .buffered_fallback => _ = self.buffered_fallback_reads.fetchAdd(1, .monotonic),
+        }
+
+        const toks_copy = self.allocator.dupe(i32, job.tokens) catch {
+            self.allocator.free(res.payload);
+            return;
+        };
+
+        self.staged_mu.lock();
+        defer self.staged_mu.unlock();
+
+        // Evict oldest staged payloads until within bounded ring cap
+        while ((self.staged.items.len >= self.cfg.max_staged_entries or
+            self.staged_bytes + res.payload.len > self.cfg.max_staged_bytes) and
+            self.staged.items.len > 0)
+        {
+            const old = self.staged.orderedRemove(0);
+            self.staged_bytes -|= old.payload.len;
+            self.allocator.free(old.tokens);
+            self.allocator.free(old.payload);
+        }
+
+        if (res.payload.len > self.cfg.max_staged_bytes or self.cfg.max_staged_entries == 0) {
+            self.allocator.free(toks_copy);
+            self.allocator.free(res.payload);
+            return;
+        }
+
+        self.staged_clock +%= 1;
+        self.staged.append(.{
+            .tokens = toks_copy,
+            .last_tok = toks_copy[toks_copy.len - 1],
+            .mid_tok = toks_copy[toks_copy.len >> 1],
+            .exact_tok_xxh64 = hashTokensXxh64(toks_copy),
+            .tokens_blake3 = job.tokens_blake3,
+            .vision_hash = job.vision_hash,
+            .yarn_tier = job.yarn_tier,
+            .loop_passes = job.loop_passes,
+            .loop_cd_key = job.loop_cd_key,
+            .header_flags = res.header_flags,
+            .payload = res.payload,
+            .staged_clock = self.staged_clock,
+        }) catch {
+            self.allocator.free(toks_copy);
+            self.allocator.free(res.payload);
+            return;
+        };
+        self.staged_bytes += res.payload.len;
+        _ = self.completed.fetchAdd(1, .monotonic);
+    }
+
+    pub fn processOnePending(self: *HyperPrefixPrefetcher) bool {
+        var job_opt: ?NvmePrefixCache.CatalogMatch = null;
+        {
+            self.q_mu.lock();
+            if (self.q_jobs.items.len > 0) {
+                job_opt = self.q_jobs.orderedRemove(0);
+                self.q_in_flight = true;
+                self.q_in_flight_b3 = job_opt.?.tokens_blake3;
+            }
+            self.q_mu.unlock();
+        }
+        var job = job_opt orelse return false;
+        defer job.deinit(self.allocator);
+        self.executeJob(&job);
+        {
+            self.q_mu.lock();
+            self.q_in_flight = false;
+            @memset(&self.q_in_flight_b3, 0);
+            if (self.q_jobs.items.len == 0) self.q_done_cond.broadcast();
+            self.q_mu.unlock();
+        }
+        return true;
+    }
+
+    fn workerLoop(self: *HyperPrefixPrefetcher) void {
+        while (true) {
+            var job_opt: ?NvmePrefixCache.CatalogMatch = null;
+            {
+                self.q_mu.lock();
+                while (self.q_jobs.items.len == 0 and !self.q_stop) {
+                    self.q_cond.wait(&self.q_mu);
+                }
+                if (self.q_jobs.items.len == 0 and self.q_stop) {
+                    self.q_mu.unlock();
+                    break;
+                }
+                job_opt = self.q_jobs.orderedRemove(0);
+                self.q_in_flight = true;
+                self.q_in_flight_b3 = job_opt.?.tokens_blake3;
+                self.q_mu.unlock();
+            }
+
+            if (job_opt) |*job| {
+                defer job.deinit(self.allocator);
+                self.executeJob(job);
+            }
+
+            self.q_mu.lock();
+            self.q_in_flight = false;
+            @memset(&self.q_in_flight_b3, 0);
+            if (self.q_jobs.items.len == 0) {
+                self.q_done_cond.broadcast();
+            }
+            self.q_mu.unlock();
+        }
+    }
+
+    pub fn stats(self: *HyperPrefixPrefetcher) PrefetchStats {
+        self.staged_mu.lock();
+        const s_entries = self.staged.items.len;
+        const s_bytes = self.staged_bytes;
+        self.staged_mu.unlock();
+        return .{
+            .enabled = self.cfg.enabled,
+            .scheduled = self.scheduled.load(.monotonic),
+            .completed = self.completed.load(.monotonic),
+            .staged_hits = self.staged_hits.load(.monotonic),
+            .staged_entries = s_entries,
+            .staged_bytes = s_bytes,
+            .blocked_vmm_headroom = self.blocked_vmm_headroom.load(.monotonic),
+            .blocked_low_voi = self.blocked_low_voi.load(.monotonic),
+            .blocked_queue_full = self.blocked_queue_full.load(.monotonic),
+            .dedup_skips = self.dedup_skips.load(.monotonic),
+            .corrupt_rejects = self.corrupt_rejects.load(.monotonic),
+            .fingerprint_rejects = self.fingerprint_rejects.load(.monotonic),
+            .o_direct_reads = self.o_direct_reads.load(.monotonic),
+            .fadvise_dontneed_reads = self.fadvise_dontneed_reads.load(.monotonic),
+            .f_nocache_reads = self.f_nocache_reads.load(.monotonic),
+            .buffered_fallback_reads = self.buffered_fallback_reads.load(.monotonic),
         };
     }
 };
@@ -2060,4 +3040,196 @@ test "NvmePrefixCache DiskEntry fast-reject distinguishes last_tok, mid_tok, and
     ext_bad[32] += 1;
     try std.testing.expect(!cache.hasStrictPrefixVis(&ext_bad, 1, 1, 0, &.{}));
     try std.testing.expect(cache.findAndLoadLongestPrefix(&ext_bad, 1, 1, 0, false) == null);
+}
+
+test "Hyper-Prefix: VoI gating blocks prefetch when VMM headroom < 1.25x or low return probability" {
+    const cfg = HyperPrefixConfig{ .enabled = true };
+    const raw: u64 = 100 * 1024 * 1024; // 100 MiB
+
+    // 1. VMM headroom < 1.25x (124.9 MiB < 125 MiB) MUST block even on tool_calls (p_ret = 0.90)
+    const d_tight = evaluatePrefetchVoI(cfg, .{
+        .trigger = .tool_calls,
+        .elapsed_sec = 0.5,
+        .io_bytes = 50 * 1024 * 1024,
+        .raw_bytes = raw,
+        .free_vmm_bytes = 125 * 1024 * 1024 - 1,
+    });
+    try std.testing.expect(!d_tight.should_prefetch);
+    try std.testing.expect(!d_tight.has_vmm_headroom);
+    try std.testing.expectEqual(VoIRejectReason.insufficient_vmm_headroom, d_tight.reject_reason);
+
+    // 2. Exact 1.25x headroom + tool_calls/tool_use/session_header -> VoI > 0, ALLOWS prefetch!
+    for ([_]PrefetchTrigger{ .tool_calls, .tool_use, .session_header }) |trig| {
+        const d_ok = evaluatePrefetchVoI(cfg, .{
+            .trigger = trig,
+            .elapsed_sec = 1.0,
+            .io_bytes = 50 * 1024 * 1024,
+            .raw_bytes = raw,
+            .free_vmm_bytes = 125 * 1024 * 1024,
+        });
+        try std.testing.expect(d_ok.should_prefetch);
+        try std.testing.expect(d_ok.has_vmm_headroom);
+        try std.testing.expect(d_ok.voi_sec > 0.0);
+        try std.testing.expectEqual(VoIRejectReason.none, d_ok.reject_reason);
+    }
+
+    // 3. Normal stop (p_ret = 0.15 < 0.35) or stale elapsed time (120s decay) -> VoI <= 0, BLOCKS!
+    const d_norm = evaluatePrefetchVoI(cfg, .{
+        .trigger = .normal_stop,
+        .elapsed_sec = 0.0,
+        .io_bytes = 50 * 1024 * 1024,
+        .raw_bytes = raw,
+        .free_vmm_bytes = 500 * 1024 * 1024,
+    });
+    try std.testing.expect(!d_norm.should_prefetch);
+    try std.testing.expectEqual(VoIRejectReason.low_voi, d_norm.reject_reason);
+
+    const d_stale = evaluatePrefetchVoI(cfg, .{
+        .trigger = .tool_calls,
+        .elapsed_sec = 120.0,
+        .io_bytes = 50 * 1024 * 1024,
+        .raw_bytes = raw,
+        .free_vmm_bytes = 500 * 1024 * 1024,
+    });
+    try std.testing.expect(!d_stale.should_prefetch);
+    try std.testing.expectEqual(VoIRejectReason.low_voi, d_stale.reject_reason);
+
+    // 4. Default-OFF config blocks all prefetches cleanly
+    const d_off = evaluatePrefetchVoI(.{}, .{
+        .trigger = .tool_calls,
+        .io_bytes = 4096,
+        .raw_bytes = 4096,
+        .free_vmm_bytes = 1024 * 1024 * 1024,
+    });
+    try std.testing.expect(!d_off.should_prefetch);
+    try std.testing.expectEqual(VoIRejectReason.disabled, d_off.reject_reason);
+}
+
+test "Hyper-Prefix: async O_DIRECT/DONTNEED/F_NOCACHE prefetcher stages bit-exact NTRPCK01 and fails closed on CRC/BLAKE3 corruption" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+
+    const id = makeTestIdentity(.nvfp4, true, 0);
+    const cache = try NvmePrefixCache.init(alloc, .{
+        .dir_path = dir_path,
+        .max_disk_gb = 1.0,
+        .min_tokens = 32,
+        .spawn_writer_thread = false,
+    }, id);
+    defer cache.deinit();
+
+    var toks_a: [64]i32 = undefined;
+    var toks_b: [64]i32 = undefined;
+    for (0..64) |i| {
+        toks_a[i] = @intCast(1000 + i);
+        toks_b[i] = @intCast(5000 + i);
+    }
+    // Non-page-multiple payload length (5000 B) tests exact alignment handling on O_DIRECT / fallback!
+    var pay_a: [5000]u8 = undefined;
+    for (&pay_a, 0..) |*b, i| b.* = @truncate((i *% 53) ^ 0x6D);
+    var pay_b: [8192]u8 = undefined;
+    @memcpy(pay_b[0..4], "NTLK");
+    for (pay_b[4..], 0..) |*b, i| b.* = @truncate((i *% 31) ^ 0x2B);
+
+    try std.testing.expect(try cache.saveSync(&toks_a, &pay_a, 1, 1, 0));
+    try std.testing.expect(try cache.saveSync(&toks_b, &pay_b, 1, 1, 0));
+
+    const prefetcher = try HyperPrefixPrefetcher.init(alloc, cache, .{
+        .enabled = true,
+        .min_vmm_headroom_ratio = 1.25,
+        .prefer_o_direct = true,
+        .spawn_worker_thread = true,
+    });
+    defer prefetcher.deinit();
+
+    // 1. Tight VMM headroom (< 1.25 * 5000 = 6250 B) MUST reject scheduling!
+    try std.testing.expectEqual(
+        ScheduleOutcome.blocked_vmm_headroom,
+        prefetcher.schedulePrefetch(&toks_a, 1, 1, 0, .tool_calls, 0.2, 6249),
+    );
+    try std.testing.expectEqual(@as(u64, 1), prefetcher.stats().blocked_vmm_headroom);
+
+    // 2. Sufficient VMM headroom (>= 1.25x) on tool_calls schedules async background read
+    try std.testing.expectEqual(
+        ScheduleOutcome.enqueued,
+        prefetcher.schedulePrefetch(&toks_a, 1, 1, 0, .tool_calls, 0.2, 1024 * 1024),
+    );
+    // Duplicate schedule while queued/staged is deduplicated
+    prefetcher.flushPending();
+    try std.testing.expectEqual(
+        ScheduleOutcome.already_staged_or_queued,
+        prefetcher.schedulePrefetch(&toks_a, 1, 1, 0, .tool_use, 0.2, 1024 * 1024),
+    );
+
+    const st_after = prefetcher.stats();
+    try std.testing.expectEqual(@as(u64, 1), st_after.completed);
+    try std.testing.expectEqual(@as(usize, 1), st_after.staged_entries);
+    try std.testing.expectEqual(@as(usize, pay_a.len), st_after.staged_bytes);
+    // Confirm a clean no-double-buffer read path executed (O_DIRECT, fadvise DONTNEED, or macOS F_NOCACHE)
+    try std.testing.expect(
+        (st_after.o_direct_reads + st_after.fadvise_dontneed_reads + st_after.f_nocache_reads + st_after.buffered_fallback_reads) == 1,
+    );
+
+    // 3. Consume staged prefix (zero disk I/O) on extended prompt -> bit-exact payload + PAGE_ALIGN pointer!
+    var extended: [80]i32 = undefined;
+    @memcpy(extended[0..64], &toks_a);
+    for (64..80) |i| extended[i] = @intCast(9000 + i);
+    var staged_hit = prefetcher.takeStagedLongestPrefix(&extended, 1, 1, 0, false) orelse return error.ExpectedStagedHit;
+    defer staged_hit.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 64), staged_hit.n_tokens);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(staged_hit.payload.ptr) % PAGE_ALIGN);
+    try std.testing.expectEqualSlices(u8, &pay_a, staged_hit.payload);
+    try std.testing.expectEqual(@as(u64, 1), prefetcher.stats().staged_hits);
+
+    // 4. Corrupt payload of toks_b on disk -> prefetcher MUST fail closed on BLAKE3/XXH64 and NEVER stage!
+    {
+        const b_b3 = hashTokensBlake3(&toks_b);
+        const zero_vh = [_]u8{0} ** 32;
+        const b_name = try NvmePrefixCache.makeFileName(alloc, &b_b3, &zero_vh, 1, 1, 0, toks_b.len);
+        defer alloc.free(b_name);
+        var f = try tmp_dir.dir.openFile(b_name, .{ .mode = .read_write });
+        defer f.close();
+        const sz = (try f.stat()).size;
+        try f.seekTo(sz - 19);
+        var byte_buf: [1]u8 = undefined;
+        _ = try f.readAll(&byte_buf);
+        byte_buf[0] ^= 0xFF;
+        try f.seekTo(sz - 19);
+        try f.writeAll(&byte_buf);
+    }
+
+    try std.testing.expectEqual(
+        ScheduleOutcome.enqueued,
+        prefetcher.schedulePrefetch(&toks_b, 1, 1, 0, .session_header, 0.0, 1024 * 1024),
+    );
+    prefetcher.flushPending();
+    try std.testing.expect(prefetcher.takeStagedLongestPrefix(&toks_b, 1, 1, 0, true) == null);
+    try std.testing.expectEqual(@as(u64, 1), prefetcher.stats().corrupt_rejects);
+    try std.testing.expectEqual(@as(usize, 0), prefetcher.stats().staged_entries);
+
+    // 5. Corrupt header CRC-64 of toks_a on disk -> fail closed on HeaderCrcMismatch!
+    {
+        const a_b3 = hashTokensBlake3(&toks_a);
+        const zero_vh = [_]u8{0} ** 32;
+        const a_name = try NvmePrefixCache.makeFileName(alloc, &a_b3, &zero_vh, 1, 1, 0, toks_a.len);
+        defer alloc.free(a_name);
+        var f = try tmp_dir.dir.openFile(a_name, .{ .mode = .read_write });
+        defer f.close();
+        try f.seekTo(2048);
+        var byte_buf: [1]u8 = undefined;
+        _ = try f.readAll(&byte_buf);
+        byte_buf[0] ^= 0x01;
+        try f.seekTo(2048);
+        try f.writeAll(&byte_buf);
+    }
+    try std.testing.expectEqual(
+        ScheduleOutcome.enqueued,
+        prefetcher.schedulePrefetch(&toks_a, 1, 1, 0, .tool_calls, 0.0, 1024 * 1024),
+    );
+    prefetcher.flushPending();
+    try std.testing.expect(prefetcher.takeStagedLongestPrefix(&toks_a, 1, 1, 0, true) == null);
+    try std.testing.expectEqual(@as(u64, 2), prefetcher.stats().corrupt_rejects);
 }

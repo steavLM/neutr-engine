@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const http_common = @import("server_http_common.zig");
 const rx_mod = @import("grammar_regex.zig");
 const cfg_mod = @import("grammar_cfg.zig");
 const schema_mod = @import("grammar_json_schema.zig");
@@ -50,6 +51,188 @@ pub const NEUTR_GM_LANE_IS_TREE: u32 = 1 << 1;
 // Row mask index sentinels
 pub const NEUTR_GM_MASK_UNCONSTRAINED: i32 = -1;
 pub const NEUTR_GM_MASK_FAIL_CLOSED: i32 = -2;
+/// Base sentinel for zero-byte Hyper-Grammar forced-token encoding:
+///   `row_idx = -(3 + forced_tok_id)` (for `forced_tok_id >= 0`).
+/// Skips DMA-writing a 25-31 KiB 1-hot bitmask when `allowed == 1`.
+pub const NEUTR_GM_MASK_SINGLETON_BASE: i32 = -3;
+
+pub const DEFAULT_HYPER_GRAMMAR_MAX_RUN: usize = 32;
+pub const MAX_HYPER_GRAMMAR_RUN: usize = 63;
+pub const MAX_VERIFY_BATCH_M: usize = 64;
+
+/// Encodes a deterministic forced token ID (`>= 0`) into a zero-byte mailbox
+/// singleton sentinel `-(3 + forced_tok_id)`. Returns `null` on invalid or
+/// overflowing token IDs.
+pub inline fn encodeSingletonSentinel(forced_tok_id: i32) ?i32 {
+    if (forced_tok_id < 0) return null;
+    if (forced_tok_id > std.math.maxInt(i32) - 3) return null;
+    return -(3 + forced_tok_id);
+}
+
+/// Returns `true` iff `row_idx` encodes a zero-byte Hyper-Grammar singleton sentinel (`<= -3`).
+pub inline fn isSingletonSentinel(row_idx: i32) bool {
+    return row_idx <= NEUTR_GM_MASK_SINGLETON_BASE;
+}
+
+/// Decodes a zero-byte Hyper-Grammar singleton sentinel back to its exact `forced_tok_id >= 0`.
+/// Returns `null` for non-singleton indices (`>= -2`) or overflow.
+pub inline fn decodeSingletonSentinel(row_idx: i32) ?i32 {
+    if (row_idx > NEUTR_GM_MASK_SINGLETON_BASE) return null;
+    const tok_i64: i64 = -@as(i64, row_idx) - 3;
+    if (tok_i64 < 0 or tok_i64 > std.math.maxInt(i32)) return null;
+    return @intCast(tok_i64);
+}
+
+/// Extracts the unique set token ID from a bitmask when `allowed == 1`.
+/// Returns `null` if 0 or >= 2 bits are set or if the set bit exceeds `vocab_size`.
+pub fn findUniqueAllowedToken(words: []const u32, vocab_size: usize) ?i32 {
+    var found: ?usize = null;
+    for (words, 0..) |w, wi| {
+        if (w == 0) continue;
+        // More than one bit set in this word -> not a singleton
+        if ((w & (w - 1)) != 0) return null;
+        if (found != null) return null;
+        const bit_idx: usize = @ctz(w);
+        const tok_idx = (wi << 5) + bit_idx;
+        if (tok_idx >= vocab_size) return null;
+        found = tok_idx;
+    }
+    const tid = found orelse return null;
+    if (tid > std.math.maxInt(i32)) return null;
+    return @intCast(tid);
+}
+
+/// Telemetry counters for Hyper-Grammar exact forced-run unrolling and mailbox
+/// singleton sentinel emission (`0.000000 KL` exact).
+pub const HyperGrammarTelemetry = struct {
+    hyper_grammar_forced_tokens: u64 = 0,
+    hyper_grammar_singleton_sentinels: u64 = 0,
+    hyper_grammar_terminal_emits: u64 = 0,
+};
+
+/// Result of maximally unrolling deterministic forced tokens (`allowed == 1`) from
+/// a grammar state without mutating committed evaluator state.
+pub const ForcedRunResult = struct {
+    tokens: [MAX_HYPER_GRAMMAR_RUN]i32 = [_]i32{0} ** MAX_HYPER_GRAMMAR_RUN,
+    len: usize = 0,
+    /// True iff the forced run terminates the grammar (reached `.finished` or EOS token),
+    /// enabling 0-ms host-side terminal suffix emission with zero GPU verify passes.
+    is_terminal: bool = false,
+    /// True iff unrolling stopped at `max_run` while the next state was still deterministic.
+    truncated_at_cap: bool = false,
+    /// Number of allowed tokens at the state immediately following the forced run.
+    /// Guaranteed `!= 1` unless `truncated_at_cap == true`.
+    next_allowed_count: usize = 0,
+
+    pub fn slice(self: *const ForcedRunResult) []const i32 {
+        return self.tokens[0..self.len];
+    }
+};
+
+/// Planned `M <= 64` verify batch combining an anchor token, an interior forced-run
+/// prefix `[v*_0 .. v*_{r-1}]`, and speculative drafts from `v*_{r-1}`.
+/// Rows `0 .. forced_len - 1` have deterministically known next tokens (`skip_lm_head == true`),
+/// so `lm_head` only needs to run starting at `lm_head_start_row == forced_len`.
+pub const ForcedRunSplicePlan = struct {
+    verify_tokens: [MAX_VERIFY_BATCH_M]i32 = [_]i32{0} ** MAX_VERIFY_BATCH_M,
+    tree_parent: [MAX_VERIFY_BATCH_M]i8 = [_]i8{-1} ** MAX_VERIFY_BATCH_M,
+    skip_lm_head: [MAX_VERIFY_BATCH_M]bool = [_]bool{false} ** MAX_VERIFY_BATCH_M,
+    is_forced_token: [MAX_VERIFY_BATCH_M]bool = [_]bool{false} ** MAX_VERIFY_BATCH_M,
+    total_m: usize = 0,
+    forced_len: usize = 0,
+    draft_len: usize = 0,
+    lm_head_start_row: usize = 0,
+    lm_head_rows: usize = 0,
+    draft_anchor_tok: i32 = 0,
+    is_terminal_forced: bool = false,
+
+    pub fn tokensSlice(self: *const ForcedRunSplicePlan) []const i32 {
+        return self.verify_tokens[0..self.total_m];
+    }
+
+    pub fn parentsSlice(self: *const ForcedRunSplicePlan) []const i8 {
+        return self.tree_parent[0..self.total_m];
+    }
+};
+
+/// Splices an interior deterministic forced run `[v*_0 .. v*_{r-1}]` between `anchor_tok`
+/// and speculative `draft_tokens` (drafted from `v*_{r-1}` when `r > 0`, else `anchor_tok`)
+/// into a single `M <= 64` verify batch.
+///
+/// Exact 0-KL invariant:
+/// - When `forced_run.len == 0` (`allowed > 1`), emits `[anchor_tok, draft_tokens...]`
+///   with `lm_head_start_row == 0` and `skip_lm_head` all `false` (100% baseline identical).
+/// - When `forced_run.len == r > 0` and not terminal:
+///   * Row `0` carries `anchor_tok` (`skip_lm_head[0] = true`, next token guaranteed `v*_0`).
+///   * Rows `1..r-1` carry `v*_0..v*_{r-2}` (`skip_lm_head[i] = true`, `is_forced_token[i] = true`).
+///   * Row `r` carries `v*_{r-1}` (`skip_lm_head[r] = false`, `is_forced_token[r] = true` -> first `lm_head` row).
+///   * Rows `r+1..r+k` carry up to `K_rem = m_cap - 1 - r` speculative drafts with parent links shifted by `+r`.
+/// - When `forced_run.is_terminal` is true, appends no drafts and marks `is_terminal_forced = true`.
+pub fn spliceForcedRunPrefix(
+    anchor_tok: i32,
+    forced_run: ForcedRunResult,
+    draft_tokens: []const i32,
+    draft_tree_parents: ?[]const i8,
+    max_batch_m: usize,
+) ForcedRunSplicePlan {
+    var plan = ForcedRunSplicePlan{
+        .draft_anchor_tok = anchor_tok,
+        .is_terminal_forced = forced_run.is_terminal,
+    };
+    const m_cap = @min(@max(max_batch_m, 1), MAX_VERIFY_BATCH_M);
+
+    // Row 0: root anchor token
+    plan.verify_tokens[0] = anchor_tok;
+    plan.tree_parent[0] = -1;
+    plan.is_forced_token[0] = false;
+
+    const max_forced_fit = m_cap - 1;
+    const forced_take = @min(forced_run.len, max_forced_fit);
+    for (0..forced_take) |i| {
+        const row = i + 1;
+        plan.verify_tokens[row] = forced_run.tokens[i];
+        plan.tree_parent[row] = @intCast(i);
+        plan.is_forced_token[row] = true;
+        // Row `i` deterministically predicts `forced_run.tokens[i]`, so row `i` skips lm_head.
+        plan.skip_lm_head[i] = true;
+    }
+
+    if (forced_take > 0) {
+        plan.draft_anchor_tok = forced_run.tokens[forced_take - 1];
+    }
+
+    var total: usize = 1 + forced_take;
+    var draft_take: usize = 0;
+
+    if (!forced_run.is_terminal and total < m_cap) {
+        const rem_slots = m_cap - total;
+        draft_take = @min(draft_tokens.len, rem_slots);
+        for (0..draft_take) |j| {
+            const row = total + j;
+            plan.verify_tokens[row] = draft_tokens[j];
+            plan.is_forced_token[row] = false;
+            plan.skip_lm_head[row] = false;
+            if (draft_tree_parents) |parents| {
+                if (j < parents.len and parents[j] >= 0) {
+                    const shifted: usize = forced_take + @as(usize, @intCast(parents[j]));
+                    plan.tree_parent[row] = if (shifted < row) @intCast(shifted) else @intCast(row - 1);
+                } else {
+                    plan.tree_parent[row] = @intCast(forced_take);
+                }
+            } else {
+                plan.tree_parent[row] = @intCast(row - 1);
+            }
+        }
+        total += draft_take;
+    }
+
+    plan.total_m = total;
+    plan.forced_len = forced_take;
+    plan.draft_len = draft_take;
+    plan.lm_head_start_row = forced_take;
+    plan.lm_head_rows = total - forced_take;
+    return plan;
+}
 
 // Response status codes (exact match to `NeutrGmRespStatus` in neutr_grammar_mailbox.cuh)
 pub const NEUTR_GM_STATUS_OK: u32 = 0;
@@ -407,6 +590,154 @@ pub const AnyGrammarEvaluator = union(enum) {
             },
             .custom => |cu| return cu.vtable.advance_token_fn(cu.ctx, vocab, tok_id),
         }
+    }
+
+    /// Maximally unrolls deterministic forced tokens (`allowed == 1`) from the current
+    /// evaluator state without mutating committed state.
+    ///
+    /// Exact 0-KL guarantee: halts immediately whenever `allowed != 1` (so stochastic
+    /// branching states with `allowed > 1` return `len == 0` with zero distribution change).
+    pub fn unrollForcedRun(
+        self: *AnyGrammarEvaluator,
+        allocator: std.mem.Allocator,
+        vocab: *const TokenVocabView,
+        max_run: usize,
+        scratch_words: []u32,
+    ) !ForcedRunResult {
+        var out = ForcedRunResult{};
+        const bw = vocab.bitmap_words;
+        if (bw == 0 or scratch_words.len < bw or vocab.vocab_size == 0) return out;
+        const cap = @min(max_run, MAX_HYPER_GRAMMAR_RUN);
+        if (cap == 0) return out;
+
+        const words = scratch_words[0..bw];
+        var snap: SpecSnapshot = switch (self.*) {
+            .regex => |*r| .{ .regex = r.cloneCursor() },
+            .cfg => |*c| .{ .cfg = c.cloneCursor() },
+            .custom => |cu| .{ .custom = cu.ctx },
+        };
+        var custom_snap_owned = false;
+
+        defer {
+            if (custom_snap_owned) {
+                self.custom.vtable.deinit_fn(snap.custom, allocator);
+            }
+            if (self.* == .cfg) {
+                self.cfg.rewindSpeculative();
+            }
+        }
+
+        while (true) {
+            const fast_all_ones = switch (self.*) {
+                .regex => |*r| r.isAllOnesForCursor(snap.regex, vocab),
+                .cfg => |*c| c.isAllOnesForCursor(snap.cfg, vocab),
+                .custom => |cu| cu.vtable.is_all_ones_fn(snap.custom, vocab),
+            };
+            if (fast_all_ones) {
+                out.next_allowed_count = vocab.vocab_size;
+                break;
+            }
+
+            var allowed: usize = 0;
+            switch (self.*) {
+                .regex => |*r| {
+                    const res = try r.fillMaskForCursorHashed(snap.regex, vocab, words);
+                    allowed = res.allowed_count;
+                },
+                .cfg => |*c| {
+                    const res = try c.fillMaskForCursorHashed(snap.cfg, vocab, words);
+                    allowed = res.allowed_count;
+                },
+                .custom => |cu| {
+                    @memset(words, 0);
+                    allowed = try cu.vtable.fill_mask_fn(snap.custom, vocab, words);
+                    rx_mod.clearPaddingBits(vocab.vocab_size, words);
+                },
+            }
+
+            if (allowed != 1) {
+                out.next_allowed_count = allowed;
+                break;
+            }
+
+            if (out.len >= cap) {
+                out.truncated_at_cap = true;
+                out.next_allowed_count = 1;
+                break;
+            }
+
+            const forced_tok = findUniqueAllowedToken(words, vocab.vocab_size) orelse {
+                out.next_allowed_count = allowed;
+                break;
+            };
+            out.tokens[out.len] = forced_tok;
+            out.len += 1;
+
+            if (vocab.isEosToken(@intCast(forced_tok))) {
+                out.is_terminal = true;
+                out.next_allowed_count = 0;
+                break;
+            }
+
+            switch (self.*) {
+                .regex => |*r| {
+                    const step_res = try r.stepToken(snap.regex, vocab, forced_tok);
+                    switch (step_res) {
+                        .advanced => |nc| snap = .{ .regex = nc },
+                        .finished => {
+                            out.is_terminal = true;
+                            out.next_allowed_count = 0;
+                            break;
+                        },
+                        .invalid => {
+                            out.next_allowed_count = 0;
+                            break;
+                        },
+                    }
+                },
+                .cfg => |*c| {
+                    const step_res = try c.stepToken(snap.cfg, vocab, forced_tok);
+                    switch (step_res) {
+                        .advanced => |nc| snap = .{ .cfg = nc },
+                        .finished => {
+                            out.is_terminal = true;
+                            out.next_allowed_count = 0;
+                            break;
+                        },
+                        .invalid => {
+                            out.next_allowed_count = 0;
+                            break;
+                        },
+                    }
+                },
+                .custom => |cu| {
+                    const cloned = try cu.vtable.clone_fn(snap.custom, allocator);
+                    const outcome = cu.vtable.advance_token_fn(cloned, vocab, forced_tok) catch |err| {
+                        cu.vtable.deinit_fn(cloned, allocator);
+                        return err;
+                    };
+                    if (custom_snap_owned) {
+                        cu.vtable.deinit_fn(snap.custom, allocator);
+                    }
+                    snap = .{ .custom = cloned };
+                    custom_snap_owned = true;
+                    switch (outcome) {
+                        .advanced => {},
+                        .finished => {
+                            out.is_terminal = true;
+                            out.next_allowed_count = 0;
+                            break;
+                        },
+                        .invalid => {
+                            out.next_allowed_count = 0;
+                            break;
+                        },
+                    }
+                },
+            }
+        }
+
+        return out;
     }
 };
 
@@ -863,6 +1194,16 @@ const SyncAdvanceReq = struct {
     done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
+const SyncForcedRunReq = struct {
+    slot_id: u32,
+    generation: u64,
+    max_run: usize = DEFAULT_HYPER_GRAMMAR_MAX_RUN,
+    commit_if_terminal: bool = false,
+    result: ForcedRunResult = .{},
+    ok: bool = false,
+    done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
 const ControlCmd = union(enum) {
     register: struct {
         slot_id: u32,
@@ -887,6 +1228,7 @@ const ControlCmd = union(enum) {
     },
     mask_logits_sync: *SyncMaskReq,
     advance_direct_sync: *SyncAdvanceReq,
+    probe_forced_run_sync: *SyncForcedRunReq,
 };
 
 pub const AsyncGrammarWorker = struct {
@@ -907,6 +1249,14 @@ pub const AsyncGrammarWorker = struct {
     shadow_masks: []u32 = &.{},
     dedup: MaskDedupTable,
     state_key_dedup_hits: u64 = 0,
+
+    // Hyper-Grammar zero-byte singleton sentinel toggle (default OFF; opt-in via
+    // `NEUTR_HYPER_GRAMMAR_SINGLETON=1` or `setSingletonSentinelEnabled(true)`)
+    // and lock-free telemetry counters.
+    singleton_sentinel_enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    hyper_grammar_forced_tokens: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    hyper_grammar_singleton_sentinels: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    hyper_grammar_terminal_emits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     // Thread lifecycle atomics
     stop_requested: bool = false,
@@ -954,6 +1304,9 @@ pub const AsyncGrammarWorker = struct {
             .scratch_mask = scratch_mask,
             .shadow_masks = shadow_masks,
             .dedup = .{ .allocator = allocator },
+            .singleton_sentinel_enabled = std.atomic.Value(bool).init(
+                http_common.envBool("NEUTR_HYPER_GRAMMAR_SINGLETON", false),
+            ),
         };
     }
 
@@ -969,6 +1322,10 @@ pub const AsyncGrammarWorker = struct {
                     req.done.store(1, .release);
                 },
                 .advance_direct_sync => |req| {
+                    req.ok = false;
+                    req.done.store(1, .release);
+                },
+                .probe_forced_run_sync => |req| {
                     req.ok = false;
                     req.done.store(1, .release);
                 },
@@ -1147,6 +1504,63 @@ pub const AsyncGrammarWorker = struct {
         }
         if (!req.ok) return error.SlotNotFound;
         return req.outcome;
+    }
+
+    /// Enables or disables zero-byte Hyper-Grammar singleton sentinel emission
+    /// (`row_idx = -(3 + forced_tok_id)` instead of writing a 1-hot bitmask).
+    pub fn setSingletonSentinelEnabled(self: *AsyncGrammarWorker, enabled: bool) void {
+        self.singleton_sentinel_enabled.store(enabled, .release);
+    }
+
+    pub fn isSingletonSentinelEnabled(self: *const AsyncGrammarWorker) bool {
+        return self.singleton_sentinel_enabled.load(.acquire);
+    }
+
+    /// Lock-free snapshot of Hyper-Grammar forced-run and singleton sentinel telemetry.
+    pub fn readHyperGrammarTelemetry(self: *const AsyncGrammarWorker) HyperGrammarTelemetry {
+        return .{
+            .hyper_grammar_forced_tokens = self.hyper_grammar_forced_tokens.load(.monotonic),
+            .hyper_grammar_singleton_sentinels = self.hyper_grammar_singleton_sentinels.load(.monotonic),
+            .hyper_grammar_terminal_emits = self.hyper_grammar_terminal_emits.load(.monotonic),
+        };
+    }
+
+    /// Synchronously unrolls the maximal deterministic forced-token run (`allowed == 1`,
+    /// bounded by `max_run <= 63`) from the current committed state of `(slot_id, generation)`.
+    ///
+    /// When `commit_if_terminal == true` and the run reaches terminal acceptance / EOS,
+    /// commits the forced suffix on the worker thread so the caller can emit it immediately
+    /// (`0 ms` GPU verify) without a round-trip.
+    pub fn probeForcedRunSync(
+        self: *AsyncGrammarWorker,
+        slot_id: u32,
+        generation: u64,
+        max_run: usize,
+        commit_if_terminal: bool,
+    ) !ForcedRunResult {
+        const hdr = self.header();
+        if (@atomicLoad(bool, &self.stop_requested, .acquire) or loadAcquireU32(&hdr.host_abort) != 0) {
+            return error.WorkerStopped;
+        }
+        var req = SyncForcedRunReq{
+            .slot_id = slot_id,
+            .generation = generation,
+            .max_run = @min(max_run, MAX_HYPER_GRAMMAR_RUN),
+            .commit_if_terminal = commit_if_terminal,
+        };
+        {
+            self.cmd_mu.lock();
+            defer self.cmd_mu.unlock();
+            try self.cmd_queue.append(self.allocator, .{ .probe_forced_run_sync = &req });
+            _ = self.pending_cmds.fetchAdd(1, .release);
+        }
+        if (self.thread == null) {
+            _ = self.drainControlQueue();
+        } else if (!self.waitSyncReq(&req.done)) {
+            return error.WorkerTimeout;
+        }
+        if (!req.ok) return error.SlotNotFound;
+        return req.result;
     }
 
     pub fn shutdown(self: *AsyncGrammarWorker) void {
@@ -1419,6 +1833,32 @@ pub const AsyncGrammarWorker = struct {
                         }
                     }
                     req.outcome = out_outcome;
+                    req.ok = ok;
+                    req.done.store(1, .release);
+                },
+                .probe_forced_run_sync => |req| {
+                    var ok = false;
+                    var run_res = ForcedRunResult{};
+                    if (self.slots.getPtr(req.slot_id)) |entry| {
+                        if (entry.generation == req.generation and !entry.deadlocked and !entry.finished) {
+                            const bw = self.vocab.bitmap_words;
+                            if (self.scratch_mask.len >= bw) {
+                                if (entry.eval.unrollForcedRun(self.allocator, self.vocab, req.max_run, self.scratch_mask[0..bw])) |unrolled| {
+                                    run_res = unrolled;
+                                    if (run_res.len > 0) {
+                                        _ = self.hyper_grammar_forced_tokens.fetchAdd(@intCast(run_res.len), .monotonic);
+                                    }
+                                    if (req.commit_if_terminal and run_res.is_terminal and run_res.len > 0) {
+                                        self.applyCommittedCarryover(entry, run_res.slice());
+                                        entry.finished = true;
+                                        _ = self.hyper_grammar_terminal_emits.fetchAdd(1, .monotonic);
+                                    }
+                                    ok = true;
+                                } else |_| {}
+                            }
+                        }
+                    }
+                    req.result = run_res;
                     req.ok = ok;
                     req.done.store(1, .release);
                 },
@@ -1958,6 +2398,17 @@ pub const AsyncGrammarWorker = struct {
         if (allowed == 0) return .empty_mask;
         if (is_all_ones_res) {
             return .{ .index = NEUTR_GM_MASK_UNCONSTRAINED };
+        }
+        // Hyper-Grammar zero-byte singleton sentinel fast-path:
+        // When exactly 1 token is legal (`allowed == 1`), encode `-(3 + forced_tok_id)`
+        // directly in `row_index` instead of DMA-writing a 25-31 KiB 1-hot bitmask.
+        if (allowed == 1 and self.singleton_sentinel_enabled.load(.acquire)) {
+            if (findUniqueAllowedToken(words_slice[0..bw], self.vocab.vocab_size)) |forced_tok| {
+                if (encodeSingletonSentinel(forced_tok)) |sentinel| {
+                    _ = self.hyper_grammar_singleton_sentinels.fetchAdd(1, .monotonic);
+                    return .{ .index = sentinel };
+                }
+            }
         }
 
         const h = precomputed_hash orelse
@@ -2989,4 +3440,228 @@ test "AsyncGrammarWorker: maskLogitsSync + advanceDirectSync masks token 0 and p
     const mask_words2 = masks_base + (0 * mc + @as(usize, @intCast(ridx2))) * mw;
     try std.testing.expect((mask_words2[0] & (@as(u32, 1) << 0)) != 0);
     try std.testing.expect((mask_words2[0] & (@as(u32, 1) << 2)) == 0);
+}
+
+test "Hyper-Grammar: singleton sentinel encoding/decoding, zero-byte mailbox fast-path, and 0-KL equivalence when allowed > 1" {
+    const alloc = std.testing.allocator;
+
+    // 1. Sentinel encoding/decoding round-trip across boundary token IDs
+    try std.testing.expectEqual(@as(?i32, -3), encodeSingletonSentinel(0));
+    try std.testing.expectEqual(@as(?i32, -4), encodeSingletonSentinel(1));
+    try std.testing.expectEqual(@as(?i32, -202_050), encodeSingletonSentinel(202_047));
+    try std.testing.expectEqual(@as(?i32, -248_322), encodeSingletonSentinel(248_319));
+    try std.testing.expectEqual(@as(?i32, null), encodeSingletonSentinel(-1));
+    try std.testing.expectEqual(@as(?i32, null), encodeSingletonSentinel(std.math.maxInt(i32)));
+
+    try std.testing.expect(!isSingletonSentinel(0));
+    try std.testing.expect(!isSingletonSentinel(NEUTR_GM_MASK_UNCONSTRAINED));
+    try std.testing.expect(!isSingletonSentinel(NEUTR_GM_MASK_FAIL_CLOSED));
+    try std.testing.expect(isSingletonSentinel(-3));
+    try std.testing.expect(isSingletonSentinel(-202_050));
+
+    try std.testing.expectEqual(@as(?i32, null), decodeSingletonSentinel(0));
+    try std.testing.expectEqual(@as(?i32, null), decodeSingletonSentinel(NEUTR_GM_MASK_UNCONSTRAINED));
+    try std.testing.expectEqual(@as(?i32, null), decodeSingletonSentinel(NEUTR_GM_MASK_FAIL_CLOSED));
+    try std.testing.expectEqual(@as(?i32, 0), decodeSingletonSentinel(-3));
+    try std.testing.expectEqual(@as(?i32, 1), decodeSingletonSentinel(-4));
+    try std.testing.expectEqual(@as(?i32, 202_047), decodeSingletonSentinel(-202_050));
+    try std.testing.expectEqual(@as(?i32, 248_319), decodeSingletonSentinel(-248_322));
+
+    // 2. Live mailbox worker with singleton sentinel enabled on JSON tool call schema:
+    //    `{"name": "read_file"|"edit_file", "input": {"path": "a"|"b"}}`
+    //    Forced structural tokens emit `-(3 + tok_id)` with 0 compact mask rows;
+    //    stochastic choice states (`allowed > 1`) emit full exact compact bitmasks (0.000000 KL).
+    const slices = [_][]const u8{
+        "<|eot|>", // 0 (EOS)
+        "{\"name\": \"", // 1
+        "read_file", // 2
+        "edit_file", // 3
+        "\", \"input\": {", // 4
+        "\"path\": \"", // 5
+        "a", // 6
+        "b", // 7
+        "\"}}", // 8
+        "noise", // 9
+    };
+    const specials = [_]bool{ true, false, false, false, false, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 32, 16).?;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    initMailboxArena(arena, layout, 100 * std.time.ns_per_ms);
+
+    const hdr: *NeutrGmHeader = @ptrCast(arena.ptr);
+    const lanes: [*]NeutrGmLaneReq = @ptrCast(@alignCast(arena.ptr + layout.lanes_offset));
+    const mw: usize = @intCast(layout.mask_words);
+
+    var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+    defer worker.deinit();
+    worker.setSingletonSentinelEnabled(true);
+    try worker.start();
+
+    // Regex capturing exact JSON tool call structure with forced prefixes/infixes/suffixes
+    // and stochastic choices at tool name (`read_file|edit_file`) and path (`a|b`).
+    const tool_rx = "^\\{\"name\": \"(read_file|edit_file)\", \"input\": \\{\"path\": \"(a|b)\"\\}\\}$";
+    try worker.registerSlot(0, 77, .{ .regex = try rx_mod.RegexEvaluator.init(alloc, tool_rx) });
+
+    // Frame 1: rows 0..5 walk the entire JSON tool call:
+    //   row 0 (start):       ONLY token 1 (`{"name": "`) -> singleton sentinel -(3 + 1) = -4
+    //   row 1 (after tok 1): tokens 2|3 (`read_file`|`edit_file`, allowed=2) -> compact row 0!
+    //   row 2 (after tok 2): ONLY token 4 (`", "input": {`) -> singleton sentinel -(3 + 4) = -7
+    //   row 3 (after tok 4): ONLY token 5 (`"path": "`) -> singleton sentinel -(3 + 5) = -8
+    //   row 4 (after tok 5): tokens 6|7 (`a`|`b`, allowed=2) -> compact row 1!
+    //   row 5 (after tok 6): ONLY token 8 (`"}}`) -> singleton sentinel -(3 + 8) = -11
+    //   row 6 (after tok 8): ONLY token 0 (`<|eot|>`) -> singleton sentinel -(3 + 0) = -3
+    hdr.lane_count = 1;
+    hdr.packed_rows = 7;
+    lanes[0] = std.mem.zeroes(NeutrGmLaneReq);
+    lanes[0].slot_id = 0;
+    lanes[0].lane_flags = NEUTR_GM_LANE_CONSTRAINED;
+    lanes[0].generation = 77;
+    lanes[0].row_offset = 0;
+    lanes[0].row_count = 7;
+    lanes[0].verify_toks[1] = 1;
+    lanes[0].verify_toks[2] = 2;
+    lanes[0].verify_toks[3] = 4;
+    lanes[0].verify_toks[4] = 5;
+    lanes[0].verify_toks[5] = 6;
+    lanes[0].verify_toks[6] = 8;
+
+    storeReleaseU64(&hdr.req_epoch, 1);
+    try std.testing.expect(waitForEpoch(hdr, 1, 2000));
+    try std.testing.expectEqual(NEUTR_GM_STATUS_OK, loadAcquireU32(&hdr.resp_status));
+
+    // Only the 2 stochastic (`allowed > 1`) rows consumed compact mask rows; the 5 forced rows used 0 bytes!
+    try std.testing.expectEqual(@as(u32, 2), loadAcquireU32(&hdr.resp_used_compact_rows));
+
+    const ri = arenaRowIndex(arena.ptr, hdr, 1);
+    const masks = arenaMasks(arena.ptr, hdr, 1);
+
+    try std.testing.expectEqual(@as(i32, -(3 + 1)), ri[0]);
+    try std.testing.expectEqual(@as(?i32, 1), decodeSingletonSentinel(ri[0]));
+
+    // Row 1 (`allowed == 2`) must be an exact bitmask allowing ONLY tokens 2 and 3 (0-KL parity)
+    try std.testing.expect(ri[1] >= 0);
+    const m1 = masks[@as(usize, @intCast(ri[1])) * mw .. (@as(usize, @intCast(ri[1])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m1, 2));
+    try std.testing.expect(rx_mod.getMaskBit(m1, 3));
+    try std.testing.expect(!rx_mod.getMaskBit(m1, 0));
+    try std.testing.expect(!rx_mod.getMaskBit(m1, 9));
+
+    try std.testing.expectEqual(@as(i32, -(3 + 4)), ri[2]);
+    try std.testing.expectEqual(@as(i32, -(3 + 5)), ri[3]);
+
+    // Row 4 (`allowed == 2`) must be an exact bitmask allowing ONLY tokens 6 and 7
+    try std.testing.expect(ri[4] >= 0);
+    const m4 = masks[@as(usize, @intCast(ri[4])) * mw .. (@as(usize, @intCast(ri[4])) + 1) * mw];
+    try std.testing.expect(rx_mod.getMaskBit(m4, 6));
+    try std.testing.expect(rx_mod.getMaskBit(m4, 7));
+    try std.testing.expect(!rx_mod.getMaskBit(m4, 8));
+
+    try std.testing.expectEqual(@as(i32, -(3 + 8)), ri[5]);
+    try std.testing.expectEqual(@as(i32, -(3 + 0)), ri[6]);
+
+    const tel = worker.readHyperGrammarTelemetry();
+    try std.testing.expectEqual(@as(u64, 5), tel.hyper_grammar_singleton_sentinels);
+
+    worker.stop();
+}
+
+test "Hyper-Grammar: forced-run unroller, interior spliceForcedRunPrefix, and terminal suffix instant emit on JSON tool calls" {
+    const alloc = std.testing.allocator;
+    const slices = [_][]const u8{
+        "<|eot|>", // 0 (EOS)
+        "{\"name\": \"", // 1
+        "read_file", // 2
+        "edit_file", // 3
+        "\", \"input\": {", // 4
+        "\"path\": \"", // 5
+        "foo.zig", // 6
+        "bar.zig", // 7
+        "\"}", // 8
+        "}\n", // 9
+        "draft_x", // 10
+    };
+    const specials = [_]bool{ true, false, false, false, false, false, false, false, false, false, false };
+    var vocab = try TokenVocabView.initFromSlices(alloc, slices.len, &slices, &specials, &[_]u32{0});
+    defer vocab.deinit(alloc);
+
+    const layout = computeMailboxLayout(@intCast(vocab.vocab_size), 32, 16).?;
+    const arena = try alloc.alignedAlloc(u8, 64, layout.total_bytes);
+    defer alloc.free(arena);
+    initMailboxArena(arena, layout, 100 * std.time.ns_per_ms);
+
+    var worker = try AsyncGrammarWorker.init(alloc, arena.ptr, arena.len, &vocab);
+    defer worker.deinit();
+    try worker.start();
+
+    const tool_rx = "^\\{\"name\": \"(read_file|edit_file)\", \"input\": \\{\"path\": \"(foo\\.zig|bar\\.zig)\"\\}\\}\n$";
+    try worker.registerSlot(0, 99, .{ .regex = try rx_mod.RegexEvaluator.init(alloc, tool_rx) });
+
+    // 1. Initial forced prefix: `{"name": "` (1 forced token), then stops at `allowed == 2` (`read_file` | `edit_file`)
+    const run0 = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, false);
+    try std.testing.expectEqual(@as(usize, 1), run0.len);
+    try std.testing.expectEqual(@as(i32, 1), run0.tokens[0]);
+    try std.testing.expect(!run0.is_terminal);
+    try std.testing.expectEqual(@as(usize, 2), run0.next_allowed_count);
+
+    // Commit token 1 (`{"name": "`) -> now at stochastic branch (`allowed == 2`), unroller MUST return len == 0 (0-KL exact!)
+    try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 1));
+    const run_stoch = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, false);
+    try std.testing.expectEqual(@as(usize, 0), run_stoch.len);
+    try std.testing.expect(!run_stoch.is_terminal);
+    try std.testing.expectEqual(@as(usize, 2), run_stoch.next_allowed_count);
+
+    // Splice with empty forced run preserves 0-KL baseline batch (lm_head_start_row == 0, zero rows skipped)
+    const base_plan = spliceForcedRunPrefix(1, run_stoch, &[_]i32{ 2, 4, 5 }, null, 64);
+    try std.testing.expectEqual(@as(usize, 4), base_plan.total_m);
+    try std.testing.expectEqual(@as(usize, 0), base_plan.forced_len);
+    try std.testing.expectEqual(@as(usize, 3), base_plan.draft_len);
+    try std.testing.expectEqual(@as(usize, 0), base_plan.lm_head_start_row);
+    try std.testing.expectEqual(@as(usize, 4), base_plan.lm_head_rows);
+    for (0..base_plan.total_m) |r| try std.testing.expect(!base_plan.skip_lm_head[r]);
+
+    // 2. Commit tool name token 2 (`read_file`) -> interior forced run extracts `", "input": {` + `"path": "` (2 forced tokens)!
+    try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 2));
+    const run_mid = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, false);
+    try std.testing.expectEqual(@as(usize, 2), run_mid.len);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 4, 5 }, run_mid.slice());
+    try std.testing.expect(!run_mid.is_terminal);
+    try std.testing.expectEqual(@as(usize, 2), run_mid.next_allowed_count);
+
+    // Splice interior forced run into M <= 64 verify batch with speculative drafts `[6 ("foo.zig"), 8 ("\"}")] `
+    const mid_plan = spliceForcedRunPrefix(2, run_mid, &[_]i32{ 6, 8 }, null, 64);
+    try std.testing.expectEqual(@as(usize, 5), mid_plan.total_m);
+    try std.testing.expectEqual(@as(usize, 2), mid_plan.forced_len);
+    try std.testing.expectEqual(@as(usize, 2), mid_plan.draft_len);
+    try std.testing.expectEqual(@as(i32, 5), mid_plan.draft_anchor_tok);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 2, 4, 5, 6, 8 }, mid_plan.tokensSlice());
+    try std.testing.expectEqualSlices(i8, &[_]i8{ -1, 0, 1, 2, 3 }, mid_plan.parentsSlice());
+    // Rows 0 and 1 skip lm_head (outputs guaranteed 4 and 5); lm_head starts at row 2 (`"path": "`)!
+    try std.testing.expect(mid_plan.skip_lm_head[0]);
+    try std.testing.expect(mid_plan.skip_lm_head[1]);
+    try std.testing.expect(!mid_plan.skip_lm_head[2]);
+    try std.testing.expect(!mid_plan.skip_lm_head[3]);
+    try std.testing.expect(!mid_plan.skip_lm_head[4]);
+    try std.testing.expectEqual(@as(usize, 2), mid_plan.lm_head_start_row);
+    try std.testing.expectEqual(@as(usize, 3), mid_plan.lm_head_rows);
+
+    // 3. Advance through interior forced run + argument `foo.zig` -> terminal forced suffix `"}`, `}\n`, `<|eot|>`!
+    try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 4));
+    try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 5));
+    try std.testing.expectEqual(StepOutcome.advanced, try worker.advanceDirectSync(0, 99, 6));
+
+    const run_term = try worker.probeForcedRunSync(0, 99, DEFAULT_HYPER_GRAMMAR_MAX_RUN, true);
+    try std.testing.expect(run_term.is_terminal);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 8, 9, 0 }, run_term.slice());
+    try std.testing.expectEqual(@as(usize, 0), run_term.next_allowed_count);
+
+    // Telemetry accurately tracked all forced tokens (1 + 2 + 3 = 6) and 1 terminal instant emit
+    const tel = worker.readHyperGrammarTelemetry();
+    try std.testing.expectEqual(@as(u64, 6), tel.hyper_grammar_forced_tokens);
+    try std.testing.expectEqual(@as(u64, 1), tel.hyper_grammar_terminal_emits);
+
+    worker.stop();
 }

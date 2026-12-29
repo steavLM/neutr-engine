@@ -271,7 +271,8 @@ void k_glimmer_commit_all_swa_staged_batch(
 }
 
 // Mask tail entries [n_comm .. max_len) of d_emitted to -1 so DynCtx GPU ingest is 100% WHILE-graph safe!
-__global__ __launch_bounds__(32)
+// Supports up to 64 tokens (Hyper-Flash Tree-64 / M64_SAM_EXTEND) in a single launch (O2).
+__global__ __launch_bounds__(64)
 void k_glimmer_mask_emitted_tail(
     const int32_t* __restrict__ d_src,
     const int32_t* __restrict__ d_n_comm,

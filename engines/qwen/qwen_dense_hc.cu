@@ -3610,11 +3610,23 @@ void k_ple_conv_state_save(
         const bool is_end = (il0 == cs - 1);
         push_loop_step(LoopStep{il0, 0, is_end, false, false, false, false, false, is_end, true});
       }
+      const int32_t lp_n_state_slots = loop_pack.num_state_slots();
+      // Contracted U-Loop intermediate spans are gated strictly on BOTH
+      // hole-free KV/GDN banks (no unwritten [cs..span_start) holes or ep=1 desync) AND
+      // manifold-aligned anchor/entry projection (loop_pack saves a single L(cs-1) anchor).
+      const strata::hyperloop::ULoopSafetyCaps uloop_caps{
+          /*kv_gdn_hole_free_bank=*/(lp_n_state_slots == 0),
+          /*anchor_manifold_aligned=*/false};
       for (int32_t p = 0; p < eff_loop_T; ++p) {
         const bool is_last_p = (p == eff_loop_T - 1);
-        for (int32_t il0 = cs; il0 < ce; ++il0) {
-          const bool is_first_c = (il0 == cs);
-          const bool is_last_c  = (il0 == ce - 1);
+        const auto u_span = strata::hyperloop::build_uloop_span(
+            p, eff_loop_T, cs, ce, hyperloop_cfg.enabled && hyperloop_cfg.uloop_enabled,
+            lp_n_state_slots, uloop_caps);
+        const int32_t span_beg = u_span.span_start;
+        const int32_t span_end = ce;  // Hard invariant: span_end == core_end ALWAYS (preserves save_sprev/LoopCD)
+        for (int32_t il0 = span_beg; il0 < span_end; ++il0) {
+          const bool is_first_c = (il0 == span_beg);
+          const bool is_last_c  = (il0 == span_end - 1);
           const bool next_is_mix = (p >= 1 && !is_last_c && loop_pack.has_mixer(il0 + 1));
           const bool no_fuse = is_last_c || next_is_mix;
           push_loop_step(LoopStep{

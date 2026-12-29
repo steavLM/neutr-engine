@@ -529,8 +529,9 @@ struct GlimmerSpecRoundConfig {
   glimmer_cascade::CascadeGateConfig     cascade_cfg{};
 
   // Reflexive Multi-Hop Hyper-Flash (1x -> 2x -> 3x -> 4x DFlash-2 + Tree-64 + M64 SAM + PASTree)
-  int32_t                                  hyperflash_max_hops = 2;
+  int32_t                                  hyperflash_max_hops    = 2;
   glimmer_hyperflash::HyperFlashGateConfig hyperflash_cfg{};
+  bool                                     use_hyperlmhead_zero_mat = false;  // Opt-in STRATA_HYPERLMHEAD_ZERO_MAT=1 (0.000000 KL)
 
   // Stop token IDs (Meta Muse Glimmer 1.5 dual EOS: 200001 <|end_of_text|>, 200008 <|eot|>)
   int32_t         n_stop_ids          = 2;
@@ -718,6 +719,14 @@ struct GlimmerVerifyRequest {
   const int32_t*  d_cascade_mode   = nullptr;  // [B] optional Wave 5 CascadeMode (0=M16, 1=DF2, 2=SAM)
   float*          d_verify_logits  = nullptr;  // [B, n_verify_tokens, vocab_size] (strided by n_verify_tokens!)
   int32_t*        d_verify_argmax  = nullptr;  // [B, n_verify_tokens] (strided by n_verify_tokens!)
+  // Opt-in Tier A zero-materialization online ZE fields (STRATA_HYPERLMHEAD_ZERO_MAT=1, 0.000000 KL)
+  bool            ze_online_zero_mat = false;
+  float           ze_temperature     = 0.0f;
+  int32_t         ze_top_k           = 0;
+  float           ze_top_p           = 1.0f;
+  float           ze_min_p           = 0.0f;
+  const uint64_t* d_ze_req_seeds     = nullptr;
+  uint64_t        ze_req_seed_imm    = 0ULL;
 };
 
 struct GlimmerCommitContext {
@@ -1217,6 +1226,7 @@ struct GlimmerSpecDevLoopState {
   int32_t*                                    d_hf_sam_len      = nullptr;  // [max_batch]
   int32_t*                                    d_hf_sam_byp      = nullptr;  // [max_batch]
   uint64_t*                                   d_hf_step_counts  = nullptr;  // [6]: hop1..hop4, sam32, sam64
+  uint64_t*                                   d_hf_ts           = nullptr;  // [3]: %globaltimer hop1_t0, hop1_t1, ver_t0
 
   // Wave 4-N5 Grace Coherent C2C device state
   glimmer_grace::GlimmerGracePollMeta*    d_grace_poll_meta    = nullptr;  // [max_batch]
@@ -1425,8 +1435,11 @@ struct GlimmerSpecDevLoopState {
     if ((ce = alloc_z(d_hf_sam_len,      B))              != cudaSuccess) { destroy(); return ce; }
     if ((ce = alloc_z(d_hf_sam_byp,      B))              != cudaSuccess) { destroy(); return ce; }
     if ((ce = alloc_z(d_hf_step_counts,  glimmer_hyperflash::kNumHyperFlashModes)) != cudaSuccess) { destroy(); return ce; }
+    if ((ce = alloc_z(d_hf_ts,           3))              != cudaSuccess) { destroy(); return ce; }
     {
       glimmer_hyperflash::HyperFlashLatencyModel init_hf_lat{};
+      init_hf_lat.obs_mask = 0u;  // Unmeasured until real %globaltimer samples arrive (never shadows cfg!)
+      init_hf_lat.mode_tag = 0u;
       const auto& hw_p = glimmer_hw::glimmer_device_profile();
       if (hw_p.sm_arch_tag >= 120 && hw_p.num_sms > 64) {
         init_hf_lat.t_flash_ms = 2.2f;
@@ -1576,6 +1589,7 @@ struct GlimmerSpecDevLoopState {
     freep(d_hop4_cand_ids); freep(d_hop4_cand_q);
     freep(d_hf_sam_toks); freep(d_hf_sam_len); freep(d_hf_sam_byp);
     freep(d_hf_step_counts);
+    freep(d_hf_ts);
     freep(d_b62_branch);
     freep(d_grace_poll_meta); freep(d_while_decide_state); freep(d_sam_matched_len); freep(d_single_pkt);
     calib.free_buffers();

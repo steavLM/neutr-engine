@@ -1700,7 +1700,10 @@ static void w8b_auto_load_l20_probe(strata::Qwen38Engine* eng, int32_t n_shards,
 static void hd_auto_build_target_shortlist(strata::Qwen38Engine* eng, int32_t n_shards,
                                            const char* const* shard_paths) {
   if (!eng || !eng->cfg.use_cuda || eng->lm_head.ptr == nullptr) return;
-  const int32_t req_rows = strata::hyperdrive::TargetLmHeadShortlist::env_target_shortlist_rows();
+  int32_t req_rows = strata::hyperdrive::TargetLmHeadShortlist::env_target_shortlist_rows();
+  if (req_rows <= 0 && eng->hyperlmhead_cfg.enabled) {
+    req_rows = eng->hyperlmhead_cfg.shortlist_vocab;  // Hyper-LMHead Tier B default 32K shortlist
+  }
   if (req_rows <= 0 || req_rows >= eng->cfg.vocab) return;
   std::string cache_dir;
   if (shard_paths && n_shards > 0) {
@@ -4217,6 +4220,14 @@ int32_t strata_slot_spec_devloop(
       int32_t S_wide = (eff_tier >= static_cast<int32_t>(neutr_spec::WIDE_VERIFY_64) &&
                         best_len >= 36 &&
                         (sp->slot_max_k == 0 || sp->slot_max_k >= 63)) ? 64 : 32;
+      if (eng->hypermoe_cfg.tree_ctrl_enabled) {
+        // Hyper-MoE Mode A (0.000000 KL): prevent blind M=64 MoE unique-expert thrash via Coupon-Collector Bellman.
+        const float q_hat_w = strata::hypermoe::q_hat_from_ema_acc(
+            std::min<float>(static_cast<float>(best_len), static_cast<float>(strata::kGdnMaxPendS)));
+        const int32_t m_star_w = eng->hypermoe_select_verify_width(
+            q_hat_w, std::min<int32_t>(S_wide, strata::kGdnMaxPendS));
+        if (m_star_w >= 18) S_wide = std::min<int32_t>(S_wide, m_star_w);
+      }
       auto wide_fits = [&](int32_t s_try) -> bool {
         if (pos0 + s_try >= eng->cfg.max_context) return false;
         if (s_try > eng->batch_ver_cap || s_try > eng->scratch_max_m || s_try > strata::kMaxBatchVerM) return false;
@@ -4442,16 +4453,21 @@ int32_t strata_slot_spec_devloop(
           eng->h_b_m_acc_pinned[0] = m_acc;
           CUDA_CHECK(cudaMemcpyAsync(eng->d_b_m_acc, eng->h_b_m_acc_pinned, sizeof(int32_t),
                                      cudaMemcpyHostToDevice, eng->stream));
+          const bool use_defer_wide = (eng->gdn_defer_ready(1) && S_run <= strata::kGdnMaxPendS);
           if (m_acc < S_run) {
-            eng->cuda_rollback_batch_seqs(1, S_run, false, 1, nullptr, nullptr, /*skip_deferred_gdn=*/false, S_run);
+            eng->cuda_rollback_batch_seqs(1, S_run, false, 1, nullptr, nullptr, /*skip_deferred_gdn=*/use_defer_wide, S_run);
           }
-          if (eng->gdn_defer_enabled && eng->d_b_gdn_pend_cnt && eng->d_b_gdn_pend_alt) {
-            strata::k_gdn_clear_pend_cnt<<<1, 32, 0, eng->stream>>>(
-                eng->d_b_gdn_pend_cnt, eng->d_b_gdn_pend_alt, eng->d_b_slot_ids, 1);
-          }
-          if (eng->d_b_gdn_S_buf_idx && eng->d_b_gdn_S_bak) {
-            strata::k_gdn_flip_accepted_buf_idx<<<1, 64, 0, eng->stream>>>(
-                eng->d_b_gdn_S_buf_idx, eng->d_b_slot_ids, eng->d_b_m_acc, 1, S_run, nullptr, nullptr);
+          if (use_defer_wide) {
+            eng->cuda_commit_deferred_gdn(1, S_run, false, 1, 0, 0, nullptr, nullptr, S_run);
+          } else {
+            if (eng->gdn_defer_enabled && eng->d_b_gdn_pend_cnt && eng->d_b_gdn_pend_alt) {
+              strata::k_gdn_clear_pend_cnt<<<1, 32, 0, eng->stream>>>(
+                  eng->d_b_gdn_pend_cnt, eng->d_b_gdn_pend_alt, eng->d_b_slot_ids, 1);
+            }
+            if (eng->d_b_gdn_S_buf_idx && eng->d_b_gdn_S_bak) {
+              strata::k_gdn_flip_accepted_buf_idx<<<1, 64, 0, eng->stream>>>(
+                  eng->d_b_gdn_S_buf_idx, eng->d_b_slot_ids, eng->d_b_m_acc, 1, S_run, nullptr, nullptr);
+            }
           }
 
           const bool df2_was_synced = (eng->df2.loaded && eng->df2.enabled &&

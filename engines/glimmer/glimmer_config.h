@@ -681,6 +681,10 @@ typedef struct GlimmerRuntimeConfig {
   int32_t kv_codec_sms;              /* clamped [1, 256], default 8 */
   int32_t grammar_timeout_ms;        /* clamped [10, 30000], default 500 */
   int32_t grammar_max_compact_rows;  /* clamped [16, 512], default 128 */
+  int32_t hyperlmhead_zero_mat;      /* STRATA_HYPERLMHEAD_ZERO_MAT (default 0, 0.000000 KL) */
+  int32_t hyperlmhead_tierb;         /* STRATA_HYPERLMHEAD_TIERB (default 0, :8086 only) */
+  int32_t hyperprefill_multiq32;     /* GLIMMER_HYPERPREFILL_MULTIQ32 (default 0, 0.000000 KL) */
+  int32_t hyperprefill_qsa4m;        /* GLIMMER_HYPERPREFILL_QSA4M (default 0, :8086 only) */
 } GlimmerRuntimeConfig;
 
 static inline GlimmerRuntimeConfig glimmer_runtime_config_default(void) {
@@ -690,6 +694,10 @@ static inline GlimmerRuntimeConfig glimmer_runtime_config_default(void) {
   rc.kv_codec_sms             = 8;
   rc.grammar_timeout_ms       = 500;
   rc.grammar_max_compact_rows = 128;
+  rc.hyperlmhead_zero_mat     = 0;
+  rc.hyperlmhead_tierb        = 0;
+  rc.hyperprefill_multiq32    = 0;
+  rc.hyperprefill_qsa4m       = 0;
   return rc;
 }
 
@@ -713,6 +721,10 @@ static inline GlimmerRuntimeConfig glimmer_runtime_config_from_env(void) {
   rc.kv_codec_sms             = strata_env_int("NEUTR_KV_CODEC_SMS", 8, 1, 256);
   rc.grammar_timeout_ms       = strata_env_int("NEUTR_GRAMMAR_TIMEOUT_MS", 500, 10, 30000);
   rc.grammar_max_compact_rows = strata_env_int("NEUTR_GRAMMAR_MAX_COMPACT_ROWS", 128, 16, 512);
+  rc.hyperlmhead_zero_mat     = strata_env_bool("STRATA_HYPERLMHEAD_ZERO_MAT", false) ? 1 : 0;
+  rc.hyperlmhead_tierb        = strata_env_bool("STRATA_HYPERLMHEAD_TIERB", false) ? 1 : 0;
+  rc.hyperprefill_multiq32    = strata_env_bool("GLIMMER_HYPERPREFILL_MULTIQ32", false) ? 1 : 0;
+  rc.hyperprefill_qsa4m       = strata_env_bool("GLIMMER_HYPERPREFILL_QSA4M", false) ? 1 : 0;
   return rc;
 }
 

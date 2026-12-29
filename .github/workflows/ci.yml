@@ -150,6 +150,12 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -DSTRATA_HOST_ONLY_TEST -Iengines/common \
             -x c++ tests/common/test_param_graph_locality.cu -o "$RUNNER_TEMP/test_param_graph_locality"
           "$RUNNER_TEMP/test_param_graph_locality"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen \
+            tests/qwen/test_qwen_hyper_suite.cpp -o "$RUNNER_TEMP/test_qwen_hyper_suite"
+          "$RUNNER_TEMP/test_qwen_hyper_suite"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/glimmer \
+            tests/glimmer/test_glimmer_hyper_suite.cpp -o "$RUNNER_TEMP/test_glimmer_hyper_suite"
+          "$RUNNER_TEMP/test_glimmer_hyper_suite"
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
             tools/neutr_precision_cli.cpp -o "$RUNNER_TEMP/neutr_precision_cli"
           "$RUNNER_TEMP/neutr_precision_cli" --self-test

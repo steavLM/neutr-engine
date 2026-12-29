@@ -643,7 +643,12 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
         (void)want_graph_if;
 #endif
 
-        // Unified shortlist verify + dynamic context scoring + exact online LSE merge + fallback detector
+        // Unified shortlist verify + dynamic context scoring + exact online LSE merge + fallback detector.
+        // Hyper-LMHead Tier B (opt-in STRATA_HYPERLMHEAD_SHORTLIST=1): defer conditional-IF trigger
+        // to ancestral tree-walk guard so rejected off-path leaves never trigger full-vocab scoring.
+        const bool use_hyperlm_b =
+            (hyperlmhead_cfg.enabled && hyperlmhead_rt.initialized &&
+             target_lm_shortlist.d_full_to_short != nullptr);
         target_lm_shortlist.dispatch_verify_with_dyn_ctx<SlotSpecParams>(
             target_lm_shortlist.d_short_logits, lm_head,
             short_use_f16 ? head_mixed_h_ptr : nullptr,
@@ -657,9 +662,36 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
             /*compute_lse=*/true,
             -2e30f, -1.0f, -1.0f
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-            , h_short_fb
+            , use_hyperlm_b ? cudaGraphConditionalHandle(0) : h_short_fb
 #endif
             , d_ver_corr_tok, d_slot_spec_params, eff_S);
+
+        if (use_hyperlm_b) {
+          const int32_t hl_max_fb = std::max<int32_t>(
+              1, std::min<int32_t>(hyperlmhead_cfg.max_fb_rows, strata::hyperlmhead::kHyperLmMaxCompactedRows));
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+          if (h_short_fb != 0) {
+            strata::hyperlmhead::k_hyperlmhead_ancestral_tree_walk<true><<<1, 32, 0, stream>>>(
+                M, eff_S, r_tok_bi, d_step_toks, target_lm_shortlist.d_full_to_short, cfg.vocab,
+                tree_alt_start, d_tree_alt_start,
+                d_ver_p1_max_l, target_lm_shortlist.d_second_logit, hd_spec_rt.d_ver_log_z,
+                d_ver_p1_argmax, target_lm_shortlist.d_row_need_fallback,
+                hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb,
+                hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
+                target_lm_shortlist.d_need_full_fallback, h_short_fb);
+          } else
+#endif
+          {
+            strata::hyperlmhead::k_hyperlmhead_ancestral_tree_walk<false><<<1, 32, 0, stream>>>(
+                M, eff_S, r_tok_bi, d_step_toks, target_lm_shortlist.d_full_to_short, cfg.vocab,
+                tree_alt_start, d_tree_alt_start,
+                d_ver_p1_max_l, target_lm_shortlist.d_second_logit, hd_spec_rt.d_ver_log_z,
+                d_ver_p1_argmax, target_lm_shortlist.d_row_need_fallback,
+                hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb,
+                hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
+                target_lm_shortlist.d_need_full_fallback);
+          }
+        }
 
         // Full 248K fallback body (used inside Graph IF body OR in eager non-graph mode!)
         auto emit_full_248k_fallback = [&](cudaStream_t fb_stream) {
@@ -686,20 +718,68 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
               d_ver_corr_tok, d_ver_accepted, hd_spec_rt.cfg, fb_stream);
         };
 
+        const bool can_hyperlm_comp_nvfp4 =
+            (use_hyperlm_b && head_mixed_h_ready && head_mixed_h_ptr != nullptr &&
+             lm_head.qtype == GGML_NVFP4 && grammar_bitmap_cap == 0 &&
+             hyperlmhead_rt.d_h_fb_f16 != nullptr && hyperlmhead_rt.d_comp_partials != nullptr);
+        auto emit_hyperlm_comp_fallback = [&](cudaStream_t fb_stream, int32_t max_rows) {
+          const int32_t cap_r = std::max<int32_t>(1, std::min<int32_t>(max_rows, strata::hyperlmhead::kHyperLmMaxCompactedRows));
+          const dim3 g_gath(static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(cap_r));
+          strata::hyperlmhead::k_hyperlmhead_gather_fb_rows_f16<<<g_gath, 256, 0, fb_stream>>>(
+              head_mixed_h_ptr, hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
+              cap_r, H, hyperlmhead_rt.d_h_fb_f16);
+          const dim3 g_comp(static_cast<uint32_t>(strata::hyperlmhead::kHyperLmCompSplits),
+                            static_cast<uint32_t>(cap_r));
+          strata::hyperlmhead::k_hyperlmhead_complement_nvfp4_split<SlotSpecParams><<<g_comp, 256, 0, fb_stream>>>(
+              lm_head.ptr, lm_head.row_bytes, cfg.vocab, H,
+              lm_head.p6_dense_active, lm_head.p6_dense_base_off, lm_head.uniform_s2,
+              hyperlmhead_rt.d_h_fb_f16, target_lm_shortlist.d_full_to_short,
+              hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb, cap_r, eff_S,
+              r_tok_bi, d_ver_row_draft_tok, d_slot_spec_params, hyperlmhead_rt.d_comp_partials);
+          strata::hyperlmhead::k_hyperlmhead_complement_merge<<<static_cast<uint32_t>(cap_r), 32, 0, fb_stream>>>(
+              hyperlmhead_rt.d_comp_partials, hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb, cap_r,
+              d_ver_row_draft_tok,
+              d_ver_p1_max_l, target_lm_shortlist.d_second_logit, target_lm_shortlist.d_noeos_logit,
+              d_ver_p1_argmax, d_ver_corr_tok, d_ver_noeos_tok,
+              hd_spec_rt.d_ver_draft_l, hd_spec_rt.d_ver_log_z, d_ver_accepted);
+        };
+
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         if (h_short_fb != 0) {
-          CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
-              stream, hd_short_fb_cap_stream, h_short_fb, emit_full_248k_fallback));
+          if (can_hyperlm_comp_nvfp4 && M <= strata::hyperlmhead::kHyperLmMaxCompactedRows) {
+            CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
+                stream, hd_short_fb_cap_stream, h_short_fb,
+                [&](cudaStream_t fb_stream) { emit_hyperlm_comp_fallback(fb_stream, M); }));
+          } else {
+            CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
+                stream, hd_short_fb_cap_stream, h_short_fb, emit_full_248k_fallback));
+          }
         } else
 #endif
         if (!is_capturing && !sdl_aql_capturing) {
-          // Eager (non-graph) exact 0.0% OOV fallback: 4-byte D2H check
-          int32_t h_need_fb = 0;
-          CUDA_CHECK(cudaMemcpyAsync(&h_need_fb, target_lm_shortlist.d_need_full_fallback,
-                                     sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          if (h_need_fb != 0) {
-            emit_full_248k_fallback(stream);
+          if (use_hyperlm_b) {
+            int32_t h_m_fb = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&h_m_fb, hyperlmhead_rt.d_m_fb,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (h_m_fb > 0) {
+              const int32_t max_fb_cap = std::max<int32_t>(
+                  1, std::min<int32_t>(hyperlmhead_cfg.max_fb_rows, strata::hyperlmhead::kHyperLmMaxCompactedRows));
+              if (can_hyperlm_comp_nvfp4 && h_m_fb <= max_fb_cap) {
+                emit_hyperlm_comp_fallback(stream, h_m_fb);
+              } else {
+                emit_full_248k_fallback(stream);
+              }
+            }
+          } else {
+            // Eager (non-graph) exact 0.0% OOV fallback: 4-byte D2H check
+            int32_t h_need_fb = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&h_need_fb, target_lm_shortlist.d_need_full_fallback,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (h_need_fb != 0) {
+              emit_full_248k_fallback(stream);
+            }
           }
         }
         lm_fused_greedy_done = true;
@@ -997,6 +1077,10 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
           }
         }
 #endif
+        const int32_t eff_S_g = std::max<int32_t>(1, seqs_S);
+        const bool use_hyperlm_g =
+            (hyperlmhead_cfg.enabled && hyperlmhead_rt.initialized &&
+             target_lm_shortlist.d_full_to_short != nullptr);
         target_lm_shortlist.dispatch_verify_with_dyn_ctx<SlotSpecParams>(
             target_lm_shortlist.d_short_logits, lm_head,
             short_use_f16_g ? head_mixed_h_ptr : nullptr,
@@ -1009,9 +1093,38 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
             /*compute_lse=*/true,
             -2e30f, -1.0f, -1.0f
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-            , h_greedy_fb
+            , use_hyperlm_g ? cudaGraphConditionalHandle(0) : h_greedy_fb
 #endif
-            , nullptr, nullptr, std::max<int32_t>(1, seqs_S));
+            , nullptr, nullptr, eff_S_g);
+
+        if (use_hyperlm_g) {
+          const int32_t hl_max_fb_g = std::max<int32_t>(
+              1, std::min<int32_t>(hyperlmhead_cfg.max_fb_rows, strata::hyperlmhead::kHyperLmMaxCompactedRows));
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+          if (h_greedy_fb != 0) {
+            strata::hyperlmhead::k_hyperlmhead_ancestral_tree_walk<true><<<1, 32, 0, stream>>>(
+                M, eff_S_g, r_tok_bi, d_step_toks, target_lm_shortlist.d_full_to_short, cfg.vocab,
+                tree_alt_start, d_tree_alt_start,
+                target_lm_shortlist.d_max_logit, target_lm_shortlist.d_second_logit,
+                target_lm_shortlist.d_log_z_short, d_next_toks,
+                target_lm_shortlist.d_row_need_fallback,
+                hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb_g,
+                hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
+                target_lm_shortlist.d_need_full_fallback, h_greedy_fb);
+          } else
+#endif
+          {
+            strata::hyperlmhead::k_hyperlmhead_ancestral_tree_walk<false><<<1, 32, 0, stream>>>(
+                M, eff_S_g, r_tok_bi, d_step_toks, target_lm_shortlist.d_full_to_short, cfg.vocab,
+                tree_alt_start, d_tree_alt_start,
+                target_lm_shortlist.d_max_logit, target_lm_shortlist.d_second_logit,
+                target_lm_shortlist.d_log_z_short, d_next_toks,
+                target_lm_shortlist.d_row_need_fallback,
+                hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb_g,
+                hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
+                target_lm_shortlist.d_need_full_fallback);
+          }
+        }
 
         const bool skip_lm_x_f = ((lm_head.qtype == GGML_I4_H && hip_m1_head_fwht) ||
                                   (head_mixed_e4m3_ready && is_w3_qtype(lm_head.qtype)) ||
@@ -1031,19 +1144,67 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
           k_argmax_stage2_batch<<<dim3(1, M), kArgmaxBlocks, 0, fb_stream>>>(d_argmax_val, d_argmax_idx, d_next_toks);
         };
 
+        const bool can_hyperlm_comp_g =
+            (use_hyperlm_g && head_mixed_h_ready && head_mixed_h_ptr != nullptr &&
+             lm_head.qtype == GGML_NVFP4 && grammar_bitmap_cap == 0 &&
+             hyperlmhead_rt.d_h_fb_f16 != nullptr && hyperlmhead_rt.d_comp_partials != nullptr);
+        auto emit_hyperlm_comp_greedy = [&](cudaStream_t fb_stream, int32_t max_rows) {
+          const int32_t cap_r = std::max<int32_t>(1, std::min<int32_t>(max_rows, strata::hyperlmhead::kHyperLmMaxCompactedRows));
+          const dim3 g_gath(static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(cap_r));
+          strata::hyperlmhead::k_hyperlmhead_gather_fb_rows_f16<<<g_gath, 256, 0, fb_stream>>>(
+              head_mixed_h_ptr, hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
+              cap_r, H, hyperlmhead_rt.d_h_fb_f16);
+          const dim3 g_comp(static_cast<uint32_t>(strata::hyperlmhead::kHyperLmCompSplits),
+                            static_cast<uint32_t>(cap_r));
+          strata::hyperlmhead::k_hyperlmhead_complement_nvfp4_split<void><<<g_comp, 256, 0, fb_stream>>>(
+              lm_head.ptr, lm_head.row_bytes, cfg.vocab, H,
+              lm_head.p6_dense_active, lm_head.p6_dense_base_off, lm_head.uniform_s2,
+              hyperlmhead_rt.d_h_fb_f16, target_lm_shortlist.d_full_to_short,
+              hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb, cap_r, eff_S_g,
+              r_tok_bi, nullptr, nullptr, hyperlmhead_rt.d_comp_partials);
+          strata::hyperlmhead::k_hyperlmhead_complement_merge<<<static_cast<uint32_t>(cap_r), 32, 0, fb_stream>>>(
+              hyperlmhead_rt.d_comp_partials, hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb, cap_r,
+              nullptr,
+              target_lm_shortlist.d_max_logit, target_lm_shortlist.d_second_logit,
+              target_lm_shortlist.d_noeos_logit, d_next_toks, nullptr, nullptr,
+              nullptr, target_lm_shortlist.d_log_z_short, nullptr);
+        };
+
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         if (h_greedy_fb != 0) {
-          CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
-              stream, hd_short_fb_cap_stream, h_greedy_fb, emit_full_greedy_fallback));
+          if (can_hyperlm_comp_g && M <= strata::hyperlmhead::kHyperLmMaxCompactedRows) {
+            CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
+                stream, hd_short_fb_cap_stream, h_greedy_fb,
+                [&](cudaStream_t fb_stream) { emit_hyperlm_comp_greedy(fb_stream, M); }));
+          } else {
+            CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
+                stream, hd_short_fb_cap_stream, h_greedy_fb, emit_full_greedy_fallback));
+          }
         } else
 #endif
         if (!fb_is_capturing && !sdl_aql_capturing) {
-          int32_t h_need_fb = 0;
-          CUDA_CHECK(cudaMemcpyAsync(&h_need_fb, target_lm_shortlist.d_need_full_fallback,
-                                     sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          if (h_need_fb != 0) {
-            emit_full_greedy_fallback(stream);
+          if (use_hyperlm_g) {
+            int32_t h_m_fb = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&h_m_fb, hyperlmhead_rt.d_m_fb,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (h_m_fb > 0) {
+              const int32_t max_fb_cap = std::max<int32_t>(
+                  1, std::min<int32_t>(hyperlmhead_cfg.max_fb_rows, strata::hyperlmhead::kHyperLmMaxCompactedRows));
+              if (can_hyperlm_comp_g && h_m_fb <= max_fb_cap) {
+                emit_hyperlm_comp_greedy(stream, h_m_fb);
+              } else {
+                emit_full_greedy_fallback(stream);
+              }
+            }
+          } else {
+            int32_t h_need_fb = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&h_need_fb, target_lm_shortlist.d_need_full_fallback,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (h_need_fb != 0) {
+              emit_full_greedy_fallback(stream);
+            }
           }
         } else {
           emit_full_greedy_fallback(stream);

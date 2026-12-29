@@ -466,6 +466,7 @@ static inline void convert_bf16_to_q8p_rows(const uint16_t* src_bf16, uint8_t* d
     lm_cert_sketch.destroy();
     dfree(d_hd_sparsity_tel);
     target_lm_shortlist.destroy();
+    hyperlmhead_rt.destroy();
     if (hd_short_fb_cap_stream != nullptr) {
       cudaStreamDestroy(hd_short_fb_cap_stream);
       hd_short_fb_cap_stream = nullptr;
@@ -2653,7 +2654,41 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     fprintf(stderr, "[STRATA-MOE-PRUNE] Router-mass dynamic top-K pruning active (thresh=%.3f, min_k=%d, max_k=%d, prune_all=%d)\n",
             eng->moe_prune_mass_thresh, eng->moe_prune_min_k, eng->moe_prune_max_k, eng->moe_prune_all_m ? 1 : 0);
   }
+  eng->hypermoe_cfg = strata::hypermoe::HyperMoeConfig::from_env(cfg.n_layers, cfg.n_experts, cfg.n_experts_used);
+  eng->hyperloop_cfg = strata::hyperloop::HyperLoopConfig::from_env();
+  eng->hyperlmhead_cfg = strata::hyperlmhead::HyperLmHeadConfig::from_env();
+  if (eng->hypermoe_cfg.tree_ctrl_enabled || eng->hypermoe_cfg.mode_b_enabled()) {
+    fprintf(stderr,
+            "[qwen] Hyper-MoE enabled (tree_ctrl=%d, dram_bw=%.1f GB/s, gdn_max_pend=%d, mode_b_eps=%.3f, depth_gamma=%.2f, min_k=%d)\n",
+            eng->hypermoe_cfg.tree_ctrl_enabled ? 1 : 0,
+            static_cast<double>(eng->hypermoe_cfg.bellman.dram_bw_gbps),
+            strata::hypermoe::kHyperMoeGdnMaxPendS,
+            static_cast<double>(eng->hypermoe_cfg.mass_eps),
+            static_cast<double>(eng->hypermoe_cfg.depth_gamma),
+            eng->hypermoe_cfg.min_k);
+  }
+  if (eng->hyperloop_cfg.enabled) {
+    fprintf(stderr,
+            "[qwen] Hyper-Loop enabled (max_T=%d, cost_lambda=%.3f, uloop=%d, early_top_k=%d)\n",
+            eng->hyperloop_cfg.max_T,
+            static_cast<double>(eng->hyperloop_cfg.cost_lambda),
+            eng->hyperloop_cfg.uloop_enabled ? 1 : 0,
+            eng->hyperloop_cfg.early_top_k);
+  }
 #ifdef STRATA_GPU
+  if (eng->hyperlmhead_cfg.enabled) {
+    if (!eng->hyperlmhead_rt.init(cfg.hidden, eng->hyperlmhead_cfg)) {
+      fprintf(stderr, "[qwen] WARNING: Hyper-LMHead runtime allocation failed; disabling Tier B ancestral guard\n");
+      eng->hyperlmhead_cfg.enabled = false;
+    } else {
+      fprintf(stderr,
+              "[qwen] Hyper-LMHead Tier B enabled (shortlist=%d, margin=%.2f, ptop1=%.2f, max_fb_rows=%d)\n",
+              eng->hyperlmhead_cfg.shortlist_vocab,
+              static_cast<double>(eng->hyperlmhead_cfg.margin_thresh),
+              static_cast<double>(eng->hyperlmhead_cfg.ptop1_thresh),
+              eng->hyperlmhead_cfg.max_fb_rows);
+    }
+  }
   eng->hd_sparsity = strata::hyperdrive::HyperdriveSparsityConfig::from_env(cfg.n_layers, cfg.n_experts_used);
   eng->hd_spec_rt.cfg = strata::hyperdrive::resolve_hyperdrive_spec_config_from_env();
   if (eng->hd_sparsity.disabled_killswitch) {
@@ -6140,6 +6175,7 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
             CUDA_CHECK(cudaMalloc(&eng->d_qsa_scores_u, tile_m * max_blks * sizeof(uint16_t)));
             CUDA_CHECK(cudaMalloc(&eng->d_qsa_sel_blks, static_cast<size_t>(MB) * kQsaTopkBlks * sizeof(int32_t)));
             CUDA_CHECK(cudaMalloc(&eng->d_qsa_n_sel, static_cast<size_t>(MB) * sizeof(int32_t)));
+            CUDA_CHECK(cudaMemset(eng->d_qsa_n_sel, 0xFF, static_cast<size_t>(MB) * sizeof(int32_t)));
             if (eng->has_mtp) {
               CUDA_CHECK(cudaMalloc(&eng->d_qsa_guide_sel_blks, static_cast<size_t>(kMaxBatchVerM) * kQsaTopkBlks * sizeof(int32_t)));
               CUDA_CHECK(cudaMalloc(&eng->d_qsa_guide_n_sel, static_cast<size_t>(kMaxBatchVerM) * sizeof(int32_t)));
