@@ -842,16 +842,20 @@ void k_glimmer_ngram_sam_propose(
 
   // Wave 4 shared_state fallback probe: when per-slot SAM has win_mlen < min_bypass_match_len
   // (or insufficient continuation for bypass), probe shared_state requiring win_mlen >= max(8, min_byp_mlen)
-  GlimmerNgramSamSlotState sh_copy{};
-  uint32_t sh_last = 0u;
+  // Read fields directly from `shared_state` pointer (no local struct copy -> 0B stack spills!).
+  uint32_t       sh_last      = 0u;
+  const int32_t* sh_ring_toks = nullptr;
+  uint32_t       sh_ring_mask = 0u;
   if (win_byp == 0u && shared_state != nullptr) {
-    sh_copy = *shared_state;
+    const GlimmerNgramSamSlotState& sh = *shared_state;
     const uint32_t sh_min_mlen = (min_byp_mlen > 8u) ? min_byp_mlen : 8u;
-    if (sh_copy.valid() && sh_copy.hdr != st.hdr && live_len >= sh_min_mlen) {
-      const uint32_t sh_len = sh_copy.hdr->ring_len;
+    if (sh.valid() && sh.hdr != st.hdr && live_len >= sh_min_mlen) {
+      const uint32_t sh_len = sh.hdr->ring_len;
       if (sh_len >= sh_min_mlen + static_cast<uint32_t>(min_hit)) {
-        const uint32_t sh_win_start = (sh_len > sh_copy.ring_cap) ? (sh_len - sh_copy.ring_cap) : 0u;
-        sh_last = sh_len - 1u;
+        const uint32_t sh_win_start = (sh_len > sh.ring_cap) ? (sh_len - sh.ring_cap) : 0u;
+        sh_last      = sh_len - 1u;
+        sh_ring_toks = sh.ring_toks;
+        sh_ring_mask = sh.ring_mask;
         uint32_t sm_len = 0u;
         uint32_t sm_pos = 0u;
         if (lane < 24u) {
@@ -859,14 +863,14 @@ void k_glimmer_ngram_sam_propose(
           const uint32_t probe = lane & 3u;
           const uint32_t n     = min_n + g;
           if (n <= max_n) {
-            const uint32_t idx = ((s_hash_lo[n] & sh_copy.ng_mask) + probe) & sh_copy.ng_mask;
-            const uint64_t ent = sh_copy.ng_entries[idx];
+            const uint32_t idx = ((s_hash_lo[n] & sh.ng_mask) + probe) & sh.ng_mask;
+            const uint64_t ent = sh.ng_entries[idx];
             if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
               const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
               if (cand_end >= sh_win_start && cand_end < sh_last &&
                   (sh_last - cand_end) >= static_cast<uint32_t>(min_hit)) {
                 const uint32_t ext = ngram_sam_detail::exact_backward_match_len_cross(
-                    sh_copy, cand_end, sh_win_start, st, q_end, win_start,
+                    sh, cand_end, sh_win_start, st, q_end, win_start,
                     static_cast<uint32_t>(kNgramSamMaxBackExt));
                 if (ext >= sh_min_mlen && ext >= n) {
                   sm_len = ext;
@@ -903,13 +907,14 @@ void k_glimmer_ngram_sam_propose(
   int32_t  draft_len  = 0;
   uint32_t avail_cont = 0u;
   if (hit) {
-    const GlimmerNgramSamSlotState& csrc = from_shared ? sh_copy : st;
+    const int32_t* const c_ring_toks = from_shared ? sh_ring_toks : st.ring_toks;
+    const uint32_t       c_ring_mask = from_shared ? sh_ring_mask : st.ring_mask;
     const uint32_t c_end = from_shared ? sh_last : q_end;
     const uint32_t raw_avail = (c_end > win_pos) ? (c_end - win_pos) : 0u;
     const int32_t  raw_len   = (static_cast<uint32_t>(eff_max_k) < raw_avail)
         ? eff_max_k : static_cast<int32_t>(raw_avail);
     const int32_t  tok_l = (static_cast<int32_t>(lane) < raw_len)
-        ? csrc.ring_toks[(win_pos + 1u + lane) & csrc.ring_mask]
+        ? c_ring_toks[(win_pos + 1u + lane) & c_ring_mask]
         : 0;
     const uint32_t sent_mask = __ballot_sync(0xFFFFFFFFu, (static_cast<int32_t>(lane) < raw_len) && (tok_l < 0));
     draft_len  = (sent_mask != 0u) ? (__ffs(sent_mask) - 1) : raw_len;
@@ -961,7 +966,7 @@ void k_glimmer_ngram_sam_propose_batch(
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   if (b >= B_slots) return;
   const int32_t sid = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
-  const GlimmerNgramSamSlotState st = d_slots[sid];
+  const GlimmerNgramSamSlotState& st = d_slots[sid];
   const uint32_t lane = threadIdx.x;
   if (lane >= 32u) return;
 
@@ -1096,16 +1101,19 @@ void k_glimmer_ngram_sam_propose_batch(
   int32_t  win_src  = __shfl_sync(0xFFFFFFFFu, my_src,  0);
   bool     from_shared = false;
 
-  GlimmerNgramSamSlotState sh_copy{};
-  uint32_t sh_last = 0u;
+  uint32_t       sh_last      = 0u;
+  const int32_t* sh_ring_toks = nullptr;
+  uint32_t       sh_ring_mask = 0u;
   if (win_byp == 0u && shared_state != nullptr) {
-    sh_copy = *shared_state;
+    const GlimmerNgramSamSlotState& sh = *shared_state;
     const uint32_t sh_min_mlen = (min_byp_mlen > 8u) ? min_byp_mlen : 8u;
-    if (sh_copy.valid() && sh_copy.hdr != st.hdr && live_len >= sh_min_mlen) {
-      const uint32_t sh_len = sh_copy.hdr->ring_len;
+    if (sh.valid() && sh.hdr != st.hdr && live_len >= sh_min_mlen) {
+      const uint32_t sh_len = sh.hdr->ring_len;
       if (sh_len >= sh_min_mlen + static_cast<uint32_t>(min_hit)) {
-        const uint32_t sh_win_start = (sh_len > sh_copy.ring_cap) ? (sh_len - sh_copy.ring_cap) : 0u;
-        sh_last = sh_len - 1u;
+        const uint32_t sh_win_start = (sh_len > sh.ring_cap) ? (sh_len - sh.ring_cap) : 0u;
+        sh_last      = sh_len - 1u;
+        sh_ring_toks = sh.ring_toks;
+        sh_ring_mask = sh.ring_mask;
         uint32_t sm_len = 0u;
         uint32_t sm_pos = 0u;
         if (lane < 24u) {
@@ -1113,14 +1121,14 @@ void k_glimmer_ngram_sam_propose_batch(
           const uint32_t probe = lane & 3u;
           const uint32_t n     = min_n + g;
           if (n <= max_n) {
-            const uint32_t idx = ((s_hash_lo[n] & sh_copy.ng_mask) + probe) & sh_copy.ng_mask;
-            const uint64_t ent = sh_copy.ng_entries[idx];
+            const uint32_t idx = ((s_hash_lo[n] & sh.ng_mask) + probe) & sh.ng_mask;
+            const uint64_t ent = sh.ng_entries[idx];
             if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
               const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
               if (cand_end >= sh_win_start && cand_end < sh_last &&
                   (sh_last - cand_end) >= static_cast<uint32_t>(min_hit)) {
                 const uint32_t ext = ngram_sam_detail::exact_backward_match_len_cross(
-                    sh_copy, cand_end, sh_win_start, st, q_end, win_start,
+                    sh, cand_end, sh_win_start, st, q_end, win_start,
                     static_cast<uint32_t>(kNgramSamMaxBackExt));
                 if (ext >= sh_min_mlen && ext >= n) {
                   sm_len = ext;
@@ -1157,13 +1165,14 @@ void k_glimmer_ngram_sam_propose_batch(
   int32_t  draft_len  = 0;
   uint32_t avail_cont = 0u;
   if (hit) {
-    const GlimmerNgramSamSlotState& csrc = from_shared ? sh_copy : st;
+    const int32_t* const c_ring_toks = from_shared ? sh_ring_toks : st.ring_toks;
+    const uint32_t       c_ring_mask = from_shared ? sh_ring_mask : st.ring_mask;
     const uint32_t c_end = from_shared ? sh_last : q_end;
     const uint32_t raw_avail = (c_end > win_pos) ? (c_end - win_pos) : 0u;
     const int32_t  raw_len   = (static_cast<uint32_t>(eff_max_k) < raw_avail)
         ? eff_max_k : static_cast<int32_t>(raw_avail);
     const int32_t  tok_l = (static_cast<int32_t>(lane) < raw_len)
-        ? csrc.ring_toks[(win_pos + 1u + lane) & csrc.ring_mask]
+        ? c_ring_toks[(win_pos + 1u + lane) & c_ring_mask]
         : 0;
     const uint32_t sent_mask = __ballot_sync(0xFFFFFFFFu, (static_cast<int32_t>(lane) < raw_len) && (tok_l < 0));
     draft_len  = (sent_mask != 0u) ? (__ffs(sent_mask) - 1) : raw_len;

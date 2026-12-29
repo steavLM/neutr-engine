@@ -739,33 +739,41 @@ void k_glimmer_hyperflash_gpu_sam_tail_probe(
   uint32_t best_avail = 0u;
   int32_t  best_src   = 0;  // 0=none, 1=slot, 2=shared
 
-  GlimmerNgramSamSlotState sh_copy{};
+  // Extract scalar fields directly into registers (no local struct copy or address-taken
+  // reference -> 0B stack spills on sm_86/sm_89/sm_120a/sm_121a!).
   const bool has_sh = (shared_state != nullptr);
-  if (has_sh) sh_copy = *shared_state;
-
+  #pragma unroll
   for (int pass = 0; pass < 2; ++pass) {
-    const GlimmerNgramSamSlotState& cur = (pass == 0) ? st : sh_copy;
-    if ((pass == 1 && !has_sh) || !cur.valid()) continue;
-    if (pass == 1 && st.valid() && cur.hdr == st.hdr) continue;
-    const uint32_t cur_len = cur.hdr->ring_len;
+    if (pass == 1 && !has_sh) continue;
+    const bool                   c_valid = (pass == 0) ? st.valid()     : shared_state->valid();
+    const GlimmerNgramSamSlotHeader* c_hdr = (pass == 0) ? st.hdr       : shared_state->hdr;
+    if (!c_valid) continue;
+    if (pass == 1 && st.valid() && c_hdr == st.hdr) continue;
+    const uint32_t cur_len = c_hdr->ring_len;
     if (cur_len < static_cast<uint32_t>(min_out) + min_n) continue;
-    const uint32_t win_start = (cur_len > cur.ring_cap) ? (cur_len - cur.ring_cap) : 0u;
+    const uint32_t        c_ring_cap   = (pass == 0) ? st.ring_cap    : shared_state->ring_cap;
+    const uint32_t        c_ring_mask  = (pass == 0) ? st.ring_mask   : shared_state->ring_mask;
+    const int32_t*        c_ring_toks  = (pass == 0) ? st.ring_toks   : shared_state->ring_toks;
+    const uint32_t        c_ng_mask    = (pass == 0) ? st.ng_mask     : shared_state->ng_mask;
+    const uint64_t*       c_ng_entries = (pass == 0) ? st.ng_entries  : shared_state->ng_entries;
+    const int32_t         c_min_ngram  = (pass == 0) ? st.min_ngram   : shared_state->min_ngram;
+    const uint32_t win_start = (cur_len > c_ring_cap) ? (cur_len - c_ring_cap) : 0u;
 
     uint32_t my_n = 0u, my_pos = 0u, my_av = 0u;
     if (lane < 24u) {
       const uint32_t g     = lane >> 2;
       const uint32_t probe = lane & 3u;
-      const uint32_t n     = static_cast<uint32_t>(cur.min_ngram) + g;
+      const uint32_t n     = static_cast<uint32_t>(c_min_ngram) + g;
       if (n >= min_n && n <= max_n) {
-        const uint32_t idx = ((s_hash_lo[n] & cur.ng_mask) + probe) & cur.ng_mask;
-        const uint64_t ent = cur.ng_entries[idx];
+        const uint32_t idx = ((s_hash_lo[n] & c_ng_mask) + probe) & c_ng_mask;
+        const uint64_t ent = c_ng_entries[idx];
         if (ngram_sam_detail::ng_unpack_tag(ent) == s_tags[n]) {
           const uint32_t cand_end = ngram_sam_detail::ng_unpack_pos(ent);
           if (cand_end >= win_start + (n - 1u) &&
               cand_end + static_cast<uint32_t>(min_out) < cur_len) {
             bool eq = true;
             for (uint32_t j = 0u; j < n; ++j) {
-              const int32_t rt = cur.ring_toks[(cand_end - j) & cur.ring_mask];
+              const int32_t rt = c_ring_toks[(cand_end - j) & c_ring_mask];
               if (rt < 0 || rt != s_tail[j]) {
                 eq = false;
                 break;
@@ -776,7 +784,7 @@ void k_glimmer_hyperflash_gpu_sam_tail_probe(
               const uint32_t cap_av = (raw_av > 48u) ? 48u : raw_av;
               uint32_t av = 0u;
               while (av < cap_av) {
-                if (cur.ring_toks[(cand_end + 1u + av) & cur.ring_mask] < 0) break;
+                if (c_ring_toks[(cand_end + 1u + av) & c_ring_mask] < 0) break;
                 ++av;
               }
               if (av >= static_cast<uint32_t>(min_out)) {
@@ -812,12 +820,13 @@ void k_glimmer_hyperflash_gpu_sam_tail_probe(
 
   const int32_t existing_len = __ldg(d_hf_sam_len);
   if (best_src != 0 && static_cast<int32_t>(best_avail) > existing_len) {
-    const GlimmerNgramSamSlotState& win = (best_src == 1) ? st : sh_copy;
+    const int32_t* const win_ring_toks = (best_src == 1) ? st.ring_toks : shared_state->ring_toks;
+    const uint32_t       win_ring_mask = (best_src == 1) ? st.ring_mask : shared_state->ring_mask;
     if (lane < best_avail && lane < 32u) {
-      d_hf_sam_toks[lane] = win.ring_toks[(best_pos + 1u + lane) & win.ring_mask];
+      d_hf_sam_toks[lane] = win_ring_toks[(best_pos + 1u + lane) & win_ring_mask];
     }
     if ((lane + 32u) < best_avail && (lane + 32u) < 48u) {
-      d_hf_sam_toks[lane + 32u] = win.ring_toks[(best_pos + 1u + lane + 32u) & win.ring_mask];
+      d_hf_sam_toks[lane + 32u] = win_ring_toks[(best_pos + 1u + lane + 32u) & win_ring_mask];
     }
     if (lane == 0u) {
       d_hf_sam_len[0] = static_cast<int32_t>(best_avail);
@@ -3415,7 +3424,7 @@ void k_glimmer_ngram_sam_ingest_batch_dev_count(
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   if (b >= B_slots || d_slots == nullptr || d_round_emitted == nullptr || d_round_n_emitted == nullptr) return;
   const int32_t sid = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
-  const GlimmerNgramSamSlotState st = d_slots[sid];
+  const GlimmerNgramSamSlotState& st = d_slots[sid];
   if (!st.valid()) return;
   int32_t n_new = d_round_n_emitted[b];
   if (n_new <= 0) return;
