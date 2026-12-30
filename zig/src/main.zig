@@ -1208,6 +1208,7 @@ fn runGlimmerBackend(
         .orbital_embed_model = opts.orbital_embed_model,
         .orbital_persist_dir = opts.orbital_persist_dir,
         .cascade_df2 = opts.wave5_cli.cascade_df2,
+        .cascade_df2_explicit = opts.wave5_cli.cascade_df2_explicit,
         .qsa_threshold = if (opts.hyperdrive_tier.isLossy()) opts.wave5_cli.qsa_threshold else std.math.maxInt(i32),
         .wave8_cfg = opts.wave8_cli,
         .mflash_kv = mflash_kv_enabled,
