@@ -1792,7 +1792,7 @@ void k_sbm_v_gu_p6_2048(
 // =============================================================================
 
 template <int CTA_ROWS = 32, int MAX_COLS = 512>
-__global__ SBM_LAUNCH_BOUNDS(256, 4)
+__global__ SBM_LAUNCH_BOUNDS(256, (MAX_COLS <= 512) ? 4 : 2)
 void k_sbm_v_dn_p6_512(
     const uint8_t* __restrict__ v_base,
     int32_t v_stride,

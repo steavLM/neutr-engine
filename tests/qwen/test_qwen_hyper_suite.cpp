@@ -858,6 +858,372 @@ void test_qsa_cold_start_guard_and_config_defaults() {
   }
 }
 
+// -----------------------------------------------------------------------------
+// 6. Band 6 Exact Greedy Argmax Certificates (Hyper-LMHead + Hyper-Loop)
+// -----------------------------------------------------------------------------
+void test_band6_argmax_certificates_lmhead_and_loop() {
+  // 6a. Env-var defaults & parsing (default OFF = 0-bit parity!)
+  unsetenv("STRATA_HYPERLMHEAD_ARGMAX_CERT");
+  unsetenv("STRATA_HYPERLMHEAD_PERT_RADIUS");
+  unsetenv("STRATA_HYPERLOOP_ARGMAX_CERT");
+  unsetenv("STRATA_HYPERLOOP_WDIFF_BOUND");
+  {
+    const auto hl_def = strata::hyperlmhead::HyperLmHeadConfig::from_env();
+    TEST_CHECK(!hl_def.argmax_cert_enabled);
+    TEST_NEAR(hl_def.argmax_pert_radius, 0.0f, 1e-6);
+
+    const auto lp_def = strata::hyperloop::HyperLoopConfig::from_env();
+    TEST_CHECK(!lp_def.argmax_cert_enabled);
+    TEST_NEAR(lp_def.argmax_w_diff_norm_bound, 2.0f, 1e-6);
+  }
+  setenv("STRATA_HYPERLMHEAD_ARGMAX_CERT", "1", 1);
+  setenv("STRATA_HYPERLMHEAD_PERT_RADIUS", "0.25", 1);
+  setenv("STRATA_HYPERLOOP_ARGMAX_CERT", "true", 1);
+  setenv("STRATA_HYPERLOOP_WDIFF_BOUND", "3.5", 1);
+  {
+    const auto hl_on = strata::hyperlmhead::HyperLmHeadConfig::from_env(/*allow_lossy_8086=*/true);
+    TEST_CHECK(hl_on.argmax_cert_enabled);
+    TEST_NEAR(hl_on.argmax_pert_radius, 0.25f, 1e-6);
+
+    const auto lp_on = strata::hyperloop::HyperLoopConfig::from_env(/*allow_lossy_8086=*/true);
+    TEST_CHECK(lp_on.argmax_cert_enabled);
+    TEST_NEAR(lp_on.argmax_w_diff_norm_bound, 3.5f, 1e-6);
+
+    // :8085 lossless firewall (allow_lossy_8086=false) MUST force argmax_cert_enabled == false!
+    const auto hl_8085 = strata::hyperlmhead::HyperLmHeadConfig::from_env(/*allow_lossy_8086=*/false);
+    TEST_CHECK(!hl_8085.argmax_cert_enabled);
+    TEST_NEAR(hl_8085.argmax_pert_radius, 0.0f, 1e-6);
+
+    const auto lp_8085 = strata::hyperloop::HyperLoopConfig::from_env(/*allow_lossy_8086=*/false);
+    TEST_CHECK(!lp_8085.argmax_cert_enabled);
+    TEST_NEAR(lp_8085.argmax_w_diff_norm_bound, 2.0f, 1e-6);
+  }
+  // Range clamping checks
+  setenv("STRATA_HYPERLMHEAD_PERT_RADIUS", "25.0", 1);
+  setenv("STRATA_HYPERLOOP_WDIFF_BOUND", "500.0", 1);
+  {
+    TEST_NEAR(strata::hyperlmhead::HyperLmHeadConfig::from_env().argmax_pert_radius, 10.0f, 1e-6);
+    TEST_NEAR(strata::hyperloop::HyperLoopConfig::from_env().argmax_w_diff_norm_bound, 100.0f, 1e-6);
+  }
+  setenv("STRATA_HYPERLMHEAD_PERT_RADIUS", "-2.0", 1);
+  setenv("STRATA_HYPERLOOP_WDIFF_BOUND", "0.001", 1);
+  {
+    TEST_NEAR(strata::hyperlmhead::HyperLmHeadConfig::from_env().argmax_pert_radius, 0.0f, 1e-6);
+    TEST_NEAR(strata::hyperloop::HyperLoopConfig::from_env().argmax_w_diff_norm_bound, 0.01f, 1e-6);
+  }
+  unsetenv("STRATA_HYPERLMHEAD_ARGMAX_CERT");
+  unsetenv("STRATA_HYPERLMHEAD_PERT_RADIUS");
+  unsetenv("STRATA_HYPERLOOP_ARGMAX_CERT");
+  unsetenv("STRATA_HYPERLOOP_WDIFF_BOUND");
+
+  // 6b. Exact Greedy Argmax Margin Certificate (`certify_shortlist_argmax_exact` & support form)
+  {
+    using namespace strata::hyperlmhead;
+
+    const float comp_logits[3]  = {9.50f, 9.20f, 8.00f};
+    const float w_diff_norms[3] = {1.50f, 2.00f, 3.00f};
+    // Winner z_k=10.0, pert_radius=0.10:
+    //   shortlist max: max(-0.50+0.15, -0.80+0.20, -2.00+0.30) = -0.35 < 0
+    //   complement:    (9.00 + 0.10*2.0) - (10.00 - 0.10*1.5) = 9.20 - 9.85 = -0.65 < 0
+    const auto c_pass = certify_shortlist_argmax_exact(
+        10.0f, comp_logits, 3, w_diff_norms, 0.10f,
+        /*has_comp_bound=*/true, /*z_comp_upper=*/9.00f, /*max_comp_w_norm=*/2.0f, /*w_k_norm=*/1.5f);
+    TEST_CHECK(c_pass.certified);
+    TEST_CHECK(c_pass.has_comp_bound);
+    TEST_NEAR(c_pass.cert_margin, -0.35f, 1e-5);
+    TEST_NEAR(c_pass.comp_margin, -0.65f, 1e-5);
+
+    // Shortlist-only cert (`has_comp_bound=false`) MUST report has_comp_bound == false!
+    const auto c_short_only = certify_shortlist_argmax_exact(
+        10.0f, comp_logits, 3, w_diff_norms, 0.10f, /*has_comp_bound=*/false);
+    TEST_CHECK(c_short_only.certified);
+    TEST_CHECK(!c_short_only.has_comp_bound);
+
+    // Same shortlist with winner embedded at index 1 using skip_winner_idx=1
+    const float full_short[4] = {9.50f, 10.0f, 9.20f, 8.00f};
+    const float full_norms[4] = {1.50f,  0.0f, 2.00f, 3.00f};
+    const auto c_skip = certify_shortlist_argmax_exact(
+        full_short[1], full_short, 4, full_norms, 0.10f,
+        true, 9.00f, 2.0f, 1.5f, /*skip_winner_idx=*/1);
+    TEST_CHECK(c_skip.certified);
+    TEST_NEAR(c_skip.cert_margin, c_pass.cert_margin, 1e-6);
+
+    // Perturbation breaks shortlist separation (9.50 - 10.0 + 0.40 * 1.50 = +0.10 > 0) -> REJECT!
+    const auto c_fail_short = certify_shortlist_argmax_exact(
+        10.0f, comp_logits, 3, w_diff_norms, 0.40f, true, 7.0f, 1.0f, 1.0f);
+    TEST_CHECK(!c_fail_short.certified);
+    TEST_CHECK(c_fail_short.cert_margin > 0.0f);
+
+    // Perturbation breaks complement separation (9.70 + 0.20 = 9.90 > 10.0 - 0.15 = 9.85) -> REJECT!
+    const auto c_fail_comp = certify_shortlist_argmax_exact(
+        10.0f, comp_logits, 3, w_diff_norms, 0.10f, true, 9.70f, 2.0f, 1.5f);
+    TEST_CHECK(!c_fail_comp.certified);
+    TEST_CHECK(c_fail_comp.comp_margin > 0.0f);
+
+    // Exact zero margin tie (dyadic binary32: 9.75 - 10.0 + 0.125 * 2.0 == 0.0) -> MUST NOT certify!
+    const float tie_logit[1] = {9.75f};
+    const float tie_norm[1]  = {2.00f};
+    const auto c_tie = certify_shortlist_argmax_exact(10.0f, tie_logit, 1, tie_norm, 0.125f);
+    TEST_CHECK(!c_tie.certified);
+    TEST_NEAR(c_tie.cert_margin, 0.0f, 1e-7);
+
+    // Fail-closed on NaN/Inf/negative norms/missing norms when pert_radius > 0
+    const float nan_logit[1] = {std::numeric_limits<float>::quiet_NaN()};
+    const float neg_norm[1]  = {-1.0f};
+    TEST_CHECK(!certify_shortlist_argmax_exact(std::numeric_limits<float>::quiet_NaN(), comp_logits, 3, w_diff_norms, 0.10f).certified);
+    TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, nan_logit, 1, tie_norm, 0.10f).certified);
+    TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, tie_logit, 1, neg_norm, 0.10f).certified);
+    TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, comp_logits, 3, nullptr, 0.10f).certified);
+    TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, comp_logits, 3, w_diff_norms, -0.01f).certified);
+    TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, comp_logits, 3, w_diff_norms, 0.10f, true, std::numeric_limits<float>::infinity(), 1.0f, 1.0f).certified);
+
+    // Directional support form: max_j (sigma_O(w_j - w_k) + beta_j - beta_k) < 0
+    const float sig[3]  = {-0.60f, -0.40f, -1.20f};
+    const float beta[3] = { 0.10f,  0.15f,  0.00f};
+    const auto s_pass = certify_shortlist_argmax_exact_support(
+        sig, beta, 3, true, 10.0f, 9.0f, 0.10f, 2.0f, 1.5f);
+    TEST_CHECK(s_pass.certified);
+    TEST_NEAR(s_pass.cert_margin, -0.25f, 1e-5);
+
+    const float beta_bad[3] = {0.10f, 0.45f, 0.00f};  // -0.40 + 0.45 = +0.05 >= 0
+    TEST_CHECK(!certify_shortlist_argmax_exact_support(sig, beta_bad, 3).certified);
+    const float sig_nan[2] = {-0.5f, std::numeric_limits<float>::quiet_NaN()};
+    TEST_CHECK(!certify_shortlist_argmax_exact_support(sig_nan, nullptr, 2).certified);
+
+    // 6c. Wiring into ancestral_tree_walk_guard_host & post_rescore_needs_escalation_host
+    HyperLmHeadConfig cfg_off = HyperLmHeadConfig::defaults();
+    cfg_off.enabled             = true;
+    cfg_off.margin_thresh       = 0.50f;
+    cfg_off.ptop1_thresh        = 0.15f;
+    cfg_off.max_fb_rows         = 2;
+    cfg_off.argmax_cert_enabled = false;
+    cfg_off.argmax_pert_radius  = 0.05f;
+
+    HyperLmHeadConfig cfg_on = cfg_off;
+    cfg_on.argmax_cert_enabled = true;
+
+    // 3-node accepted chain 0 -> 1 -> 2:
+    //   Node 0: tight margin 0.25 (< 0.50) AND low p_top1 = exp(-2.5) ~ 0.082 (< 0.15),
+    //           certified via scalar node-level Band 6 bounds!
+    //   Node 1: tight margin 0.20 (< 0.50), certified via precomputed attach_argmax_cert_host!
+    //   Node 2: confident bonus node.
+    std::vector<AncestralNodeSummary> nodes(3);
+    nodes[0].parent_idx = -1; nodes[0].proposed_tok = 10; nodes[0].active_argmax = 11;
+    nodes[0].max1 = 10.00f; nodes[0].max2 = 9.75f; nodes[0].log_z_active = 12.50f;
+    nodes[0].has_argmax_cert       = true;
+    nodes[0].has_precomputed_cert  = false;
+    nodes[0].max_short_w_diff_norm = 2.0f;   // -0.25 + 0.05*2.0 = -0.15 < 0
+    nodes[0].z_comp_upper          = 9.50f;  // 9.50 + 0.05*2.0 = 9.60 < 10.0 - 0.05*1.5 = 9.925
+    nodes[0].max_comp_w_norm       = 2.0f;
+    nodes[0].w_k_norm              = 1.5f;
+
+    nodes[1].parent_idx = 0; nodes[1].proposed_tok = 11; nodes[1].active_argmax = 12;
+    nodes[1].max1 = 10.00f; nodes[1].max2 = 9.80f; nodes[1].log_z_active = 12.20f;
+    attach_argmax_cert_host(nodes[1], c_pass);
+
+    nodes[2].parent_idx = 1; nodes[2].proposed_tok = 12; nodes[2].active_argmax = 999;
+    nodes[2].max1 = 14.00f; nodes[2].max2 = 10.00f; nodes[2].log_z_active = 14.10f;
+    attach_argmax_cert_host(nodes[2], c_pass);
+
+    // Default-OFF 0-bit parity: ignores attached cert -> nodes 0 & 1 BOTH fall back!
+    const auto r_off = ancestral_tree_walk_guard_host(nodes.data(), 3, cfg_off);
+    TEST_CHECK(r_off.m_fb == 2);
+    TEST_CHECK(r_off.fb_row_ids[0] == 0 && (r_off.fb_reasons[0] & (kUncertainLowMargin | kUncertainLowPTop1)) == (kUncertainLowMargin | kUncertainLowPTop1));
+    TEST_CHECK(r_off.fb_row_ids[1] == 1 && (r_off.fb_reasons[1] & kUncertainLowMargin) != 0u);
+
+    // Argmax cert ON: certified nodes 0, 1 & 2 bypass low-margin / low-p1 fallback -> m_fb == 0!
+    const auto r_on = ancestral_tree_walk_guard_host(nodes.data(), 3, cfg_on);
+    TEST_CHECK(r_on.path_len == 3 && r_on.n_accepted == 2);
+    TEST_CHECK(r_on.m_fb == 0);
+    TEST_CHECK(!r_on.need_full_fallback);
+
+    // [P0-2 Regression] Failed OR missing OR shortlist-only Band 6 cert MUST NEVER be overruled by
+    // comfortable unperturbed heuristic margins (max1=10.0, max2=9.4 [m=0.60>=0.50], lse=10.2 [p1=0.82>=0.15])!
+    {
+      AncestralNodeSummary heur_ok{};
+      heur_ok.parent_idx      = -1;
+      heur_ok.proposed_tok    = 10;
+      heur_ok.proposed_in_act = true;
+      heur_ok.active_argmax   = 999;
+      heur_ok.max1            = 10.0f;
+      heur_ok.max2            =  9.4f;  // unperturbed margin 0.60 >= 0.50
+      heur_ok.log_z_active    = 10.2f;  // unperturbed p1 = exp(-0.2) ~ 0.819 >= 0.15
+
+      // (a) Default OFF: heuristic passes -> m_fb == 0
+      TEST_CHECK(ancestral_tree_walk_guard_host(&heur_ok, 1, cfg_off).m_fb == 0);
+
+      // (b) Cert ON with explicit failed precomputed cert_margin = +0.85f -> MUST fail closed (m_fb == 1)!
+      AncestralNodeSummary n_fail_cm = heur_ok;
+      n_fail_cm.has_argmax_cert      = true;
+      n_fail_cm.has_precomputed_cert = true;
+      n_fail_cm.argmax_cert_margin   = 0.85f;
+      const auto rf1 = ancestral_tree_walk_guard_host(&n_fail_cm, 1, cfg_on);
+      TEST_CHECK(rf1.m_fb == 1 && rf1.fb_row_ids[0] == 0 && (rf1.fb_reasons[0] & kUncertainLowMargin) != 0u);
+
+      // (c) Cert ON with z_comp_upper = 12.0 > max1 -> MUST fail closed (m_fb == 1)!
+      AncestralNodeSummary n_fail_comp = heur_ok;
+      n_fail_comp.has_argmax_cert       = true;
+      n_fail_comp.has_precomputed_cert  = false;
+      n_fail_comp.max_short_w_diff_norm = 1.0f;
+      n_fail_comp.z_comp_upper          = 12.0f;
+      n_fail_comp.max_comp_w_norm       = 1.0f;
+      n_fail_comp.w_k_norm              = 1.0f;
+      const auto rf2 = ancestral_tree_walk_guard_host(&n_fail_comp, 1, cfg_on);
+      TEST_CHECK(rf2.m_fb == 1 && rf2.fb_row_ids[0] == 0 && (rf2.fb_reasons[0] & kUncertainLowMargin) != 0u);
+
+      // (d) Cert ON with missing cert (`has_argmax_cert == false`) -> MUST fail closed (m_fb == 1)!
+      const auto rf3 = ancestral_tree_walk_guard_host(&heur_ok, 1, cfg_on);
+      TEST_CHECK(rf3.m_fb == 1 && rf3.fb_row_ids[0] == 0);
+
+      // (e) Cert ON with shortlist-only cert attached (`has_comp_bound == false`) -> MUST fail closed!
+      AncestralNodeSummary n_short_only = heur_ok;
+      attach_argmax_cert_host(n_short_only, c_short_only);
+      const auto rf4 = ancestral_tree_walk_guard_host(&n_short_only, 1, cfg_on);
+      TEST_CHECK(rf4.m_fb == 1 && rf4.fb_row_ids[0] == 0);
+
+      // (f) Post-rescore 2nd-walk MUST escalate onto a newly-accepted child with failed cert (+0.85) or z_comp_upper=12.0!
+      AncestralNodeSummary pair_bad[2]{};
+      pair_bad[0] = nodes[0];
+      pair_bad[0].active_argmax = 77;
+      pair_bad[1] = n_fail_cm;
+      pair_bad[1].parent_idx = 0;
+      pair_bad[1].proposed_tok = 77;
+      const int32_t res0[1] = {0};
+      TEST_CHECK(post_rescore_needs_escalation_host(pair_bad, 2, res0, 1, cfg_on));
+      pair_bad[1] = n_fail_comp;
+      pair_bad[1].parent_idx = 0;
+      pair_bad[1].proposed_tok = 77;
+      TEST_CHECK(post_rescore_needs_escalation_host(pair_bad, 2, res0, 1, cfg_on));
+    }
+
+    // OOV preservation: even on certified node 0, OOV child / row_oov_flag STILL triggers fallback!
+    {
+      auto nodes_oov = nodes;
+      nodes_oov[1].proposed_in_act = false;  // OOV child of certified node 0
+      const auto r_oov = ancestral_tree_walk_guard_host(nodes_oov.data(), 3, cfg_on);
+      TEST_CHECK(r_oov.m_fb == 1);
+      TEST_CHECK(r_oov.fb_row_ids[0] == 0 && (r_oov.fb_reasons[0] & kUncertainOovChild) != 0u);
+    }
+
+    // Fail-closed on NaN input: certified node 1 with NaN log_z_active or NaN cert_margin MUST fall back!
+    {
+      auto nodes_nan = nodes;
+      nodes_nan[1].log_z_active = std::numeric_limits<float>::quiet_NaN();
+      const auto r_nan = ancestral_tree_walk_guard_host(nodes_nan.data(), 3, cfg_on);
+      TEST_CHECK(r_nan.m_fb == 1 && r_nan.fb_row_ids[0] == 1);
+
+      auto nodes_nan_cm = nodes;
+      nodes_nan_cm[1].argmax_cert_margin = std::numeric_limits<float>::quiet_NaN();
+      const auto r_nan_cm = ancestral_tree_walk_guard_host(nodes_nan_cm.data(), 3, cfg_on);
+      TEST_CHECK(r_nan_cm.m_fb == 1 && r_nan_cm.fb_row_ids[0] == 1);
+    }
+
+    // Fail-closed when pert_radius increases enough to invalidate node 0's scalar cert!
+    {
+      HyperLmHeadConfig cfg_big_r = cfg_on;
+      cfg_big_r.argmax_pert_radius = 0.20f;  // -0.25 + 0.20*2.0 = +0.15 > 0 -> cert fails on node 0!
+      const auto r_fail = ancestral_tree_walk_guard_host(nodes.data(), 3, cfg_big_r);
+      TEST_CHECK(r_fail.m_fb == 1 && r_fail.fb_row_ids[0] == 0);
+      TEST_CHECK((r_fail.fb_reasons[0] & kUncertainLowMargin) != 0u);
+    }
+
+    // Post-rescore 2nd-walk respects Band 6 cert (does NOT escalate onto certified child 1,
+    // DOES escalate when cert is disabled!)
+    {
+      const int32_t rescored[1] = {0};
+      TEST_CHECK(post_rescore_needs_escalation_host(nodes.data(), 3, rescored, 1, cfg_off));
+      TEST_CHECK(!post_rescore_needs_escalation_host(nodes.data(), 3, rescored, 1, cfg_on));
+    }
+  }
+
+  // 6d. Exact Greedy Argmax Early-Exit Halt Certificate in Hyper-Loop
+  {
+    using namespace strata::hyperloop;
+
+    float cm = 0.0f;
+    // R_pass = 0.02 * 20.0 = 0.40; margin = (8.0 - 10.0) + 0.40 * 2.0 = -1.20 < 0 -> PASS!
+    TEST_CHECK(certify_hyperloop_early_halt(10.0f, 8.0f, 0.02f, 20.0f, 2.0f, &cm));
+    TEST_NEAR(cm, -1.20f, 1e-5);
+
+    // R_pass = 0.40; margin = (9.3 - 10.0) + 0.40 * 2.0 = +0.10 > 0 -> REJECT!
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, 9.3f, 0.02f, 20.0f, 2.0f, &cm));
+    TEST_CHECK(cm > 0.0f);
+
+    // Exact zero margin tie (dyadic binary32: 9.5 - 10.0 + (0.0625 * 4.0) * 2.0 == 0.0) -> REJECT!
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, 9.5f, 0.0625f, 4.0f, 2.0f, &cm));
+    TEST_NEAR(cm, 0.0f, 1e-7);
+
+    // Fail-closed on NaN / Inf / negative residual_vel / negative hidden_norm / non-positive w_bound
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    TEST_CHECK(!certify_hyperloop_early_halt(qnan, 8.0f, 0.01f, 10.0f, 2.0f));
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, pinf, 0.01f, 10.0f, 2.0f));
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, 8.0f, -0.01f, 10.0f, 2.0f));
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, 8.0f, 0.01f, -1.0f, 2.0f));
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, 8.0f, 0.01f, 10.0f, 0.0f));
+    TEST_CHECK(!certify_hyperloop_early_halt(10.0f, 8.0f, 0.01f, 10.0f, -2.0f));
+
+    // Directional support form: sigma_O(w_2 - w_1) + beta_diff < 0
+    TEST_CHECK(certify_hyperloop_early_halt_support(-0.50f, 0.10f, &cm));
+    TEST_NEAR(cm, -0.40f, 1e-5);
+    TEST_CHECK(!certify_hyperloop_early_halt_support(-0.10f, 0.10f));
+    TEST_CHECK(!certify_hyperloop_early_halt_support(qnan, 0.0f));
+    TEST_CHECK(!certify_hyperloop_early_halt_support(-0.50f, pinf));
+
+    // Wiring into should_continue_loop_pass & should_continue_loop_pass_batch
+    HyperLoopConfig lp_off = HyperLoopConfig::defaults();
+    lp_off.enabled             = true;
+    lp_off.max_T               = 4;
+    lp_off.cost_lambda         = 0.15f;
+    lp_off.argmax_cert_enabled = false;
+    lp_off.argmax_w_diff_norm_bound = 2.0f;
+
+    HyperLoopConfig lp_on = lp_off;
+    lp_on.argmax_cert_enabled = true;
+
+    HyperLoopHaltCertInput cert_good{};
+    cert_good.top1_logit  = 10.0f;
+    cert_good.top2_logit  = 8.0f;
+    cert_good.hidden_norm = 10.0f;  // vel=0.005 -> R_pass=0.05 -> margin=-2.0+0.10=-1.90 < 0
+
+    HyperLoopHaltCertInput cert_tight{};
+    cert_tight.top1_logit  = 10.0f;
+    cert_tight.top2_logit  = 9.95f;
+    cert_tight.hidden_norm = 10.0f; // vel=0.005 -> R_pass=0.05 -> margin=-0.05+0.10=+0.05 > 0
+
+    HyperLoopHaltCertInput cert_sup_ok{};
+    cert_sup_ok.use_support_cert = true;
+    cert_sup_ok.sigma_diff       = -0.30f;
+    cert_sup_ok.beta_diff        = 0.05f;
+
+    // Default-OFF 0-bit parity: low velocity 0.005f halts early even with tight margin or nullptr cert!
+    TEST_CHECK(!should_continue_loop_pass(0, 4, 0.005f, 0.90f, lp_off, 1, &cert_tight));
+    TEST_CHECK(!should_continue_loop_pass(0, 4, 0.005f, 0.90f, lp_off, 1, nullptr));
+
+    // Cert ON: certified early halt ALLOWED (returns false), uncertified early halt REFUSED (returns true)!
+    TEST_CHECK(!should_continue_loop_pass(0, 4, 0.005f, 0.90f, lp_on, 1, &cert_good));
+    TEST_CHECK(!should_continue_loop_pass(0, 4, 0.005f, 0.90f, lp_on, 1, &cert_sup_ok));
+    TEST_CHECK( should_continue_loop_pass(0, 4, 0.005f, 0.90f, lp_on, 1, &cert_tight));
+    TEST_CHECK( should_continue_loop_pass(0, 4, 0.005f, 0.90f, lp_on, 1, nullptr));
+    TEST_CHECK( should_continue_loop_pass(0, 4, qnan,   0.90f, lp_on, 1, &cert_good));
+
+    // Final pass (completed_pass == T - 1) ALWAYS halts even when cert is tight or missing!
+    TEST_CHECK(!should_continue_loop_pass(3, 4, 0.005f, 0.90f, lp_on, 1, &cert_tight));
+    TEST_CHECK(!should_continue_loop_pass(3, 4, 0.005f, 0.90f, lp_on, 1, nullptr));
+
+    // Lockstep batch: ALL rows must satisfy cert to halt early; ANY failing row forces continue!
+    const float vels[4] = {0.005f, 0.004f, 0.003f, 0.002f};
+    const float p1s[4]  = {0.92f,  0.95f,  0.93f,  0.91f};
+    const HyperLoopHaltCertInput batch_all_ok[4]  = {cert_good, cert_good, cert_sup_ok, cert_good};
+    const HyperLoopHaltCertInput batch_one_bad[4] = {cert_good, cert_good, cert_tight,  cert_good};
+    TEST_CHECK(!should_continue_loop_pass_batch(0, 4, vels, p1s, 4, lp_off, 1, batch_one_bad));
+    TEST_CHECK(!should_continue_loop_pass_batch(0, 4, vels, p1s, 4, lp_on,  1, batch_all_ok));
+    TEST_CHECK( should_continue_loop_pass_batch(0, 4, vels, p1s, 4, lp_on,  1, batch_one_bad));
+    TEST_CHECK( should_continue_loop_pass_batch(0, 4, vels, p1s, 4, lp_on,  1, nullptr));
+    TEST_CHECK(!should_continue_loop_pass_batch(3, 4, vels, p1s, 4, lp_on,  1, batch_one_bad));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -866,6 +1232,7 @@ int main() {
   test_hyperloop_bellman_uloop_and_latentloop();
   test_hyperlmhead_ancestral_tree_walk_and_complement_isolation();
   test_qsa_cold_start_guard_and_config_defaults();
+  test_band6_argmax_certificates_lmhead_and_loop();
 
   if (g_checks_failed != 0) {
     std::fprintf(stderr, "test_qwen_hyper_suite FAILED: %d passed, %d failed\n",

@@ -854,7 +854,7 @@ void k_loop_residual_velocity_res(
 // XKind: 0 = float, 1 = __half, 2 = __nv_bfloat16
 // Grid: (rank, M), Block: 128.
 template <int XKind>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 4)
 void k_loop_bf16_gemv_a(
     const __nv_bfloat16* __restrict__ A,
     const void* __restrict__ x_ptr,
@@ -862,7 +862,8 @@ void k_loop_bf16_gemv_a(
     int32_t rank, int32_t K) {
   const int r = blockIdx.x;
   const int m = blockIdx.y;
-  const uint16_t* a_row = reinterpret_cast<const uint16_t*>(A + static_cast<size_t>(r) * K);
+  const __nv_bfloat16* a_bf16_row = A + static_cast<size_t>(r) * K;
+  const uint16_t* a_row = reinterpret_cast<const uint16_t*>(a_bf16_row);
   float acc = 0.0f;
 
   if ((K & 7) == 0 && (reinterpret_cast<uintptr_t>(a_row) & 15u) == 0) {
@@ -871,26 +872,27 @@ void k_loop_bf16_gemv_a(
     if constexpr (XKind == 0) {
       const float4* x4 = reinterpret_cast<const float4*>(
           static_cast<const float*>(x_ptr) + static_cast<size_t>(m) * K);
+      #pragma unroll 1
       for (int i = threadIdx.x; i < k8_end; i += 128) {
         const uint4 av = __ldg(a4 + i);
-        const float4 xv0 = __ldg(x4 + (i << 1));
-        const float4 xv1 = __ldg(x4 + (i << 1) + 1);
-        const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&av.x);
-        const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&av.y);
-        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&av.z);
-        const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&av.w);
-        const float2 f0 = __bfloat1622float2(b0);
-        const float2 f1 = __bfloat1622float2(b1);
-        const float2 f2 = __bfloat1622float2(b2);
-        const float2 f3 = __bfloat1622float2(b3);
-        acc = fmaf(f0.x, xv0.x, acc);
-        acc = fmaf(f0.y, xv0.y, acc);
-        acc = fmaf(f1.x, xv0.z, acc);
-        acc = fmaf(f1.y, xv0.w, acc);
-        acc = fmaf(f2.x, xv1.x, acc);
-        acc = fmaf(f2.y, xv1.y, acc);
-        acc = fmaf(f3.x, xv1.z, acc);
-        acc = fmaf(f3.y, xv1.w, acc);
+        {
+          const float4 xv0 = __ldg(x4 + (i << 1));
+          const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.x));
+          acc = fmaf(f0.x, xv0.x, acc);
+          acc = fmaf(f0.y, xv0.y, acc);
+          const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.y));
+          acc = fmaf(f1.x, xv0.z, acc);
+          acc = fmaf(f1.y, xv0.w, acc);
+        }
+        {
+          const float4 xv1 = __ldg(x4 + (i << 1) + 1);
+          const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.z));
+          acc = fmaf(f2.x, xv1.x, acc);
+          acc = fmaf(f2.y, xv1.y, acc);
+          const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.w));
+          acc = fmaf(f3.x, xv1.z, acc);
+          acc = fmaf(f3.y, xv1.w, acc);
+        }
       }
     } else if constexpr (XKind == 1) {
       const uint4* x4 = reinterpret_cast<const uint4*>(
@@ -932,12 +934,14 @@ void k_loop_bf16_gemv_a(
       }
     }
   } else {
+    const size_t x_off = static_cast<size_t>(m) * K;
+    #pragma unroll 1
     for (int k = threadIdx.x; k < K; k += 128) {
-      const float av = __bfloat162float(__ldg(A + static_cast<size_t>(r) * K + k));
+      const float av = __bfloat162float(__ldg(a_bf16_row + k));
       float xv = 0.0f;
-      if constexpr (XKind == 0)      xv = __ldg(static_cast<const float*>(x_ptr) + static_cast<size_t>(m) * K + k);
-      else if constexpr (XKind == 1) xv = __half2float(__ldg(static_cast<const __half*>(x_ptr) + static_cast<size_t>(m) * K + k));
-      else                           xv = __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(x_ptr) + static_cast<size_t>(m) * K + k));
+      if constexpr (XKind == 0)      xv = __ldg(static_cast<const float*>(x_ptr) + x_off + k);
+      else if constexpr (XKind == 1) xv = __half2float(__ldg(static_cast<const __half*>(x_ptr) + x_off + k));
+      else                           xv = __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(x_ptr) + x_off + k));
       acc = fmaf(av, xv, acc);
     }
   }

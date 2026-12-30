@@ -578,7 +578,7 @@ void k_hc_down_inject_silu_q8p_f32(
 // Schedules inj_rows (0..3) FIRST so heavy BF16 rows overlap early and never cause tail-wave stragglers!
 // MAX_RB=8704 uses 17.4 KB SMEM (5 CTAs/SM on 100 KB GB10); MAX_RB=11264 uses 22.5 KB SMEM (4 CTAs/SM).
 template <int BM, bool USE_STATIC = false, int MAX_RB = 11264>
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, 3)
 void k_hc_down_inject_silu_q8p_cp2(
     const uint8_t* __restrict__ w_down_ptr, int32_t down_rows, int32_t down_rb,
     const uint8_t* __restrict__ w_inj_ptr,  int32_t inj_qtype, int32_t inj_rows, int32_t inj_rb,
@@ -595,11 +595,7 @@ void k_hc_down_inject_silu_q8p_cp2(
   const int tid   = threadIdx.x;
   const int wid   = tid >> 5;
   const int lane  = tid & 31;
-  const int cols4 = cols >> 2;
-  const int sc_off = q8p_scale_off(cols);
-  const int u4_cnt = down_rb >> 4;
   const int tot_rows = inj_rows + down_rows;
-  const float4* x4 = reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m_off) * cols);
 
   auto unpack4 = [](uint32_t w) -> float4 {
     return make_float4(
@@ -613,6 +609,7 @@ void k_hc_down_inject_silu_q8p_cp2(
   };
   auto issue_row = [&](int tile, int st) {
     if (tile >= inj_rows) {
+      const int u4_cnt = down_rb >> 4;
       const uint8_t* src = w_down_ptr + static_cast<size_t>(tile - inj_rows) * down_rb;
       uint8_t* dst = s_w[st];
       for (int i = tid; i < u4_cnt; i += 128) cp_async_cg_16_l2(dst + (i << 4), src + (i << 4));
@@ -631,41 +628,46 @@ void k_hc_down_inject_silu_q8p_cp2(
       else                { cp_async_wait_v9<0>(); }
       __syncthreads();
 
-      float acc[BM];
-      #pragma unroll
-      for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
-
       const bool is_down = (tile >= inj_rows);
-      if (is_down) {
-        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(s_w[st]);
-        const uint16_t* sc_p = reinterpret_cast<const uint16_t*>(s_w[st] + sc_off);
-        for (int c4 = tid; c4 < cols4; c4 += 128) {
-          const float4 wf = unpack4(w32[c4]);
-          const float d   = fp16_bits_to_fp32(sc_p[c4 >> 3]);
-          #pragma unroll
-          for (int m = 0; m < BM; ++m) {
-            if (m < m_cnt) {
-              const float4 xv = __ldg(x4 + static_cast<size_t>(m) * cols4 + c4);
-              acc[m] = fmaf(f4dot(wf, xv), d, acc[m]);
+      {
+        float acc[BM];
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+        if (is_down) {
+          const int cols4 = cols >> 2;
+          const int sc_off = q8p_scale_off(cols);
+          const float4* x4 = reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m_off) * cols);
+          const uint32_t* w32 = reinterpret_cast<const uint32_t*>(s_w[st]);
+          const uint16_t* sc_p = reinterpret_cast<const uint16_t*>(s_w[st] + sc_off);
+          for (int c4 = tid; c4 < cols4; c4 += 128) {
+            const float4 wf = unpack4(w32[c4]);
+            const float d   = fp16_bits_to_fp32(sc_p[c4 >> 3]);
+            #pragma unroll
+            for (int m = 0; m < BM; ++m) {
+              if (m < m_cnt) {
+                const float4 xv = __ldg(x4 + static_cast<size_t>(m) * cols4 + c4);
+                acc[m] = fmaf(f4dot(wf, xv), d, acc[m]);
+              }
             }
           }
-        }
-      } else {
-        if (inj_qtype == GGML_BF16) {
-          partial_fp32_row_bm<GGML_BF16, BM>(
-              w_inj_ptr + static_cast<size_t>(tile) * inj_rb,
-              x_f32 + static_cast<size_t>(m_off) * cols, cols, tid, 128, acc);
         } else {
-          partial_fp32_row_bm<GGML_F32, BM>(
-              w_inj_ptr + static_cast<size_t>(tile) * inj_rb,
-              x_f32 + static_cast<size_t>(m_off) * cols, cols, tid, 128, acc);
+          if (inj_qtype == GGML_BF16) {
+            partial_fp32_row_bm<GGML_BF16, BM>(
+                w_inj_ptr + static_cast<size_t>(tile) * inj_rb,
+                x_f32 + static_cast<size_t>(m_off) * cols, cols, tid, 128, acc);
+          } else {
+            partial_fp32_row_bm<GGML_F32, BM>(
+                w_inj_ptr + static_cast<size_t>(tile) * inj_rb,
+                x_f32 + static_cast<size_t>(m_off) * cols, cols, tid, 128, acc);
+          }
         }
-      }
 
-      #pragma unroll
-      for (int m = 0; m < BM; ++m) {
-        const float v = warp_reduce_sum(acc[m]);
-        if (lane == 0) smem[m][wid] = v;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          const float v = warp_reduce_sum(acc[m]);
+          if (lane == 0) smem[m][wid] = v;
+        }
       }
       __syncthreads();
 
@@ -734,6 +736,28 @@ void k_gemm_warp_fp32_typed(
   float acc[BM];
   partial_fp32_row_bm<QTYPE, BM>(w_ptr + static_cast<size_t>(r) * row_bytes,
                                  x + static_cast<size_t>(m_off) * cols, cols, lane, 32, acc);
+  #pragma unroll
+  for (int m = 0; m < BM; ++m) {
+    const float v = warp_reduce_sum(acc[m]);
+    if (lane == 0 && m < m_cnt) y[static_cast<size_t>(m_off + m) * y_stride + r] = v * scale;
+  }
+}
+
+// Isolated 2-block launch-bound entry solely for F32 W>=8 BM>=5 (which otherwise spills 8B on sm_12x)
+// so hot BF16 (QTYPE==30) instantiations keep exact 1-arg __launch_bounds__(W*32) 5-block/SM occupancy.
+template <int W, int BM>
+__global__ __launch_bounds__(W * 32, 2)
+void k_gemm_warp_fp32_typed_f32_regcap(
+    const uint8_t* __restrict__ w_ptr, int32_t rows, int32_t cols, int32_t row_bytes,
+    const float* __restrict__ x, int32_t m_off, int32_t m_cnt,
+    float* __restrict__ y, int32_t y_stride, float scale) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int r = blockIdx.x * W + wid;
+  if (r >= rows) return;
+  float acc[BM];
+  partial_fp32_row_bm<GGML_F32, BM>(w_ptr + static_cast<size_t>(r) * row_bytes,
+                                    x + static_cast<size_t>(m_off) * cols, cols, lane, 32, acc);
   #pragma unroll
   for (int m = 0; m < BM; ++m) {
     const float v = warp_reduce_sum(acc[m]);
@@ -851,7 +875,7 @@ void k_gemm_bf16_w64(
 
 // ULTRA-FAST 1,201 GB/s 16-lane half-warp Q6_K GEMM (NO SMEM copy, 0% tail idle, 100% bit-exact BM=1..5!)
 template <int BM>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, (BM <= 1) ? 8 : 4)
 void k_gemm_q6k_hw16_q8_1(
     const uint8_t* __restrict__ w_ptr, int32_t rows, int32_t cols, int32_t row_bytes,
     Q8_1Mat xq, int32_t m_off, int32_t m_cnt,
@@ -915,7 +939,8 @@ void k_gemm_dual_q6k_hw16_q8_1(
 
 // Horizontally fused 2-matrix Q8_1 / Q8x2 GEMM (ssm_qkv + ssm_gate, attn_k + attn_v)
 template <int32_t QTYPE, int WARPS, int BM>
-__global__ __launch_bounds__(WARPS * 32)
+__global__ __launch_bounds__(WARPS * 32,
+    (WARPS >= 8) ? ((BM >= 8) ? 2 : 3) : ((BM >= 8) ? 4 : 6))
 void k_gemm_dual_q8_1_typed(
     const uint8_t* __restrict__ w0_ptr, int32_t rows0, int32_t rb0, float* __restrict__ y0, int32_t ys0,
     const uint8_t* __restrict__ w1_ptr, int32_t rows1, int32_t rb1, float* __restrict__ y1, int32_t ys1,

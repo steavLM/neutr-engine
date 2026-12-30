@@ -161,7 +161,7 @@ __host__ __device__ __forceinline__ uint8_t hd_float_to_e0m3(float x) noexcept {
 // ============================================================================
 // KERNEL 0: Plain NVFP4 W4A4 E2M1 GEMV / Small-M GEMM
 // ============================================================================
-inline __global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void plain_nvfp4_gemv_kernel(
     const uint8_t* __restrict__ X_codes,   // [M, padded_K/2] (8-byte row stride)
     const uint8_t* __restrict__ X_scales,  // [M, padded_K/16]
@@ -214,7 +214,7 @@ void plain_nvfp4_gemv_kernel(
 // KERNEL 1a & 1b: ResServe (arXiv:2611.08713) Fused Pack8 Base+Residue Quantizer
 //                 + M-Ext Single-Pass Weight Read & On-Chip FP32 Fold GEMV
 // ============================================================================
-inline __global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void resserve_fused_quantize_base_residue_kernel(
     const float* __restrict__ X,             // [M, K]
     uint8_t* __restrict__ X_base_codes,      // [M, padded_K/2]
@@ -304,7 +304,7 @@ void resserve_fused_quantize_base_residue_kernel(
 
 // CUDA-Graph-safe single-pass per-row ResServe quantizer (computes row alpha on GPU, zero host sync).
 // Launch: grid(M), block(128).
-inline __global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void resserve_fused_quantize_per_row_kernel(
     const float* __restrict__ X,             // [M, K]
     uint8_t* __restrict__ X_base_codes,      // [M, padded_K/2]
@@ -409,7 +409,7 @@ void resserve_fused_quantize_per_row_kernel(
 }
 
 #ifdef NEUTR_NVFP4_PRECISION_STANDALONE_KERNELS
-inline __global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void resserve_compensated_gemv_kernel(
     const uint8_t* __restrict__ X_base_codes,   // [M, padded_K/2]
     const uint8_t* __restrict__ X_base_scales,  // [M, padded_K/16]
@@ -473,7 +473,7 @@ void resserve_compensated_gemv_kernel(
 // Direct raw GGML_NVFP4 (qtype 40) row-stride M-Ext ResServe decode GEMV:
 // Each row of W_raw holds [0..K/2) E2M1 nibbles, [K/2..K/2+K/16) UE4M3 scales,
 // [align4(K/2+K/16)..) FP32 s2 (if uniform_s2 <= 0). Zero weight conversion.
-inline __global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void resserve_compensated_gemv_ggml_nvfp4_kernel(
     const uint8_t* __restrict__ X_base_codes,   // [M, K/2]
     const uint8_t* __restrict__ X_base_scales,  // [M, K/16]
@@ -545,7 +545,7 @@ void resserve_compensated_gemv_ggml_nvfp4_kernel(
 // ============================================================================
 // KERNEL 2: FlipQuant (arXiv:2611.18769) Per-Tile MixFP4 GEMM
 // ============================================================================
-inline __global__ __launch_bounds__(128)
+static __global__ __launch_bounds__(128)
 void flipquant_mixfp4_tile16x64_gemm_kernel(
     const uint8_t* __restrict__ X_codes,    // [M, padded_K/2] (E2M1 or E0M3 via X_scales bit-7)
     const uint8_t* __restrict__ X_scales,   // [M, padded_K/16] (UE4M3 + bit-7 format tag)
@@ -678,7 +678,7 @@ void flipquant_mixfp4_tile16x64_gemm_kernel(
 // ============================================================================
 // KERNEL 3: SpliceGEMM (arXiv:2611.04887) Bulk NVFP4 + Sparse BF16 Epilogue
 // ============================================================================
-inline __global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void splice_gemm_kernel(
     const uint8_t* __restrict__ X_bulk_codes,     // [M, padded_K/2]
     const uint8_t* __restrict__ X_bulk_scales,    // [M, padded_K/16]

@@ -60,26 +60,98 @@ static constexpr int32_t kQwen4BlockPhase        = 4;  // 3 GDN + 1 Full-Attn pe
 // Configuration (Parsed Once at Startup; Default OFF)
 // -----------------------------------------------------------------------------
 struct HyperLoopConfig {
-  bool    enabled       = false;  // STRATA_HYPERLOOP (default 0 = OFF)
-  int32_t max_T         = 4;      // STRATA_HYPERLOOP_MAX_T (clamped 1..8)
-  float   cost_lambda   = 0.15f;  // STRATA_HYPERLOOP_COST_LAMBDA (Bellman step cost)
-  bool    uloop_enabled = true;   // STRATA_HYPERLOOP_ULOOP (non-uniform suffix spans)
-  int32_t early_top_k   = 4;      // STRATA_HYPERLOOP_EARLY_TOPK (LatentLoop non-final pass K, clamped 2..8)
+  bool    enabled                  = false;  // STRATA_HYPERLOOP (default 0 = OFF)
+  int32_t max_T                    = 4;      // STRATA_HYPERLOOP_MAX_T (clamped 1..8)
+  float   cost_lambda              = 0.15f;  // STRATA_HYPERLOOP_COST_LAMBDA (Bellman step cost)
+  bool    uloop_enabled            = true;   // STRATA_HYPERLOOP_ULOOP (non-uniform suffix spans)
+  int32_t early_top_k              = 4;      // STRATA_HYPERLOOP_EARLY_TOPK (LatentLoop non-final pass K, clamped 2..8)
+  bool    argmax_cert_enabled      = false;  // STRATA_HYPERLOOP_ARGMAX_CERT (default 0 = OFF, :8086 only)
+  float   argmax_w_diff_norm_bound = 2.0f;   // STRATA_HYPERLOOP_WDIFF_BOUND (clamped [0.01, 100.0], default 2.0)
 
   static inline HyperLoopConfig defaults() noexcept {
     return HyperLoopConfig{};
   }
 
-  static inline HyperLoopConfig from_env() {
+  static inline HyperLoopConfig from_env(bool allow_lossy_8086 = true) {
     HyperLoopConfig c = defaults();
     c.enabled       = strata_env_bool("STRATA_HYPERLOOP", false);
     c.max_T         = strata_env_int("STRATA_HYPERLOOP_MAX_T", 4, 1, kHyperLoopMaxSupportedT);
     c.cost_lambda   = strata_env_float("STRATA_HYPERLOOP_COST_LAMBDA", 0.15f, 0.0f, 10.0f);
     c.uloop_enabled = strata_env_bool("STRATA_HYPERLOOP_ULOOP", true);
     c.early_top_k   = strata_env_int("STRATA_HYPERLOOP_EARLY_TOPK", 4, 2, 8);
+    if (allow_lossy_8086) {
+      c.argmax_cert_enabled      = strata_env_bool("STRATA_HYPERLOOP_ARGMAX_CERT", false);
+      c.argmax_w_diff_norm_bound = strata_env_float("STRATA_HYPERLOOP_WDIFF_BOUND", 2.0f, 0.01f, 100.0f);
+    }
     return c;
   }
 };
+
+// -----------------------------------------------------------------------------
+// Band 6 Exact Greedy Argmax Early-Exit Halt Certificate
+// -----------------------------------------------------------------------------
+struct HyperLoopHaltCertInput {
+  float top1_logit        = 0.0f;
+  float top2_logit        = 0.0f;
+  float hidden_norm       = 0.0f;
+  float w_diff_norm_bound = 0.0f;    // All-challenger upper bound max_{j != k} ||w_j - w_k||_2 (0.0f => use cfg.argmax_w_diff_norm_bound)
+  bool  use_support_cert  = false;   // true => evaluate all-challenger worst_challenger_support
+  float sigma_diff        = 1.0e30f; // worst_challenger_support = max_{j != k} (sigma_O(w_j - w_k) + beta_j - beta_k) (or max_{j != k} sigma_O(w_j - w_k) with additive beta_diff)
+  float beta_diff         = 0.0f;    // Optional additive bias bound (0.0f when folded into sigma_diff)
+};
+
+// Exact Band 6 Greedy Argmax Early-Exit Halt Certificate (all-challenger isotropic L2 output ball):
+//   Requires `w_diff_norm_bound >= max_{j != k} ||w_j - w_k||_2` across ALL challengers j != k in V
+//   (e.g., `2 * max_v ||w_v||_2`, NOT runner-up-only `||w_2 - w_1||_2`), so since z_j <= top2_logit
+//   for every j != k, checking:
+//     (top2_logit - top1_logit) + (residual_vel * hidden_norm) * w_diff_norm_bound < 0
+//   certifies zero greedy argmax flips against the ENTIRE vocabulary!
+//   Fails closed (returns false, *out_cert_margin = +1e30f) on NaN/Inf, negative
+//   residual_vel/hidden_norm, non-positive w_diff_norm_bound, or non-negative margin.
+inline bool certify_hyperloop_early_halt(float  top1_logit,
+                                         float  top2_logit,
+                                         float  residual_vel,
+                                         float  hidden_norm,
+                                         float  w_diff_norm_bound,
+                                         float* out_cert_margin = nullptr) noexcept {
+  if (out_cert_margin) *out_cert_margin = 1.0e30f;
+  if (!std::isfinite(top1_logit) || !std::isfinite(top2_logit) ||
+      !std::isfinite(residual_vel) || !std::isfinite(hidden_norm) ||
+      !std::isfinite(w_diff_norm_bound)) {
+    return false;
+  }
+  if (residual_vel < 0.0f || hidden_norm < 0.0f || !(w_diff_norm_bound > 0.0f)) {
+    return false;
+  }
+  const double r_pass = static_cast<double>(residual_vel) * static_cast<double>(hidden_norm);
+  if (!std::isfinite(r_pass) || r_pass < 0.0) return false;
+  const double margin = (static_cast<double>(top2_logit) - static_cast<double>(top1_logit)) +
+                        r_pass * static_cast<double>(w_diff_norm_bound);
+  if (!std::isfinite(margin)) return false;
+  const float margin_f32 = static_cast<float>(margin);
+  if (!std::isfinite(margin_f32)) return false;
+  if (out_cert_margin) *out_cert_margin = margin_f32;
+  return (margin < 0.0) && (margin_f32 < 0.0f);
+}
+
+// Exact Band 6 Greedy Argmax Early-Exit Halt Certificate (all-challenger directional support form):
+//   Certifies worst_challenger_support = max_{j != k} (sigma_O(w_j - w_k) + beta_j - beta_k) < 0
+//   (or `worst_challenger_support + beta_diff < 0` when bias bound is supplied separately).
+//   Fail-closed on NaN/Inf.
+inline bool certify_hyperloop_early_halt_support(float  worst_challenger_support,
+                                                 float  beta_diff = 0.0f,
+                                                 float* out_cert_margin = nullptr) noexcept {
+  if (out_cert_margin) *out_cert_margin = 1.0e30f;
+  if (!std::isfinite(worst_challenger_support) || !std::isfinite(beta_diff)) {
+    return false;
+  }
+  const double margin = static_cast<double>(worst_challenger_support) + static_cast<double>(beta_diff);
+  if (!std::isfinite(margin)) return false;
+  const float margin_f32 = static_cast<float>(margin);
+  if (!std::isfinite(margin_f32)) return false;
+  if (out_cert_margin) *out_cert_margin = margin_f32;
+  return (margin < 0.0) && (margin_f32 < 0.0f);
+}
 
 // -----------------------------------------------------------------------------
 // 1. Reflexive Per-Token Bellman Loop-Depth Controller (Hole-Free + Lockstep)
@@ -371,43 +443,79 @@ inline int32_t select_bellman_in_horizon_depth_batch(int32_t base_T,
 
 // Mid-loop velocity continuation gate after completing pass `completed_pass` (0-based).
 // Enforces the bank-floor invariant: NEVER halts before `completed_pass + 1 >= min(min_hole_free_T, target_T)`.
+// When `cfg.argmax_cert_enabled` is true (`STRATA_HYPERLOOP_ARGMAX_CERT=1`), an early halt
+// (`completed_pass + 1 < target_T`) is allowed ONLY when the Band 6 greedy argmax certificate holds
+// (fail-closed if `cert_in == nullptr` or any input is invalid/non-finite).
+// When `cfg.argmax_cert_enabled == false` (default): 100% 0-bit identical to baseline!
 inline bool should_continue_loop_pass(int32_t completed_pass,
                                       int32_t target_T,
                                       float   residual_velocity,
                                       float   top1_prob,
                                       const HyperLoopConfig& cfg,
-                                      int32_t min_hole_free_T = 1) noexcept {
+                                      int32_t min_hole_free_T = 1,
+                                      const HyperLoopHaltCertInput* cert_in = nullptr) noexcept {
   if (!cfg.enabled) return false;
   if (completed_pass < 0 || completed_pass + 1 >= target_T) return false;
   const int32_t eff_min_T = std::max<int32_t>(1, std::min<int32_t>(min_hole_free_T, target_T));
   if (completed_pass + 1 < eff_min_T) return true;  // Must finish writing all persistent KV/GDN banks!
-  if (!std::isfinite(residual_velocity) || residual_velocity <= 0.0f) return false;
-  const float p1 = std::isfinite(top1_prob)
-      ? std::max<float>(0.0f, std::min<float>(1.0f, top1_prob))
-      : 0.5f;
-  const float decay = std::pow(0.65f, static_cast<float>(completed_pass));
-  const float marginal_gain = (1.0f - 0.5f * p1) * residual_velocity * decay;
-  return marginal_gain > (0.25f * cfg.cost_lambda);
+
+  bool bellman_continue = false;
+  if (std::isfinite(residual_velocity) && residual_velocity > 0.0f) {
+    const float p1 = std::isfinite(top1_prob)
+        ? std::max<float>(0.0f, std::min<float>(1.0f, top1_prob))
+        : 0.5f;
+    const float decay = std::pow(0.65f, static_cast<float>(completed_pass));
+    const float marginal_gain = (1.0f - 0.5f * p1) * residual_velocity * decay;
+    bellman_continue = (marginal_gain > (0.25f * cfg.cost_lambda));
+  }
+
+  if (!cfg.argmax_cert_enabled) {
+    return bellman_continue;
+  }
+  if (bellman_continue) return true;
+  if (cert_in == nullptr || !std::isfinite(residual_velocity) || residual_velocity < 0.0f) {
+    return true;  // Fail closed: cannot certify early halt without valid finite inputs
+  }
+  if (cert_in->use_support_cert) {
+    return !certify_hyperloop_early_halt_support(cert_in->sigma_diff, cert_in->beta_diff);
+  }
+  if (!std::isfinite(cert_in->w_diff_norm_bound) || cert_in->w_diff_norm_bound < 0.0f) {
+    return true;  // Fail closed on invalid w_diff_norm_bound override
+  }
+  const float eff_w_bound = (cert_in->w_diff_norm_bound > 0.0f)
+                                ? cert_in->w_diff_norm_bound
+                                : cfg.argmax_w_diff_norm_bound;
+  return !certify_hyperloop_early_halt(
+      cert_in->top1_logit, cert_in->top2_logit, residual_velocity,
+      cert_in->hidden_norm, eff_w_bound);
 }
 
 // Lockstep batch/verify mid-loop continuation gate for M >= 1 tokens:
 // Continues ALL M tokens in lockstep if bank floor not yet reached OR if ANY token has non-finite
-// velocity or has not converged; halts ONLY when ALL M tokens converge cleanly together.
+// velocity or has not converged (or fails Band 6 argmax cert when `cfg.argmax_cert_enabled == true`);
+// halts ONLY when ALL M tokens converge cleanly together.
 inline bool should_continue_loop_pass_batch(int32_t completed_pass,
                                             int32_t target_T,
                                             const float* velocities,
                                             const float* top1_probs,
                                             int32_t M,
                                             const HyperLoopConfig& cfg,
-                                            int32_t min_hole_free_T = 1) noexcept {
+                                            int32_t min_hole_free_T = 1,
+                                            const HyperLoopHaltCertInput* cert_inputs = nullptr) noexcept {
   if (!cfg.enabled) return false;
   if (completed_pass < 0 || completed_pass + 1 >= target_T) return false;
   const int32_t eff_min_T = std::max<int32_t>(1, std::min<int32_t>(min_hole_free_T, target_T));
   if (completed_pass + 1 < eff_min_T) return true;
-  if (M <= 0 || velocities == nullptr || top1_probs == nullptr) return false;
+  if (M <= 0 || velocities == nullptr || top1_probs == nullptr) {
+    return cfg.argmax_cert_enabled ? true : false;
+  }
+  if (cfg.argmax_cert_enabled && cert_inputs == nullptr) {
+    return true;  // Fail closed: cannot certify early halt without per-row cert inputs
+  }
   for (int32_t m = 0; m < M; ++m) {
     if (!std::isfinite(velocities[m])) return true;  // Fail-safe lockstep continue on non-finite velocity
-    if (should_continue_loop_pass(completed_pass, target_T, velocities[m], top1_probs[m], cfg, eff_min_T)) {
+    const HyperLoopHaltCertInput* ci = (cert_inputs != nullptr) ? &cert_inputs[m] : nullptr;
+    if (should_continue_loop_pass(completed_pass, target_T, velocities[m], top1_probs[m], cfg, eff_min_T, ci)) {
       return true;
     }
   }

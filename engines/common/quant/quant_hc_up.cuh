@@ -250,7 +250,7 @@ void k_hc_up_gate_collapse_bf16(
 
 // W8A32 FUSED 16B-Aligned Planar Q8_P HC_UP + Sigmoid + Collapse (16 dims/CTA, 4 lanes/stream x contiguous uint4 = 0% tail idle on cols=320!)
 template <int BM>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, (BM >= 4) ? 2 : 4)
 void k_hc_up_gate_collapse_q8p_f32(
     const uint8_t* __restrict__ w_up_ptr, int32_t row_bytes, int32_t cols,
     const float* __restrict__ hc_lo_f32, int32_t m_off, int32_t m_cnt,
@@ -274,9 +274,6 @@ void k_hc_up_gate_collapse_q8p_f32(
   const int s_id   = lane16 >> 2;       // 0..3 (HC stream)
   const int l4     = lane16 & 3;        // 0..3 (4 lanes/stream -> 5 exact contiguous uint4 passes for cols=320!)
   const int i      = blockIdx.x * 16 + hw;
-  const float inv_hc = 1.0f / static_cast<float>(hc);
-  const int n16    = cols >> 4;
-  const int sc_off = q8p_scale_off(cols);
   float ex = 0.0f, tl = 0.0f;
 
   if (i < hidden) {
@@ -284,6 +281,8 @@ void k_hc_up_gate_collapse_q8p_f32(
     #pragma unroll
     for (int m = 0; m < BM; ++m) p[m] = 0.0f;
     if (s_id < hc) {
+      const int n16    = cols >> 4;
+      const int sc_off = q8p_scale_off(cols);
       const int row = s_id * hidden + i;
       const uint8_t* rp = w_up_ptr + static_cast<size_t>(row) * row_bytes;
       const uint4* w16 = reinterpret_cast<const uint4*>(rp);
@@ -314,6 +313,7 @@ void k_hc_up_gate_collapse_q8p_f32(
         }
       }
     }
+    const float inv_hc = 1.0f / static_cast<float>(hc);
     #pragma unroll
     for (int m = 0; m < BM; ++m) {
       p[m] += __shfl_xor_sync(0xFFFFFFFFu, p[m], 2);

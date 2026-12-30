@@ -238,8 +238,13 @@ static inline void dispatch_gemm_q8_1_chunk(
       constexpr int32_t QT = decltype(tag)::value;
       if (m.rows >= 512) {
         constexpr int W = 8;
-        k_gemm_warp_fp32_typed<QT, W, BM><<<(m.rows + W - 1) / W, W * 32, 0, stream>>>(
-            m.ptr, m.rows, m.cols, m.row_bytes, x_f32, m_off, m_cnt, y, y_stride, scale);
+        if constexpr (QT == GGML_F32 && W >= 8 && BM >= 5) {
+          k_gemm_warp_fp32_typed_f32_regcap<W, BM><<<(m.rows + W - 1) / W, W * 32, 0, stream>>>(
+              m.ptr, m.rows, m.cols, m.row_bytes, x_f32, m_off, m_cnt, y, y_stride, scale);
+        } else {
+          k_gemm_warp_fp32_typed<QT, W, BM><<<(m.rows + W - 1) / W, W * 32, 0, stream>>>(
+              m.ptr, m.rows, m.cols, m.row_bytes, x_f32, m_off, m_cnt, y, y_stride, scale);
+        }
       } else {
         k_gemm_small_fp32_typed<QT, BM><<<m.rows, 256, 0, stream>>>(
             m.ptr, m.rows, m.cols, m.row_bytes, x_f32, m_off, m_cnt, y, y_stride, scale);

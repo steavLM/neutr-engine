@@ -3059,31 +3059,29 @@ void k_sdl_ovl_gate(
 }
 
 // Batched device-side Layer-1 PLE N-gram lookup for S speculative verify tokens (supports tap in {0, 1, 2}!)
-__global__ __launch_bounds__(512)
+__global__ __launch_bounds__(512, 2)
 void k_sdl_ple_lookup_batch(
     const int32_t*        __restrict__ d_step_toks,
     const SpecDevLoopCtl* __restrict__ ctl,
     const DevLoopPleCfg*  __restrict__ pcfg,
     const uint8_t*        __restrict__ d_ple_table,
     float*                __restrict__ d_ple_emb) {
-  const int s_tok = static_cast<int>(blockIdx.x);
-  if (s_tok >= ctl->S) return;
+  if (static_cast<int>(blockIdx.x) >= ctl->S) return;
   __shared__ uint64_t s_rows[32];
-  const int n_heads = pcfg->n_heads;
-  const int hd = pcfg->head_dim;
-  const int ple_dim = n_heads * hd;
+  __shared__ uint64_t s_mixed[8];
 
+  // Pass 1 (lane 0): incremental N-gram XOR hash directly into s_mixed[] (zero ctx[8] local array!).
   if (threadIdx.x == 0) {
-    const int n_gram = pcfg->ngram_size;
-    const int per_gram = pcfg->heads_per_ngram;
+    const int s_tok = static_cast<int>(blockIdx.x);
+    const int n_gram = (pcfg->ngram_size <= 8) ? pcfg->ngram_size : 8;
     const int64_t eos = static_cast<int64_t>(pcfg->eos_token_id);
-    int64_t ctx[8];
-    ctx[0] = static_cast<int64_t>(d_step_toks[s_tok]);
+    uint64_t mixed = static_cast<uint64_t>(static_cast<int64_t>(d_step_toks[s_tok])) * pcfg->multipliers[0];
     bool cut = false;
     const int hlen = ctl->ple_hist_len;
     int32_t tas = 0, tap = 0;  // [W8-B] + [M9-A3] 4-branch PLE N-gram ancestor walk
     const bool is_alt = sdl_tree_slot_branch4(ctl->cur_tree_alt_start, s_tok, &tas, &tap);
     const int log_pos = is_alt ? ((tap + 1) + (s_tok - tas)) : s_tok;
+    #pragma unroll 1
     for (int d = 1; d < n_gram; ++d) {
       int32_t prev_t = -1;
       if (!cut) {
@@ -3098,31 +3096,47 @@ void k_sdl_ple_lookup_batch(
         }
       }
       cut = cut || (prev_t < 0) || (prev_t == eos);
-      ctx[d] = cut ? eos : static_cast<int64_t>(prev_t);
-    }
-    for (int n = 2; n <= n_gram; ++n) {
-      uint64_t mixed = static_cast<uint64_t>(ctx[0]) * pcfg->multipliers[0];
-      for (int j = 1; j < n; ++j) {
-        mixed ^= static_cast<uint64_t>(ctx[j]) * pcfg->multipliers[j];
-      }
-      const int base = (n - 2) * per_gram;
-      for (int g = 0; g < per_gram; ++g) {
-        const int h_i = base + g;
-        s_rows[h_i] = (mixed % static_cast<uint64_t>(pcfg->head_vocab_sizes[h_i])) +
-                      static_cast<uint64_t>(pcfg->head_offsets[h_i]);
-      }
+      const int64_t ctx_d = cut ? eos : static_cast<int64_t>(prev_t);
+      mixed ^= static_cast<uint64_t>(ctx_d) * pcfg->multipliers[d];
+      s_mixed[d - 1] = mixed;
     }
   }
   __syncthreads();
 
+  // Pass 2: parallel per-head low-reg 64-by-32 modulo across first (n_gram - 1) * per_gram lanes (0 B spill!).
+  {
+    const int n_gram = (pcfg->ngram_size <= 8) ? pcfg->ngram_size : 8;
+    const int per_gram = pcfg->heads_per_ngram;
+    const int raw_total_h = (n_gram > 1 && per_gram > 0) ? ((n_gram - 1) * per_gram) : 0;
+    const int n_total_h = (raw_total_h < 32) ? raw_total_h : 32;
+    const int h_i = static_cast<int>(threadIdx.x);
+    if (h_i < n_total_h) {
+      int idx_m = 0;
+      int rem_h = h_i;
+      #pragma unroll 1
+      while (rem_h >= per_gram) {
+        rem_h -= per_gram;
+        ++idx_m;
+      }
+      s_rows[h_i] = dl_mod_u64_u32(s_mixed[idx_m], pcfg->head_vocab_sizes[h_i]) +
+                    static_cast<uint64_t>(pcfg->head_offsets[h_i]);
+    }
+  }
+  __syncthreads();
+
+  const int s_tok = static_cast<int>(blockIdx.x);
+  const int n_heads = pcfg->n_heads;
+  const int hd = pcfg->head_dim;
+  const int ple_dim = n_heads * hd;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int n_warps = blockDim.x >> 5;
   const int32_t qtype = pcfg->qtype;
-  const size_t row_bytes = static_cast<size_t>(pcfg->row_bytes);
+  const uint32_t row_bytes = static_cast<uint32_t>(pcfg->row_bytes);
   float* dst_tok = d_ple_emb + static_cast<size_t>(s_tok) * ple_dim;
+  #pragma unroll 1
   for (int h_i = wid; h_i < n_heads; h_i += n_warps) {
-    const uint8_t* row = d_ple_table + static_cast<size_t>(s_rows[h_i]) * row_bytes;
+    const uint8_t* row = d_ple_table + static_cast<size_t>(s_rows[h_i]) * static_cast<size_t>(row_bytes);
     float* dst = dst_tok + h_i * hd;
     dl_dequant_row(qtype, row, dst, hd, lane, 32);
   }
@@ -3132,21 +3146,33 @@ void k_sdl_ple_lookup_batch(
 __device__ __forceinline__ double sdl_warp_reduce_sum_f64(double v) {
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
+#if defined(__CUDA_ARCH__) && !defined(STRATA_HIP_AMD)
+    const int lo = __shfl_down_sync(0xFFFFFFFFu, __double2loint(v), off);
+    const int hi = __shfl_down_sync(0xFFFFFFFFu, __double2hiint(v), off);
+    v += __hiloint2double(hi, lo);
+#else
     union { double d; uint32_t u[2]; } cur, peer;
     cur.d = v;
     peer.u[0] = __shfl_down_sync(0xFFFFFFFFu, cur.u[0], off);
     peer.u[1] = __shfl_down_sync(0xFFFFFFFFu, cur.u[1], off);
     v += peer.d;
+#endif
   }
   return v;
 }
 
 __device__ __forceinline__ double sdl_warp_bcast_f64(double v, int src_lane) {
+#if defined(__CUDA_ARCH__) && !defined(STRATA_HIP_AMD)
+  const int lo = __shfl_sync(0xFFFFFFFFu, __double2loint(v), src_lane);
+  const int hi = __shfl_sync(0xFFFFFFFFu, __double2hiint(v), src_lane);
+  return __hiloint2double(hi, lo);
+#else
   union { double d; uint32_t u[2]; } cur, out;
   cur.d = v;
   out.u[0] = __shfl_sync(0xFFFFFFFFu, cur.u[0], src_lane);
   out.u[1] = __shfl_sync(0xFFFFFFFFu, cur.u[1], src_lane);
   return out.d;
+#endif
 }
 
 // Warp-cooperative copy of overlapped q tables with configurable shift (0 or 1).
@@ -3310,6 +3336,7 @@ void k_sdl_commit_and_decide(
   __shared__ int32_t  s_ovl_alt_nch;
   __shared__ int32_t  s_ovl_shift;
   __shared__ uint64_t s_round_seed;
+  __shared__ uint32_t s_more;
   int32_t m_acc = 1;
   bool alt_won = false;
   int32_t win_tas = 0;
@@ -3508,7 +3535,10 @@ void k_sdl_commit_and_decide(
     sdl_tree_unpack_tas4(ctl->cur_tree_alt_start, ctl->S, &tas0, &tap0, &tas1, &tap1, &tas2, &tap2);
     const int32_t ak = ctl->cur_alt_k, ak1 = ctl->cur_alt1_k, ak2 = ctl->cur_alt2_k;
     __shared__ strata::hyperdrive::HdTreeBranchDesc alts[3];
-    for (int32_t i = 0; i < 3; ++i) alts[i] = strata::hyperdrive::HdTreeBranchDesc{};
+    {
+      uint32_t* pa = reinterpret_cast<uint32_t*>(alts);
+      for (int32_t i = 0; i < static_cast<int32_t>(sizeof(alts) / sizeof(uint32_t)); ++i) pa[i] = 0u;
+    }
     int32_t n_alts = 0;
     if (tas0 > 0 && ak > 0) {
       alts[n_alts].tas = tas0;
@@ -3538,7 +3568,10 @@ void k_sdl_commit_and_decide(
     const float   c_bias  = (d_slot_spec_params != nullptr) ? d_slot_spec_params[0].think_close_bias : 0.0f;
     const int32_t ban_id  = (d_slot_spec_params != nullptr) ? d_slot_spec_params[0].ban_tok_id : -1;
     __shared__ strata::hyperdrive::HdCommitResult hd_res;
-    hd_res = strata::hyperdrive::HdCommitResult{};
+    {
+      uint32_t* pr = reinterpret_cast<uint32_t*>(&hd_res);
+      for (int32_t i = 0; i < static_cast<int32_t>(sizeof(hd_res) / sizeof(uint32_t)); ++i) pr[i] = 0u;
+    }
     strata::hyperdrive::hd_verify_commit_single_tree(
         k_eff, eng_step_toks, hd_row_max_l, hd_row_argmax, hd_row_log_z, hd_row_draft_l,
         alts, n_alts, hd_alt_logits, hd_vocab,
@@ -3802,7 +3835,7 @@ void k_sdl_commit_and_decide(
     else if (stop_ctx)        ctl->stop_reason = 4;
     else                      ctl->stop_reason = 0;
   }
-  sdl_set_cond(h_loop, more ? 1u : 0u);
+  s_more = more ? 1u : 0u;
 
   // [M9-A3] + [Wave 13-A] + [v16] + [v17 C1] Warp-Parallel Overlapped Speculative Next-Round Draft Resolution
   // Supports Mode 0 (full-main accept, shift=1), Mode 1 (r2_j landing, shift=0 -> ALL 7 survive!),
@@ -3897,9 +3930,6 @@ void k_sdl_commit_and_decide(
     }
   }
   ctl->ovl_hit = s_ovl_hit;
-  if (has_ovl_handle != 0) {
-    sdl_set_cond(h_need_draft, (s_ovl_hit != 0) ? 0u : 1u);
-  }
   }  // end if (lane == 0)
   __syncwarp();
 
@@ -3948,6 +3978,13 @@ void k_sdl_commit_and_decide(
             df2_b_alt_draft_q, df2_b_alt_q_ids, df2_b_alt_q_probs, kDf2MaxTopK);
       }
     }
+  }
+  // Publish graph conditional handles as disjoint pure tail calls (zero caller-save stack frame!).
+  __syncwarp();
+  if (lane == 0) {
+    sdl_set_cond(h_loop, s_more);
+  } else if (lane == 1 && has_ovl_handle != 0) {
+    sdl_set_cond(h_need_draft, (s_ovl_hit != 0) ? 0u : 1u);
   }
 }
 
@@ -4252,32 +4289,36 @@ void k_bsdl_prep_verify(
   ctl->cur_pos0[b]  = pos;
 }
 
-__global__ __launch_bounds__(512)
+__global__ __launch_bounds__(512, 2)
 void k_bsdl_ple_lookup_batch(
     const int32_t*             __restrict__ d_step_toks,
     const BatchSpecDevLoopCtl* __restrict__ ctl,
     const DevLoopPleCfg*       __restrict__ pcfg,
     const uint8_t*             __restrict__ d_ple_table,
     float*                     __restrict__ d_ple_emb) {
-  const int m = static_cast<int>(blockIdx.x);
-  const int S = ctl->S;
-  const int bi = m / S;
-  const int s_tok = m - bi * S;
-  if (bi >= ctl->B) return;
+  const int S_chk = ctl->S;
+  if (S_chk <= 0 || static_cast<int>(blockIdx.x) >= ctl->B * S_chk) return;
   __shared__ uint64_t s_rows[32];
-  const int n_heads = pcfg->n_heads;
-  const int hd = pcfg->head_dim;
-  const int ple_dim = n_heads * hd;
+  __shared__ uint64_t s_mixed[8];
 
+  // Pass 1 (lane 0): incremental N-gram XOR hash directly into s_mixed[] (zero ctx[8] local array!).
   if (threadIdx.x == 0) {
-    const int n_gram = pcfg->ngram_size;
-    const int per_gram = pcfg->heads_per_ngram;
+    const int m = static_cast<int>(blockIdx.x);
+    const int S = ctl->S;
+    int bi = 0;
+    int s_tok = m;
+    #pragma unroll 1
+    while (s_tok >= S) {
+      s_tok -= S;
+      ++bi;
+    }
+    const int n_gram = (pcfg->ngram_size <= 8) ? pcfg->ngram_size : 8;
     const int64_t eos = static_cast<int64_t>(pcfg->eos_token_id);
     const int m0 = bi * S;
-    int64_t ctx[8];
-    ctx[0] = static_cast<int64_t>(d_step_toks[m]);
+    uint64_t mixed = static_cast<uint64_t>(static_cast<int64_t>(d_step_toks[m])) * pcfg->multipliers[0];
     bool cut = false;
     const int hlen = ctl->ple_hist_len[bi];
+    #pragma unroll 1
     for (int d = 1; d < n_gram; ++d) {
       int32_t prev_t = -1;
       if (!cut) {
@@ -4289,31 +4330,47 @@ void k_bsdl_ple_lookup_batch(
         }
       }
       cut = cut || (prev_t < 0) || (prev_t == eos);
-      ctx[d] = cut ? eos : static_cast<int64_t>(prev_t);
-    }
-    for (int n = 2; n <= n_gram; ++n) {
-      uint64_t mixed = static_cast<uint64_t>(ctx[0]) * pcfg->multipliers[0];
-      for (int j = 1; j < n; ++j) {
-        mixed ^= static_cast<uint64_t>(ctx[j]) * pcfg->multipliers[j];
-      }
-      const int base = (n - 2) * per_gram;
-      for (int g = 0; g < per_gram; ++g) {
-        const int h_i = base + g;
-        s_rows[h_i] = (mixed % static_cast<uint64_t>(pcfg->head_vocab_sizes[h_i])) +
-                      static_cast<uint64_t>(pcfg->head_offsets[h_i]);
-      }
+      const int64_t ctx_d = cut ? eos : static_cast<int64_t>(prev_t);
+      mixed ^= static_cast<uint64_t>(ctx_d) * pcfg->multipliers[d];
+      s_mixed[d - 1] = mixed;
     }
   }
   __syncthreads();
 
+  // Pass 2: parallel per-head low-reg 64-by-32 modulo across first (n_gram - 1) * per_gram lanes (0 B spill!).
+  {
+    const int n_gram = (pcfg->ngram_size <= 8) ? pcfg->ngram_size : 8;
+    const int per_gram = pcfg->heads_per_ngram;
+    const int raw_total_h = (n_gram > 1 && per_gram > 0) ? ((n_gram - 1) * per_gram) : 0;
+    const int n_total_h = (raw_total_h < 32) ? raw_total_h : 32;
+    const int h_i = static_cast<int>(threadIdx.x);
+    if (h_i < n_total_h) {
+      int idx_m = 0;
+      int rem_h = h_i;
+      #pragma unroll 1
+      while (rem_h >= per_gram) {
+        rem_h -= per_gram;
+        ++idx_m;
+      }
+      s_rows[h_i] = dl_mod_u64_u32(s_mixed[idx_m], pcfg->head_vocab_sizes[h_i]) +
+                    static_cast<uint64_t>(pcfg->head_offsets[h_i]);
+    }
+  }
+  __syncthreads();
+
+  const int m = static_cast<int>(blockIdx.x);
+  const int n_heads = pcfg->n_heads;
+  const int hd = pcfg->head_dim;
+  const int ple_dim = n_heads * hd;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int n_warps = blockDim.x >> 5;
   const int32_t qtype = pcfg->qtype;
-  const size_t row_bytes = static_cast<size_t>(pcfg->row_bytes);
+  const uint32_t row_bytes = static_cast<uint32_t>(pcfg->row_bytes);
   float* dst_tok = d_ple_emb + static_cast<size_t>(m) * ple_dim;
+  #pragma unroll 1
   for (int h_i = wid; h_i < n_heads; h_i += n_warps) {
-    const uint8_t* row = d_ple_table + static_cast<size_t>(s_rows[h_i]) * row_bytes;
+    const uint8_t* row = d_ple_table + static_cast<size_t>(s_rows[h_i]) * static_cast<size_t>(row_bytes);
     float* dst = dst_tok + h_i * hd;
     dl_dequant_row(qtype, row, dst, hd, lane, 32);
   }

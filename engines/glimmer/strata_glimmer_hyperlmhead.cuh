@@ -39,6 +39,8 @@
 #include <limits>
 #include <vector>
 
+#include "../common/strata_env.h"
+
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -695,12 +697,185 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
 // =============================================================================
 
 struct TierBTreeGuardConfig {
-  float   margin_thresh     = kTierBDefaultMargin;   // 0.50f
-  float   min_p1_active     = kTierBDefaultMinProb;  // 0.15f
-  float   softcap           = 0.0f;                  // >0: apply softcap when writing d_out_maxval
-  int32_t max_compacted_fb  = kTierBMaxCompactedFb;  // 2
-  bool    max2_is_margin    = false;                 // true when short_max2 holds precomputed (m1 - m2)
+  float   margin_thresh       = kTierBDefaultMargin;   // 0.50f
+  float   min_p1_active       = kTierBDefaultMinProb;  // 0.15f
+  float   softcap             = 0.0f;                  // >0: apply softcap when writing d_out_maxval
+  int32_t max_compacted_fb    = kTierBMaxCompactedFb;  // 2
+  bool    max2_is_margin      = false;                 // true when short_max2 holds precomputed (m1 - m2)
+  bool    argmax_cert_enabled = false;                 // STRATA_HYPERLMHEAD_ARGMAX_CERT (default 0 = OFF, :8086 only)
+  float   argmax_pert_radius  = 0.0f;                  // STRATA_HYPERLMHEAD_PERT_RADIUS (clamped [0, 10], default 0.0)
+
+  static inline TierBTreeGuardConfig defaults() noexcept {
+    return TierBTreeGuardConfig{};
+  }
+
+  static inline TierBTreeGuardConfig from_env(bool allow_lossy_8086 = true) noexcept {
+    TierBTreeGuardConfig c = defaults();
+    if (allow_lossy_8086) {
+      c.argmax_cert_enabled = strata_env_bool("STRATA_HYPERLMHEAD_ARGMAX_CERT", false);
+      c.argmax_pert_radius  = strata_env_float("STRATA_HYPERLMHEAD_PERT_RADIUS", 0.0f, 0.0f, 10.0f);
+    }
+    return c;
+  }
 };
+
+// Band 6 Exact Greedy Argmax Margin Certificate Result (0 B device spill, pure registers).
+struct ArgmaxCertResult {
+  bool  certified      = false;   // True iff cert_margin is finite and strictly < 0
+  bool  has_comp_bound = false;   // True iff a finite complement upper bound was actually verified
+  float cert_margin    = 1.0e30f; // Worst-case upper bound on (z_competitor - z_winner)
+  float comp_margin    = 1.0e30f; // Complement tail upper-bound margin (or -1e30f if unchecked)
+};
+
+// Exact Band 6 Greedy Argmax Margin Certificate (centered L2-ball shortlist + complement form):
+//   Certifies winner token k (logit z_k) against competing shortlist rows j != k:
+//     1. max_{j != k} (z_j - z_k + pert_radius * ||w_j - w_k||_2) < 0
+//     2. (when has_comp_bound) z_comp_upper + pert_radius * max_comp_w_norm < z_k - pert_radius * w_k_norm
+//   Fails closed (certified = false, cert_margin = +1e30f) on ANY non-finite value,
+//   negative radius/norm, missing diff norm when pert_radius > 0, or non-negative margin.
+GLIMMER_HLM_HD ArgmaxCertResult certify_shortlist_argmax_exact(
+    float        z_k,
+    const float* comp_logits,
+    int32_t      n_competitors,
+    const float* w_diff_norms         = nullptr,
+    float        pert_radius          = 0.0f,
+    bool         has_comp_bound       = false,
+    float        z_comp_upper         = 0.0f,
+    float        max_comp_w_norm      = 0.0f,
+    float        w_k_norm             = 0.0f,
+    int32_t      skip_winner_idx      = -1,
+    float        fallback_w_diff_norm = -1.0f) noexcept {
+  ArgmaxCertResult res{};
+  if (!is_finite_f32(z_k) || !is_finite_f32(pert_radius) || pert_radius < 0.0f || n_competitors < 0) {
+    return res;
+  }
+  if (n_competitors > 0 && comp_logits == nullptr) {
+    return res;
+  }
+  if (skip_winner_idx >= 0 && skip_winner_idx < n_competitors &&
+      !is_finite_f32(comp_logits[skip_winner_idx])) {
+    return res;
+  }
+
+  const double r_d  = static_cast<double>(pert_radius);
+  const double zk_d = static_cast<double>(z_k);
+  double worst      = -1.0e300;
+  int32_t compared  = 0;
+
+  for (int32_t j = 0; j < n_competitors; ++j) {
+    if (j == skip_winner_idx) continue;
+    const float z_j = comp_logits[j];
+    if (!is_finite_f32(z_j)) return res;
+
+    double wdiff = 0.0;
+    if (w_diff_norms != nullptr) {
+      const float wn = w_diff_norms[j];
+      if (!is_finite_f32(wn) || wn < 0.0f) return res;
+      wdiff = static_cast<double>(wn);
+    } else if (pert_radius > 0.0f) {
+      if (!is_finite_f32(fallback_w_diff_norm) || fallback_w_diff_norm < 0.0f) {
+        return res;  // Fail closed: positive radius requires finite non-negative ||w_j - w_k||_2
+      }
+      wdiff = static_cast<double>(fallback_w_diff_norm);
+    }
+
+    const double m_j = (static_cast<double>(z_j) - zk_d) + r_d * wdiff;
+    if (!is_finite_f64(m_j)) return res;
+    if (compared == 0 || m_j > worst) worst = m_j;
+    ++compared;
+  }
+
+  double m_comp = -1.0e300;
+  if (has_comp_bound) {
+    if (!is_finite_f32(z_comp_upper) ||
+        !is_finite_f32(max_comp_w_norm) || max_comp_w_norm < 0.0f ||
+        !is_finite_f32(w_k_norm) || w_k_norm < 0.0f) {
+      return res;
+    }
+    const double lhs = static_cast<double>(z_comp_upper) + r_d * static_cast<double>(max_comp_w_norm);
+    const double rhs = zk_d - r_d * static_cast<double>(w_k_norm);
+    m_comp = lhs - rhs;
+    if (!is_finite_f64(lhs) || !is_finite_f64(rhs) || !is_finite_f64(m_comp)) return res;
+    res.comp_margin    = static_cast<float>(m_comp);
+    res.has_comp_bound = true;
+    if (compared == 0 || m_comp > worst) worst = m_comp;
+  } else {
+    res.comp_margin = -1.0e30f;
+  }
+
+  if (compared == 0 && !has_comp_bound) {
+    return res;  // Fail closed: no competitors and no complement bound to certify
+  }
+  if (!is_finite_f64(worst)) return res;
+
+  const float worst_f32 = static_cast<float>(worst);
+  if (!is_finite_f32(worst_f32)) return res;
+  res.cert_margin = worst_f32;
+  res.certified   = (worst < 0.0) && (worst_f32 < 0.0f) &&
+                    (!has_comp_bound || (m_comp < 0.0 && res.comp_margin < 0.0f));
+  return res;
+}
+
+// Exact Band 6 Greedy Argmax Margin Certificate (directional support-function form):
+//   Certifies max_{j != k} (sigma_O(w_j - w_k) + beta_j - beta_k) < 0
+//   and (when has_comp_bound) z_comp_upper + pert_radius * max_comp_w_norm < z_k - pert_radius * w_k_norm.
+GLIMMER_HLM_HD ArgmaxCertResult certify_shortlist_argmax_exact_support(
+    const float* sigma_diff,
+    const float* beta_diff       = nullptr,
+    int32_t      n_competitors   = 0,
+    bool         has_comp_bound  = false,
+    float        z_k             = 0.0f,
+    float        z_comp_upper    = 0.0f,
+    float        pert_radius     = 0.0f,
+    float        max_comp_w_norm = 0.0f,
+    float        w_k_norm        = 0.0f,
+    int32_t      skip_winner_idx = -1) noexcept {
+  ArgmaxCertResult res{};
+  if (n_competitors < 0 || (n_competitors > 0 && sigma_diff == nullptr)) return res;
+
+  double  worst    = -1.0e300;
+  int32_t compared = 0;
+  for (int32_t j = 0; j < n_competitors; ++j) {
+    if (j == skip_winner_idx) continue;
+    const float sj = sigma_diff[j];
+    const float bj = (beta_diff != nullptr) ? beta_diff[j] : 0.0f;
+    if (!is_finite_f32(sj) || !is_finite_f32(bj)) return res;
+    const double m_j = static_cast<double>(sj) + static_cast<double>(bj);
+    if (!is_finite_f64(m_j)) return res;
+    if (compared == 0 || m_j > worst) worst = m_j;
+    ++compared;
+  }
+
+  double m_comp = -1.0e300;
+  if (has_comp_bound) {
+    if (!is_finite_f32(z_k) || !is_finite_f32(z_comp_upper) ||
+        !is_finite_f32(pert_radius) || pert_radius < 0.0f ||
+        !is_finite_f32(max_comp_w_norm) || max_comp_w_norm < 0.0f ||
+        !is_finite_f32(w_k_norm) || w_k_norm < 0.0f) {
+      return res;
+    }
+    const double r_d = static_cast<double>(pert_radius);
+    const double lhs = static_cast<double>(z_comp_upper) + r_d * static_cast<double>(max_comp_w_norm);
+    const double rhs = static_cast<double>(z_k) - r_d * static_cast<double>(w_k_norm);
+    m_comp = lhs - rhs;
+    if (!is_finite_f64(lhs) || !is_finite_f64(rhs) || !is_finite_f64(m_comp)) return res;
+    res.comp_margin    = static_cast<float>(m_comp);
+    res.has_comp_bound = true;
+    if (compared == 0 || m_comp > worst) worst = m_comp;
+  } else {
+    res.comp_margin = -1.0e30f;
+  }
+
+  if (compared == 0 && !has_comp_bound) return res;
+  if (!is_finite_f64(worst)) return res;
+
+  const float worst_f32 = static_cast<float>(worst);
+  if (!is_finite_f32(worst_f32)) return res;
+  res.cert_margin = worst_f32;
+  res.certified   = (worst < 0.0) && (worst_f32 < 0.0f) &&
+                    (!has_comp_bound || (m_comp < 0.0 && res.comp_margin < 0.0f));
+  return res;
+}
 
 // Register-only summary POD (ZERO local arrays -> 0 B `.local` stack spill on GPU!)
 struct TierBTreeGuardSummary {
@@ -727,7 +902,8 @@ GLIMMER_HLM_HD bool tierb_row_is_uncertain(
     const float*   short_max2,
     const float*   short_lse_opt,
     uint64_t       child_oov_mask,
-    const TierBTreeGuardConfig& cfg) noexcept {
+    const TierBTreeGuardConfig& cfg,
+    const float*   row_argmax_cert_margin_opt = nullptr) noexcept {
   const int32_t wid      = short_argmax[row];
   const float   m1       = short_max1[row];
   const float   m2       = (short_max2 != nullptr) ? short_max2[row] : kNegInfVal;
@@ -735,7 +911,31 @@ GLIMMER_HLM_HD bool tierb_row_is_uncertain(
   const bool    valid_m2 = is_finite_f32(m2) && (m2 > -1.0e20f);
   const float   margin   = (valid_m1 && valid_m2) ? (cfg.max2_is_margin ? m2 : (m1 - m2)) : 0.0f;
 
-  bool uncertain = !valid_m1;
+  // OOV child and invalid/non-finite top-1 ALWAYS fail closed!
+  if (((child_oov_mask >> row) & 1ULL) != 0ULL) {
+    return true;
+  }
+  if (!valid_m1) {
+    return true;
+  }
+
+  // Band 6 Exact Greedy Argmax Margin Certificate (strictly opt-in; default OFF = 0-bit diff):
+  // When enabled, the Band 6 certificate is authoritative (FAIL-CLOSED):
+  //   - NEVER falls through to the unperturbed margin/p1 heuristic when the cert fails or is absent!
+  //   - Returns false (certain) ONLY when all row inputs are finite, row_argmax_cert_margin_opt != nullptr,
+  //     and cert_margin is finite and strictly < 0.0f (OOV & valid_m1 already cleared above).
+  if (cfg.argmax_cert_enabled) {
+    const bool m2_fin  = (short_max2 == nullptr) || is_finite_f32(m2);
+    const bool lse_fin = (short_lse_opt == nullptr) || is_finite_f32(short_lse_opt[row]);
+    if (!m2_fin || !lse_fin || !is_finite_f32(cfg.argmax_pert_radius) ||
+        cfg.argmax_pert_radius < 0.0f || row_argmax_cert_margin_opt == nullptr) {
+      return true;  // Fail closed on missing cert buffer or any non-finite input!
+    }
+    const float cm = row_argmax_cert_margin_opt[row];
+    return !(is_finite_f32(cm) && (cm < 0.0f));
+  }
+
+  bool uncertain = false;
   if (cfg.margin_thresh > 0.0f && (!valid_m2 || !(margin >= cfg.margin_thresh))) {
     uncertain = true;
   }
@@ -745,9 +945,6 @@ GLIMMER_HLM_HD bool tierb_row_is_uncertain(
                                  static_cast<double>(cfg.min_p1_active))) {
       uncertain = true;
     }
-  }
-  if (((child_oov_mask >> row) & 1ULL) != 0ULL) {
-    uncertain = true;
   }
   return uncertain;
 }
@@ -766,7 +963,8 @@ GLIMMER_HLM_HD TierBTreeGuardSummary tierb_ancestral_tree_walk_guard_inplace(
     uint64_t       child_oov_mask,      // bit m = 1 iff any child of row m is OOV from V_active
     const TierBTreeGuardConfig& cfg,
     int32_t*       out_fb_rows,         // optional [kMaxM]
-    int32_t*       out_path_rows_opt) noexcept {
+    int32_t*       out_path_rows_opt,
+    const float*   row_argmax_cert_margin_opt = nullptr) noexcept {
   TierBTreeGuardSummary sum{};
   if (M <= 0 || M > kMaxM || tree_tokens == nullptr || short_argmax == nullptr ||
       short_max1 == nullptr) {
@@ -783,7 +981,8 @@ GLIMMER_HLM_HD TierBTreeGuardSummary tierb_ancestral_tree_walk_guard_inplace(
     sum.path_len += 1;
 
     const bool uncertain = tierb_row_is_uncertain(
-        cur, short_argmax, short_max1, short_max2, short_lse_opt, child_oov_mask, cfg);
+        cur, short_argmax, short_max1, short_max2, short_lse_opt, child_oov_mask, cfg,
+        row_argmax_cert_margin_opt);
     if (uncertain) {
       if (out_fb_rows != nullptr && sum.fb_count < kMaxM) {
         out_fb_rows[sum.fb_count] = cur;
@@ -831,7 +1030,8 @@ GLIMMER_HLM_HD bool tierb_post_rescore_needs_full_fallback(
     const float*   short_lse_opt,
     uint64_t       child_oov_mask,
     uint64_t       pre_certified_mask,
-    const TierBTreeGuardConfig& cfg) noexcept {
+    const TierBTreeGuardConfig& cfg,
+    const float*   row_argmax_cert_margin_opt = nullptr) noexcept {
   if (M <= 0 || M > kMaxM || tree_tokens == nullptr || post_argmax == nullptr ||
       short_max1 == nullptr) {
     return true;
@@ -843,7 +1043,8 @@ GLIMMER_HLM_HD bool tierb_post_rescore_needs_full_fallback(
     visited |= (1ULL << cur);
     if (((pre_certified_mask >> cur) & 1ULL) == 0ULL) {
       if (tierb_row_is_uncertain(
-              cur, post_argmax, short_max1, short_max2, short_lse_opt, child_oov_mask, cfg)) {
+              cur, post_argmax, short_max1, short_max2, short_lse_opt, child_oov_mask, cfg,
+              row_argmax_cert_margin_opt)) {
         return true;
       }
     }
@@ -877,7 +1078,8 @@ inline TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
     const float*   short_max2,          // [M]
     const float*   short_lse_opt,       // optional [M] active-set logsumexp
     const uint8_t* child_oov_row_opt,   // optional [M]: 1 if any child of row m is OOV from V_active
-    const TierBTreeGuardConfig& cfg) noexcept {
+    const TierBTreeGuardConfig& cfg,
+    const float*   row_argmax_cert_margin_opt = nullptr) noexcept {
   TierBTreeGuardResult res{};
   uint64_t oov_mask = 0ULL;
   if (child_oov_row_opt != nullptr && M > 0 && M <= kMaxM) {
@@ -887,7 +1089,7 @@ inline TierBTreeGuardResult tierb_ancestral_tree_walk_guard(
   }
   const TierBTreeGuardSummary sum = tierb_ancestral_tree_walk_guard_inplace(
       M, tree_tokens, tree_parent, short_argmax, short_max1, short_max2,
-      short_lse_opt, oov_mask, cfg, res.fb_rows, res.path_rows);
+      short_lse_opt, oov_mask, cfg, res.fb_rows, res.path_rows, row_argmax_cert_margin_opt);
   res.path_len           = sum.path_len;
   res.fb_count           = sum.fb_count;
   res.need_full_fallback = (sum.need_full_fallback != 0);
@@ -1314,7 +1516,8 @@ void k_hyperlm_tierb_ancestral_guard(
     uint64_t*      __restrict__ d_cert_mask,        // [1]
     uint64_t*      __restrict__ d_oov_mask,         // [1]
     CondHandle_t                h_compacted_fb = 0,
-    CondHandle_t                h_full_fb      = 0) {
+    CondHandle_t                h_full_fb      = 0,
+    const float*   __restrict__ d_row_argmax_cert_margin_opt = nullptr) {
   __shared__ int32_t s_fb_rows[kMaxM];
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
@@ -1334,7 +1537,7 @@ void k_hyperlm_tierb_ancestral_guard(
   }
   const TierBTreeGuardSummary g = tierb_ancestral_tree_walk_guard_inplace(
       M_eff, d_tree_tokens, d_tree_parent, d_short_argmax, d_short_max1, d_short_max2,
-      d_short_lse_opt, child_oov_mask, cfg, s_fb_rows, nullptr);
+      d_short_lse_opt, child_oov_mask, cfg, s_fb_rows, nullptr, d_row_argmax_cert_margin_opt);
 
   for (int32_t m = 0; m < M_eff; ++m) {
     if (d_out_argmax != nullptr) d_out_argmax[m] = __ldg(d_short_argmax + m);
@@ -1376,14 +1579,16 @@ void k_hyperlm_tierb_post_rescore_guard(
     const uint64_t* __restrict__ d_oov_mask,
     TierBTreeGuardConfig        cfg,
     int32_t*       __restrict__ d_run_full_flag,
-    CondHandle_t                h_full_fb = 0) {
+    CondHandle_t                h_full_fb = 0,
+    const float*   __restrict__ d_row_argmax_cert_margin_opt = nullptr) {
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
   const int32_t  M_eff     = (M > 0 && M <= kMaxM) ? M : 0;
   const uint64_t cert_mask = (d_cert_mask != nullptr) ? *d_cert_mask : 0ULL;
   const uint64_t oov_mask  = (d_oov_mask  != nullptr) ? *d_oov_mask  : 0ULL;
   const bool escalate = tierb_post_rescore_needs_full_fallback(
       M_eff, d_tree_tokens, d_tree_parent, d_out_argmax,
-      d_short_max1, d_short_max2, d_short_lse_opt, oov_mask, cert_mask, cfg);
+      d_short_max1, d_short_max2, d_short_lse_opt, oov_mask, cert_mask, cfg,
+      d_row_argmax_cert_margin_opt);
   if (escalate) {
     if (d_run_full_flag != nullptr) *d_run_full_flag = 1;
 #if GLIMMER_LM0KL_HAS_COND_GRAPH
@@ -1650,7 +1855,8 @@ struct HyperLmHeadWorkspace {
       cudaGraph_t          cond_root_graph_opt,
       cudaStream_t         cond_cap_stream,
       CompactedFbFn&&      compacted_fb_fn,
-      FullFbFn&&           full_fb_fn) const {
+      FullFbFn&&           full_fb_fn,
+      const float*         d_row_argmax_cert_margin_opt = nullptr) const {
     if (!initialized || M <= 0 || M > kMaxM || d_x_bf16 == nullptr || d_out_argmax == nullptr) {
       return cudaErrorInvalidValue;
     }
@@ -1686,7 +1892,7 @@ struct HyperLmHeadWorkspace {
                 M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,
                 d_short_argmax, d_short_max1, d_short_max2, d_short_lse_opt,
                 cfg, d_out_argmax, d_out_maxval, d_fb_rows, d_fb_count, d_fb_run_full,
-                d_fb_cert_mask, d_fb_oov_mask, h_comp, h_full);
+                d_fb_cert_mask, d_fb_oov_mask, h_comp, h_full, d_row_argmax_cert_margin_opt);
             ce = cudaGetLastError();
             if (ce == cudaSuccess) {
               ce = glimmer_lmhead_0kl::detail::inject_cond_if_node(stream, cond_cap_stream, h_comp, [&](cudaStream_t cs) {
@@ -1700,7 +1906,8 @@ struct HyperLmHeadWorkspace {
                 cuda_detail::k_hyperlm_tierb_post_rescore_guard<<<1u, 32u, 0, cs>>>(
                     M, d_tree_tokens, d_tree_parent, d_out_argmax,
                     d_short_max1, d_short_max2, d_short_lse_opt,
-                    d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, h_full);
+                    d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, h_full,
+                    d_row_argmax_cert_margin_opt);
               });
             }
             if (ce == cudaSuccess) {
@@ -1725,7 +1932,7 @@ struct HyperLmHeadWorkspace {
         M, d_tree_tokens, d_tree_parent, d_full_to_short, V_full,
         d_short_argmax, d_short_max1, d_short_max2, d_short_lse_opt,
         cfg, d_out_argmax, d_out_maxval, d_fb_rows, d_fb_count, d_fb_run_full,
-        d_fb_cert_mask, d_fb_oov_mask, 0, 0);
+        d_fb_cert_mask, d_fb_oov_mask, 0, 0, d_row_argmax_cert_margin_opt);
     cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) return ce;
     cuda_detail::k_hyperlm_tierb_pack_meta_pair<<<1u, 32u, 0, stream>>>(
@@ -1752,7 +1959,7 @@ struct HyperLmHeadWorkspace {
       cuda_detail::k_hyperlm_tierb_post_rescore_guard<<<1u, 32u, 0, stream>>>(
           M, d_tree_tokens, d_tree_parent, d_out_argmax,
           d_short_max1, d_short_max2, d_short_lse_opt,
-          d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, 0);
+          d_fb_cert_mask, d_fb_oov_mask, cfg, d_fb_run_full, 0, d_row_argmax_cert_margin_opt);
       if ((ce = cudaGetLastError()) != cudaSuccess) return ce;
       if ((ce = cudaMemcpyAsync(&h_fb_meta_pinned[1], d_fb_run_full, sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream)) != cudaSuccess) return ce;

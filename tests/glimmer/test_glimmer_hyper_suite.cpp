@@ -1483,6 +1483,236 @@ void test_qsa4m_ir_coherence_and_pr_topk() {
   }
 }
 
+// =============================================================================
+// Test 9: Band 6 Exact Greedy Argmax Margin Certificate Gate in Glimmer Tier B
+// =============================================================================
+void test_glimmer_tierb_argmax_margin_cert() {
+  using namespace glimmer_hyperlmhead;
+
+  // 9a. Default-OFF + Dual-Port :8085 Lossless Firewall + Range Clamping
+  unsetenv("STRATA_HYPERLMHEAD_ARGMAX_CERT");
+  unsetenv("STRATA_HYPERLMHEAD_PERT_RADIUS");
+  {
+    const auto def = TierBTreeGuardConfig::defaults();
+    TEST_CHECK(!def.argmax_cert_enabled);
+    TEST_CHECK(std::fabs(def.argmax_pert_radius - 0.0f) < 1e-6f);
+
+    const auto env_def = TierBTreeGuardConfig::from_env(/*allow_lossy_8086=*/true);
+    TEST_CHECK(!env_def.argmax_cert_enabled);
+    TEST_CHECK(std::fabs(env_def.argmax_pert_radius - 0.0f) < 1e-6f);
+  }
+  setenv("STRATA_HYPERLMHEAD_ARGMAX_CERT", "1", 1);
+  setenv("STRATA_HYPERLMHEAD_PERT_RADIUS", "0.15", 1);
+  {
+    // :8085 Lossless MUST remain strictly OFF even when env vars are set!
+    const auto cfg_8085 = TierBTreeGuardConfig::from_env(/*allow_lossy_8086=*/false);
+    TEST_CHECK(!cfg_8085.argmax_cert_enabled);
+    TEST_CHECK(std::fabs(cfg_8085.argmax_pert_radius - 0.0f) < 1e-6f);
+
+    // :8086 Superluminal parses cleanly
+    const auto cfg_8086 = TierBTreeGuardConfig::from_env(/*allow_lossy_8086=*/true);
+    TEST_CHECK(cfg_8086.argmax_cert_enabled);
+    TEST_CHECK(std::fabs(cfg_8086.argmax_pert_radius - 0.15f) < 1e-6f);
+  }
+  setenv("STRATA_HYPERLMHEAD_PERT_RADIUS", "50.0", 1);
+  TEST_CHECK(std::fabs(TierBTreeGuardConfig::from_env(true).argmax_pert_radius - 10.0f) < 1e-6f);
+  setenv("STRATA_HYPERLMHEAD_PERT_RADIUS", "-5.0", 1);
+  TEST_CHECK(std::fabs(TierBTreeGuardConfig::from_env(true).argmax_pert_radius - 0.0f) < 1e-6f);
+  unsetenv("STRATA_HYPERLMHEAD_ARGMAX_CERT");
+  unsetenv("STRATA_HYPERLMHEAD_PERT_RADIUS");
+
+  // 9b. Direct exact argmax certificate math (shortlist + complement + support + fail-closed)
+  const float comp_logits[3]  = {9.65f, 9.20f, 8.50f};
+  const float w_diff_norms[3] = {1.50f, 2.00f, 3.00f};
+  // z_k=10.0, pert_radius=0.10:
+  //   shortlist: max(-0.35+0.15, -0.80+0.20, -1.50+0.30) = -0.20 < 0
+  //   complement: (9.20 + 0.10*2.0) - (10.0 - 0.10*1.5) = 9.40 - 9.85 = -0.45 < 0
+  const auto c_ok = certify_shortlist_argmax_exact(
+      10.0f, comp_logits, 3, w_diff_norms, 0.10f,
+      /*has_comp_bound=*/true, /*z_comp_upper=*/9.20f, /*max_comp_w_norm=*/2.0f, /*w_k_norm=*/1.5f);
+  TEST_CHECK(c_ok.certified);
+  TEST_CHECK(c_ok.has_comp_bound);
+  TEST_CHECK(std::fabs(c_ok.cert_margin - (-0.20f)) < 1e-5f);
+  TEST_CHECK(std::fabs(c_ok.comp_margin - (-0.45f)) < 1e-5f);
+
+  // Shortlist-only cert (`has_comp_bound=false`) explicitly sets has_comp_bound == false
+  const auto c_short_only = certify_shortlist_argmax_exact(
+      10.0f, comp_logits, 3, w_diff_norms, 0.10f, /*has_comp_bound=*/false);
+  TEST_CHECK(c_short_only.certified);
+  TEST_CHECK(!c_short_only.has_comp_bound);
+
+  // Fails when shortlist margin flips positive under larger pert_radius
+  const auto c_bad_short = certify_shortlist_argmax_exact(
+      10.0f, comp_logits, 3, w_diff_norms, 0.30f, true, 8.0f, 1.0f, 1.0f);
+  TEST_CHECK(!c_bad_short.certified);
+  TEST_CHECK(c_bad_short.cert_margin > 0.0f);
+
+  // Fails when complement upper bound exceeds perturbed winner lower bound
+  const auto c_bad_comp = certify_shortlist_argmax_exact(
+      10.0f, comp_logits, 3, w_diff_norms, 0.10f, true, 9.70f, 2.0f, 1.5f);
+  TEST_CHECK(!c_bad_comp.certified);
+  TEST_CHECK(c_bad_comp.comp_margin > 0.0f);
+
+  // Exact zero tie (dyadic binary32: 9.75 - 10.0 + 0.125 * 2.0 == 0.0) -> MUST NOT certify!
+  const float tie_logit[1] = {9.75f};
+  const float tie_norm[1]  = {2.00f};
+  const auto c_tie = certify_shortlist_argmax_exact(10.0f, tie_logit, 1, tie_norm, 0.125f);
+  TEST_CHECK(!c_tie.certified);
+  TEST_CHECK(std::fabs(c_tie.cert_margin) < 1e-7f);
+
+  // Directional support form + NaN/Inf fail-closed checks
+  const float sig[2]  = {-0.45f, -0.80f};
+  const float beta[2] = { 0.10f,  0.20f};
+  const auto s_ok = certify_shortlist_argmax_exact_support(
+      sig, beta, 2, true, 10.0f, 9.20f, 0.10f, 2.0f, 1.5f);
+  TEST_CHECK(s_ok.certified);
+  TEST_CHECK(std::fabs(s_ok.cert_margin - (-0.35f)) < 1e-5f);
+
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float bad_comp[1] = {qnan};
+  const float neg_norm[1] = {-0.5f};
+  TEST_CHECK(!certify_shortlist_argmax_exact(qnan, comp_logits, 3, w_diff_norms, 0.10f).certified);
+  TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, bad_comp, 1, w_diff_norms, 0.10f).certified);
+  TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, comp_logits, 1, neg_norm, 0.10f).certified);
+  TEST_CHECK(!certify_shortlist_argmax_exact(10.0f, comp_logits, 3, nullptr, 0.10f).certified);
+  TEST_CHECK(!certify_shortlist_argmax_exact_support(bad_comp, nullptr, 1).certified);
+
+  // 9c. Tier B Ancestral Tree-Walk Guard wiring (default OFF parity, cert pass, OOV/NaN fail-closed)
+  constexpr int32_t M = 6;
+  const int32_t t_tok[M] = {100, 101, 102, 103, 501, 502};
+  const int32_t t_par[M] = { -1,   0,   1,   2,   1,   1};
+  // Accepted spine 0 -> 1 -> 2 -> 3 (bonus stop at 3); siblings 4 & 5 off-path
+  int32_t short_am[M]  = {101, 102, 103, 999, 888, 777};
+  float   short_m1[M]  = {10.0f, 10.0f, 10.0f, 12.0f, 10.0f, 10.0f};
+  float   short_m2[M]  = { 9.75f, 9.80f, 6.0f,  8.0f,  9.85f, 9.85f};  // rows 0 & 1 have tight margin < 0.50!
+  float   short_lse[M] = {13.0f, 12.8f, 10.1f, 12.1f, 13.0f, 13.0f};   // rows 0 & 1 also have low p1 < 0.15!
+  uint8_t child_oov[M] = {0u, 0u, 0u, 0u, 0u, 0u};
+  float   cert_m[M]    = {c_ok.cert_margin, s_ok.cert_margin, -2.0f, -2.0f, c_ok.cert_margin, 0.25f};
+
+  TierBTreeGuardConfig cfg_off = TierBTreeGuardConfig::defaults();
+  cfg_off.margin_thresh       = 0.50f;
+  cfg_off.min_p1_active       = 0.15f;
+  cfg_off.max_compacted_fb    = 2;
+  cfg_off.argmax_cert_enabled = false;
+  cfg_off.argmax_pert_radius  = 0.10f;
+
+  TierBTreeGuardConfig cfg_on = cfg_off;
+  cfg_on.argmax_cert_enabled  = true;
+
+  // Default OFF: exact 0-bit parity with baseline (ignores cert_m -> rows 0 & 1 fall back!)
+  const auto g_off = tierb_ancestral_tree_walk_guard(
+      M, t_tok, t_par, short_am, short_m1, short_m2, short_lse, child_oov, cfg_off, cert_m);
+  TEST_CHECK(g_off.path_len == 4);
+  TEST_CHECK(g_off.fb_count == 2);
+  TEST_CHECK(g_off.fb_rows[0] == 0 && g_off.fb_rows[1] == 1);
+
+  // Cert ON: rows 0 & 1 carry negative cert_m -> skip heuristic margin/p1 fallback -> fb_count == 0!
+  const auto g_on = tierb_ancestral_tree_walk_guard(
+      M, t_tok, t_par, short_am, short_m1, short_m2, short_lse, child_oov, cfg_on, cert_m);
+  TEST_CHECK(g_on.path_len == 4);
+  TEST_CHECK(g_on.fb_count == 0);
+  TEST_CHECK(!g_on.need_full_fallback);
+
+  // OOV child STILL fails closed even when cert_m is strictly negative!
+  {
+    uint8_t oov_row1[M] = {0u, 1u, 0u, 0u, 0u, 0u};
+    const auto g_oov = tierb_ancestral_tree_walk_guard(
+        M, t_tok, t_par, short_am, short_m1, short_m2, short_lse, oov_row1, cfg_on, cert_m);
+    TEST_CHECK(g_oov.fb_count == 1 && g_oov.fb_rows[0] == 1);
+  }
+
+  // Non-finite inputs (NaN cert_m, NaN lse, NaN max2, NaN max1) STILL fail closed!
+  {
+    float cert_nan[M] = {c_ok.cert_margin, qnan, -2.0f, -2.0f, c_ok.cert_margin, 0.25f};
+    const auto g_cnan = tierb_ancestral_tree_walk_guard(
+        M, t_tok, t_par, short_am, short_m1, short_m2, short_lse, child_oov, cfg_on, cert_nan);
+    TEST_CHECK(g_cnan.fb_count == 1 && g_cnan.fb_rows[0] == 1);
+
+    float lse_nan[M] = {13.0f, qnan, 10.1f, 12.1f, 13.0f, 13.0f};
+    const auto g_lnan = tierb_ancestral_tree_walk_guard(
+        M, t_tok, t_par, short_am, short_m1, short_m2, lse_nan, child_oov, cfg_on, cert_m);
+    TEST_CHECK(g_lnan.fb_count == 1 && g_lnan.fb_rows[0] == 1);
+
+    float m2_nan[M] = {9.75f, qnan, 6.0f, 8.0f, 9.85f, 9.85f};
+    const auto g_m2nan = tierb_ancestral_tree_walk_guard(
+        M, t_tok, t_par, short_am, short_m1, m2_nan, short_lse, child_oov, cfg_on, cert_m);
+    TEST_CHECK(g_m2nan.fb_count == 1 && g_m2nan.fb_rows[0] == 1);
+
+    float m1_nan[M] = {qnan, 10.0f, 10.0f, 12.0f, 10.0f, 10.0f};
+    const auto g_m1nan = tierb_ancestral_tree_walk_guard(
+        M, t_tok, t_par, short_am, m1_nan, short_m2, short_lse, child_oov, cfg_on, cert_m);
+    TEST_CHECK(g_m1nan.fb_count == 1 && g_m1nan.fb_rows[0] == 0);
+  }
+
+  // Post-rescore ancestral verification with Band 6 cert:
+  //   - Switching row 1 onto sibling 4 (tight margin/p1, cert_m < 0): NO escalation with cert ON,
+  //     DOES escalate with cert OFF!
+  //   - Switching row 1 onto sibling 5 (cert_m = +0.25 >= 0): MUST escalate even with cert ON!
+  {
+    int32_t post_am_sib4[M] = {101, 501, 103, 999, 888, 777};
+    int32_t post_am_sib5[M] = {101, 502, 103, 999, 888, 777};
+    TEST_CHECK( tierb_post_rescore_needs_full_fallback(
+        M, t_tok, t_par, post_am_sib4, short_m1, short_m2, short_lse, 0ULL, g_on.certified_mask, cfg_off, cert_m));
+    TEST_CHECK(!tierb_post_rescore_needs_full_fallback(
+        M, t_tok, t_par, post_am_sib4, short_m1, short_m2, short_lse, 0ULL, g_on.certified_mask, cfg_on,  cert_m));
+    TEST_CHECK( tierb_post_rescore_needs_full_fallback(
+        M, t_tok, t_par, post_am_sib5, short_m1, short_m2, short_lse, 0ULL, g_on.certified_mask, cfg_on,  cert_m));
+  }
+
+  // [P0-2 Regression] Failed OR missing Band 6 cert MUST NEVER be overruled by comfortable
+  // unperturbed heuristic margins (m1=10.0, m2=9.4 [margin=0.60>=0.50], lse=10.2 [p1=0.819>=0.15])!
+  {
+    const int32_t p0_tok[1] = {100};
+    const int32_t p0_par[1] = {-1};
+    const int32_t p0_am[1]  = {999};
+    const float   p0_m1[1]  = {10.0f};
+    const float   p0_m2[1]  = { 9.4f};  // unperturbed margin 0.60 >= 0.50
+    const float   p0_lse[1] = {10.2f};  // unperturbed p1 = exp(-0.2) ~ 0.819 >= 0.15
+    const uint8_t p0_oov[1] = {0u};
+
+    // (a) Failed cert_margin = +0.85f -> MUST return uncertain=true / fb_count==1 under cfg_on!
+    const float fail_cm[1] = {0.85f};
+    TEST_CHECK(!tierb_row_is_uncertain(0, p0_am, p0_m1, p0_m2, p0_lse, 0ULL, cfg_off, fail_cm));
+    TEST_CHECK( tierb_row_is_uncertain(0, p0_am, p0_m1, p0_m2, p0_lse, 0ULL, cfg_on,  fail_cm));
+    const auto g_fail_cm = tierb_ancestral_tree_walk_guard(
+        1, p0_tok, p0_par, p0_am, p0_m1, p0_m2, p0_lse, p0_oov, cfg_on, fail_cm);
+    TEST_CHECK(g_fail_cm.fb_count == 1 && g_fail_cm.fb_rows[0] == 0);
+
+    // (b) Complement failure (`z_comp_upper = 12.0 > max1`) -> cert_margin >= 2.0 -> MUST fail closed!
+    const auto c_comp_bad = certify_shortlist_argmax_exact(
+        10.0f, p0_m2, 1, w_diff_norms, 0.10f,
+        /*has_comp_bound=*/true, /*z_comp_upper=*/12.0f, /*max_comp_w_norm=*/1.0f, /*w_k_norm=*/1.0f);
+    TEST_CHECK(!c_comp_bad.certified && c_comp_bad.has_comp_bound && c_comp_bad.cert_margin > 0.0f);
+    const float comp_fail_cm[1] = {c_comp_bad.cert_margin};
+    TEST_CHECK(tierb_row_is_uncertain(0, p0_am, p0_m1, p0_m2, p0_lse, 0ULL, cfg_on, comp_fail_cm));
+    const auto g_fail_comp = tierb_ancestral_tree_walk_guard(
+        1, p0_tok, p0_par, p0_am, p0_m1, p0_m2, p0_lse, p0_oov, cfg_on, comp_fail_cm);
+    TEST_CHECK(g_fail_comp.fb_count == 1 && g_fail_comp.fb_rows[0] == 0);
+
+    // (c) Missing cert buffer (`row_argmax_cert_margin_opt == nullptr`) under cfg_on -> MUST fail closed!
+    TEST_CHECK(tierb_row_is_uncertain(0, p0_am, p0_m1, p0_m2, p0_lse, 0ULL, cfg_on, nullptr));
+    const auto g_null_cm = tierb_ancestral_tree_walk_guard(
+        1, p0_tok, p0_par, p0_am, p0_m1, p0_m2, p0_lse, p0_oov, cfg_on, nullptr);
+    TEST_CHECK(g_null_cm.fb_count == 1 && g_null_cm.fb_rows[0] == 0);
+
+    // (d) Post-rescore escalation onto a newly-accepted row with heuristic-OK logits + failed cert -> MUST escalate!
+    const int32_t pr_tok[2] = {100, 200};
+    const int32_t pr_par[2] = {-1, 0};
+    const int32_t pr_am[2]  = {200, 999};
+    const float   pr_m1[2]  = {12.0f, 10.0f};
+    const float   pr_m2[2]  = { 8.0f,  9.4f};
+    const float   pr_lse[2] = {12.1f, 10.2f};
+    const float   pr_cm[2]  = {-2.0f,  0.85f};
+    const uint64_t pre_cert_row0_only = 1ULL;
+    TEST_CHECK(!tierb_post_rescore_needs_full_fallback(
+        2, pr_tok, pr_par, pr_am, pr_m1, pr_m2, pr_lse, 0ULL, pre_cert_row0_only, cfg_off, pr_cm));
+    TEST_CHECK( tierb_post_rescore_needs_full_fallback(
+        2, pr_tok, pr_par, pr_am, pr_m1, pr_m2, pr_lse, 0ULL, pre_cert_row0_only, cfg_on,  pr_cm));
+    TEST_CHECK( tierb_post_rescore_needs_full_fallback(
+        2, pr_tok, pr_par, pr_am, pr_m1, pr_m2, pr_lse, 0ULL, pre_cert_row0_only, cfg_on,  nullptr));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1494,6 +1724,7 @@ int main() {
   test_hyperprefill_multiq32_and_qsa4m();
   test_second_pass_audit_hardening();
   test_qsa4m_ir_coherence_and_pr_topk();
+  test_glimmer_tierb_argmax_margin_cert();
 
   std::printf("[test_glimmer_hyper_suite] checks=%d failed=%d\n", g_tests_run, g_tests_failed);
   return (g_tests_failed == 0) ? 0 : 1;

@@ -1117,6 +1117,7 @@ void k_sdl_hist_append_step_batch(
 #else
     constexpr bool mtp_fused_w3_qkv = false;
     constexpr bool mtp_fused_w3_kv  = false;
+    (void)mtp_fused_w3_kv;
 #endif
     if (mtp_fused_qkv) {
       dispatch_multi_nvfp4_f16in_cuda(

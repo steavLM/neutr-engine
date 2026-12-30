@@ -38,6 +38,9 @@ pub const DEFAULT_MIN_SEG: usize = 64;
 pub const DEFAULT_MAX_SEG: usize = 1024;
 pub const MAX_SEG_LIMIT: usize = 65_536;
 pub const DEFAULT_Z_CUT: f32 = 1.5;
+pub const DEFAULT_SNAP_RADIUS: usize = 0;
+pub const MAX_SNAP_RADIUS: usize = 64;
+pub const SNAP_HYSTERESIS: f64 = 1.0e-4;
 pub const MIN_WELFORD_OBS: u64 = 4;
 pub const COSINE_EPS: f64 = 1.0e-8;
 /// Tiny floor on `sigma_{t-1}` preventing floating-point ULP rounding noise from
@@ -52,6 +55,7 @@ pub const IrBoundaryError = error{
     InvalidMinSeg,
     InvalidMaxSeg,
     InvalidZCut,
+    InvalidSnapRadius,
     OutOfMemory,
 };
 
@@ -68,6 +72,8 @@ pub const IrBoundaryConfig = struct {
     max_seg: usize = DEFAULT_MAX_SEG,
     /// Z-score drop threshold `z_c` below running mean `mu_{t-1}`.
     z_cut: f32 = DEFAULT_Z_CUT,
+    /// Band 2 local cosine minimum snap radius (`0..=64`; default `0` = 100% 0-bit legacy parity).
+    snap_radius: usize = DEFAULT_SNAP_RADIUS,
 
     pub fn validate(self: IrBoundaryConfig) IrBoundaryError!IrBoundaryConfig {
         if (self.dim == 0 or self.dim > MAX_IR_DIM) return error.InvalidIrDim;
@@ -75,6 +81,7 @@ pub const IrBoundaryConfig = struct {
         if (self.min_seg == 0 or self.min_seg > MAX_SEG_LIMIT) return error.InvalidMinSeg;
         if (self.max_seg < self.min_seg or self.max_seg > MAX_SEG_LIMIT) return error.InvalidMaxSeg;
         if (!std.math.isFinite(self.z_cut) or self.z_cut <= 0.0) return error.InvalidZCut;
+        if (self.snap_radius > MAX_SNAP_RADIUS) return error.InvalidSnapRadius;
         return self;
     }
 };
@@ -85,20 +92,23 @@ pub const IrBoundaryConfig = struct {
 ///   - `STRATA_ORB1_IR_CUT_MIN_SEG` (int, default `64`, clamped `[1, 65536]`)
 ///   - `STRATA_ORB1_IR_CUT_MAX_SEG` (int, default `1024`, clamped `[min_seg, 65536]`)
 ///   - `STRATA_ORB1_IR_CUT_Z`       (float, default `1.5`, clamped `[0.1, 10.0]`)
+///   - `STRATA_ORB1_IR_CUT_SNAP_R`  (int, default `0`, clamped `[0, 64]`)
 ///
 /// Strictly `:8086`-only: when `is_lossy_tier == false` (`:8085` lossless), ALWAYS
-/// returns `.{ .enabled = false }` regardless of environment variables!
+/// returns `.{ .enabled = false, .snap_radius = 0 }` regardless of environment variables!
 pub fn configFromEnv(is_lossy_tier: bool) IrBoundaryConfig {
-    if (!is_lossy_tier) return .{ .enabled = false };
+    if (!is_lossy_tier) return .{ .enabled = false, .snap_radius = 0 };
     const enabled = http_common.envBool("STRATA_ORB1_IR_CUT", false);
     const raw_w = http_common.envI32("STRATA_ORB1_IR_CUT_W", @intCast(DEFAULT_WINDOW_W));
     const raw_min = http_common.envI32("STRATA_ORB1_IR_CUT_MIN_SEG", @intCast(DEFAULT_MIN_SEG));
     const raw_max = http_common.envI32("STRATA_ORB1_IR_CUT_MAX_SEG", @intCast(DEFAULT_MAX_SEG));
     const raw_z = http_common.envF32("STRATA_ORB1_IR_CUT_Z", DEFAULT_Z_CUT);
-    return sanitizeConfig(is_lossy_tier, enabled, raw_w, raw_min, raw_max, raw_z);
+    const raw_snap_r = http_common.envI32("STRATA_ORB1_IR_CUT_SNAP_R", @intCast(DEFAULT_SNAP_RADIUS));
+    return sanitizeConfigWithSnap(is_lossy_tier, enabled, raw_w, raw_min, raw_max, raw_z, raw_snap_r);
 }
 
 /// Pure deterministic config sanitizer (unit-testable without mutating process env).
+/// Backward-compatible 6-argument signature defaulting `snap_radius = 0`.
 pub fn sanitizeConfig(
     is_lossy_tier: bool,
     enabled: bool,
@@ -107,7 +117,28 @@ pub fn sanitizeConfig(
     raw_max_seg: i32,
     raw_z: f32,
 ) IrBoundaryConfig {
-    if (!is_lossy_tier) return .{ .enabled = false };
+    return sanitizeConfigWithSnap(
+        is_lossy_tier,
+        enabled,
+        raw_w,
+        raw_min_seg,
+        raw_max_seg,
+        raw_z,
+        @intCast(DEFAULT_SNAP_RADIUS),
+    );
+}
+
+/// Pure deterministic config sanitizer including Band 2 local cosine minimum `snap_radius`.
+pub fn sanitizeConfigWithSnap(
+    is_lossy_tier: bool,
+    enabled: bool,
+    raw_w: i32,
+    raw_min_seg: i32,
+    raw_max_seg: i32,
+    raw_z: f32,
+    raw_snap_r: i32,
+) IrBoundaryConfig {
+    if (!is_lossy_tier) return .{ .enabled = false, .snap_radius = 0 };
     const w: usize = @intCast(std.math.clamp(raw_w, 1, @as(i32, @intCast(MAX_WINDOW_W))));
     const min_seg: usize = @intCast(std.math.clamp(raw_min_seg, 1, @as(i32, @intCast(MAX_SEG_LIMIT))));
     const max_seg: usize = @intCast(std.math.clamp(raw_max_seg, @as(i32, @intCast(min_seg)), @as(i32, @intCast(MAX_SEG_LIMIT))));
@@ -115,6 +146,7 @@ pub fn sanitizeConfig(
         std.math.clamp(raw_z, 0.1, 10.0)
     else
         DEFAULT_Z_CUT;
+    const snap_r: usize = @intCast(std.math.clamp(raw_snap_r, 0, @as(i32, @intCast(MAX_SNAP_RADIUS))));
     return .{
         .enabled = enabled,
         .dim = DEFAULT_FALLBACK_DIM,
@@ -122,6 +154,7 @@ pub fn sanitizeConfig(
         .min_seg = min_seg,
         .max_seg = max_seg,
         .z_cut = z_cut,
+        .snap_radius = snap_r,
     };
 }
 
@@ -466,6 +499,309 @@ pub const IrBoundaryDetector = struct {
     }
 };
 
+/// Finite-safe cosine similarity between two equal-length f64 window sum vectors.
+fn cosineFromSums(a: []const f64, b: []const f64) ?f64 {
+    if (a.len == 0 or a.len != b.len) return null;
+    var dot: f64 = 0.0;
+    var na_sq: f64 = 0.0;
+    var nb_sq: f64 = 0.0;
+    for (a, b) |av, bv| {
+        dot += av * bv;
+        na_sq += av * av;
+        nb_sq += bv * bv;
+    }
+    if (!(na_sq > 1.0e-16 and nb_sq > 1.0e-16 and
+        std.math.isFinite(dot) and std.math.isFinite(na_sq) and std.math.isFinite(nb_sq)))
+    {
+        return null;
+    }
+    const denom = @sqrt(na_sq) * @sqrt(nb_sq) + COSINE_EPS;
+    const rho = std.math.clamp(dot / denom, -1.0, 1.0);
+    return if (std.math.isFinite(rho)) rho else null;
+}
+
+inline fn absDiffUsize(a: usize, b: usize) usize {
+    return if (a >= b) a - b else b - a;
+}
+
+/// Evaluates exact Band 2 centered window cosine `rho_bar(c) = cos(sum[c-w..c), sum[c..c+w))`
+/// on an IR-key slice (clamping window edges to `[0, keys.len)`). Fail-closed (returns `null`)
+/// on empty windows, zero norms, dimension mismatches, or non-finite values.
+pub fn windowCosineIrKeys(keys: []const []const f32, cut_idx: usize, w: usize) ?f64 {
+    if (w == 0 or keys.len < 2 or cut_idx == 0 or cut_idx >= keys.len) return null;
+    const l_start = cut_idx -| w;
+    const r_end = @min(keys.len, cut_idx + w);
+    const d = keys[l_start].len;
+    if (d == 0 or d > MAX_IR_DIM) return null;
+
+    var sum_l: [MAX_IR_DIM]f64 = [_]f64{0.0} ** MAX_IR_DIM;
+    var sum_r: [MAX_IR_DIM]f64 = [_]f64{0.0} ** MAX_IR_DIM;
+    for (l_start..cut_idx) |idx| {
+        const vec = keys[idx];
+        if (vec.len != d) return null;
+        for (0..d) |i| {
+            if (!std.math.isFinite(vec[i])) return null;
+            sum_l[i] += @as(f64, vec[i]);
+        }
+    }
+    for (cut_idx..r_end) |idx| {
+        const vec = keys[idx];
+        if (vec.len != d) return null;
+        for (0..d) |i| {
+            if (!std.math.isFinite(vec[i])) return null;
+            sum_r[i] += @as(f64, vec[i]);
+        }
+    }
+    return cosineFromSums(sum_l[0..d], sum_r[0..d]);
+}
+
+/// Evaluates exact Band 2 centered window cosine over Rademacher-projected token IDs.
+pub fn windowCosineTokens(tokens: []const i32, dim: usize, cut_idx: usize, w: usize) ?f64 {
+    if (w == 0 or dim == 0 or dim > MAX_IR_DIM or tokens.len < 2 or cut_idx == 0 or cut_idx >= tokens.len) {
+        return null;
+    }
+    const l_start = cut_idx -| w;
+    const r_end = @min(tokens.len, cut_idx + w);
+    var sum_l: [MAX_IR_DIM]f64 = [_]f64{0.0} ** MAX_IR_DIM;
+    var sum_r: [MAX_IR_DIM]f64 = [_]f64{0.0} ** MAX_IR_DIM;
+    var proj: [MAX_IR_DIM]f32 = undefined;
+    for (l_start..cut_idx) |idx| {
+        projectTokenIdRademacher(tokens[idx], proj[0..dim]);
+        for (0..dim) |i| sum_l[i] += @as(f64, proj[i]);
+    }
+    for (cut_idx..r_end) |idx| {
+        projectTokenIdRademacher(tokens[idx], proj[0..dim]);
+        for (0..dim) |i| sum_r[i] += @as(f64, proj[i]);
+    }
+    return cosineFromSums(sum_l[0..dim], sum_r[0..dim]);
+}
+
+/// Evaluates exact Band 2 centered window cosine over Rademacher-projected lexical unit hashes.
+pub fn windowCosineUnitHashes(hashes: []const u64, dim: usize, cut_idx: usize, w: usize) ?f64 {
+    if (w == 0 or dim == 0 or dim > MAX_IR_DIM or hashes.len < 2 or cut_idx == 0 or cut_idx >= hashes.len) {
+        return null;
+    }
+    const l_start = cut_idx -| w;
+    const r_end = @min(hashes.len, cut_idx + w);
+    var sum_l: [MAX_IR_DIM]f64 = [_]f64{0.0} ** MAX_IR_DIM;
+    var sum_r: [MAX_IR_DIM]f64 = [_]f64{0.0} ** MAX_IR_DIM;
+    var proj: [MAX_IR_DIM]f32 = undefined;
+    for (l_start..cut_idx) |idx| {
+        projectHashRademacher(hashes[idx], proj[0..dim]);
+        for (0..dim) |i| sum_l[i] += @as(f64, proj[i]);
+    }
+    for (cut_idx..r_end) |idx| {
+        projectHashRademacher(hashes[idx], proj[0..dim]);
+        for (0..dim) |i| sum_r[i] += @as(f64, proj[i]);
+    }
+    return cosineFromSums(sum_l[0..dim], sum_r[0..dim]);
+}
+
+fn refineBoundaryCutCore(
+    stream_len: usize,
+    cut_idx: usize,
+    min_bound: usize,
+    max_bound: usize,
+    w: usize,
+    snap_radius: usize,
+    ctx: anytype,
+    comptime evalRho: fn (@TypeOf(ctx), usize, usize) ?f64,
+) usize {
+    if (snap_radius == 0 or w == 0 or stream_len < 2 or cut_idx == 0 or cut_idx >= stream_len) {
+        return cut_idx;
+    }
+    // When stream_len >= 2*w, require symmetric full-width windows [c-w, c) vs [c, c+w)
+    // by clamping cut_idx and candidates to [w, stream_len - w] (matches C++ host refiner
+    // and prevents asymmetric short-tail windows from biasing the local minimum).
+    const sym_lo: usize = if (stream_len >= 2 * w) w else 1;
+    const sym_hi: usize = if (stream_len >= 2 * w) (stream_len - w) else (stream_len - 1);
+    if (cut_idx < sym_lo or cut_idx > sym_hi) return cut_idx;
+
+    const lo_bound = @max(sym_lo, min_bound);
+    const hi_bound = @min(sym_hi, max_bound);
+    if (lo_bound > hi_bound or cut_idx < lo_bound or cut_idx > hi_bound) return cut_idx;
+
+    const eff_r = @min(snap_radius, MAX_SNAP_RADIUS);
+    const c_lo = @max(lo_bound, cut_idx -| eff_r);
+    const c_hi = @min(hi_bound, cut_idx +| eff_r);
+    if (c_lo > c_hi) return cut_idx;
+
+    const rho_x = evalRho(ctx, cut_idx, w) orelse return cut_idx;
+    var best_c: usize = cut_idx;
+    var best_rho: f64 = rho_x;
+
+    var c: usize = c_lo;
+    while (c <= c_hi) : (c += 1) {
+        const rho_c = evalRho(ctx, c, w) orelse continue;
+        if (rho_c < best_rho or
+            (rho_c == best_rho and absDiffUsize(c, cut_idx) < absDiffUsize(best_c, cut_idx)))
+        {
+            best_rho = rho_c;
+            best_c = c;
+        }
+    }
+
+    if (best_rho + SNAP_HYSTERESIS < rho_x) {
+        return best_c;
+    }
+    return cut_idx;
+}
+
+/// Band 2 local cosine minimum boundary snap for IR-key streams:
+/// Evaluates `rho_bar(c) = cos(K_{c-w:c}, K_{c:c+w})` for `c` in
+/// `[max(min_bound, cut_idx - snap_radius), min(max_bound, cut_idx + snap_radius)]`,
+/// finds `x*` minimizing `rho_bar(c)`, and snaps `cut_idx <- x*` iff
+/// `rho_bar(x*) + 1e-4 < rho_bar(cut_idx)`.
+pub fn refineBoundaryCutLocalMin(
+    keys: []const []const f32,
+    cut_idx: usize,
+    min_bound: usize,
+    max_bound: usize,
+    w: usize,
+    snap_radius: usize,
+) usize {
+    const Ctx = struct {
+        keys: []const []const f32,
+        fn eval(self: @This(), c: usize, win_w: usize) ?f64 {
+            return windowCosineIrKeys(self.keys, c, win_w);
+        }
+    };
+    return refineBoundaryCutCore(keys.len, cut_idx, min_bound, max_bound, w, snap_radius, Ctx{ .keys = keys }, Ctx.eval);
+}
+
+/// Band 2 local cosine minimum boundary snap for Rademacher-projected token-ID streams.
+pub fn refineBoundaryCutLocalMinTokens(
+    tokens: []const i32,
+    dim: usize,
+    cut_idx: usize,
+    min_bound: usize,
+    max_bound: usize,
+    w: usize,
+    snap_radius: usize,
+) usize {
+    const Ctx = struct {
+        tokens: []const i32,
+        dim: usize,
+        fn eval(self: @This(), c: usize, win_w: usize) ?f64 {
+            return windowCosineTokens(self.tokens, self.dim, c, win_w);
+        }
+    };
+    return refineBoundaryCutCore(
+        tokens.len,
+        cut_idx,
+        min_bound,
+        max_bound,
+        w,
+        snap_radius,
+        Ctx{ .tokens = tokens, .dim = dim },
+        Ctx.eval,
+    );
+}
+
+/// Band 2 local cosine minimum boundary snap for Rademacher-projected lexical unit-hash streams.
+pub fn refineBoundaryCutLocalMinUnitHashes(
+    hashes: []const u64,
+    dim: usize,
+    cut_idx: usize,
+    min_bound: usize,
+    max_bound: usize,
+    w: usize,
+    snap_radius: usize,
+) usize {
+    const Ctx = struct {
+        hashes: []const u64,
+        dim: usize,
+        fn eval(self: @This(), c: usize, win_w: usize) ?f64 {
+            return windowCosineUnitHashes(self.hashes, self.dim, c, win_w);
+        }
+    };
+    return refineBoundaryCutCore(
+        hashes.len,
+        cut_idx,
+        min_bound,
+        max_bound,
+        w,
+        snap_radius,
+        Ctx{ .hashes = hashes, .dim = dim },
+        Ctx.eval,
+    );
+}
+
+/// Applies Band 2 local cosine minimum refinement to every internal `.semantic_dip` cut in
+/// `segs` while strictly preserving contiguity, non-emptiness, `[0, len)` coverage, and
+/// `min_seg` / `max_seg` length invariants. Complete no-op when `cfg.snap_radius == 0`.
+fn refineSemanticSegments(
+    segs: *std.ArrayList(SegmentSpan),
+    max_seg_cuts: *u64,
+    cfg: IrBoundaryConfig,
+    ctx: anytype,
+    comptime refineFn: fn (@TypeOf(ctx), usize, usize, usize) usize,
+) IrBoundaryError!void {
+    if (cfg.snap_radius == 0 or segs.items.len < 2) return;
+    var i: usize = 0;
+    while (i + 1 < segs.items.len) : (i += 1) {
+        if (segs.items[i].reason != .semantic_dip) continue;
+        const x = segs.items[i].end;
+        const left_min = segs.items[i].start + cfg.min_seg;
+        const left_max = segs.items[i].start + cfg.max_seg;
+
+        const right_max = if (segs.items[i + 1].reason != .eof)
+            segs.items[i + 1].end -| cfg.min_seg
+        else
+            segs.items[i + 1].end -| 1;
+
+        var right_min: usize = 0;
+        if (segs.items[i + 1].reason == .semantic_dip) {
+            right_min = segs.items[i + 1].end -| cfg.max_seg;
+        } else if (segs.items[i + 1].reason == .max_seg) {
+            var j: usize = i + 1;
+            while (j < segs.items.len and segs.items[j].reason == .max_seg) : (j += 1) {}
+            if (j < segs.items.len and segs.items[j].reason == .semantic_dip) {
+                const j_len = segs.items[j].end - segs.items[j].start;
+                const slack = cfg.max_seg -| j_len;
+                right_min = x -| slack;
+            } else {
+                right_min = 0;
+            }
+        } else {
+            right_min = 0;
+        }
+
+        const min_bound = @max(left_min, right_min);
+        const max_bound = @min(left_max, right_max);
+        if (min_bound > max_bound or x < min_bound or x > max_bound) continue;
+
+        const snapped = refineFn(ctx, x, min_bound, max_bound);
+        if (snapped == x or snapped < min_bound or snapped > max_bound) continue;
+
+        segs.items[i].end = snapped;
+        segs.items[i + 1].start = snapped;
+
+        if (snapped < x) {
+            var k: usize = i + 1;
+            while (k < segs.items.len and (segs.items[k].end - segs.items[k].start) > cfg.max_seg) : (k += 1) {
+                if (segs.items[k].reason == .max_seg and k + 1 < segs.items.len) {
+                    const new_end = segs.items[k].start + cfg.max_seg;
+                    segs.items[k].end = new_end;
+                    segs.items[k + 1].start = new_end;
+                } else {
+                    const orig_end = segs.items[k].end;
+                    const split_pt = segs.items[k].start + cfg.max_seg;
+                    const was_eof = (segs.items[k].reason == .eof);
+                    segs.items[k].end = split_pt;
+                    segs.items[k].reason = .max_seg;
+                    if (was_eof) max_seg_cuts.* += 1;
+                    try segs.insert(k + 1, .{
+                        .start = split_pt,
+                        .end = orig_end,
+                        .reason = .eof,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Segments a stream of GPU-exported pre-RoPE IR key vectors into contiguous index spans
 /// `[start, end)`. Returns a single full span when `cfg.enabled == false`.
 pub fn segmentIrKeyStream(
@@ -509,10 +845,28 @@ pub fn segmentIrKeyStream(
             .reason = .eof,
         });
     }
+    var max_seg_cuts = det.max_seg_cuts;
+    if (det.cfg.snap_radius > 0) {
+        const RefCtx = struct {
+            keys: []const []const f32,
+            w: usize,
+            snap_r: usize,
+            fn refine(self: @This(), x: usize, lo: usize, hi: usize) usize {
+                return refineBoundaryCutLocalMin(self.keys, x, lo, hi, self.w, self.snap_r);
+            }
+        };
+        try refineSemanticSegments(
+            &segs,
+            &max_seg_cuts,
+            det.cfg,
+            RefCtx{ .keys = keys, .w = det.cfg.window_w, .snap_r = det.cfg.snap_radius },
+            RefCtx.refine,
+        );
+    }
     return .{
         .segments = try segs.toOwnedSlice(),
         .semantic_cuts = det.semantic_cuts,
-        .max_seg_cuts = det.max_seg_cuts,
+        .max_seg_cuts = max_seg_cuts,
     };
 }
 
@@ -559,10 +913,29 @@ pub fn segmentTokenStream(
             .reason = .eof,
         });
     }
+    var max_seg_cuts = det.max_seg_cuts;
+    if (det.cfg.snap_radius > 0) {
+        const RefCtx = struct {
+            tokens: []const i32,
+            dim: usize,
+            w: usize,
+            snap_r: usize,
+            fn refine(self: @This(), x: usize, lo: usize, hi: usize) usize {
+                return refineBoundaryCutLocalMinTokens(self.tokens, self.dim, x, lo, hi, self.w, self.snap_r);
+            }
+        };
+        try refineSemanticSegments(
+            &segs,
+            &max_seg_cuts,
+            det.cfg,
+            RefCtx{ .tokens = tokens, .dim = det.cfg.dim, .w = det.cfg.window_w, .snap_r = det.cfg.snap_radius },
+            RefCtx.refine,
+        );
+    }
     return .{
         .segments = try segs.toOwnedSlice(),
         .semantic_cuts = det.semantic_cuts,
-        .max_seg_cuts = det.max_seg_cuts,
+        .max_seg_cuts = max_seg_cuts,
     };
 }
 
@@ -624,39 +997,136 @@ pub fn segmentTextBytes(
     var det = try IrBoundaryDetector.init(allocator, cfg);
     defer det.deinit();
 
-    var segs = std.ArrayList(SegmentSpan).init(allocator);
-    errdefer segs.deinit();
+    // Fast path (`snap_radius == 0`): 100% 0-bit identical to legacy segmentation.
+    if (det.cfg.snap_radius == 0) {
+        var segs = std.ArrayList(SegmentSpan).init(allocator);
+        errdefer segs.deinit();
 
-    var seg_start_byte: usize = 0;
+        var seg_start_byte: usize = 0;
+        var pos: usize = 0;
+        while (nextLexicalUnit(text, &pos)) |u| {
+            const dec = det.pushUnitHash(u.hash);
+            if (dec.cut) {
+                // Advance past any immediately following spaces/tabs so next segment starts cleanly
+                var cut_byte = u.end;
+                while (cut_byte < text.len and (text[cut_byte] == ' ' or text[cut_byte] == '\t')) : (cut_byte += 1) {}
+                if (cut_byte > seg_start_byte) {
+                    try segs.append(.{
+                        .start = seg_start_byte,
+                        .end = cut_byte,
+                        .reason = dec.reason,
+                    });
+                    seg_start_byte = cut_byte;
+                    pos = cut_byte;
+                }
+            }
+        }
+        if (seg_start_byte < text.len) {
+            try segs.append(.{
+                .start = seg_start_byte,
+                .end = text.len,
+                .reason = .eof,
+            });
+        }
+        return .{
+            .segments = try segs.toOwnedSlice(),
+            .semantic_cuts = det.semantic_cuts,
+            .max_seg_cuts = det.max_seg_cuts,
+        };
+    }
+
+    // Band 2 path (`snap_radius > 0`): record lexical-unit spans, snap `.semantic_dip`
+    // unit cuts to the exact local cosine minimum, and map back to clean byte boundaries.
+    var unit_hashes = std.ArrayList(u64).init(allocator);
+    defer unit_hashes.deinit();
+    var unit_cut_bytes = std.ArrayList(usize).init(allocator);
+    defer unit_cut_bytes.deinit();
+    var unit_segs = std.ArrayList(SegmentSpan).init(allocator);
+    defer unit_segs.deinit();
+
+    var seg_start_unit: usize = 0;
     var pos: usize = 0;
     while (nextLexicalUnit(text, &pos)) |u| {
+        const u_idx = unit_hashes.items.len;
+        var cut_byte = u.end;
+        while (cut_byte < text.len and (text[cut_byte] == ' ' or text[cut_byte] == '\t')) : (cut_byte += 1) {}
+        try unit_hashes.append(u.hash);
+        try unit_cut_bytes.append(cut_byte);
+
         const dec = det.pushUnitHash(u.hash);
         if (dec.cut) {
-            // Advance past any immediately following spaces/tabs so next segment starts cleanly
-            var cut_byte = u.end;
-            while (cut_byte < text.len and (text[cut_byte] == ' ' or text[cut_byte] == '\t')) : (cut_byte += 1) {}
-            if (cut_byte > seg_start_byte) {
-                try segs.append(.{
-                    .start = seg_start_byte,
-                    .end = cut_byte,
+            const cut_end_u = u_idx + 1;
+            if (cut_end_u > seg_start_unit) {
+                try unit_segs.append(.{
+                    .start = seg_start_unit,
+                    .end = cut_end_u,
                     .reason = dec.reason,
                 });
-                seg_start_byte = cut_byte;
-                pos = cut_byte;
+                seg_start_unit = cut_end_u;
             }
         }
     }
+    const n_units = unit_hashes.items.len;
+    if (n_units == 0) {
+        const one = try allocator.alloc(SegmentSpan, 1);
+        one[0] = .{ .start = 0, .end = text.len, .reason = .eof };
+        return .{ .segments = one };
+    }
+    if (seg_start_unit < n_units) {
+        try unit_segs.append(.{
+            .start = seg_start_unit,
+            .end = n_units,
+            .reason = .eof,
+        });
+    }
+
+    var max_seg_cuts = det.max_seg_cuts;
+    const RefCtx = struct {
+        hashes: []const u64,
+        dim: usize,
+        w: usize,
+        snap_r: usize,
+        fn refine(self: @This(), x: usize, lo: usize, hi: usize) usize {
+            return refineBoundaryCutLocalMinUnitHashes(self.hashes, self.dim, x, lo, hi, self.w, self.snap_r);
+        }
+    };
+    try refineSemanticSegments(
+        &unit_segs,
+        &max_seg_cuts,
+        det.cfg,
+        RefCtx{ .hashes = unit_hashes.items, .dim = det.cfg.dim, .w = det.cfg.window_w, .snap_r = det.cfg.snap_radius },
+        RefCtx.refine,
+    );
+
+    var byte_segs = std.ArrayList(SegmentSpan).init(allocator);
+    errdefer byte_segs.deinit();
+    var seg_start_byte: usize = 0;
+    for (unit_segs.items, 0..) |us, idx| {
+        const is_last = (idx + 1 == unit_segs.items.len);
+        const end_byte = if (is_last or us.end >= n_units)
+            text.len
+        else
+            unit_cut_bytes.items[us.end - 1];
+        if (end_byte > seg_start_byte) {
+            try byte_segs.append(.{
+                .start = seg_start_byte,
+                .end = end_byte,
+                .reason = us.reason,
+            });
+            seg_start_byte = end_byte;
+        }
+    }
     if (seg_start_byte < text.len) {
-        try segs.append(.{
+        try byte_segs.append(.{
             .start = seg_start_byte,
             .end = text.len,
             .reason = .eof,
         });
     }
     return .{
-        .segments = try segs.toOwnedSlice(),
+        .segments = try byte_segs.toOwnedSlice(),
         .semantic_cuts = det.semantic_cuts,
-        .max_seg_cuts = det.max_seg_cuts,
+        .max_seg_cuts = max_seg_cuts,
     };
 }
 
@@ -868,5 +1338,276 @@ test "ir_boundary_cut: zero-embedder token-stream and text-stream topic shifts t
             try std.testing.expectEqual(res.segments[si - 1].end, res.segments[si].start);
         }
         try std.testing.expectEqual(text.items.len, res.segments[res.segments.len - 1].end);
+    }
+}
+
+test "ir_boundary_cut: Band 2 config sanitizer, dual-port firewall, and validate() bounds" {
+    // 1. :8085 lossless tier strictly forces enabled = false and snap_radius = 0
+    const lossless_snap = sanitizeConfigWithSnap(false, true, 16, 64, 1024, 1.5, 32);
+    try std.testing.expect(!lossless_snap.enabled);
+    try std.testing.expectEqual(@as(usize, 0), lossless_snap.snap_radius);
+
+    // 2. :8086 lossy tier clamps snap_radius into [0, MAX_SNAP_RADIUS=64]
+    const neg_snap = sanitizeConfigWithSnap(true, true, 16, 64, 1024, 1.5, -10);
+    try std.testing.expectEqual(@as(usize, 0), neg_snap.snap_radius);
+    const mid_snap = sanitizeConfigWithSnap(true, true, 16, 64, 1024, 1.5, 24);
+    try std.testing.expectEqual(@as(usize, 24), mid_snap.snap_radius);
+    const hi_snap = sanitizeConfigWithSnap(true, true, 16, 64, 1024, 1.5, 999);
+    try std.testing.expectEqual(MAX_SNAP_RADIUS, hi_snap.snap_radius);
+
+    // 3. Backward-compatible 6-arg sanitizeConfig defaults snap_radius = 0
+    const compat = sanitizeConfig(true, true, 16, 64, 1024, 1.5);
+    try std.testing.expectEqual(@as(usize, 0), compat.snap_radius);
+
+    // 4. validate() enforces snap_radius <= MAX_SNAP_RADIUS
+    const ok_cfg = try (IrBoundaryConfig{ .enabled = true, .snap_radius = MAX_SNAP_RADIUS }).validate();
+    try std.testing.expectEqual(MAX_SNAP_RADIUS, ok_cfg.snap_radius);
+    try std.testing.expectError(
+        error.InvalidSnapRadius,
+        (IrBoundaryConfig{ .enabled = true, .snap_radius = MAX_SNAP_RADIUS + 1 }).validate(),
+    );
+
+    // 5. configFromEnv(false) always returns disabled with snap_radius = 0
+    const env_lossless = configFromEnv(false);
+    try std.testing.expect(!env_lossless.enabled);
+    try std.testing.expectEqual(@as(usize, 0), env_lossless.snap_radius);
+}
+
+test "ir_boundary_cut: Band 2 refineBoundaryCutLocalMin exact snap, 1e-4 hysteresis, bounds, and NaN safety" {
+    const dim: usize = 32;
+    const w: usize = 16;
+
+    var u_vec: [dim]f32 = [_]f32{0.0} ** dim;
+    var v_vec: [dim]f32 = [_]f32{0.0} ** dim;
+    for (0..16) |i| u_vec[i] = 0.25;
+    for (16..32) |i| v_vec[i] = 0.25;
+
+    var keys: [200][]const f32 = undefined;
+    for (0..100) |i| keys[i] = &u_vec;
+    for (100..200) |i| keys[i] = &v_vec;
+
+    // Delayed detection at x = 108 snaps cleanly to exact minimum x* = 100
+    try std.testing.expectEqual(@as(usize, 108), refineBoundaryCutLocalMin(&keys, 108, 64, 180, w, 0));
+    try std.testing.expectEqual(@as(usize, 100), refineBoundaryCutLocalMin(&keys, 108, 64, 180, w, 16));
+    // Early detection at x = 94 also snaps forward to exact minimum x* = 100
+    try std.testing.expectEqual(@as(usize, 100), refineBoundaryCutLocalMin(&keys, 94, 64, 180, w, 16));
+    // Bound enforcement: min_bound = 103 stops snap at 103
+    try std.testing.expectEqual(@as(usize, 103), refineBoundaryCutLocalMin(&keys, 108, 103, 180, w, 16));
+    // Already at exact minimum 100: stays at 100
+    try std.testing.expectEqual(@as(usize, 100), refineBoundaryCutLocalMin(&keys, 100, 64, 180, w, 16));
+
+    // Hysteresis guard (1e-4):
+    // Construct a 2D stream of length 10, w = 2, where candidate c = 4 vs c = 5 differs in
+    // cosine by < 1e-4 (no snap) vs > 1e-4 (snaps).
+    const e0: [2]f32 = .{ 1.0, 0.0 };
+    // Case A: improvement ~5e-5 < 1e-4 -> MUST NOT snap
+    // At c = 5: left=[3,4] = (2, 0), right=[5,6] = (2, delta) => cos = 2 / sqrt(4 + delta^2) ≈ 1 - delta^2 / 8
+    // At c = 4: left=[2,3] = (2, 0), right=[4,5] = (2, delta_small) => higher or lower by controlled amount
+    {
+        // Left side all e0, right side has a tiny tilt on index 6 so c=5 has slightly lower cos than c=4
+        // Make c=5 have tilt 0.02 (cos = 1/sqrt(1+0.0001) ≈ 0.9999500) and c=4 have tilt 0 (cos = 1.0):
+        // Improvement at c=5 from c=4 is ~5e-5 < 1e-4 -> MUST stay at c=4!
+        const tiny_tilt: [2]f32 = .{ 1.0, 0.02 };
+        var h_keys: [10][]const f32 = .{
+            &e0, &e0, &e0, &e0, &e0,
+            &e0, &tiny_tilt, &tiny_tilt, &tiny_tilt, &tiny_tilt,
+        };
+        const rho_4 = windowCosineIrKeys(&h_keys, 4, 2).?;
+        const rho_5 = windowCosineIrKeys(&h_keys, 5, 2).?;
+        try std.testing.expect(rho_5 < rho_4);
+        try std.testing.expect((rho_4 - rho_5) < SNAP_HYSTERESIS);
+        // Must NOT snap from 4 -> 5 when improvement < 1e-4
+        try std.testing.expectEqual(@as(usize, 4), refineBoundaryCutLocalMin(&h_keys, 4, 2, 5, 2, 1));
+    }
+    {
+        // Larger tilt 0.10: at c=5, right sum = (2, 0.10), cos ≈ 0.99875; at c=4, cos = 1.0
+        // Improvement ~1.25e-3 > 1e-4 -> MUST snap 4 -> 5!
+        const big_tilt: [2]f32 = .{ 1.0, 0.10 };
+        var h_keys: [10][]const f32 = .{
+            &e0, &e0, &e0, &e0, &e0,
+            &e0, &big_tilt, &big_tilt, &big_tilt, &big_tilt,
+        };
+        const rho_4 = windowCosineIrKeys(&h_keys, 4, 2).?;
+        const rho_5 = windowCosineIrKeys(&h_keys, 5, 2).?;
+        try std.testing.expect(rho_5 + SNAP_HYSTERESIS < rho_4);
+        try std.testing.expectEqual(@as(usize, 5), refineBoundaryCutLocalMin(&h_keys, 4, 2, 5, 2, 1));
+    }
+
+    // Fail-closed NaN guard: NaN inside cut_idx's window leaves cut_idx unchanged
+    var nan_vec: [dim]f32 = [_]f32{0.25} ** dim;
+    nan_vec[0] = std.math.nan(f32);
+    keys[105] = &nan_vec;
+    try std.testing.expectEqual(@as(usize, 108), refineBoundaryCutLocalMin(&keys, 108, 64, 180, w, 16));
+
+    // P2-3 symmetric full-window clamp `[w, stream_len - w]` when `stream_len >= 2 * w`:
+    // Even if a single-token orthogonal outlier sits at `stream_len - 1`, candidates must
+    // never enter the `< w` right tail, and a cut already inside `< w` tail stays unchanged.
+    {
+        var tail_keys: [64][]const f32 = undefined;
+        for (0..63) |i| tail_keys[i] = &u_vec;
+        tail_keys[63] = &v_vec;
+        // w = 8 -> symmetric range is [8, 56]. Cut at 54 with snap_radius = 16 must NOT snap to 63!
+        const snapped_near_tail = refineBoundaryCutLocalMin(&tail_keys, 54, 8, 63, 8, 16);
+        try std.testing.expect(snapped_near_tail >= 8 and snapped_near_tail <= 56);
+        // Cut already inside `< w` tail (e.g., 60 > 56) returns unchanged
+        try std.testing.expectEqual(@as(usize, 60), refineBoundaryCutLocalMin(&tail_keys, 60, 8, 63, 8, 16));
+        // Cut already inside `< w` head (e.g., 4 < 8) returns unchanged
+        try std.testing.expectEqual(@as(usize, 4), refineBoundaryCutLocalMin(&tail_keys, 4, 1, 56, 8, 16));
+    }
+}
+
+test "ir_boundary_cut: Band 2 end-to-end snap on IR keys, tokens, text, and max_seg cascade invariants" {
+    const alloc = std.testing.allocator;
+    const dim: usize = 32;
+    const w: usize = 16;
+
+    // 1. Noisy Topic A -> orthogonal Topic B at exact index 100 (length 300, max_seg = 128)
+    //    Topic A oscillates gently within its subspace so Welford sigma > 0 delays causal
+    //    detection past 100 (no false cut during [0, 100)); Band 2 snap_radius = 16 snaps the
+    //    boundary back to exact 100 while preserving max_seg = 128!
+    var u_a: [dim]f32 = [_]f32{0.0} ** dim;
+    var u_b: [dim]f32 = [_]f32{0.0} ** dim;
+    var v_vec: [dim]f32 = [_]f32{0.0} ** dim;
+    u_a[0] = 1.0;
+    u_b[0] = 0.95;
+    u_b[1] = 0.31225;
+    v_vec[16] = 1.0;
+
+    var keys: [300][]const f32 = undefined;
+    for (0..100) |i| keys[i] = if ((i % 9) < 5) &u_a else &u_b;
+    for (100..300) |i| keys[i] = &v_vec;
+
+    const cfg_no_snap = IrBoundaryConfig{
+        .enabled = true,
+        .dim = dim,
+        .window_w = w,
+        .min_seg = 64,
+        .max_seg = 128,
+        .z_cut = 3.0,
+        .snap_radius = 0,
+    };
+    const cfg_snap = IrBoundaryConfig{
+        .enabled = true,
+        .dim = dim,
+        .window_w = w,
+        .min_seg = 64,
+        .max_seg = 128,
+        .z_cut = 3.0,
+        .snap_radius = 16,
+    };
+
+    var res_plain = try segmentIrKeyStream(alloc, &keys, cfg_no_snap);
+    defer res_plain.deinit(alloc);
+    var res_snap = try segmentIrKeyStream(alloc, &keys, cfg_snap);
+    defer res_snap.deinit(alloc);
+
+    try std.testing.expect(res_plain.semantic_cuts >= 1);
+    try std.testing.expectEqual(CutReason.semantic_dip, res_plain.segments[0].reason);
+    try std.testing.expect(res_plain.segments[0].end > 100); // causal detection delayed past 100
+
+    // Band 2 snaps back to exact true topic boundary 100!
+    try std.testing.expectEqual(@as(usize, 100), res_snap.segments[0].end);
+    const rho_plain = windowCosineIrKeys(&keys, res_plain.segments[0].end, w).?;
+    const rho_snap = windowCosineIrKeys(&keys, res_snap.segments[0].end, w).?;
+    try std.testing.expect(rho_snap + SNAP_HYSTERESIS < rho_plain);
+
+    // Verify strict contiguity, non-empty, [0, 300) coverage, min_seg=64, max_seg=128
+    try std.testing.expectEqual(@as(usize, 0), res_snap.segments[0].start);
+    for (res_snap.segments, 0..) |seg, si| {
+        try std.testing.expect(seg.end > seg.start);
+        const seg_len = seg.end - seg.start;
+        try std.testing.expect(seg_len <= 128);
+        if (seg.reason != .eof) {
+            try std.testing.expect(seg_len >= 64);
+        }
+        if (si > 0) {
+            try std.testing.expectEqual(res_snap.segments[si - 1].end, seg.start);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 300), res_snap.segments[res_snap.segments.len - 1].end);
+
+    // 2. Token stream with snap_radius = 16 snaps closer to exact shift at 120
+    {
+        var toks: [240]i32 = undefined;
+        for (0..120) |i| toks[i] = @intCast(10 + (i % 12));
+        for (120..240) |i| toks[i] = @intCast(5000 + (i % 12));
+
+        var tok_plain = try segmentTokenStream(alloc, &toks, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+            .snap_radius = 0,
+        });
+        defer tok_plain.deinit(alloc);
+        var tok_snap = try segmentTokenStream(alloc, &toks, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+            .snap_radius = 16,
+        });
+        defer tok_snap.deinit(alloc);
+
+        try std.testing.expect(tok_snap.segments.len >= 2);
+        try std.testing.expectEqual(@as(usize, 0), tok_snap.segments[0].start);
+        for (1..tok_snap.segments.len) |si| {
+            try std.testing.expectEqual(tok_snap.segments[si - 1].end, tok_snap.segments[si].start);
+            try std.testing.expect(tok_snap.segments[si].end > tok_snap.segments[si].start);
+        }
+        try std.testing.expectEqual(@as(usize, 240), tok_snap.segments[tok_snap.segments.len - 1].end);
+        // Snapped cut has cosine <= plain cut
+        const r_p = windowCosineTokens(&toks, 64, tok_plain.segments[0].end, 16).?;
+        const r_s = windowCosineTokens(&toks, 64, tok_snap.segments[0].end, 16).?;
+        try std.testing.expect(r_s <= r_p);
+        try std.testing.expect(absDiffUsize(tok_snap.segments[0].end, 120) <= absDiffUsize(tok_plain.segments[0].end, 120));
+    }
+
+    // 3. Text stream with snap_radius = 16 maintains exact byte contiguity & UTF-8 word alignment
+    {
+        const topic_a =
+            "kernel allocator pointer buffer struct mutex thread atomic register cache ";
+        const topic_b =
+            "simmer garlic butter onion olive tomato basil oregano skillet pasta ";
+        var text = std.ArrayList(u8).init(alloc);
+        defer text.deinit();
+        for (0..12) |_| try text.appendSlice(topic_a);
+        const shift_byte = text.items.len;
+        for (0..12) |_| try text.appendSlice(topic_b);
+
+        var txt_plain = try segmentTextBytes(alloc, text.items, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+            .snap_radius = 0,
+        });
+        defer txt_plain.deinit(alloc);
+        var txt_snap = try segmentTextBytes(alloc, text.items, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+            .snap_radius = 16,
+        });
+        defer txt_snap.deinit(alloc);
+
+        try std.testing.expect(txt_snap.segments.len >= 2);
+        try std.testing.expectEqual(@as(usize, 0), txt_snap.segments[0].start);
+        for (1..txt_snap.segments.len) |si| {
+            try std.testing.expectEqual(txt_snap.segments[si - 1].end, txt_snap.segments[si].start);
+            try std.testing.expect(txt_snap.segments[si].end > txt_snap.segments[si].start);
+        }
+        try std.testing.expectEqual(text.items.len, txt_snap.segments[txt_snap.segments.len - 1].end);
+        // Snapped byte boundary lands at or closer to the true topic shift byte
+        try std.testing.expect(absDiffUsize(txt_snap.segments[0].end, shift_byte) <= absDiffUsize(txt_plain.segments[0].end, shift_byte));
     }
 }

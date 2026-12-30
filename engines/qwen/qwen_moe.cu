@@ -666,6 +666,7 @@ __device__ __forceinline__ void partial_bf16_row_bm_ef_range(
   const int i0 = b8_beg + tid;
   if (i0 < b8_end) {
     uint4 wv = ld_global_evict_first_u4(w8 + i0, ef_pol);
+    #pragma unroll 1
     for (int i = i0; i < b8_end; i += nthr) {
       uint4 wn;
       if (i + nthr < b8_end) wn = ld_global_evict_first_u4(w8 + i + nthr, ef_pol);
@@ -679,11 +680,11 @@ __device__ __forceinline__ void partial_bf16_row_bm_ef_range(
         if (m < m_cnt) {
           const size_t base4 = static_cast<size_t>(m) * cols4 + i4;
           const float4 a0 = __ldg(x4 + base4 + 0);
-          const float4 a1 = __ldg(x4 + base4 + 1);
           float d = f0.x * a0.x;
           d = fmaf(f0.y, a0.y, d);
           d = fmaf(f1.x, a0.z, d);
           d = fmaf(f1.y, a0.w, d);
+          const float4 a1 = __ldg(x4 + base4 + 1);
           d = fmaf(f2.x, a1.x, d);
           d = fmaf(f2.y, a1.y, d);
           d = fmaf(f3.x, a1.z, d);
@@ -717,8 +718,7 @@ void k_hc_down_inject_silu_bf16_sk(
   const int wid = tid >> 5;
   const int lane = tid & 31;
   const bool has_inj = (w_inj_ptr != nullptr && inj_rows > 0 && y_inj != nullptr && y_inj_sk != nullptr);
-  const int tot_rows = HC_LR + (has_inj ? inj_rows : 0);
-  if (gr >= tot_rows) return;
+  if (gr >= HC_LR + (has_inj ? inj_rows : 0)) return;
   strata_pdl_wait();
   const bool is_down = (gr < HC_LR);
   const int n8 = cols >> 3;
@@ -728,7 +728,6 @@ void k_hc_down_inject_silu_bf16_sk(
   const uint64_t ef_pol = strata_l2_evict_first_policy();
   const float* x_base = x_f32 + static_cast<size_t>(m_off) * cols;
 
-  __shared__ uint32_t s_e5[8][40];
   __shared__ float s_red[BM][8];
   __shared__ int32_t s_is_last;
 
@@ -736,23 +735,15 @@ void k_hc_down_inject_silu_bf16_sk(
   #pragma unroll
   for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
-  if (is_down) {
-    if constexpr (P5) {
-      partial_bf16_p5_row_bm_ef_range<BM, 256>(
-          w_down_ptr, HC_LR, cols, gr, x_base, m_cnt, b8_beg, b8_end,
-          tid, acc, s_e5, p5_per_row, p5_base_exp, ef_pol);
+  if constexpr (!P5) {
+    if (is_down || inj_qtype == GGML_BF16) {
+      const uint8_t* rp = is_down
+          ? (w_down_ptr + static_cast<size_t>(gr) * down_rb)
+          : (w_inj_ptr + static_cast<size_t>(gr - HC_LR) * inj_rb);
+      partial_bf16_row_bm_ef_range<BM>(rp, cols, x_base, m_cnt, b8_beg, b8_end, tid, 256, acc, ef_pol);
     } else {
-      partial_bf16_row_bm_ef_range<BM>(
-          w_down_ptr + static_cast<size_t>(gr) * down_rb, cols, x_base, m_cnt,
-          b8_beg, b8_end, tid, 256, acc, ef_pol);
-    }
-  } else {
-    const int lr = gr - HC_LR;
-    const uint8_t* irp = w_inj_ptr + static_cast<size_t>(lr) * inj_rb;
-    if (inj_qtype == GGML_BF16) {
-      partial_bf16_row_bm_ef_range<BM>(irp, cols, x_base, m_cnt, b8_beg, b8_end, tid, 256, acc, ef_pol);
-    } else {
-      const float4* wf4 = reinterpret_cast<const float4*>(irp);
+      const int lr = gr - HC_LR;
+      const float4* wf4 = reinterpret_cast<const float4*>(w_inj_ptr + static_cast<size_t>(lr) * inj_rb);
       const float4* xf4 = reinterpret_cast<const float4*>(x_base);
       const int cols4 = cols >> 2;
       const int i4_beg = b8_beg << 1;
@@ -764,6 +755,34 @@ void k_hc_down_inject_silu_bf16_sk(
           if (m < m_cnt) {
             const float4 xv = __ldg(xf4 + static_cast<size_t>(m) * cols4 + i4);
             acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+          }
+        }
+      }
+    }
+  } else {
+    if (is_down) {
+      partial_bf16_p5_row_bm_ef_range<BM, 256>(
+          w_down_ptr, HC_LR, cols, gr, x_base, m_cnt, b8_beg, b8_end,
+          tid, acc, nullptr, p5_per_row, p5_base_exp, ef_pol);
+    } else {
+      const int lr = gr - HC_LR;
+      const uint8_t* irp = w_inj_ptr + static_cast<size_t>(lr) * inj_rb;
+      if (inj_qtype == GGML_BF16) {
+        partial_bf16_row_bm_ef_range<BM>(irp, cols, x_base, m_cnt, b8_beg, b8_end, tid, 256, acc, ef_pol);
+      } else {
+        const float4* wf4 = reinterpret_cast<const float4*>(irp);
+        const float4* xf4 = reinterpret_cast<const float4*>(x_base);
+        const int cols4 = cols >> 2;
+        const int i4_beg = b8_beg << 1;
+        const int i4_end = b8_end << 1;
+        for (int i4 = i4_beg + tid; i4 < i4_end; i4 += 256) {
+          const float4 wv = __ldg(wf4 + i4);
+          #pragma unroll
+          for (int m = 0; m < BM; ++m) {
+            if (m < m_cnt) {
+              const float4 xv = __ldg(xf4 + static_cast<size_t>(m) * cols4 + i4);
+              acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+            }
           }
         }
       }
@@ -792,6 +811,7 @@ void k_hc_down_inject_silu_bf16_sk(
   __syncthreads();
 
   if (tid == 0) {
+    const int tot_rows = HC_LR + (has_inj ? inj_rows : 0);
     const uint32_t expected = static_cast<uint32_t>(tot_rows * SK - 1);
     const int is_last = (p4_atomic_add_acq_rel_u32(d_coop_cnt) == expected) ? 1 : 0;
     s_is_last = is_last;
@@ -1359,44 +1379,44 @@ void k_moe_shexp_hc_combine_rmsnorm_f4_wide_batch(
     }
   };
 
-  if (NTHR == 128 && h4 <= 640) {
-    float4 rv[5];
-    float4 rg[5];
-    #pragma unroll
-    for (int it = 0; it < 5; ++it) {
-      const int i4 = it * 128 + tid;
-      if (i4 < h4) {
-        if (rh_bf4) {
-          const uint2 ru = p4_ld_cg_u2(rh_bf4 + i4);
-          const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
-          const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
-          rv[it] = make_float4(r01.x, r01.y, r23.x, r23.y);
-        } else {
-          rv[it] = p4_ld_cg_f4(rh4 + i4);
-        }
-        rg[it] = __ldg(gg4 + i4);
-      } else {
-        rv[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        rg[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  auto load_pair_wb = [&](int i4, float4& v_out, float4& g_out) {
+    if (rh_bf4) {
+      const uint2 ru = p4_ld_cg_u2(rh_bf4 + i4);
+      const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
+      const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
+      v_out = make_float4(r01.x, r01.y, r23.x, r23.y);
+    } else {
+      v_out = p4_ld_cg_f4(rh4 + i4);
+    }
+    g_out = __ldg(gg4 + i4);
+  };
+  bool handled_pipelined = false;
+  if constexpr (NTHR == 128) {
+    if (h4 <= 640) {
+      handled_pipelined = true;
+      // 2-stage software pipeline (16 regs vs 40 regs for rv[5]+rg[5]) -> 0B spill on sm_120a/121a!
+      float4 rv_c = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 rg_c = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (tid < h4) load_pair_wb(tid, rv_c, rg_c);
+      #pragma unroll 1
+      for (int it = 0; it < 5; ++it) {
+        const int i4 = it * 128 + tid;
+        if (i4 >= h4) break;
+        float4 rv_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 rg_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int i4_n = i4 + 128;
+        if (it + 1 < 5 && i4_n < h4) load_pair_wb(i4_n, rv_n, rg_n);
+        store_out(i4, rv_c, rg_c);
+        rv_c = rv_n;
+        rg_c = rg_n;
       }
     }
-    #pragma unroll
-    for (int it = 0; it < 5; ++it) {
-      const int i4 = it * 128 + tid;
-      if (i4 < h4) store_out(i4, rv[it], rg[it]);
-    }
-  } else {
+  }
+  if (!handled_pipelined) {
     for (int i4 = tid; i4 < h4; i4 += NTHR) {
-      float4 v;
-      if (rh_bf4) {
-        const uint2 ru = p4_ld_cg_u2(rh_bf4 + i4);
-        const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
-        const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
-        v = make_float4(r01.x, r01.y, r23.x, r23.y);
-      } else {
-        v = p4_ld_cg_f4(rh4 + i4);
-      }
-      store_out(i4, v, __ldg(gg4 + i4));
+      float4 v, g;
+      load_pair_wb(i4, v, g);
+      store_out(i4, v, g);
     }
   }
 }
@@ -1480,7 +1500,8 @@ void k_moe_weighted_reduce_shexp_hc_combine_rmsnorm_f4(
   const float4* so_f4 = shexp_out ? (reinterpret_cast<const float4*>(shexp_out) + static_cast<size_t>(m) * h4) : nullptr;
   const uint2* so_h4 = shexp_out_h ? (reinterpret_cast<const uint2*>(shexp_out_h) + static_cast<size_t>(m) * h4) : nullptr;
 
-  float sq_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  // Scalarized 4-stream accumulators (eliminates 16B local stack spill from dynamically indexed sq_s[s]).
+  float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
   for (int c4_tile = c4_beg; c4_tile < c4_end; c4_tile += 64) {
     const int cnt4 = min(64, c4_end - c4_tile);
     if (d_bf4) {
@@ -1595,14 +1616,19 @@ void k_moe_weighted_reduce_shexp_hc_combine_rmsnorm_f4(
         v.w = fmaf(t.w, ws, r.w);
         *rh_f4_p = v;
       }
-      sq_s[s] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq_s[s]))));
+      float sq_cur = (s == 0) ? sq0 : ((s == 1) ? sq1 : ((s == 2) ? sq2 : sq3));
+      sq_cur = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq_cur))));
+      if (s == 0)      sq0 = sq_cur;
+      else if (s == 1) sq1 = sq_cur;
+      else if (s == 2) sq2 = sq_cur;
+      else             sq3 = sq_cur;
     }
     if (c4_tile + 64 < c4_end) __syncthreads();
   }
-  for (int s = 0; s < hc; ++s) {
-    const float ws_sum = warp_reduce_sum(sq_s[s]);
-    if (lane == 0) s_sq[s][wid] = ws_sum;
-  }
+  if (hc > 0) { const float w0 = warp_reduce_sum(sq0); if (lane == 0) s_sq[0][wid] = w0; }
+  if (hc > 1) { const float w1 = warp_reduce_sum(sq1); if (lane == 0) s_sq[1][wid] = w1; }
+  if (hc > 2) { const float w2 = warp_reduce_sum(sq2); if (lane == 0) s_sq[2][wid] = w2; }
+  if (hc > 3) { const float w3 = warp_reduce_sum(sq3); if (lane == 0) s_sq[3][wid] = w3; }
   __syncthreads();
 
   if (tid == 0) {
@@ -1674,44 +1700,43 @@ void k_moe_weighted_reduce_shexp_hc_combine_rmsnorm_f4(
       }
     };
 
-    if (NTHR == 128 && h4 <= 640) {
-      float4 rv[5];
-      float4 rg[5];
-      #pragma unroll
-      for (int it = 0; it < 5; ++it) {
-        const int i4 = it * 128 + tid;
-        if (i4 < h4) {
-          if (rh_bf4) {
-            const uint2 ru = p4_ld_cg_u2(rh_bf4 + i4);
-            const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
-            const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
-            rv[it] = make_float4(r01.x, r01.y, r23.x, r23.y);
-          } else {
-            rv[it] = p4_ld_cg_f4(rh4 + i4);
-          }
-          rg[it] = __ldg(gg4 + i4);
-        } else {
-          rv[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-          rg[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto load_pair_wr = [&](int i4, float4& v_out, float4& g_out) {
+      if (rh_bf4) {
+        const uint2 ru = p4_ld_cg_u2(rh_bf4 + i4);
+        const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
+        const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
+        v_out = make_float4(r01.x, r01.y, r23.x, r23.y);
+      } else {
+        v_out = p4_ld_cg_f4(rh4 + i4);
+      }
+      g_out = __ldg(gg4 + i4);
+    };
+    bool handled_pipelined = false;
+    if constexpr (NTHR == 128) {
+      if (h4 <= 640) {
+        handled_pipelined = true;
+        float4 rv_c = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 rg_c = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < h4) load_pair_wr(tid, rv_c, rg_c);
+        #pragma unroll 1
+        for (int it = 0; it < 5; ++it) {
+          const int i4 = it * 128 + tid;
+          if (i4 >= h4) break;
+          float4 rv_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          float4 rg_n = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          const int i4_n = i4 + 128;
+          if (it + 1 < 5 && i4_n < h4) load_pair_wr(i4_n, rv_n, rg_n);
+          store_out(i4, rv_c, rg_c);
+          rv_c = rv_n;
+          rg_c = rg_n;
         }
       }
-      #pragma unroll
-      for (int it = 0; it < 5; ++it) {
-        const int i4 = it * 128 + tid;
-        if (i4 < h4) store_out(i4, rv[it], rg[it]);
-      }
-    } else {
+    }
+    if (!handled_pipelined) {
       for (int i4 = tid; i4 < h4; i4 += NTHR) {
-        float4 v;
-        if (rh_bf4) {
-          const uint2 ru = p4_ld_cg_u2(rh_bf4 + i4);
-          const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
-          const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
-          v = make_float4(r01.x, r01.y, r23.x, r23.y);
-        } else {
-          v = p4_ld_cg_f4(rh4 + i4);
-        }
-        store_out(i4, v, __ldg(gg4 + i4));
+        float4 v, g;
+        load_pair_wr(i4, v, g);
+        store_out(i4, v, g);
       }
     }
   }
@@ -1729,7 +1754,7 @@ void k_moe_weighted_reduce_shexp_hc_combine_rmsnorm_f4(
 //   - Parallelizes ballot-bucket compaction across ALL warps (register-cached masks, exact ascending expert order),
 //     followed by 2-warp prefix scan (nu<=64 in 1 pass) and 1-pass parallel scatter.
 template <int BM, bool P5, int MAX_E = 512, int NTHR = 128>
-__global__ __launch_bounds__(NTHR)
+__global__ __launch_bounds__(NTHR, (NTHR == 256) ? 3 : 6)
 void k_moe_router_gemv_softmax_topk_group_small(
     const uint8_t* __restrict__ w_ptr,
     int32_t n_experts, int32_t cols, int32_t row_bytes,
@@ -1752,6 +1777,8 @@ void k_moe_router_gemv_softmax_topk_group_small(
   constexpr int NWARPS = NTHR >> 5;
   constexpr int NP = MAX_E / 32;
   constexpr int MAX_IT = (MAX_E + (32 * NWARPS) - 1) / (32 * NWARPS);
+  constexpr int P2_WARPS = (BM < NWARPS) ? BM : NWARPS;
+  constexpr int N_MASK_SLOTS = NWARPS * MAX_IT;
   const int r = static_cast<int>(blockIdx.x);
   if (r >= n_experts) return;
   const int tid  = static_cast<int>(threadIdx.x);
@@ -1766,6 +1793,14 @@ void k_moe_router_gemv_softmax_topk_group_small(
       int32_t  s_goff[MAX_E];
     } grp;
   } sm;
+  __shared__ union {
+    float s_wp[P2_WARPS][MAX_E];  // Phase 2 per-warp softmax probabilities (0 bank conflicts, 0 wp_reg regs!)
+    struct {
+      uint32_t m0[N_MASK_SLOTS];
+      uint32_t m1[N_MASK_SLOTS];
+      uint32_t m2[N_MASK_SLOTS];
+    } masks;                      // Phase 3 ballot masks (0 m0/m1/m2_arr regs!)
+  } p23;
   __shared__ float   s_gemv[BM][NWARPS];
   __shared__ int32_t s_is_last;
   __shared__ float   s_top_w[BM][16];
@@ -1813,11 +1848,11 @@ void k_moe_router_gemv_softmax_topk_group_small(
       for (int m = 0; m < BM; ++m) {
         const size_t base4 = static_cast<size_t>(m) * cols4 + i4;
         const float4 a0 = __ldg(x4 + base4 + 0);
-        const float4 a1 = __ldg(x4 + base4 + 1);
         float d = f0.x * a0.x;
         d = fmaf(f0.y, a0.y, d);
         d = fmaf(f1.x, a0.z, d);
         d = fmaf(f1.y, a0.w, d);
+        const float4 a1 = __ldg(x4 + base4 + 1);
         d = fmaf(f2.x, a1.x, d);
         d = fmaf(f2.y, a1.y, d);
         d = fmaf(f3.x, a1.z, d);
@@ -1828,12 +1863,27 @@ void k_moe_router_gemv_softmax_topk_group_small(
 
     if (tid < n8) {
       if constexpr (P5) {
-        uint32_t lo_c = 0u, hi_c = 0u;
-        bf16_p5_load_e5_g8_ef(e5_row, tid, e5_a8, e5_a4, ef_pol, lo_c, hi_c);
-        uint2 sm_c = ld_global_evict_first_u2(sm_u2 + tid, ef_pol);
-        if (NTHR == 256 && n8 <= 256) {
-          accum_w8(tid, bf16_p5_unpack8_u4(sm_c, lo_c, hi_c, be));
+        if constexpr (NTHR == 256) {
+          if (n8 <= 256) {
+            uint32_t lo_c = 0u, hi_c = 0u;
+            bf16_p5_load_e5_g8_ef(e5_row, tid, e5_a8, e5_a4, ef_pol, lo_c, hi_c);
+            const uint2 sm_c = ld_global_evict_first_u2(sm_u2 + tid, ef_pol);
+            accum_w8(tid, bf16_p5_unpack8_u4(sm_c, lo_c, hi_c, be));
+          } else {
+            #pragma unroll 1
+            for (int b8 = tid; b8 < n8; b8 += 256) {
+              uint32_t lo_c = 0u, hi_c = 0u;
+              bf16_p5_load_e5_g8_ef(e5_row, b8, e5_a8, e5_a4, ef_pol, lo_c, hi_c);
+              const uint2 sm_c = ld_global_evict_first_u2(sm_u2 + b8, ef_pol);
+              accum_w8(b8, bf16_p5_unpack8_u4(sm_c, lo_c, hi_c, be));
+            }
+          }
         } else {
+          // Restore 2-stage software pipelining on NTHR==128/64 (2x ILP/thr, <=80 regs cap -> 0B spill).
+          uint32_t lo_c = 0u, hi_c = 0u;
+          bf16_p5_load_e5_g8_ef(e5_row, tid, e5_a8, e5_a4, ef_pol, lo_c, hi_c);
+          uint2 sm_c = ld_global_evict_first_u2(sm_u2 + tid, ef_pol);
+          #pragma unroll 1
           for (int b8 = tid; b8 < n8; b8 += NTHR) {
             const int b8_n = b8 + NTHR;
             uint32_t lo_n = 0u, hi_n = 0u;
@@ -1849,10 +1899,18 @@ void k_moe_router_gemv_softmax_topk_group_small(
           }
         }
       } else {
-        uint4 wv_c = ld_global_evict_first_u4(w8_row + tid, ef_pol);
-        if (NTHR == 256 && n8 <= 256) {
-          accum_w8(tid, wv_c);
+        if constexpr (NTHR == 256) {
+          if (n8 <= 256) {
+            accum_w8(tid, ld_global_evict_first_u4(w8_row + tid, ef_pol));
+          } else {
+            #pragma unroll 1
+            for (int b8 = tid; b8 < n8; b8 += 256) {
+              accum_w8(b8, ld_global_evict_first_u4(w8_row + b8, ef_pol));
+            }
+          }
         } else {
+          uint4 wv_c = ld_global_evict_first_u4(w8_row + tid, ef_pol);
+          #pragma unroll 1
           for (int b8 = tid; b8 < n8; b8 += NTHR) {
             const int b8_n = b8 + NTHR;
             uint4 wv_n = make_uint4(0u, 0u, 0u, 0u);
@@ -1900,20 +1958,18 @@ void k_moe_router_gemv_softmax_topk_group_small(
                        total_entries > 0 && total_entries <= 64 && n_experts <= MAX_E &&
                        (grp_max_tile == 0 || grp_max_tile >= BM));
 
-  // Phase 2: BM tokens execute across warps 0..NWARPS-1 (0 B s_p SMEM, hoisted L2 loads, fused histogram).
+  // Phase 2: BM tokens execute across warps 0..NWARPS-1 (zero-bank-conflict s_wp eliminates wp_reg[NP]
+  // and 16x unrolled eval_exp_neg register pressure -> 0B spill across sm_86/sm_89/sm_120a/sm_121a!).
   for (int m = wid; m < BM; m += NWARPS) {
     float ex = 0.0f, tl = 0.0f;
     const float* lm = logits + static_cast<size_t>(m) * n_experts;
-    float wp_reg[NP];
-    #pragma unroll
+    float lmax = -1e30f;
+    #pragma unroll 1
     for (int j = 0; j < NP; ++j) {
       const int e = lane + (j << 5);
-      wp_reg[j] = (e < n_experts) ? p4_ld_cg_f32(lm + e) : -1e30f;
-    }
-    float lmax = -1e30f;
-    #pragma unroll
-    for (int j = 0; j < NP; ++j) {
-      lmax = fmaxf(lmax, wp_reg[j]);
+      const float v = (e < n_experts) ? p4_ld_cg_f32(lm + e) : -1e30f;
+      p23.s_wp[wid][e] = v;
+      lmax = fmaxf(lmax, v);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1921,15 +1977,15 @@ void k_moe_router_gemv_softmax_topk_group_small(
     }
 
     float wsum = 0.0f;
-    #pragma unroll
+    #pragma unroll 1
     for (int j = 0; j < NP; ++j) {
       const int e = lane + (j << 5);
       if (e < n_experts) {
-        const float w = eval_exp_neg(is_neutr, tbl, TBL_EXP_ATTN, wp_reg[j] - lmax, &ex, &tl);
-        wp_reg[j] = w;
+        const float w = eval_exp_neg(is_neutr, tbl, TBL_EXP_ATTN, p23.s_wp[wid][e] - lmax, &ex, &tl);
+        p23.s_wp[wid][e] = w;
         wsum += w;
       } else {
-        wp_reg[j] = 0.0f;
+        p23.s_wp[wid][e] = 0.0f;
       }
     }
     wsum = warp_reduce_sum(wsum);
@@ -1943,11 +1999,11 @@ void k_moe_router_gemv_softmax_topk_group_small(
     }
     inv_den = __shfl_sync(0xFFFFFFFFu, inv_den, 0);
 
-    #pragma unroll
+    #pragma unroll 1
     for (int j = 0; j < NP; ++j) {
       const int e = lane + (j << 5);
       if (e < n_experts) {
-        wp_reg[j] = fmaxf(wp_reg[j] * inv_den, 0.0f);
+        p23.s_wp[wid][e] = fmaxf(p23.s_wp[wid][e] * inv_den, 0.0f);
       }
     }
 
@@ -1955,11 +2011,11 @@ void k_moe_router_gemv_softmax_topk_group_small(
     for (int k = 0; k < K; ++k) {
       float bp = -1.0f;
       int32_t bi = 0;
-      #pragma unroll
+      #pragma unroll 1
       for (int j = 0; j < NP; ++j) {
         const int e = lane + (j << 5);
         if (e < n_experts && ((used_mask >> j) & 1u) == 0u) {
-          const float vp = wp_reg[j];
+          const float vp = p23.s_wp[wid][e];
           if (vp > bp || (vp == bp && e < bi)) {
             bp = vp;
             bi = e;
@@ -2013,9 +2069,8 @@ void k_moe_router_gemv_softmax_topk_group_small(
   const bool bucket_desc = (grp_max_tile > 0 && total_entries <= 512);
   const uint32_t lt_mask = (1u << lane) - 1u;
   const int w_beg = wid * (MAX_IT * 32);
-  uint32_t m0_arr[MAX_IT], m1_arr[MAX_IT], m2_arr[MAX_IT];
   int l0 = 0, l1 = 0, l2 = 0;
-  #pragma unroll
+  #pragma unroll 1
   for (int it = 0; it < MAX_IT; ++it) {
     const int e = w_beg + (it << 5) + lane;
     const uint32_t c = (e < n_experts) ? sm.grp.s_gcnt[e] : 0u;
@@ -2025,9 +2080,12 @@ void k_moe_router_gemv_softmax_topk_group_small(
     const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, p0);
     const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, p1);
     const uint32_t m2 = __ballot_sync(0xFFFFFFFFu, p2);
-    m0_arr[it] = m0;
-    m1_arr[it] = m1;
-    m2_arr[it] = m2;
+    if (lane == 0) {
+      const int blk = wid * MAX_IT + it;
+      p23.masks.m0[blk] = m0;
+      p23.masks.m1[blk] = m1;
+      p23.masks.m2[blk] = m2;
+    }
     l0 += __popc(m0);
     l1 += __popc(m1);
     l2 += __popc(m2);
@@ -2052,12 +2110,13 @@ void k_moe_router_gemv_softmax_topk_group_small(
     tot1 += s_wcnt[1][w];
     tot2 += s_wcnt[2][w];
   }
-  #pragma unroll
+  #pragma unroll 1
   for (int it = 0; it < MAX_IT; ++it) {
     const int e = w_beg + (it << 5) + lane;
-    const uint32_t m0 = m0_arr[it];
-    const uint32_t m1 = m1_arr[it];
-    const uint32_t m2 = m2_arr[it];
+    const int blk = wid * MAX_IT + it;
+    const uint32_t m0 = p23.masks.m0[blk];
+    const uint32_t m1 = p23.masks.m1[blk];
+    const uint32_t m2 = p23.masks.m2[blk];
     if ((m0 >> lane) & 1u) s_b0[off0 + __popc(m0 & lt_mask)] = e;
     if ((m1 >> lane) & 1u) s_b1[off1 + __popc(m1 & lt_mask)] = e;
     if ((m2 >> lane) & 1u) s_b2[off2 + __popc(m2 & lt_mask)] = e;

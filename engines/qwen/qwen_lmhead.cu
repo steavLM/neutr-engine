@@ -708,7 +708,8 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                 hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb,
                 /*has_draft_toks=*/(d_ver_row_draft_tok != nullptr),
                 hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                target_lm_shortlist.d_need_full_fallback, h_comp_fb, h_short_fb);
+                target_lm_shortlist.d_need_full_fallback, h_comp_fb, h_short_fb,
+                hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
           } else
 #endif
           {
@@ -720,7 +721,11 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                 hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb,
                 /*has_draft_toks=*/(d_ver_row_draft_tok != nullptr),
                 hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                target_lm_shortlist.d_need_full_fallback);
+                target_lm_shortlist.d_need_full_fallback
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                , cudaGraphConditionalHandle(0), cudaGraphConditionalHandle(0)
+#endif
+                , hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
           }
         }
 
@@ -787,7 +792,8 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                       hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh,
                       /*has_draft_toks=*/(d_ver_row_draft_tok != nullptr),
                       hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                      hyperlmhead_rt.d_post_escalate, h_short_fb);
+                      hyperlmhead_rt.d_post_escalate, h_short_fb,
+                      hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
                 }));
           }
           CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
@@ -812,7 +818,11 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                     hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh,
                     /*has_draft_toks=*/(d_ver_row_draft_tok != nullptr),
                     hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                    hyperlmhead_rt.d_post_escalate);
+                    hyperlmhead_rt.d_post_escalate
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                    , cudaGraphConditionalHandle(0)
+#endif
+                    , hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
                 int32_t h_post_esc = 0;
                 CUDA_CHECK(cudaMemcpyAsync(&h_post_esc, hyperlmhead_rt.d_post_escalate,
                                            sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -1191,7 +1201,8 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                 hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb_g,
                 /*has_draft_toks=*/false,
                 hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                target_lm_shortlist.d_need_full_fallback, h_comp_fb_g, h_greedy_fb);
+                target_lm_shortlist.d_need_full_fallback, h_comp_fb_g, h_greedy_fb,
+                hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
           } else
 #endif
           {
@@ -1204,7 +1215,11 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                 hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh, hl_max_fb_g,
                 /*has_draft_toks=*/false,
                 hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                target_lm_shortlist.d_need_full_fallback);
+                target_lm_shortlist.d_need_full_fallback
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                , cudaGraphConditionalHandle(0), cudaGraphConditionalHandle(0)
+#endif
+                , hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
           }
         }
 
@@ -1264,7 +1279,8 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                       hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh,
                       /*has_draft_toks=*/false,
                       hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                      hyperlmhead_rt.d_post_escalate, h_greedy_fb);
+                      hyperlmhead_rt.d_post_escalate, h_greedy_fb,
+                      hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
                 }));
           }
           CUDA_CHECK(strata::hyperdrive::inject_conditional_fallback_direct_capture(
@@ -1289,7 +1305,11 @@ void k_gather_rows_u8(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst
                     hyperlmhead_cfg.margin_thresh, hyperlmhead_cfg.ptop1_thresh,
                     /*has_draft_toks=*/false,
                     hyperlmhead_rt.d_fb_rows, hyperlmhead_rt.d_m_fb,
-                    hyperlmhead_rt.d_post_escalate);
+                    hyperlmhead_rt.d_post_escalate
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                    , cudaGraphConditionalHandle(0)
+#endif
+                    , hyperlmhead_cfg.argmax_cert_enabled, static_cast<const float*>(nullptr));
                 int32_t h_post_esc_g = 0;
                 CUDA_CHECK(cudaMemcpyAsync(&h_post_esc_g, hyperlmhead_rt.d_post_escalate,
                                            sizeof(int32_t), cudaMemcpyDeviceToHost, stream));

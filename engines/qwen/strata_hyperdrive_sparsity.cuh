@@ -581,99 +581,162 @@ void k_hd_prune_mass_topk(
     int32_t* row_ids = sel_ids     + static_cast<size_t>(m) * static_cast<size_t>(K);
     float*   row_w   = sel_weights + static_cast<size_t>(m) * static_cast<size_t>(K);
 
-    int32_t ids[MAX_K];
-    float   ws[MAX_K];
-    int32_t n_valid = 0;
-    float   orig_sum = 0.0f;
+    if constexpr (MAX_K == 8) {
+      int32_t ids[MAX_K];
+      float   ws[MAX_K];
+      int32_t n_valid = 0;
+      float   orig_sum = 0.0f;
 
-    #pragma unroll
-    for (int j = 0; j < MAX_K; ++j) {
-      if (j < K) {
-        const int32_t eid = row_ids[j];
-        const float   w   = row_w[j];
-        ids[j] = eid;
-        ws[j]  = (eid >= 0) ? w : 0.0f;
-        if (eid >= 0) {
-          ++n_valid;
-          orig_sum += w;
-        }
-      } else {
-        ids[j] = -1;
-        ws[j]  = 0.0f;
-      }
-    }
-
-    if (n_valid > 0) {
-      loc_tok  = 1u;
-      loc_orig = static_cast<uint32_t>(n_valid);
-
-      if (prune_disabled) {
-        // Exact 0-ULP identity: leave sel_ids and sel_weights completely untouched!
-        loc_kept = static_cast<uint32_t>(n_valid);
-      } else {
-        // Sort descending in registers
-        if constexpr (MAX_K == 8) {
-          hd_sort8_desc_reg(ids, ws);
+      #pragma unroll
+      for (int j = 0; j < MAX_K; ++j) {
+        if (j < K) {
+          const int32_t eid = row_ids[j];
+          const float   w   = row_w[j];
+          ids[j] = eid;
+          ws[j]  = (eid >= 0) ? w : 0.0f;
+          if (eid >= 0) {
+            ++n_valid;
+            orig_sum += w;
+          }
         } else {
-          // Insertion sort for generic K <= 16
+          ids[j] = -1;
+          ws[j]  = 0.0f;
+        }
+      }
+
+      if (n_valid > 0) {
+        loc_tok  = 1u;
+        loc_orig = static_cast<uint32_t>(n_valid);
+
+        if (prune_disabled) {
+          // Exact 0-ULP identity: leave sel_ids and sel_weights completely untouched!
+          loc_kept = static_cast<uint32_t>(n_valid);
+        } else {
+          hd_sort8_desc_reg(ids, ws);
+
+          const int k_cap = (eff_max_k < n_valid) ? eff_max_k : n_valid;
+          const int k_lo  = (eff_min_k < k_cap)   ? eff_min_k : k_cap;
+          int k_eff = k_cap;
+
+          if (mass_tau > 0.0f && mass_tau < 1.0f && orig_sum > 0.0f) {
+            const float target = mass_tau * orig_sum;
+            float cum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < MAX_K; ++j) {
+              if (j < k_cap) {
+                cum += ws[j];
+                if (j + 1 >= k_lo && cum >= target) {
+                  k_eff = j + 1;
+                  break;
+                }
+              }
+            }
+          }
+
+          float kept_sum = 0.0f;
+          #pragma unroll
+          for (int j = 0; j < MAX_K; ++j) {
+            if (j < k_eff) kept_sum += ws[j];
+          }
+          const float scale = (k_eff < n_valid && kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 1.0f;
+
+          #pragma unroll
+          for (int j = 0; j < MAX_K; ++j) {
+            if (j < K) {
+              if (j < k_eff) {
+                row_ids[j] = ids[j];
+                row_w[j]   = ws[j] * scale;
+              } else {
+                row_ids[j] = -1;
+                row_w[j]   = 0.0f;
+              }
+            }
+          }
+          loc_kept = static_cast<uint32_t>(k_eff);
+        }
+      }
+    } else {
+      // MAX_K > 8 (e.g. K=10..16): thread-private bank-conflict-free SMEM columns [j][tid]
+      // eliminate the 128 B dynamically-indexed local stack arrays (0 B stack across all arches!).
+      __shared__ int32_t s_ids[MAX_K][BLOCK_DIM];
+      __shared__ float   s_ws[MAX_K][BLOCK_DIM];
+      int32_t n_valid = 0;
+      float   orig_sum = 0.0f;
+
+      for (int j = 0; j < MAX_K; ++j) {
+        if (j < K) {
+          const int32_t eid = row_ids[j];
+          const float   w   = row_w[j];
+          s_ids[j][tid] = eid;
+          s_ws[j][tid]  = (eid >= 0) ? w : 0.0f;
+          if (eid >= 0) {
+            ++n_valid;
+            orig_sum += w;
+          }
+        } else {
+          s_ids[j][tid] = -1;
+          s_ws[j][tid]  = 0.0f;
+        }
+      }
+
+      if (n_valid > 0) {
+        loc_tok  = 1u;
+        loc_orig = static_cast<uint32_t>(n_valid);
+
+        if (prune_disabled) {
+          loc_kept = static_cast<uint32_t>(n_valid);
+        } else {
           for (int i = 1; i < K; ++i) {
-            const int32_t ki = ids[i];
-            const float   kw = ws[i];
+            const int32_t ki = s_ids[i][tid];
+            const float   kw = s_ws[i][tid];
             const float   kk = (ki >= 0) ? kw : -1.0f;
             int j = i - 1;
             while (j >= 0) {
-              const int32_t ji = ids[j];
-              const float   jk = (ji >= 0) ? ws[j] : -1.0f;
+              const int32_t ji = s_ids[j][tid];
+              const float   jk = (ji >= 0) ? s_ws[j][tid] : -1.0f;
               const bool move = (jk < kk) || (jk == kk && ((ji < 0 && ki >= 0) || (ji >= 0 && ki >= 0 && ji > ki)));
               if (!move) break;
-              ids[j + 1] = ids[j];
-              ws[j + 1]  = ws[j];
+              s_ids[j + 1][tid] = ji;
+              s_ws[j + 1][tid]  = s_ws[j][tid];
               --j;
             }
-            ids[j + 1] = ki;
-            ws[j + 1]  = kw;
+            s_ids[j + 1][tid] = ki;
+            s_ws[j + 1][tid]  = kw;
           }
-        }
 
-        const int k_cap = (eff_max_k < n_valid) ? eff_max_k : n_valid;
-        const int k_lo  = (eff_min_k < k_cap)   ? eff_min_k : k_cap;
-        int k_eff = k_cap;
+          const int k_cap = (eff_max_k < n_valid) ? eff_max_k : n_valid;
+          const int k_lo  = (eff_min_k < k_cap)   ? eff_min_k : k_cap;
+          int k_eff = k_cap;
 
-        if (mass_tau > 0.0f && mass_tau < 1.0f && orig_sum > 0.0f) {
-          const float target = mass_tau * orig_sum;
-          float cum = 0.0f;
-          #pragma unroll
-          for (int j = 0; j < MAX_K; ++j) {
-            if (j < k_cap) {
-              cum += ws[j];
+          if (mass_tau > 0.0f && mass_tau < 1.0f && orig_sum > 0.0f) {
+            const float target = mass_tau * orig_sum;
+            float cum = 0.0f;
+            for (int j = 0; j < k_cap; ++j) {
+              cum += s_ws[j][tid];
               if (j + 1 >= k_lo && cum >= target) {
                 k_eff = j + 1;
                 break;
               }
             }
           }
-        }
 
-        float kept_sum = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < MAX_K; ++j) {
-          if (j < k_eff) kept_sum += ws[j];
-        }
-        const float scale = (k_eff < n_valid && kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 1.0f;
+          float kept_sum = 0.0f;
+          for (int j = 0; j < k_eff; ++j) {
+            kept_sum += s_ws[j][tid];
+          }
+          const float scale = (k_eff < n_valid && kept_sum > 1e-12f) ? (orig_sum / kept_sum) : 1.0f;
 
-        #pragma unroll
-        for (int j = 0; j < MAX_K; ++j) {
-          if (j < K) {
+          for (int j = 0; j < K; ++j) {
             if (j < k_eff) {
-              row_ids[j] = ids[j];
-              row_w[j]   = ws[j] * scale;
+              row_ids[j] = s_ids[j][tid];
+              row_w[j]   = s_ws[j][tid] * scale;
             } else {
               row_ids[j] = -1;
               row_w[j]   = 0.0f;
             }
           }
+          loc_kept = static_cast<uint32_t>(k_eff);
         }
-        loc_kept = static_cast<uint32_t>(k_eff);
       }
     }
   }

@@ -41,8 +41,32 @@
 
 #include "../common/strata_env.h"
 
+#ifndef STRATA_HL_HD
+#if defined(__CUDACC__) || defined(STRATA_HIP_AMD) || defined(__HIPCC__)
+#define STRATA_HL_HD __host__ __device__ __forceinline__
+#else
+#define STRATA_HL_HD inline
+#endif
+#endif
+
 namespace strata {
 namespace hyperlmhead {
+
+STRATA_HL_HD bool hl_is_finite_f32(float x) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return isfinite(x);
+#else
+  return std::isfinite(x);
+#endif
+}
+
+STRATA_HL_HD bool hl_is_finite_f64(double x) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return isfinite(x);
+#else
+  return std::isfinite(x);
+#endif
+}
 
 // Qwen4-35B-A3B Planar-P6 NVFP4 lm_head byte math (H = 2,048 -> 1,120 B/row)
 static constexpr int32_t kQwen4FullVocab          = 248320;
@@ -70,39 +94,266 @@ inline double qwen4_shortlist_dynctx_mb() noexcept {
 // Configuration (Parsed Once at Startup; Default OFF)
 // -----------------------------------------------------------------------------
 struct HyperLmHeadConfig {
-  bool    enabled          = false;  // STRATA_HYPERLMHEAD_SHORTLIST (default 0 = OFF)
-  int32_t shortlist_vocab  = kQwen4ShortlistVocab;
-  float   margin_thresh    = 0.50f;  // STRATA_HYPERLMHEAD_MARGIN: z_(1) - z_(2) < 0.50
-  float   ptop1_thresh     = 0.15f;  // STRATA_HYPERLMHEAD_PTOP1: exp(z_(1) - LSE_active) < 0.15
-  int32_t max_fb_rows      = 2;      // STRATA_HYPERLMHEAD_MAX_FB_ROWS: row-compacted complement cap
+  bool    enabled             = false;  // STRATA_HYPERLMHEAD_SHORTLIST (default 0 = OFF)
+  int32_t shortlist_vocab     = kQwen4ShortlistVocab;
+  float   margin_thresh       = 0.50f;  // STRATA_HYPERLMHEAD_MARGIN: z_(1) - z_(2) < 0.50
+  float   ptop1_thresh        = 0.15f;  // STRATA_HYPERLMHEAD_PTOP1: exp(z_(1) - LSE_active) < 0.15
+  int32_t max_fb_rows         = 2;      // STRATA_HYPERLMHEAD_MAX_FB_ROWS: row-compacted complement cap
+  bool    argmax_cert_enabled = false;  // STRATA_HYPERLMHEAD_ARGMAX_CERT (default 0 = OFF, :8086 only)
+  float   argmax_pert_radius  = 0.0f;   // STRATA_HYPERLMHEAD_PERT_RADIUS (clamped [0, 10], default 0.0)
 
   static inline HyperLmHeadConfig defaults() noexcept {
     return HyperLmHeadConfig{};
   }
 
-  static inline HyperLmHeadConfig from_env() {
+  static inline HyperLmHeadConfig from_env(bool allow_lossy_8086 = true) {
     HyperLmHeadConfig c = defaults();
     c.enabled       = strata_env_bool("STRATA_HYPERLMHEAD_SHORTLIST", false);
     c.margin_thresh = strata_env_float("STRATA_HYPERLMHEAD_MARGIN", 0.50f, 0.0f, 10.0f);
     c.ptop1_thresh  = strata_env_float("STRATA_HYPERLMHEAD_PTOP1", 0.15f, 0.0f, 1.0f);
     c.max_fb_rows   = strata_env_int("STRATA_HYPERLMHEAD_MAX_FB_ROWS", 2, 1, kHyperLmMaxCompactedRows);
+    if (allow_lossy_8086) {
+      c.argmax_cert_enabled = strata_env_bool("STRATA_HYPERLMHEAD_ARGMAX_CERT", false);
+      c.argmax_pert_radius  = strata_env_float("STRATA_HYPERLMHEAD_PERT_RADIUS", 0.0f, 0.0f, 10.0f);
+    }
     return c;
   }
 };
 
 // -----------------------------------------------------------------------------
+// Band 6 Exact Greedy Argmax Margin Certificate (Host + Device, 0 B spills)
+// -----------------------------------------------------------------------------
+struct ArgmaxCertResult {
+  bool  certified      = false;   // True iff cert_margin is finite and strictly < 0
+  bool  has_comp_bound = false;   // True iff a finite complement upper bound was actually verified
+  float cert_margin    = 1.0e30f; // Worst-case upper bound on (z_competitor - z_winner)
+  float comp_margin    = 1.0e30f; // Complement tail upper-bound margin (or -1e30f if unchecked)
+};
+
+// Exact Band 6 Greedy Argmax Margin Certificate (centered L2-ball shortlist + complement form):
+//   Certifies winner token k (logit z_k) against competing shortlist rows j != k:
+//     1. max_{j != k} (z_j - z_k + pert_radius * ||w_j - w_k||_2) < 0
+//     2. (when has_comp_bound) z_comp_upper + pert_radius * max_comp_w_norm < z_k - pert_radius * w_k_norm
+//   Fails closed (certified = false, cert_margin = +1e30f) on ANY non-finite value,
+//   negative radius/norm, missing diff norm when pert_radius > 0, or non-negative margin.
+STRATA_HL_HD ArgmaxCertResult certify_shortlist_argmax_exact(
+    float        z_k,
+    const float* comp_logits,
+    int32_t      n_competitors,
+    const float* w_diff_norms         = nullptr,
+    float        pert_radius          = 0.0f,
+    bool         has_comp_bound       = false,
+    float        z_comp_upper         = 0.0f,
+    float        max_comp_w_norm      = 0.0f,
+    float        w_k_norm             = 0.0f,
+    int32_t      skip_winner_idx      = -1,
+    float        fallback_w_diff_norm = -1.0f) noexcept {
+  ArgmaxCertResult res{};
+  if (!hl_is_finite_f32(z_k) || !hl_is_finite_f32(pert_radius) ||
+      pert_radius < 0.0f || n_competitors < 0) {
+    return res;
+  }
+  if (n_competitors > 0 && comp_logits == nullptr) {
+    return res;
+  }
+  if (skip_winner_idx >= 0 && skip_winner_idx < n_competitors &&
+      !hl_is_finite_f32(comp_logits[skip_winner_idx])) {
+    return res;
+  }
+
+  const double r_d  = static_cast<double>(pert_radius);
+  const double zk_d = static_cast<double>(z_k);
+  double worst      = -1.0e300;
+  int32_t compared  = 0;
+
+  for (int32_t j = 0; j < n_competitors; ++j) {
+    if (j == skip_winner_idx) continue;
+    const float z_j = comp_logits[j];
+    if (!hl_is_finite_f32(z_j)) return res;
+
+    double wdiff = 0.0;
+    if (w_diff_norms != nullptr) {
+      const float wn = w_diff_norms[j];
+      if (!hl_is_finite_f32(wn) || wn < 0.0f) return res;
+      wdiff = static_cast<double>(wn);
+    } else if (pert_radius > 0.0f) {
+      if (!hl_is_finite_f32(fallback_w_diff_norm) || fallback_w_diff_norm < 0.0f) {
+        return res;  // Fail closed: positive radius requires finite non-negative ||w_j - w_k||_2
+      }
+      wdiff = static_cast<double>(fallback_w_diff_norm);
+    }
+
+    const double m_j = (static_cast<double>(z_j) - zk_d) + r_d * wdiff;
+    if (!hl_is_finite_f64(m_j)) return res;
+    if (compared == 0 || m_j > worst) worst = m_j;
+    ++compared;
+  }
+
+  double m_comp = -1.0e300;
+  if (has_comp_bound) {
+    if (!hl_is_finite_f32(z_comp_upper) ||
+        !hl_is_finite_f32(max_comp_w_norm) || max_comp_w_norm < 0.0f ||
+        !hl_is_finite_f32(w_k_norm) || w_k_norm < 0.0f) {
+      return res;
+    }
+    const double lhs = static_cast<double>(z_comp_upper) + r_d * static_cast<double>(max_comp_w_norm);
+    const double rhs = zk_d - r_d * static_cast<double>(w_k_norm);
+    m_comp = lhs - rhs;
+    if (!hl_is_finite_f64(lhs) || !hl_is_finite_f64(rhs) || !hl_is_finite_f64(m_comp)) return res;
+    res.comp_margin    = static_cast<float>(m_comp);
+    res.has_comp_bound = true;
+    if (compared == 0 || m_comp > worst) worst = m_comp;
+  } else {
+    res.comp_margin = -1.0e30f;
+  }
+
+  if (compared == 0 && !has_comp_bound) return res;
+  if (!hl_is_finite_f64(worst)) return res;
+
+  const float worst_f32 = static_cast<float>(worst);
+  if (!hl_is_finite_f32(worst_f32)) return res;
+  res.cert_margin = worst_f32;
+  res.certified   = (worst < 0.0) && (worst_f32 < 0.0f) &&
+                    (!has_comp_bound || (m_comp < 0.0 && res.comp_margin < 0.0f));
+  return res;
+}
+
+// Exact Band 6 Greedy Argmax Margin Certificate (directional support-function form):
+//   Certifies max_{j != k} (sigma_O(w_j - w_k) + beta_j - beta_k) < 0
+//   and (when has_comp_bound) z_comp_upper + pert_radius * max_comp_w_norm < z_k - pert_radius * w_k_norm.
+STRATA_HL_HD ArgmaxCertResult certify_shortlist_argmax_exact_support(
+    const float* sigma_diff,
+    const float* beta_diff       = nullptr,
+    int32_t      n_competitors   = 0,
+    bool         has_comp_bound  = false,
+    float        z_k             = 0.0f,
+    float        z_comp_upper    = 0.0f,
+    float        pert_radius     = 0.0f,
+    float        max_comp_w_norm = 0.0f,
+    float        w_k_norm        = 0.0f,
+    int32_t      skip_winner_idx = -1) noexcept {
+  ArgmaxCertResult res{};
+  if (n_competitors < 0 || (n_competitors > 0 && sigma_diff == nullptr)) return res;
+
+  double  worst    = -1.0e300;
+  int32_t compared = 0;
+  for (int32_t j = 0; j < n_competitors; ++j) {
+    if (j == skip_winner_idx) continue;
+    const float sj = sigma_diff[j];
+    const float bj = (beta_diff != nullptr) ? beta_diff[j] : 0.0f;
+    if (!hl_is_finite_f32(sj) || !hl_is_finite_f32(bj)) return res;
+    const double m_j = static_cast<double>(sj) + static_cast<double>(bj);
+    if (!hl_is_finite_f64(m_j)) return res;
+    if (compared == 0 || m_j > worst) worst = m_j;
+    ++compared;
+  }
+
+  double m_comp = -1.0e300;
+  if (has_comp_bound) {
+    if (!hl_is_finite_f32(z_k) || !hl_is_finite_f32(z_comp_upper) ||
+        !hl_is_finite_f32(pert_radius) || pert_radius < 0.0f ||
+        !hl_is_finite_f32(max_comp_w_norm) || max_comp_w_norm < 0.0f ||
+        !hl_is_finite_f32(w_k_norm) || w_k_norm < 0.0f) {
+      return res;
+    }
+    const double r_d = static_cast<double>(pert_radius);
+    const double lhs = static_cast<double>(z_comp_upper) + r_d * static_cast<double>(max_comp_w_norm);
+    const double rhs = static_cast<double>(z_k) - r_d * static_cast<double>(w_k_norm);
+    m_comp = lhs - rhs;
+    if (!hl_is_finite_f64(lhs) || !hl_is_finite_f64(rhs) || !hl_is_finite_f64(m_comp)) return res;
+    res.comp_margin    = static_cast<float>(m_comp);
+    res.has_comp_bound = true;
+    if (compared == 0 || m_comp > worst) worst = m_comp;
+  } else {
+    res.comp_margin = -1.0e30f;
+  }
+
+  if (compared == 0 && !has_comp_bound) return res;
+  if (!hl_is_finite_f64(worst)) return res;
+
+  const float worst_f32 = static_cast<float>(worst);
+  if (!hl_is_finite_f32(worst_f32)) return res;
+  res.cert_margin = worst_f32;
+  res.certified   = (worst < 0.0) && (worst_f32 < 0.0f) &&
+                    (!has_comp_bound || (m_comp < 0.0 && res.comp_margin < 0.0f));
+  return res;
+}
+
+// -----------------------------------------------------------------------------
 // Ancestral Tree-Walk Guard (Host Reference & Exact Semantics)
 // -----------------------------------------------------------------------------
 struct AncestralNodeSummary {
-  int32_t parent_idx       = -1;     // -1 for root node 0; parent node index in [0..M-1] for children
-  int32_t proposed_tok     = -1;     // Token proposed at this node (matched against parent's winner)
-  bool    proposed_in_act  = true;   // True iff proposed_tok is in V_short U V_dyn (false => OOV child!)
-  int32_t active_argmax    = -1;     // Argmax over V_active = V_short U V_dyn at this node
-  float   max1             = -1e30f; // Best logit in V_active
-  float   max2             = -1e30f; // Second-best logit in V_active
-  float   log_z_active     = -1e30f; // Exact online LSE over V_active
-  uint32_t row_oov_flag    = 0u;     // Non-zero iff an OOV draft token was unresolved on this row
+  int32_t  parent_idx            = -1;     // -1 for root node 0; parent node index in [0..M-1] for children
+  int32_t  proposed_tok          = -1;     // Token proposed at this node (matched against parent's winner)
+  bool     proposed_in_act       = true;   // True iff proposed_tok is in V_short U V_dyn (false => OOV child!)
+  int32_t  active_argmax         = -1;     // Argmax over V_active = V_short U V_dyn at this node
+  float    max1                  = -1e30f; // Best logit in V_active
+  float    max2                  = -1e30f; // Second-best logit in V_active
+  float    log_z_active          = -1e30f; // Exact online LSE over V_active
+  uint32_t row_oov_flag          = 0u;     // Non-zero iff an OOV draft token was unresolved on this row
+  // Optional Band 6 Exact Greedy Argmax Certificate metadata (used ONLY when cfg.argmax_cert_enabled == true):
+  bool     has_argmax_cert       = false;  // True iff Band 6 certificate data is populated on this node
+  bool     has_precomputed_cert  = false;  // True iff argmax_cert_margin holds output of certify_shortlist_argmax_exact
+  float    argmax_cert_margin    = 1.0e30f;// Precomputed exact cert_margin (< 0 => certified)
+  float    max_short_w_diff_norm = 0.0f;   // Upper bound on max_{j != k in V_active} ||w_j - w_k||_2
+  float    z_comp_upper          = 1.0e30f;// Certified upper bound on max_{c in V \ V_active} z_c
+  float    max_comp_w_norm       = 0.0f;   // Upper bound on max_{c in V \ V_active} ||w_c||_2
+  float    w_k_norm              = 0.0f;   // ||w_k||_2 for winner k = active_argmax
 };
+
+inline void attach_argmax_cert_host(AncestralNodeSummary& node,
+                                    const ArgmaxCertResult& cert) noexcept {
+  node.has_argmax_cert      = true;
+  node.has_precomputed_cert = true;
+  // Require BOTH cert.certified AND cert.has_comp_bound so shortlist-only certs
+  // can NEVER bypass complement verification!
+  node.argmax_cert_margin   = (cert.certified && cert.has_comp_bound &&
+                               std::isfinite(cert.cert_margin) && cert.cert_margin < 0.0f)
+                                  ? cert.cert_margin
+                                  : 1.0e30f;
+}
+
+// Evaluates Band 6 exact greedy argmax certificate for an AncestralNodeSummary.
+// Returns true ONLY when cfg.argmax_cert_enabled == true, all node fields are finite and valid,
+// and the exact shortlist+complement certificate holds with finite strictly negative cert_margin!
+// Sets `*out_nonfinite_input = true` if any core or certificate input on the node is non-finite.
+inline bool node_passes_argmax_cert_host(const AncestralNodeSummary& u,
+                                         const HyperLmHeadConfig&    cfg,
+                                         bool* out_nonfinite_input = nullptr) noexcept {
+  if (out_nonfinite_input) *out_nonfinite_input = false;
+  if (!cfg.argmax_cert_enabled) return false;
+
+  const bool core_finite = std::isfinite(u.max1) && std::isfinite(u.max2) &&
+                           std::isfinite(u.log_z_active) &&
+                           std::isfinite(cfg.argmax_pert_radius) &&
+                           (cfg.argmax_pert_radius >= 0.0f);
+  if (!core_finite) {
+    if (out_nonfinite_input) *out_nonfinite_input = true;
+    return false;
+  }
+  if (u.active_argmax < 0 || u.max1 <= -1e29f || !u.has_argmax_cert) {
+    return false;
+  }
+  if (u.has_precomputed_cert) {
+    if (!std::isfinite(u.argmax_cert_margin)) {
+      if (out_nonfinite_input) *out_nonfinite_input = true;
+      return false;
+    }
+    return u.argmax_cert_margin < 0.0f;
+  }
+  if (!std::isfinite(u.max_short_w_diff_norm) || !std::isfinite(u.z_comp_upper) ||
+      !std::isfinite(u.max_comp_w_norm) || !std::isfinite(u.w_k_norm)) {
+    if (out_nonfinite_input) *out_nonfinite_input = true;
+    return false;
+  }
+  if (u.max2 <= -1e20f) {
+    return false;  // Missing second-best logit sentinel cannot self-certify
+  }
+  const ArgmaxCertResult cert = certify_shortlist_argmax_exact(
+      u.max1, &u.max2, 1, &u.max_short_w_diff_norm, cfg.argmax_pert_radius,
+      /*has_comp_bound=*/true, u.z_comp_upper, u.max_comp_w_norm, u.w_k_norm);
+  return cert.certified && std::isfinite(cert.cert_margin) && (cert.cert_margin < 0.0f);
+}
 
 struct AncestralWalkResult {
   int32_t path_len                                = 0;  // |P| <= n_acc + 1
@@ -152,14 +403,22 @@ inline AncestralWalkResult ancestral_tree_walk_guard_host(
       }
     }
 
-    const float margin = (u.max2 > -1e20f) ? (u.max1 - u.max2) : 100.0f;
-    if (cfg.margin_thresh > 0.0f && (!std::isfinite(margin) || margin < cfg.margin_thresh)) {
-      reason |= kUncertainLowMargin;
-    }
-    if (cfg.ptop1_thresh > 0.0f && std::isfinite(u.max1) && std::isfinite(u.log_z_active) && u.max1 > -1e29f) {
-      const float p_top1 = std::exp(std::min<float>(0.0f, u.max1 - u.log_z_active));
-      if (!std::isfinite(p_top1) || p_top1 < cfg.ptop1_thresh) {
-        reason |= kUncertainLowPTop1;
+    if (cfg.argmax_cert_enabled) {
+      // Band 6 Exact Greedy Argmax Certificate is authoritative (FAIL-CLOSED):
+      // NEVER let unperturbed m1 - m2 >= margin_thresh overrule a failed or missing cert!
+      if (!node_passes_argmax_cert_host(u, cfg)) {
+        reason |= kUncertainLowMargin;
+      }
+    } else {
+      const float margin = (u.max2 > -1e20f) ? (u.max1 - u.max2) : 100.0f;
+      if (cfg.margin_thresh > 0.0f && (!std::isfinite(margin) || margin < cfg.margin_thresh)) {
+        reason |= kUncertainLowMargin;
+      }
+      if (cfg.ptop1_thresh > 0.0f && std::isfinite(u.max1) && std::isfinite(u.log_z_active) && u.max1 > -1e29f) {
+        const float p_top1 = std::exp(std::min<float>(0.0f, u.max1 - u.log_z_active));
+        if (!std::isfinite(p_top1) || p_top1 < cfg.ptop1_thresh) {
+          reason |= kUncertainLowPTop1;
+        }
       }
     }
 
@@ -289,14 +548,20 @@ inline bool post_rescore_needs_escalation_host(
       }
     }
     if (!already_rescored) {
-      const float margin = (u.max2 > -1e20f) ? (u.max1 - u.max2) : 100.0f;
-      if (cfg.margin_thresh > 0.0f && (!std::isfinite(margin) || margin < cfg.margin_thresh)) {
-        reason |= kUncertainLowMargin;
-      }
-      if (cfg.ptop1_thresh > 0.0f && std::isfinite(u.max1) && std::isfinite(u.log_z_active) && u.max1 > -1e29f) {
-        const float p_top1 = std::exp(std::min<float>(0.0f, u.max1 - u.log_z_active));
-        if (!std::isfinite(p_top1) || p_top1 < cfg.ptop1_thresh) {
-          reason |= kUncertainLowPTop1;
+      if (cfg.argmax_cert_enabled) {
+        if (!node_passes_argmax_cert_host(u, cfg)) {
+          reason |= kUncertainLowMargin;
+        }
+      } else {
+        const float margin = (u.max2 > -1e20f) ? (u.max1 - u.max2) : 100.0f;
+        if (cfg.margin_thresh > 0.0f && (!std::isfinite(margin) || margin < cfg.margin_thresh)) {
+          reason |= kUncertainLowMargin;
+        }
+        if (cfg.ptop1_thresh > 0.0f && std::isfinite(u.max1) && std::isfinite(u.log_z_active) && u.max1 > -1e29f) {
+          const float p_top1 = std::exp(std::min<float>(0.0f, u.max1 - u.log_z_active));
+          if (!std::isfinite(p_top1) || p_top1 < cfg.ptop1_thresh) {
+            reason |= kUncertainLowPTop1;
+          }
         }
       }
       if (reason != kUncertainNone) return true;  // Branch switched onto an uncertified child!
@@ -414,6 +679,8 @@ void k_hyperlmhead_ancestral_tree_walk(
     , cudaGraphConditionalHandle h_comp_fb = 0
     , cudaGraphConditionalHandle h_full_fb = 0
 #endif
+    , bool                       argmax_cert_enabled = false
+    , const float* __restrict__  d_row_argmax_cert_margin = nullptr
 ) {
   if (threadIdx.x != 0) return;
 
@@ -452,14 +719,26 @@ void k_hyperlmhead_ancestral_tree_walk(
         }
       }
 
-      const float margin = (v2 > -1e20f) ? (v1 - v2) : 100.0f;
-      if (margin_thresh > 0.0f && (!isfinite(margin) || margin < margin_thresh)) {
-        reason |= kUncertainLowMargin;
-      }
-      if (ptop1_thresh > 0.0f && isfinite(v1) && isfinite(lz) && v1 > -1e29f) {
-        const float p1 = __expf(fminf(0.0f, v1 - lz));
-        if (!isfinite(p1) || p1 < ptop1_thresh) {
-          reason |= kUncertainLowPTop1;
+      if (argmax_cert_enabled) {
+        const bool node_finite = isfinite(v1) && (v1 > -1e29f) && (am >= 0) &&
+                                 isfinite(v2) && isfinite(lz);
+        const bool has_cert    = (d_row_argmax_cert_margin != nullptr);
+        const float cert_m     = has_cert ? d_row_argmax_cert_margin[cur] : 1.0e30f;
+        const bool argmax_certified = node_finite && has_cert &&
+                                      isfinite(cert_m) && (cert_m < 0.0f);
+        if (!argmax_certified) {
+          reason |= kUncertainLowMargin;  // Fail closed: missing/failed/non-finite cert NEVER overruled!
+        }
+      } else {
+        const float margin = (v2 > -1e20f) ? (v1 - v2) : 100.0f;
+        if (margin_thresh > 0.0f && (!isfinite(margin) || margin < margin_thresh)) {
+          reason |= kUncertainLowMargin;
+        }
+        if (ptop1_thresh > 0.0f && isfinite(v1) && isfinite(lz) && v1 > -1e29f) {
+          const float p1 = __expf(fminf(0.0f, v1 - lz));
+          if (!isfinite(p1) || p1 < ptop1_thresh) {
+            reason |= kUncertainLowPTop1;
+          }
         }
       }
 
@@ -532,6 +811,8 @@ void k_hyperlmhead_post_rescore_check(
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
     , cudaGraphConditionalHandle h_full_fb = 0
 #endif
+    , bool                       argmax_cert_enabled = false
+    , const float* __restrict__  d_row_argmax_cert_margin = nullptr
 ) {
   if (threadIdx.x != 0) return;
   const int32_t m_fb = (d_m_fb != nullptr) ? *d_m_fb : 0;
@@ -575,14 +856,26 @@ void k_hyperlmhead_post_rescore_check(
         }
       }
       if (!already_rescored) {
-        const float margin = (v2 > -1e20f) ? (v1 - v2) : 100.0f;
-        if (margin_thresh > 0.0f && (!isfinite(margin) || margin < margin_thresh)) {
-          reason |= kUncertainLowMargin;
-        }
-        if (ptop1_thresh > 0.0f && isfinite(v1) && isfinite(lz) && v1 > -1e29f) {
-          const float p1 = __expf(fminf(0.0f, v1 - lz));
-          if (!isfinite(p1) || p1 < ptop1_thresh) {
-            reason |= kUncertainLowPTop1;
+        if (argmax_cert_enabled) {
+          const bool node_finite = isfinite(v1) && (v1 > -1e29f) && (am >= 0) &&
+                                   isfinite(v2) && isfinite(lz);
+          const bool has_cert    = (d_row_argmax_cert_margin != nullptr);
+          const float cert_m     = has_cert ? d_row_argmax_cert_margin[cur] : 1.0e30f;
+          const bool argmax_certified = node_finite && has_cert &&
+                                        isfinite(cert_m) && (cert_m < 0.0f);
+          if (!argmax_certified) {
+            reason |= kUncertainLowMargin;
+          }
+        } else {
+          const float margin = (v2 > -1e20f) ? (v1 - v2) : 100.0f;
+          if (margin_thresh > 0.0f && (!isfinite(margin) || margin < margin_thresh)) {
+            reason |= kUncertainLowMargin;
+          }
+          if (ptop1_thresh > 0.0f && isfinite(v1) && isfinite(lz) && v1 > -1e29f) {
+            const float p1 = __expf(fminf(0.0f, v1 - lz));
+            if (!isfinite(p1) || p1 < ptop1_thresh) {
+              reason |= kUncertainLowPTop1;
+            }
           }
         }
         if (reason != kUncertainNone) {

@@ -160,6 +160,12 @@ jobs:
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
             tests/common/test_ir_coherence.cpp -o "$RUNNER_TEMP/test_ir_coherence"
           "$RUNNER_TEMP/test_ir_coherence"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
+            tests/common/test_output_cert.cpp -o "$RUNNER_TEMP/test_output_cert"
+          "$RUNNER_TEMP/test_output_cert"
+          g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
+            tests/common/test_head_prune_ridge.cpp -o "$RUNNER_TEMP/test_head_prune_ridge"
+          "$RUNNER_TEMP/test_head_prune_ridge"
           g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
             tools/neutr_precision_cli.cpp -o "$RUNNER_TEMP/neutr_precision_cli"
           "$RUNNER_TEMP/neutr_precision_cli" --self-test
@@ -271,13 +277,13 @@ jobs:
           elan default "$LEAN_TOOLCHAIN"
           lean --version
 
-      - name: Verify all 6 Glimmer Lean 4 certificates (warning-as-error, zero sorry, standard axioms)
+      - name: Verify all 7 Glimmer Lean 4 certificates (warning-as-error, zero sorry, standard axioms)
         shell: bash
         run: |
           set -euo pipefail
           certs=(formal/lean/NeuTRGlimmer*Cert.lean)
-          if [ "${#certs[@]}" -ne 6 ]; then
-            echo "Expected 6 Lean certificates, found ${#certs[@]}" >&2
+          if [ "${#certs[@]}" -ne 7 ]; then
+            echo "Expected 7 Lean certificates, found ${#certs[@]}" >&2
             exit 1
           fi
           for cert in "${certs[@]}"; do
@@ -439,8 +445,7 @@ jobs:
             else
               STRATA_CUDA_ARCH="$TARGET_ARCH" \
                 STRATA_CABI_CHECK=strict \
-                STRATA_SPILL_AUDIT=ratchet \
-                STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_${TARGET_ARCH}.json" \
+                STRATA_SPILL_AUDIT=strict \
                 ./engines/qwen/build_cuda.sh
             fi
           ) >"$OUT_TMP/qwen.log" 2>&1 &

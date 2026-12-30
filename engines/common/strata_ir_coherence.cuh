@@ -8,11 +8,13 @@
 // Desktop CUDA/HIP + Host C++20 header-only primitives strictly behind opt-in
 // toggles (default OFF = 0-bit diff on :8085 lossless tier):
 //
-//   1. Infrared-Band Pre-RoPE Subspace + Mean-Centered Centroids + Envelope:
+//   1. Infrared-Band Pre-RoPE Subspace + Mean-Centered Centroids + Envelope +
+//      Subspace-Split IR + Orthogonal Residual Key Envelope (Band 5):
 //        I = {j < d_r/2 : theta_j * max(B - 1, 1) < pi/2}
 //        M_IR = I U (I + d_r/2) U [d_r, d_h)
 //        c_tilde_{h,b} = nu(c_{h,b} - mu_h),  nu(x) = x / max(||x||_2, 1e-6)
 //        U_env(q, k_b^-, k_b^+) = sum_{d in M_IR} (q_{+,d} k_{b,d}^+ + q_{-,d} k_{b,d}^-)
+//        a_lo/a_hi = <Pi Q, mu_ir> +/- (||Pi Q||_2 * rho_ir + ||Q_perp||_2 * ortho_d)
 //
 //   2. Participation-Ratio Adaptive Top-K (O(K) per query, 0 B device spills):
 //        pi_r = softmax((s_(r) - s_(1)) / max(tau * sigma, 1e-4))
@@ -44,10 +46,12 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include "strata_env.h"
 
@@ -222,6 +226,257 @@ inline float score_ir_centered_envelope_host(const float*          q,
   }
   const double res = static_cast<double>(u_env) + static_cast<double>(centroid_weight) * dot;
   return std::isfinite(res) ? static_cast<float>(res) : -1.0e30f;
+}
+
+// =============================================================================
+// 1b. Subspace-Split IR + Orthogonal Residual Key Envelope (Band 5)
+//     Splits k_t = Pi(k_t) + (I - Pi^T Pi) k_t using M_IR:
+//       mu_ir   = mean_t Pi(k_t)                    (0 outside M_IR)
+//       rho_ir  = max_t ||Pi(k_t) - mu_ir||_2       (L2 radius on M_IR)
+//       ortho_d = max_t ||(I - Pi^T Pi) k_t||_2     (L2 norm bound on M_IR^perp)
+//     Exact per-block logit bounds for Q = q * attn_scale:
+//       a_lo = <Pi Q, mu_ir> - (||Pi Q||_2 * rho_ir + ||Q_perp||_2 * ortho_d)
+//       a_hi = <Pi Q, mu_ir> + (||Pi Q||_2 * rho_ir + ||Q_perp||_2 * ortho_d)
+// =============================================================================
+
+struct IrOrthoBlockEnvelope {
+  float   mu_ir[kMaxIrHeadDim]{};
+  float   rho_ir  = 0.0f;
+  float   ortho_d = 0.0f;
+  int32_t count   = 0;
+};
+
+// Host+Device zero-spill scalar Band 5 bound evaluator (pure register FMA, STACK:0 LOCAL:0).
+// Uses IEEE-754 directed rounding (__fmul_ru/__fadd_ru/__fsub_rd on CUDA; outward padding +
+// nextafter on Host/HIP) so a_lo <= exact_dot <= a_hi holds with ZERO round-to-nearest truncation!
+// Fails closed (returns false, *a_lo = -1e30f, *a_hi = +1e30f) on non-finite or negative norms.
+STRATA_HD_FN bool score_ir_ortho_envelope_f32(float  dot_ir,
+                                              float  norm_q_ir,
+                                              float  norm_q_perp,
+                                              float  rho_ir,
+                                              float  ortho_d,
+                                              float* a_lo,
+                                              float* a_hi) noexcept {
+  if (!a_lo || !a_hi) return false;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  const bool ok = isfinite(dot_ir) && isfinite(norm_q_ir) && isfinite(norm_q_perp) &&
+                  isfinite(rho_ir) && isfinite(ortho_d) &&
+                  (norm_q_ir >= 0.0f) && (norm_q_perp >= 0.0f) &&
+                  (rho_ir >= 0.0f) && (ortho_d >= 0.0f);
+#else
+  const bool ok = std::isfinite(dot_ir) && std::isfinite(norm_q_ir) && std::isfinite(norm_q_perp) &&
+                  std::isfinite(rho_ir) && std::isfinite(ortho_d) &&
+                  (norm_q_ir >= 0.0f) && (norm_q_perp >= 0.0f) &&
+                  (rho_ir >= 0.0f) && (ortho_d >= 0.0f);
+#endif
+  if (!ok) {
+    *a_lo = -1.0e30f;
+    *a_hi =  1.0e30f;
+    return false;
+  }
+#if defined(__CUDA_ARCH__)
+  const float rad = __fadd_ru(__fmul_ru(norm_q_ir, rho_ir), __fmul_ru(norm_q_perp, ortho_d));
+  const float lo  = __fsub_rd(dot_ir, rad);
+  const float hi  = __fadd_ru(dot_ir, rad);
+  if (!isfinite(lo) || !isfinite(hi)) {
+    *a_lo = -1.0e30f;
+    *a_hi =  1.0e30f;
+    return false;
+  }
+#elif defined(__HIP_DEVICE_COMPILE__)
+  const float kPad = 1.0f + 4.0f * FLT_EPSILON;
+  const float rad  = (norm_q_ir * rho_ir + norm_q_perp * ortho_d) * kPad;
+  const float lo   = nextafterf(nextafterf(dot_ir - rad, -3.402823466e+38f), -3.402823466e+38f);
+  const float hi   = nextafterf(nextafterf(dot_ir + rad,  3.402823466e+38f),  3.402823466e+38f);
+  if (!isfinite(lo) || !isfinite(hi)) {
+    *a_lo = -1.0e30f;
+    *a_hi =  1.0e30f;
+    return false;
+  }
+#else
+  const double kPad  = 1.0 + 4.0 * static_cast<double>(FLT_EPSILON);
+  const double rad_d = (static_cast<double>(norm_q_ir) * static_cast<double>(rho_ir) +
+                        static_cast<double>(norm_q_perp) * static_cast<double>(ortho_d)) * kPad;
+  const double lo_d  = static_cast<double>(dot_ir) - rad_d;
+  const double hi_d  = static_cast<double>(dot_ir) + rad_d;
+  if (!std::isfinite(lo_d) || !std::isfinite(hi_d)) {
+    *a_lo = -1.0e30f;
+    *a_hi =  1.0e30f;
+    return false;
+  }
+  float lo = static_cast<float>(lo_d);
+  float hi = static_cast<float>(hi_d);
+  if (std::isfinite(lo) && static_cast<double>(lo) > lo_d) {
+    lo = std::nextafter(lo, -std::numeric_limits<float>::infinity());
+  }
+  if (std::isfinite(hi) && static_cast<double>(hi) < hi_d) {
+    hi = std::nextafter(hi, std::numeric_limits<float>::infinity());
+  }
+  lo = std::nextafter(lo, -std::numeric_limits<float>::infinity());
+  hi = std::nextafter(hi,  std::numeric_limits<float>::infinity());
+  if (!std::isfinite(lo) || !std::isfinite(hi)) {
+    *a_lo = -1.0e30f;
+    *a_hi =  1.0e30f;
+    return false;
+  }
+#endif
+  *a_lo = lo;
+  *a_hi = hi;
+  return true;
+}
+
+// Build exact Band 5 subspace-split IR + orthogonal residual block envelope on host.
+// `keys` has row-major shape [n_toks, mask.head_dim]. Rounds rho_ir and ortho_d upward to FP32
+// so Cauchy-Schwarz bounds remain strictly sound. Fails closed on non-finite keys.
+inline bool build_ir_ortho_block_envelope_host(const float*          keys,
+                                               int32_t               n_toks,
+                                               const IrSubspaceMask& mask,
+                                               IrOrthoBlockEnvelope* out_env) noexcept {
+  if (!out_env) return false;
+  *out_env = IrOrthoBlockEnvelope{};
+  const int32_t dh = mask.head_dim;
+  if (!keys || n_toks <= 0 || dh <= 0 || dh > kMaxIrHeadDim) return false;
+
+  double sum_ir[kMaxIrHeadDim]{};
+  for (int32_t t = 0; t < n_toks; ++t) {
+    const float* kt = keys + static_cast<size_t>(t) * static_cast<size_t>(dh);
+    for (int32_t d = 0; d < dh; ++d) {
+      const float v = kt[d];
+      if (!std::isfinite(v)) {
+        *out_env = IrOrthoBlockEnvelope{};
+        return false;
+      }
+      if (mask.contains(d)) {
+        sum_ir[d] += static_cast<double>(v);
+      }
+    }
+  }
+
+  const double inv_n = 1.0 / static_cast<double>(n_toks);
+  for (int32_t d = 0; d < dh; ++d) {
+    if (mask.contains(d)) {
+      const double m = sum_ir[d] * inv_n;
+      if (!std::isfinite(m)) {
+        *out_env = IrOrthoBlockEnvelope{};
+        return false;
+      }
+      out_env->mu_ir[d] = static_cast<float>(m);
+    } else {
+      out_env->mu_ir[d] = 0.0f;
+    }
+  }
+
+  // Measure radii strictly against the stored FP32 mu_ir and round UPWARD to FP32.
+  double max_ir_sq    = 0.0;
+  double max_ortho_sq = 0.0;
+  for (int32_t t = 0; t < n_toks; ++t) {
+    const float* kt = keys + static_cast<size_t>(t) * static_cast<size_t>(dh);
+    double ir_sq    = 0.0;
+    double ortho_sq = 0.0;
+    for (int32_t d = 0; d < dh; ++d) {
+      const double v = static_cast<double>(kt[d]);
+      if (mask.contains(d)) {
+        const double diff = v - static_cast<double>(out_env->mu_ir[d]);
+        ir_sq += diff * diff;
+      } else {
+        ortho_sq += v * v;
+      }
+    }
+    if (!std::isfinite(ir_sq) || !std::isfinite(ortho_sq)) {
+      *out_env = IrOrthoBlockEnvelope{};
+      return false;
+    }
+    if (ir_sq > max_ir_sq) max_ir_sq = ir_sq;
+    if (ortho_sq > max_ortho_sq) max_ortho_sq = ortho_sq;
+  }
+
+  auto round_up_f64_to_f32 = [](double x) noexcept -> float {
+    if (!(x > 0.0)) return 0.0f;
+    const double x_safe = x * (1.0 + 1.0e-12);
+    float f = static_cast<float>(x_safe);
+    if (std::isfinite(f) && static_cast<double>(f) < x_safe) {
+      f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    }
+    return f;
+  };
+
+  const float rho_ir  = round_up_f64_to_f32(std::sqrt(max_ir_sq));
+  const float ortho_d = round_up_f64_to_f32(std::sqrt(max_ortho_sq));
+  if (!std::isfinite(rho_ir) || !std::isfinite(ortho_d)) {
+    *out_env = IrOrthoBlockEnvelope{};
+    return false;
+  }
+  out_env->rho_ir  = rho_ir;
+  out_env->ortho_d = ortho_d;
+  out_env->count   = n_toks;
+  return true;
+}
+
+// Compute exact Band 5 lower/upper attention-logit bounds for scaled query Q = q * attn_scale
+// with outward directed FP32 rounding (`a_lo` downward, `a_hi` upward + 2-ULP outward safety).
+// Fails closed (returns false, *a_lo = -1e30f, *a_hi = +1e30f) on invalid/non-finite inputs.
+inline bool score_ir_ortho_envelope_bounds_host(const float*                q,
+                                                const IrOrthoBlockEnvelope& env,
+                                                const IrSubspaceMask&       mask,
+                                                float                       attn_scale,
+                                                float*                      a_lo,
+                                                float*                      a_hi) noexcept {
+  if (!a_lo || !a_hi) return false;
+  *a_lo = -1.0e30f;
+  *a_hi =  1.0e30f;
+  const int32_t dh = mask.head_dim;
+  if (!q || env.count <= 0 || dh <= 0 || dh > kMaxIrHeadDim ||
+      !std::isfinite(attn_scale) ||
+      !std::isfinite(env.rho_ir) || env.rho_ir < 0.0f ||
+      !std::isfinite(env.ortho_d) || env.ortho_d < 0.0f) {
+    return false;
+  }
+
+  double dot_ir     = 0.0;
+  double abs_dot_ir = 0.0;
+  double q_ir_sq    = 0.0;
+  double q_perp_sq  = 0.0;
+  const double sc   = static_cast<double>(attn_scale);
+  for (int32_t d = 0; d < dh; ++d) {
+    if (!std::isfinite(q[d])) return false;
+    const double qd = static_cast<double>(q[d]) * sc;
+    if (!std::isfinite(qd)) return false;
+    if (mask.contains(d)) {
+      if (!std::isfinite(env.mu_ir[d])) return false;
+      const double prod = qd * static_cast<double>(env.mu_ir[d]);
+      dot_ir     += prod;
+      abs_dot_ir += std::fabs(prod);
+      q_ir_sq    += qd * qd;
+    } else {
+      q_perp_sq += qd * qd;
+    }
+  }
+
+  const double rad_raw = std::sqrt(q_ir_sq) * static_cast<double>(env.rho_ir) +
+                         std::sqrt(q_perp_sq) * static_cast<double>(env.ortho_d);
+  const double rad     = rad_raw * (1.0 + 1.0e-12) + abs_dot_ir * 1.0e-12;
+  const double lo_d    = dot_ir - rad;
+  const double hi_d    = dot_ir + rad;
+  if (!std::isfinite(lo_d) || !std::isfinite(hi_d)) return false;
+
+  float lo = static_cast<float>(lo_d);
+  float hi = static_cast<float>(hi_d);
+  if (std::isfinite(lo) && static_cast<double>(lo) > lo_d) {
+    lo = std::nextafter(lo, -std::numeric_limits<float>::infinity());
+  }
+  if (std::isfinite(hi) && static_cast<double>(hi) < hi_d) {
+    hi = std::nextafter(hi, std::numeric_limits<float>::infinity());
+  }
+  // 2-ULP outward safety padding guarantees strict containment a_lo <= exact_dot <= a_hi
+  lo = std::nextafter(std::nextafter(lo, -std::numeric_limits<float>::infinity()),
+                      -std::numeric_limits<float>::infinity());
+  hi = std::nextafter(std::nextafter(hi,  std::numeric_limits<float>::infinity()),
+                       std::numeric_limits<float>::infinity());
+  if (!std::isfinite(lo) || !std::isfinite(hi)) return false;
+
+  *a_lo = lo;
+  *a_hi = hi;
+  return true;
 }
 
 // =============================================================================
@@ -657,6 +912,88 @@ class IrBoundaryDetector {
   double sum_prev_[kMaxIrHeadDim]{};
   double sum_curr_[kMaxIrHeadDim]{};
 };
+
+// Band 2 Local Cosine Minimum Boundary Snap (host C++ counterpart):
+//   Evaluates rho_bar(x) = cos(K_{x-w:x}, K_{x:x+w}) across
+//     x in [max(min_idx, cut_idx - snap_radius), min(max_idx, cut_idx + snap_radius)]
+//   (clamped to valid window domain [window_w, n_toks - window_w]),
+//   snapping x <- x* iff rho_bar(x*) + hysteresis < rho_bar(cut_idx).
+//   Fails safe by returning `cut_idx` unchanged on invalid/non-finite inputs.
+inline int32_t refine_ir_boundary_cut_local_min_host(const float* keys,
+                                                     int32_t      n_toks,
+                                                     int32_t      dim,
+                                                     int32_t      cut_idx,
+                                                     int32_t      min_idx,
+                                                     int32_t      max_idx,
+                                                     int32_t      window_w,
+                                                     int32_t      snap_radius,
+                                                     float        hysteresis = 1.0e-4f,
+                                                     float*       out_best_rho = nullptr) noexcept {
+  if (!keys || n_toks <= 0 || dim <= 0 || window_w <= 0 || snap_radius <= 0 ||
+      !std::isfinite(hysteresis) || hysteresis < 0.0f) {
+    return cut_idx;
+  }
+  if (cut_idx < window_w || cut_idx + window_w > n_toks) {
+    return cut_idx;
+  }
+
+  const int32_t lo = std::max<int32_t>(std::max<int32_t>(min_idx, cut_idx - snap_radius), window_w);
+  const int32_t hi = std::min<int32_t>(std::min<int32_t>(max_idx, cut_idx + snap_radius), n_toks - window_w);
+  if (lo > hi) {
+    return cut_idx;
+  }
+
+  auto eval_rho_bar = [&](int32_t x, double& out_rho) -> bool {
+    if (x < window_w || x + window_w > n_toks) return false;
+    double dot   = 0.0;
+    double nl_sq = 0.0;
+    double nr_sq = 0.0;
+    for (int32_t d = 0; d < dim; ++d) {
+      double sl = 0.0;
+      double sr = 0.0;
+      for (int32_t j = 0; j < window_w; ++j) {
+        const float vl = keys[static_cast<size_t>(x - window_w + j) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        const float vr = keys[static_cast<size_t>(x + j) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        if (!std::isfinite(vl) || !std::isfinite(vr)) return false;
+        sl += static_cast<double>(vl);
+        sr += static_cast<double>(vr);
+      }
+      dot   += sl * sr;
+      nl_sq += sl * sl;
+      nr_sq += sr * sr;
+    }
+    const double denom = std::sqrt(nl_sq * nr_sq);
+    if (!(denom > 1.0e-8) || !std::isfinite(denom) || !std::isfinite(dot)) return false;
+    out_rho = std::max(-1.0, std::min(1.0, dot / denom));
+    return std::isfinite(out_rho);
+  };
+
+  double rho_orig = 0.0;
+  if (!eval_rho_bar(cut_idx, rho_orig)) {
+    return cut_idx;
+  }
+
+  int32_t best_x   = cut_idx;
+  double  best_rho = rho_orig;
+  for (int32_t x = lo; x <= hi; ++x) {
+    double rx = 0.0;
+    if (!eval_rho_bar(x, rx)) continue;
+    const bool strictly_better = (rx < best_rho);
+    const bool tie_closer = (rx == best_rho) &&
+                            (std::abs(x - cut_idx) < std::abs(best_x - cut_idx));
+    if (strictly_better || tie_closer) {
+      best_rho = rx;
+      best_x   = x;
+    }
+  }
+
+  if (best_x != cut_idx && (best_rho + static_cast<double>(hysteresis) < rho_orig)) {
+    if (out_best_rho) *out_best_rho = static_cast<float>(best_rho);
+    return best_x;
+  }
+  if (out_best_rho) *out_best_rho = static_cast<float>(rho_orig);
+  return cut_idx;
+}
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // Zero-spill GPU kernel computing sliding IR-key window cosine rho_t for a

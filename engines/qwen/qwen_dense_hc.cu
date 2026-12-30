@@ -607,7 +607,8 @@ void k_ple_gate_value_batch(const float* __restrict__ key_n, const float* __rest
 }
 
 // Multi-token PLE dilated depthwise causal conv (kern=4, dil=3, hist=9) + SiLU + residual add
-// Keeps 9-float history in registers across all M tokens -> exact match to M=1!
+// Zero local stack arrays (`st[16]/st0[16]/w[8]` eliminated via direct L1-cached history lookback
+// + single end-of-kernel state shift -> 0 B stack, 0-ULP bit-exact match to M=1!).
 // V8 Level 4: supports top-2 root tree branching (tree_alt_start > 0) and alt-branch rollback replay (alt_replay_cnt > 0).
 __global__ __launch_bounds__(256)
 void k_ple_conv_add_batch(const float* __restrict__ norm_c, const float* __restrict__ gated,
@@ -618,51 +619,113 @@ void k_ple_conv_add_batch(const float* __restrict__ norm_c, const float* __restr
                           int32_t tree_alt_start = 0, int32_t alt_replay_start = 0, int32_t alt_replay_cnt = 0) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   float ex = 0.0f, tl = 0.0f;
-  if (c < hc_dim) {
+  if (c < hc_dim && kern > 0) {
     const int hist = (kern - 1) * dil;  // 9
     float* st_g = conv_state + static_cast<size_t>(c) * hist;
     const float* wc = conv_w + static_cast<size_t>(c) * kern;
-    float st[16];
-    for (int j = 0; j < hist; ++j) st[j] = st_g[j];
-    float w[8];
-    for (int k = 0; k < kern; ++k) w[k] = wc[k];
 
-    auto step_m = [&](int m) {
+    auto eval_linear_m = [&](int m) {
       const size_t off = static_cast<size_t>(m) * hc_dim + c;
-      const float cur = norm_c[off];
+      const float cur = __ldg(norm_c + off);
       float acc = 0.0f;
       for (int k = 0; k < kern - 1; ++k) {
-        const int idx = hist - (kern - 1 - k) * dil;
-        acc = fmaf(w[k], st[idx], acc);
+        const int sm = m - (kern - 1 - k) * dil;
+        const float sv = (sm < 0)
+            ? st_g[hist + sm]
+            : __ldg(norm_c + static_cast<size_t>(sm) * hc_dim + c);
+        acc = fmaf(__ldg(wc + k), sv, acc);
       }
-      acc = fmaf(w[kern - 1], cur, acc);
-      for (int j = 0; j < hist - 1; ++j) st[j] = st[j + 1];
-      st[hist - 1] = cur;
-      if (res_hc != nullptr) {
-        const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
-        res_hc[off] = res_hc[off] + gated[off] + conv_act;
-      }
+      acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
+      const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
+      res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
     };
 
     if (alt_replay_cnt > 0) {
-      step_m(0);
-      for (int j = 0; j < alt_replay_cnt; ++j) step_m(alt_replay_start + j);
+      const int n_rep = 1 + alt_replay_cnt;
+      if (res_hc != nullptr) {
+        for (int t = 0; t < n_rep; ++t) {
+          const int m = (t == 0) ? 0 : (alt_replay_start + t - 1);
+          const size_t off = static_cast<size_t>(m) * hc_dim + c;
+          const float cur = __ldg(norm_c + off);
+          float acc = 0.0f;
+          for (int k = 0; k < kern - 1; ++k) {
+            const int sm_t = t - (kern - 1 - k) * dil;
+            float sv;
+            if (sm_t < 0) {
+              sv = st_g[hist + sm_t];
+            } else {
+              const int src_m = (sm_t == 0) ? 0 : (alt_replay_start + sm_t - 1);
+              sv = __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+            }
+            acc = fmaf(__ldg(wc + k), sv, acc);
+          }
+          acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
+          const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
+          res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
+        }
+      }
+      // Single ascending shift by n_rep >= 2: hist + (n_rep - hist + j) = j + n_rep > j (never aliases unread st_g).
+      for (int j = 0; j < hist; ++j) {
+        const int src_t = n_rep - hist + j;
+        if (src_t < 0) {
+          st_g[j] = st_g[hist + src_t];
+        } else {
+          const int src_m = (src_t == 0) ? 0 : (alt_replay_start + src_t - 1);
+          st_g[j] = __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+        }
+      }
     } else if (tree_alt_start > 0 && tree_alt_start < M) {
-      step_m(0);
-      float st0[16];
-      for (int j = 0; j < hist; ++j) st0[j] = st[j];
-      for (int m = tree_alt_start; m < M; ++m) step_m(m);
-      for (int j = 0; j < hist; ++j) st[j] = st0[j];
-      for (int m = 1; m < tree_alt_start; ++m) step_m(m);
+      if (res_hc != nullptr) {
+        eval_linear_m(0);
+        // Alt branch: logical sequence is [st_g..., norm_c[0], norm_c[tree_alt_start..M-1]] (state discarded after).
+        for (int m = tree_alt_start; m < M; ++m) {
+          const int log_t = 1 + (m - tree_alt_start);
+          const size_t off = static_cast<size_t>(m) * hc_dim + c;
+          const float cur = __ldg(norm_c + off);
+          float acc = 0.0f;
+          for (int k = 0; k < kern - 1; ++k) {
+            const int sm_t = log_t - (kern - 1 - k) * dil;
+            float sv;
+            if (sm_t < 0) {
+              sv = st_g[hist + sm_t];
+            } else if (sm_t == 0) {
+              sv = __ldg(norm_c + c);
+            } else {
+              sv = __ldg(norm_c + static_cast<size_t>(tree_alt_start + sm_t - 1) * hc_dim + c);
+            }
+            acc = fmaf(__ldg(wc + k), sv, acc);
+          }
+          acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
+          const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
+          res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
+        }
+        for (int m = 1; m < tree_alt_start; ++m) eval_linear_m(m);
+      }
+      // Final conv_state reflects main trunk tokens [0 .. tree_alt_start - 1] (tree_alt_start >= 1).
+      for (int j = 0; j < hist; ++j) {
+        const int src_m = tree_alt_start - hist + j;
+        st_g[j] = (src_m < 0)
+            ? st_g[hist + src_m]
+            : __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+      }
     } else {
-      for (int m = 0; m < M; ++m) step_m(m);
+      if (res_hc != nullptr) {
+        for (int m = 0; m < M; ++m) eval_linear_m(m);
+      }
+      if (M > 0) {
+        for (int j = 0; j < hist; ++j) {
+          const int src_m = M - hist + j;
+          st_g[j] = (src_m < 0)
+              ? st_g[hist + src_m]
+              : __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+        }
+      }
     }
-    for (int j = 0; j < hist; ++j) st_g[j] = st[j];
   }
   if (is_neutr && res_hc != nullptr) warp_record_telemetry(ex, tl, d_ex, d_tl, CH_PLE_SILU_CONV);
 }
 
-// V12.5 Parallel 2D PLE dilated depthwise causal conv + SMEM SiLU + residual add (0-ULP bit-exact!)
+// V12.5 Parallel 2D PLE dilated depthwise causal conv + SMEM SiLU + residual add (0-ULP bit-exact, 0 B stack!)
 // Grid: dim3((hc_dim + 255) / 256, (M + 63) / 64), Block: 256 thr, 13.8 KB SMEM -> 6.3 ms -> ~0.4 ms!
 __global__ __launch_bounds__(256)
 void k_ple_conv_add_prefill(
@@ -685,28 +748,22 @@ void k_ple_conv_add_prefill(
   }
 
   float ex = 0.0f, tl = 0.0f;
-  if (c < hc_dim) {
+  if (c < hc_dim && kern > 0) {
     const int hist = (kern - 1) * dil;
     const float* st_g = conv_state + static_cast<size_t>(c) * hist;
     const float* wc = conv_w + static_cast<size_t>(c) * kern;
-    float w[8];
-    for (int k = 0; k < kern; ++k) w[k] = __ldg(wc + k);
-    float st[16];
-    for (int j = 0; j < hist; ++j) {
-      const int sm = m0 - hist + j;
-      st[j] = (sm < 0) ? __ldg(st_g + (hist + sm)) : __ldg(norm_c + static_cast<size_t>(sm) * hc_dim + c);
-    }
     for (int m = m0; m < m1; ++m) {
       const size_t off = static_cast<size_t>(m) * hc_dim + c;
       const float cur = __ldg(norm_c + off);
       float acc = 0.0f;
       for (int k = 0; k < kern - 1; ++k) {
-        const int idx = hist - (kern - 1 - k) * dil;
-        acc = fmaf(w[k], st[idx], acc);
+        const int sm = m - (kern - 1 - k) * dil;
+        const float sv = (sm < 0)
+            ? __ldg(st_g + (hist + sm))
+            : __ldg(norm_c + static_cast<size_t>(sm) * hc_dim + c);
+        acc = fmaf(__ldg(wc + k), sv, acc);
       }
-      acc = fmaf(w[kern - 1], cur, acc);
-      for (int j = 0; j < hist - 1; ++j) st[j] = st[j + 1];
-      st[hist - 1] = cur;
+      acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
       const float conv_act = eval_fast_silu_smem(is_neutr, acc, silu_r, &s_silu, tbl, &ex, &tl);
       res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
     }

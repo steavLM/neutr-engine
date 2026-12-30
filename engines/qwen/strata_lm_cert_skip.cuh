@@ -984,6 +984,15 @@ __device__ __forceinline__ float2 fp4x2_to_f32x2(uint8_t byte) {
 __device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
 #if defined(STRATA_LM_CERT_HAS_FP8_HDR) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   return __half2float(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_DEVICE_COMPILE__)
+  // Branchless zero-LUT sm_80..88 exact bit-placement: E4M3 -> FP16 * 2^-8, then mul.rn.f16x2 by 2^8 (0x5C00).
+  const uint32_t s = static_cast<uint32_t>(b);
+  const uint32_t raw = ((s & 0x80u) << 8) | ((s & 0x7Fu) << 7);
+  const uint32_t nan_m = (((s & 0x7Fu) + 1u) >> 7) - 1u;  // 0 for 0x7F/0xFF (matches -> 0.0f)
+  uint32_t out = 0u;
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(raw), "r"(0x5C005C00u));
+  const uint16_t h16 = static_cast<uint16_t>(out & (nan_m & 0xFFFFu));
+  return __half2float(*reinterpret_cast<const __half*>(&h16));
 #else
   const uint32_t exp = (b >> 3) & 0xFu;
   const uint32_t man = b & 0x7u;
@@ -1388,21 +1397,42 @@ __device__ __forceinline__ float warp_dot_nvfp4_row(
     const uint2 qw = __ldg(reinterpret_cast<const uint2*>(q_row + (g << 3)));
     const uint8_t sc_u8 = P6 ? p6_load_scale_u8(sc_row, g, p6_bo) : __ldg(sc_row + g);
     const float sc = e4m3_to_f32(sc_u8);
-    const float* xg = s_x + (g << 4);
+    const int x_base = g << 4;
 
     float gsum = 0.0f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000) && !defined(__HIP_DEVICE_COMPILE__)
+    // On sm_86/sm_89, software fp4x2_to_f32x2 is 3 PTX instructions; keep inner 4-byte loop rolled
+    // to prevent register live-range explosion above the 40-reg/48-reg occupancy tiers (0 B spills!).
+    uint32_t w_lo = qw.x;
+    #pragma unroll 1
+    for (int i = 0; i < 4; ++i) {
+      const float2 w2 = fp4x2_to_f32x2(static_cast<uint8_t>(w_lo & 0xFFu));
+      w_lo >>= 8;
+      gsum = fmaf(w2.x, s_x[x_base + 2 * i + 0], gsum);
+      gsum = fmaf(w2.y, s_x[x_base + 2 * i + 1], gsum);
+    }
+    uint32_t w_hi = qw.y;
+    #pragma unroll 1
+    for (int i = 0; i < 4; ++i) {
+      const float2 w2 = fp4x2_to_f32x2(static_cast<uint8_t>(w_hi & 0xFFu));
+      w_hi >>= 8;
+      gsum = fmaf(w2.x, s_x[x_base + 8 + 2 * i + 0], gsum);
+      gsum = fmaf(w2.y, s_x[x_base + 8 + 2 * i + 1], gsum);
+    }
+#else
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float2 w2 = fp4x2_to_f32x2(static_cast<uint8_t>((qw.x >> (i * 8)) & 0xFFu));
-      gsum = fmaf(w2.x, xg[2 * i + 0], gsum);
-      gsum = fmaf(w2.y, xg[2 * i + 1], gsum);
+      gsum = fmaf(w2.x, s_x[x_base + 2 * i + 0], gsum);
+      gsum = fmaf(w2.y, s_x[x_base + 2 * i + 1], gsum);
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float2 w2 = fp4x2_to_f32x2(static_cast<uint8_t>((qw.y >> (i * 8)) & 0xFFu));
-      gsum = fmaf(w2.x, xg[8 + 2 * i + 0], gsum);
-      gsum = fmaf(w2.y, xg[8 + 2 * i + 1], gsum);
+      gsum = fmaf(w2.x, s_x[x_base + 8 + 2 * i + 0], gsum);
+      gsum = fmaf(w2.y, s_x[x_base + 8 + 2 * i + 1], gsum);
     }
+#endif
     acc = fmaf(gsum, sc, acc);
   }
 
@@ -2560,20 +2590,21 @@ void k_lm_cert_refine_selfseed_and_cond_if(
   const int tid  = threadIdx.x;
   const int wid  = tid >> 5;
   const int lane = tid & 31;
-  const int n_slots = n_ctas * 2;
 
   if constexpr (X_IS_FP16) {
     const __half* xm = static_cast<const __half*>(x_ptr);
     const int n_vec = hidden >> 3;
     for (int i = tid; i < n_vec; i += 256) {
       const uint4 v = __ldg(reinterpret_cast<const uint4*>(xm) + i);
-      const __half2* h2 = reinterpret_cast<const __half2*>(&v);
-      #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        const float2 f2 = __half22float2(h2[k]);
-        s_x[(i << 3) + 2 * k + 0] = f2.x;
-        s_x[(i << 3) + 2 * k + 1] = f2.y;
-      }
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+      const int b8 = i << 3;
+      s_x[b8 + 0] = f0.x; s_x[b8 + 1] = f0.y;
+      s_x[b8 + 2] = f1.x; s_x[b8 + 3] = f1.y;
+      s_x[b8 + 4] = f2.x; s_x[b8 + 5] = f2.y;
+      s_x[b8 + 6] = f3.x; s_x[b8 + 7] = f3.y;
     }
   } else {
     const float* xm = static_cast<const float*>(x_ptr);
@@ -2625,7 +2656,8 @@ void k_lm_cert_refine_selfseed_and_cond_if(
   for (int k = 0; k < 8; ++k) {
     float best_u = -1e37f;
     int32_t best_sl = -1;
-    for (int s = tid; s < n_slots; s += 256) {
+    const int n_slots_k = n_ctas * 2;
+    for (int s = tid; s < n_slots_k; s += 256) {
       bool taken = false;
       for (int p = 0; p < k; ++p) {
         if (s_top_slot[p] == s) taken = true;
@@ -2708,10 +2740,10 @@ void k_lm_cert_refine_selfseed_and_cond_if(
   }
   __syncthreads();
 
-  const float z_seed = s_zseed;
-  const float cand_thresh = (z_seed > s_tau) ? z_seed : s_tau;
   if (!s_ovf) {
-    for (int s = tid; s < n_slots; s += 256) {
+    const float cand_thresh = (s_zseed > s_tau) ? s_zseed : s_tau;
+    const int n_slots_c = n_ctas * 2;
+    for (int s = tid; s < n_slots_c; s += 256) {
       const int32_t cid = s_id[s];
       if (cid >= 0 && cid < vocab) {
         const float us = s_u[s];
@@ -2735,37 +2767,45 @@ void k_lm_cert_refine_selfseed_and_cond_if(
       }
     }
   }
+  if (lane == 0) {
+    s_wv[wid] = -1e37f;
+    s_wt[wid] = -1;
+  }
   __syncthreads();
 
-  const int nc  = s_nc;
-  const int ovf = s_ovf;
-  float my_bv = -1e37f;
-  int32_t my_bt = -1;
-  bool my_bad = false;
-  if (!ovf && nc > 0 && nc <= max_cands) {
-    for (int idx = wid; idx < nc; idx += 8) {
+  // Accumulate per-warp best candidate directly into s_wv[wid]/s_wt[wid] on lane 0
+  // (keeps 6+ live regs off the warp_dot_nvfp4_row inner loop -> 0 B spills on sm_86/89/120a/121a!).
+  if (!s_ovf && s_nc > 0 && s_nc <= max_cands) {
+    const int nc_loop = s_nc;
+    for (int idx = wid; idx < nc_loop; idx += 8) {
       const int32_t v = d_cand_ids[idx];
       const float z = warp_dot_nvfp4_row<P6>(
           w_ptr, vocab, hidden, row_bytes, uniform_s2, p6_bo, v, s_x, lane);
-      if (!cert_is_finite(z)) {
-        my_bad = true;
-      } else if (my_bt < 0 || z > my_bv || (z == my_bv && v < my_bt)) {
-        my_bv = z;
-        my_bt = v;
+      if (lane == 0) {
+        if (!cert_is_finite(z)) {
+          s_wt[wid] = -2;
+        } else {
+          const int32_t cur_bt = s_wt[wid];
+          if (cur_bt != -2) {
+            const float cur_bv = s_wv[wid];
+            if (cur_bt < 0 || z > cur_bv || (z == cur_bv && v < cur_bt)) {
+              s_wv[wid] = z;
+              s_wt[wid] = v;
+            }
+          }
+        }
       }
     }
-  }
-  if (lane == 0) {
-    s_wv[wid] = my_bv;
-    s_wt[wid] = my_bad ? -2 : my_bt;
   }
   __syncthreads();
 
   if (tid == 0) {
-    float gv = z_seed;
+    const int nc_fin  = s_nc;
+    const int ovf_fin = s_ovf;
+    float gv = s_zseed;
     int32_t gt = s_tseed;
-    bool bad_any = (ovf != 0);
-    if (!bad_any && nc > 0 && nc <= max_cands) {
+    bool bad_any = (ovf_fin != 0);
+    if (!bad_any && nc_fin > 0 && nc_fin <= max_cands) {
       #pragma unroll
       for (int w = 0; w < 8; ++w) {
         const int32_t wt = s_wt[w];
@@ -2778,7 +2818,7 @@ void k_lm_cert_refine_selfseed_and_cond_if(
       }
     }
     const bool pass = self_seed_cert_passes(gv, s_tau, gt, eos_tok_id, bad_any);
-    d_n_cands[0]    = nc;
+    d_n_cands[0]    = nc_fin;
     d_out_argmax[0] = gt;
     d_out_val[0]    = gv;
     d_cert_pass[0]  = pass ? 1 : 0;

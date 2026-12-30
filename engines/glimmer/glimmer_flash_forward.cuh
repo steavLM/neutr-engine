@@ -1992,12 +1992,18 @@ inline void GlimmerHandle::enqueue_lm_head(
           dynctx.d_short_argmax, dynctx.d_short_max1, dynctx.d_short_max2,
           /*d_out_accepted=*/nullptr, s, merge_opts, /*h_run_full_lm=*/0);
 
+      static const glimmer_hyperlmhead::TierBTreeGuardConfig kTierBEnvCertCfg =
+          glimmer_hyperlmhead::TierBTreeGuardConfig::from_env(/*allow_lossy_8086=*/true);
       glimmer_hyperlmhead::TierBTreeGuardConfig tb_cfg{};
-      tb_cfg.margin_thresh    = opts.fallback_margin_thresh;
-      tb_cfg.min_p1_active    = 0.0f;
-      tb_cfg.softcap          = opts.apply_softcap ? opts.softcap : 0.0f;
-      tb_cfg.max_compacted_fb = glimmer_hyperlmhead::kTierBMaxCompactedFb;
-      tb_cfg.max2_is_margin   = true;
+      tb_cfg.margin_thresh       = opts.fallback_margin_thresh;
+      tb_cfg.min_p1_active       = 0.0f;
+      tb_cfg.softcap             = opts.apply_softcap ? opts.softcap : 0.0f;
+      tb_cfg.max_compacted_fb    = glimmer_hyperlmhead::kTierBMaxCompactedFb;
+      tb_cfg.max2_is_margin      = true;
+      if (is_superluminal_tier()) {
+        tb_cfg.argmax_cert_enabled = kTierBEnvCertCfg.argmax_cert_enabled;
+        tb_cfg.argmax_pert_radius  = kTierBEnvCertCfg.argmax_pert_radius;
+      }
 
       // Exact full-vocab rescore over ONLY compacted uncertain rows (`M_fb <= 2`, ~0.25 ms)
       auto compacted_fallback = [&](const __nv_bfloat16* x_fb, int32_t m_fb,

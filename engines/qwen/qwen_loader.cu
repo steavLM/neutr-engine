@@ -2694,18 +2694,23 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
     if (!cfg.use_cuda || strata::hyperdrive::hd_kill_switch_active() ||
         explicit_lossless_preset || deterministic_env) {
       const bool blocked_any =
-          (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled || eng->hyperlmhead_cfg.enabled ||
+          (eng->hypermoe_cfg.mode_b_enabled() || eng->hyperloop_cfg.enabled ||
+           eng->hyperloop_cfg.argmax_cert_enabled || eng->hyperlmhead_cfg.enabled ||
+           eng->hyperlmhead_cfg.argmax_cert_enabled ||
            eng->qsa_ir_band_cfg.enabled || eng->qsa_pr_cfg.enabled ||
            eng->qsa_ir_cut_cfg.enabled || eng->hyperloop_attn_mon_cfg.enabled);
       if (blocked_any) {
         fprintf(stderr,
                 "[qwen] [FIREWALL] Force-disabling non-lossless Hyper-*/Coherence toggles "
-                "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperlmhead=%d->0, qsa_ir_band=%d->0, qsa_pr=%d->0, qsa_ir_cut=%d->0, attn_mon=%d->0) "
+                "(mode_b_eps=%.3f->0, hyperloop=%d->0, hyperloop_cert=%d->0, hyperlmhead=%d->0, hyperlmhead_cert=%d->0, "
+                "qsa_ir_band=%d->0, qsa_pr=%d->0, qsa_ir_cut=%d->0, attn_mon=%d->0) "
                 "under lossless / deterministic / STRATA_NO_HYPERDRIVE guard "
                 "(gpu=%d, preset=%s, deterministic=%d, kill_switch=%d)\n",
                 static_cast<double>(eng->hypermoe_cfg.mass_eps),
                 eng->hyperloop_cfg.enabled ? 1 : 0,
+                eng->hyperloop_cfg.argmax_cert_enabled ? 1 : 0,
                 eng->hyperlmhead_cfg.enabled ? 1 : 0,
+                eng->hyperlmhead_cfg.argmax_cert_enabled ? 1 : 0,
                 eng->qsa_ir_band_cfg.enabled ? 1 : 0,
                 eng->qsa_pr_cfg.enabled ? 1 : 0,
                 eng->qsa_ir_cut_cfg.enabled ? 1 : 0,
@@ -2716,12 +2721,16 @@ static bool init_engine(Qwen38Engine* eng, const Qwen38Config& cfg,
                 eng->hd_spec_rt.cfg.kill_switched);
         eng->hypermoe_cfg.mass_eps = 0.0f;
         eng->hyperloop_cfg.enabled = false;
+        eng->hyperloop_cfg.argmax_cert_enabled = false;
         eng->hyperlmhead_cfg.enabled = false;
+        eng->hyperlmhead_cfg.argmax_cert_enabled = false;
+        eng->hyperlmhead_cfg.argmax_pert_radius = 0.0f;
         eng->qsa_ir_band_cfg.enabled = false;
         eng->qsa_pr_cfg.enabled = false;
         eng->qsa_ir_cut_cfg.enabled = false;
         eng->hyperloop_attn_mon_cfg.enabled = false;
       }
+      eng->hyperlmhead_cfg.argmax_pert_radius = 0.0f;
     }
   }
 #endif

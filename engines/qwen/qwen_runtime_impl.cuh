@@ -6047,7 +6047,7 @@ int32_t strata_sleep(void* handle, int32_t level) {
     // 2. Release physical backing of read-only VMM weight slabs (keeping VA intact!)
     //    Level 1 preserves host RAM backup (for fast wake); Level 2 discards (for weight reload).
     const bool exp_preserve_l1 = (eng->cfg.exec_mode == 0);
-    bool bb_slept = false, exp_slept = false, mtp_slept = false;
+    bool bb_slept = false, exp_slept = false;
     if (eng->vmm_backbone_slab && eng->vmm_backbone_slab->active()) {
       if (!eng->vmm_backbone_slab->sleep(level, true)) return -2;
       bb_slept = true;
@@ -6065,9 +6065,7 @@ int32_t strata_sleep(void* handle, int32_t level) {
         if (bb_slept) (void)eng->vmm_backbone_slab->wake(eng->stream, false);
         return -2;
       }
-      mtp_slept = true;
     }
-    (void)mtp_slept;
 
     // In tiered-cache mode (exec_mode == 1), cold host arena still owns expert weights; reset cache directory.
     if (eng->cfg.exec_mode != 0) {
