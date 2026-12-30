@@ -4,8 +4,7 @@
 // engines/common/neutr_nvfp4_precision.hpp (pure-inference NVFP4 recovery).
 // =============================================================================
 // Compile:
-//   g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
-//       tests/common/test_nvfp4_precision.cpp -o /tmp/test_nvfp4_precision -lm
+//   g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common tests/common/test_nvfp4_precision.cpp -o /tmp/test_nvfp4_precision -lm
 
 #include "neutr_nvfp4_precision.hpp"
 

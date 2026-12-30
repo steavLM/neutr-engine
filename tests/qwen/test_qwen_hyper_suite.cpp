@@ -5,9 +5,7 @@
 //                             Guard (ASan + UBSan + -Wall -Wextra -Wpedantic -Werror)
 //
 // Compile & run from repo root:
-//   clang++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
-//     -fsanitize=address,undefined -Iengines/common -Iengines/qwen \
-//     tests/qwen/test_qwen_hyper_suite.cpp -o /tmp/test_qwen_hyper && /tmp/test_qwen_hyper
+//   clang++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -Iengines/common -Iengines/qwen tests/qwen/test_qwen_hyper_suite.cpp -o /tmp/test_qwen_hyper && /tmp/test_qwen_hyper
 // =============================================================================
 
 #include <cmath>

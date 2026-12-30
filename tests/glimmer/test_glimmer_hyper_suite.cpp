@@ -8,10 +8,7 @@
 //   5. Hyper-Prefill Path 1 (0.000000 KL MultiQ-32 Exact) & Path 2 (QSA-4M Certified)
 //
 // Compile & run (zero warnings, zero ASan/UBSan errors):
-//   clang++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror \
-//     -fsanitize=address,undefined -Iengines/common -Iengines/glimmer \
-//     tests/glimmer/test_glimmer_hyper_suite.cpp -o /tmp/test_glimmer_hyper && \
-//     /tmp/test_glimmer_hyper
+//   clang++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -Iengines/common -Iengines/glimmer tests/glimmer/test_glimmer_hyper_suite.cpp -o /tmp/test_glimmer_hyper && /tmp/test_glimmer_hyper
 // =============================================================================
 
 #include <algorithm>

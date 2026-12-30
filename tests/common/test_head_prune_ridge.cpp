@@ -5,8 +5,7 @@
 // balanced low-rank SVD residual, and zero-retrain dead-head pruning + ridge).
 // =============================================================================
 // Compile:
-//   g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common \
-//       tests/common/test_head_prune_ridge.cpp -o /tmp/test_head_prune_ridge -lm
+//   g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_head_prune_ridge.cpp -o /tmp/test_head_prune_ridge -lm
 
 #include "neutr_head_prune_ridge.hpp"
 

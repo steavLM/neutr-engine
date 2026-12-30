@@ -660,7 +660,7 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
         break;
       }
     }
-    if (next_node < 0) {
+    if (next_node < 0 || acc_cnt + 1 >= kMaxM) {
       out.out_toks[acc_cnt] = want;
       out.bonus_tok         = want;
       break;
@@ -670,19 +670,6 @@ inline Tree64OnlineZeResult run_tree64_online_ze_cpu(
     out.accepted_indices[acc_cnt + 1] = next_node;
     acc_cnt += 1;
     cur = next_node;
-    if (step == M - 1) {
-      if (!row_cert[cur]) {
-        single_row_buf.resize(static_cast<size_t>(V));
-        for (int32_t v = 0; v < V; ++v) single_row_buf[static_cast<size_t>(v)] = compute_logit_fn(cur, v);
-        const uint32_t abs_pos = static_cast<uint32_t>(pos0 + tree_depth[cur]);
-        row_tok[cur] = materialized_row_ze_draw_cpu(
-            single_row_buf.data(), V, temperature, top_k, top_p, min_p, req_seed, abs_pos);
-        row_cert[cur] = true;
-        out.fallback_rows_executed += 1;
-      }
-      out.out_toks[acc_cnt] = row_tok[cur];
-      out.bonus_tok         = row_tok[cur];
-    }
   }
   out.n_accepted = acc_cnt;
   for (int32_t m = 0; m < M; ++m) {

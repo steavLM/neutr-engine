@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Exhaustive mathematical verification suite for neutr_loop_spec.hpp
 // Compiles cleanly under:
-//   clang++ -O2 -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
-//     -Iengines/common \
-//     tests/common/test_loop_spec.cpp -o /tmp/test_loop_spec_2026
+//   clang++ -O2 -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Iengines/common tests/common/test_loop_spec.cpp -o /tmp/test_loop_spec_2026
 
 #include "neutr_loop_spec.hpp"
 

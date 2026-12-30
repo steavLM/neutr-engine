@@ -8,8 +8,7 @@
 // Argmax Verification (`neutr_output_cert.hpp`).
 // =============================================================================
 // Build:
-//   g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common \
-//       tools/neutr_precision_cli.cpp -o neutr-precision-cli -lm
+//   g++ -O2 -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iengines/common tools/neutr_precision_cli.cpp -o neutr-precision-cli -lm
 //
 // Usage:
 //   neutr-precision-cli --self-test
