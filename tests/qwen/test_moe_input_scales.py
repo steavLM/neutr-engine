@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ _PACK_PATH = Path(__file__).resolve().parents[2] / "tools" / "pack_qwen38_nvfp4.
 _SPEC = importlib.util.spec_from_file_location("pack_qwen38_nvfp4", _PACK_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _PACK = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = _PACK
 _SPEC.loader.exec_module(_PACK)
 
 
