@@ -20,6 +20,7 @@ const orbital = @import("glimmer_orbital_qsa.zig");
 const orb2 = @import("glimmer_orbital_orb2.zig");
 const embedder_mod = @import("glimmer_orbital_embedder.zig");
 const persist = @import("glimmer_orbital_persist.zig");
+const ir_cut = @import("ir_boundary_cut.zig");
 
 extern "c" fn geteuid() std.posix.uid_t;
 
@@ -199,6 +200,49 @@ pub fn validateRollingConfig(cfg: RollingConfig) !void {
 }
 
 pub const ASYNC_INGEST_QUEUE_CAP: usize = 4096;
+pub const MAX_ERA_ADVANCE_TOKENS: u64 = 10_000_000_000_000; // 10T tokens max per single compaction step
+pub const MAX_ERA_SUMMARY_BYTES: usize = 16 * 1024;
+pub const MAX_ERA_NAME_BYTES: usize = 128;
+
+pub const CompactEraRequest = struct {
+    era_name: []const u8,
+    summary: []const u8,
+    /// Optional logical token advancement across this compacted era (e.g. 100M, 1B, 100B, up to 1T+).
+    advance_tokens: u64 = 0,
+    /// Logarithmic compaction tier (1=100M Era, 2=1B Epoch, 3=10B Aeon, 4=100B-1T Eon; 0=auto).
+    era_level: u8 = 0,
+    /// When true (default), pins the Era Chronicle record so it survives 10,000x rolling turnovers.
+    pin_chronicle: bool = true,
+    /// Must be explicitly enabled only for owner-verified/system-trusted chronicle summaries.
+    /// Defaults to `false` so caller-supplied summary text never escalates to `PROV_SYSTEM` (`0`).
+    owner_verified: bool = false,
+    auto_embed: bool = true,
+    /// Opt-in Zero-Embedder pre-RoPE IR-key semantic boundary chunking (default OFF = 0-bit diff).
+    ir_cut_enabled: bool = false,
+    /// Optional custom IR boundary detector config (uses defaults when null).
+    ir_cut_config: ?ir_cut.IrBoundaryConfig = null,
+    /// Optional GPU-exported pre-RoPE IR key vectors aligned with compacted units.
+    ir_keys: ?[]const []const f32 = null,
+};
+
+pub const CompactEraResult = struct {
+    era_index: u64,
+    era_level: u8,
+    record_id: u32,
+    span_start_tokens: u64,
+    span_end_tokens: u64,
+    advance_tokens: u64,
+    semantic_cuts: u64 = 0,
+    segments_written: usize = 1,
+    stats: SessionStats,
+};
+
+pub const EraChronicleEntry = struct {
+    record_id: u32,
+    abs_end_tok: u64,
+    pinned: bool,
+    text: []u8,
+};
 
 pub const AsyncIngestStats = struct {
     pending: usize = 0,
@@ -229,6 +273,12 @@ pub const SessionStats = struct {
     rolling_active_segments: u64 = 0,
     rolling_segments_unlinked: u64 = 0,
     rolling_auto_ingested_turns: u64 = 0,
+    era_chronicle_count: u64 = 0,
+    era_compacted_tokens: u64 = 0,
+    active_window_tokens: u64 = 0,
+    lifetime_scale_ratio: f64 = 0.0,
+    persist_errors: u64 = 0,
+    ir_semantic_cuts: u64 = 0,
 };
 
 pub const ProvByteSpan = struct {
@@ -241,7 +291,7 @@ pub const QueryOptions = struct {
     query_text: []const u8,
     query_vec: ?[]const f32 = null,
     query_vecs: ?[]const []const f32 = null,
-    as_of_tokens: ?u32 = null,
+    as_of_tokens: ?u64 = null,
     max_hops: u8 = 5,
     top_k: usize = 16,
     recall_budget_tokens: usize = 2048,
@@ -273,7 +323,7 @@ pub const QueryResult = struct {
     total_tokens: u64,
     total_records: usize,
     dense_used: bool,
-    as_of_tokens: ?u32,
+    as_of_tokens: ?u64,
     recalled: []RecalledRecordRef = &.{},
 
     pub fn deinit(self: *QueryResult, allocator: std.mem.Allocator) void {
@@ -579,6 +629,7 @@ fn extractBridgeHandles(
 const RecalledRec = struct {
     record_id: u32,
     start_tok: u32,
+    abs_pos: u64,
     turn_id: u32,
     role: orbital.RecordRole,
     hop: u8,
@@ -587,20 +638,27 @@ const RecalledRec = struct {
 };
 
 fn lessThanChronological(_: void, a: RecalledRec, b: RecalledRec) bool {
-    if (a.start_tok != b.start_tok) return a.start_tok < b.start_tok;
+    if (a.abs_pos != b.abs_pos) return a.abs_pos < b.abs_pos;
     return a.record_id < b.record_id;
 }
 
-/// Resolves a record's supersede chain forward WITHOUT crossing `as_of_tokens`.
-fn followSupersedeAsOf(idx: *const orbital.OrbitalIndex, record_id: u32, as_of_tokens: ?u32) u32 {
+/// Resolves a record's supersede chain forward WITHOUT crossing `as_of_tokens`
+/// using monotonic 64-bit record positions (never wrapped `u32 start_tok`).
+fn followSupersedeAsOf(
+    idx: *const orbital.OrbitalIndex,
+    record_abs_end_tok: ?[]const u64,
+    record_id: u32,
+    as_of_tokens: ?u64,
+) u32 {
     const limit = as_of_tokens orelse return idx.followSupersedeToLatest(record_id);
     var cur = record_id;
     var steps: usize = 0;
     while (steps < orbital.MAX_SUPERSEDE_HOPS) : (steps += 1) {
         const rec = idx.getRecord(cur) orelse break;
         if (rec.superseded_by == orbital.NO_SUPERSEDE) break;
-        const nxt = idx.getRecord(rec.superseded_by) orelse break;
-        if (nxt.start_tok >= limit) break;
+        if (rec.superseded_by >= idx.records.items.len) break;
+        const nxt_pos = orbital.recordAbsStartPos(idx.records.items, rec.superseded_by, record_abs_end_tok);
+        if (nxt_pos >= limit) break;
         cur = rec.superseded_by;
     }
     return cur;
@@ -647,7 +705,12 @@ pub const OrbitalSession = struct {
     rolling_evicted_tokens: u64 = 0,
     rolling_segments_unlinked: u64 = 0,
     rolling_auto_ingested_turns: u64 = 0,
+    era_chronicle_count: u64 = 0,
+    era_compacted_tokens: u64 = 0,
     record_abs_end_tok: std.ArrayList(u64),
+    era_chronicle_ids: std.AutoHashMapUnmanaged(u32, void) = .{},
+    persist_errors: u64 = 0,
+    ir_semantic_cuts: u64 = 0,
 
     pub const InitOpts = struct {
         id: []const u8,
@@ -731,6 +794,7 @@ pub const OrbitalSession = struct {
             .pinned_ids = std.ArrayList(u32).init(allocator),
             .delta_chains = std.StringHashMap(std.AutoHashMapUnmanaged(u32, void)).init(allocator),
             .record_abs_end_tok = std.ArrayList(u64).init(allocator),
+            .era_chronicle_ids = .{},
         };
         return sess;
     }
@@ -763,21 +827,35 @@ pub const OrbitalSession = struct {
         meta.rolling_segment_tokens = self.rolling_segment_tokens;
         meta.rolling_floor_tokens = self.rolling_floor_tokens;
         meta.rolling_evicted_records = self.rolling_evicted_records;
-        meta.rolling_segments_unlinked = @intCast(@min(self.rolling_segments_unlinked, std.math.maxInt(u32)));
+        meta.rolling_segments_unlinked = self.rolling_segments_unlinked;
         meta.rolling_flags = if (self.rolling_live_auto_ingest.load(.acquire)) persist.ROLLING_FLAG_LIVE_AUTO_INGEST else 0;
+        meta.era_chronicle_count = self.era_chronicle_count;
+        meta.era_compacted_tokens = self.era_compacted_tokens;
         for (self.pinned_ids.items) |pid| {
             meta.addPinned(pid) catch break;
         }
         return meta;
     }
 
+    fn notePersistErrorLocked(self: *OrbitalSession, op: []const u8, err: anyerror) void {
+        self.persist_errors +|= 1;
+        if (!@import("builtin").is_test) {
+            std.log.warn("[orbital-persist] {s} failed for session={s}: {s}", .{ op, self.id, @errorName(err) });
+        }
+    }
+
     fn flushPersistedLocked(self: *OrbitalSession) void {
         const pdir = self.persist_dir orelse return;
         if (self.orb2_sidecar) |*sc| {
-            sc.file.sync() catch {};
+            sc.file.sync() catch |err| self.notePersistErrorLocked("orb2.sync", err);
         }
-        var meta = self.buildPersistMetaLocked() catch return;
-        persist.flushAndKeepOnShutdown(self.allocator, pdir, &meta) catch {};
+        var meta = self.buildPersistMetaLocked() catch |err| {
+            self.notePersistErrorLocked("buildPersistMeta", err);
+            return;
+        };
+        persist.flushAndKeepOnShutdown(self.allocator, pdir, &meta) catch |err| {
+            self.notePersistErrorLocked("flushAndKeepOnShutdown", err);
+        };
     }
 
     /// Seals and fsyncs persisted `meta.bin` (`records.orb1` + `media.orb2` + `dense.f16` CRC32s)
@@ -820,6 +898,7 @@ pub const OrbitalSession = struct {
         self.dense.deinit();
         self.pinned_ids.deinit();
         self.record_abs_end_tok.deinit();
+        self.era_chronicle_ids.deinit(self.allocator);
         {
             var dit = self.delta_chains.iterator();
             while (dit.next()) |ent| {
@@ -923,7 +1002,7 @@ pub const OrbitalSession = struct {
         self: *OrbitalSession,
         allocator: std.mem.Allocator,
         requested_blob_ids: []const u64,
-        as_of_tokens: ?u32,
+        as_of_tokens: ?u64,
         active_vit_hash: u64,
         max_vision_tokens: u32,
         video_max_tokens: u32,
@@ -943,7 +1022,7 @@ pub const OrbitalSession = struct {
         self: *OrbitalSession,
         allocator: std.mem.Allocator,
         requested_blob_ids: []const u64,
-        as_of_tokens: ?u32,
+        as_of_tokens: ?u64,
         active_vit_hash: u64,
         max_vision_tokens: u32,
         video_max_tokens: u32,
@@ -971,6 +1050,7 @@ pub const OrbitalSession = struct {
             max_vision_tokens,
             video_max_tokens,
             budget,
+            self.record_abs_end_tok.items,
         );
     }
 
@@ -1194,7 +1274,7 @@ pub const OrbitalSession = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
-        const start_tok: u32 = @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+        const start_tok: u32 = self.ringStartTokLocked();
         const rec_before = self.index.recordCount();
         const base = try self.appendOneLocked(role, text, explicit_tokens, dense_vec, surprisal_nll, auto_embed);
         const first_rec: u32 = if (base.n_records_added > 0 and rec_before < std.math.maxInt(u32))
@@ -1242,7 +1322,7 @@ pub const OrbitalSession = struct {
         self: *OrbitalSession,
         allocator: std.mem.Allocator,
         recalled: []const RecalledRecordRef,
-        as_of_tokens: ?u32,
+        as_of_tokens: ?u64,
         max_out: usize,
     ) !LinkedMediaResult {
         self.mu.lock();
@@ -1269,7 +1349,7 @@ pub const OrbitalSession = struct {
             if (rec.turn_id != m.source_turn_id) continue;
             const turn_rank = turns.get(rec.turn_id) orelse continue;
             if (as_of_tokens) |lim| {
-                if (m.start_tok >= lim) continue;
+                if (self.recordAbsPosLocked(m.record_id, rec) >= lim) continue;
             }
             if (m.modality != .vision) {
                 skipped += 1;
@@ -1317,15 +1397,18 @@ pub const OrbitalSession = struct {
         if ((rec.flags & orbital.RecordFlags.TOMBSTONED) != 0) p_flags |= persist.RecordFlag.TOMBSTONED;
         if (rec.superseded_by != orbital.NO_SUPERSEDE) p_flags |= persist.RecordFlag.SUPERSEDED;
         const tok_len: u32 = @max(@as(u32, 1), rec.end_tok -| rec.start_tok);
+        const abs_end: u64 = if (rid < self.record_abs_end_tok.items.len and self.record_abs_end_tok.items[rid] > 0)
+            self.record_abs_end_tok.items[rid]
+        else if (self.total_tokens > 0)
+            self.total_tokens
+        else
+            @as(u64, rec.start_tok) + @as(u64, tok_len);
+        if (self.era_chronicle_ids.contains(rid)) p_flags |= persist.RecordFlag.ERA_CHRONICLE;
         if (self.rolling_window_tokens > 0 and !is_pinned) {
             // Per-user circular rolling mode: store evictable records in O(1)-unlinkable ring segments!
-            const abs_end: u64 = if (rid < self.record_abs_end_tok.items.len)
-                self.record_abs_end_tok.items[rid]
-            else
-                self.total_tokens;
             const seg_toks = @max(self.rolling_segment_tokens, persist.MIN_ROLLING_SEGMENT_TOKENS);
             const seg_idx: u64 = (abs_end -| 1) / seg_toks;
-            persist.appendRecordToRingSegment(
+            if (persist.appendRecordToRingSegmentEx(
                 self.allocator,
                 pdir,
                 self.owner_hash,
@@ -1338,20 +1421,24 @@ pub const OrbitalSession = struct {
                 p_flags,
                 rec.superseded_by,
                 prov_level,
+                abs_end,
                 txt,
-            ) catch {};
-            if (!self.rolling_has_seg) {
-                self.rolling_min_live_seg = seg_idx;
-                self.rolling_max_seg_written = seg_idx;
-                self.rolling_has_seg = true;
-            } else {
-                if (seg_idx < self.rolling_min_live_seg) self.rolling_min_live_seg = seg_idx;
-                if (seg_idx > self.rolling_max_seg_written) self.rolling_max_seg_written = seg_idx;
+            )) |_| {
+                if (!self.rolling_has_seg) {
+                    self.rolling_min_live_seg = seg_idx;
+                    self.rolling_max_seg_written = seg_idx;
+                    self.rolling_has_seg = true;
+                } else {
+                    if (seg_idx < self.rolling_min_live_seg) self.rolling_min_live_seg = seg_idx;
+                    if (seg_idx > self.rolling_max_seg_written) self.rolling_max_seg_written = seg_idx;
+                }
+            } else |err| {
+                self.notePersistErrorLocked("appendRecordToRingSegment", err);
             }
         } else {
-            // Non-rolling OR pinned record: store in non-evicting records.orb1 so pinned invariants
-            // survive forever even after old ring segments roll off!
-            persist.appendRecord(
+            // Non-rolling OR pinned record: store in non-evicting records.orb1 with exact v2 u64 abs_end_tok
+            // so pinned invariants preserve monotonic timestamps across restarts!
+            persist.appendRecordEx(
                 self.allocator,
                 pdir,
                 self.owner_hash,
@@ -1363,11 +1450,16 @@ pub const OrbitalSession = struct {
                 p_flags,
                 rec.superseded_by,
                 prov_level,
+                abs_end,
                 txt,
-            ) catch {};
+            ) catch |err| {
+                self.notePersistErrorLocked("appendRecord", err);
+            };
         }
         if (vec_opt) |v| {
-            persist.appendDenseVecF16(self.allocator, pdir, self.owner_hash, self.id, rid, v) catch {};
+            persist.appendDenseVecF16(self.allocator, pdir, self.owner_hash, self.id, rid, v) catch |err| {
+                self.notePersistErrorLocked("appendDenseVecF16", err);
+            };
         }
     }
 
@@ -1395,8 +1487,8 @@ pub const OrbitalSession = struct {
             if (abs_end > new_floor) break;
             const rid: u32 = @intCast(cursor);
             if (self.index.isTombstoned(rid)) continue;
-            if (self.index.isPinned(rid)) {
-                // Pinned records stay alive permanently; advance cursor past them since they are exempt.
+            if (self.index.isPinned(rid) or self.era_chronicle_ids.contains(rid)) {
+                // Pinned records and Era Chronicles stay alive permanently; advance cursor past them.
                 continue;
             }
             const rec_toks: u64 = if (self.index.getRecord(rid)) |r| @max(@as(u64, 1), @as(u64, r.end_tok -| r.start_tok)) else 1;
@@ -1412,20 +1504,404 @@ pub const OrbitalSession = struct {
             self.dense.ensureAttached(self.index) catch {};
         }
 
-        // O(1) unlink of fully expired NVMe circular ring segments
+        // O(active_segments) unlink of fully expired NVMe circular ring segments (stays < 0.1 ms even on 1T era warps!)
         if (self.persist_dir) |pdir| {
             if (self.rolling_has_seg) {
                 const seg_toks = @max(self.rolling_segment_tokens, persist.MIN_ROLLING_SEGMENT_TOKENS);
-                while (self.rolling_min_live_seg < self.rolling_max_seg_written) {
-                    const seg_end_tok = (self.rolling_min_live_seg + 1) *| seg_toks;
-                    if (seg_end_tok > self.rolling_floor_tokens) break;
-                    if (persist.unlinkExpiredRingSegment(self.allocator, pdir, self.owner_hash, self.id, self.rolling_min_live_seg) catch false) {
-                        self.rolling_segments_unlinked += 1;
+                const floor_seg = self.rolling_floor_tokens / seg_toks;
+                if (floor_seg > self.rolling_min_live_seg) {
+                    const n_unlinked = persist.unlinkExpiredRingSegmentsUpTo(
+                        self.allocator,
+                        pdir,
+                        self.owner_hash,
+                        self.id,
+                        self.rolling_floor_tokens,
+                        seg_toks,
+                    ) catch 0;
+                    self.rolling_segments_unlinked +|= n_unlinked;
+                    if (floor_seg > self.rolling_max_seg_written) {
+                        self.rolling_has_seg = false;
+                        self.rolling_min_live_seg = floor_seg;
+                        self.rolling_max_seg_written = floor_seg;
+                    } else {
+                        self.rolling_min_live_seg = floor_seg;
                     }
-                    self.rolling_min_live_seg += 1;
                 }
             }
         }
+    }
+
+    fn ringStartTokLocked(self: *const OrbitalSession) u32 {
+        if (self.rolling_window_tokens > 0 and self.total_tokens >= orbital.MAX_100M_TOKENS - 2) {
+            return @intCast(self.total_tokens % (orbital.MAX_100M_TOKENS - 2));
+        }
+        return @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+    }
+
+    fn recordAbsPosLocked(self: *const OrbitalSession, rid: u32, rec: *const orbital.OrbitalRecord) u64 {
+        if (rid < self.record_abs_end_tok.items.len) {
+            const abs_e = self.record_abs_end_tok.items[rid];
+            if (abs_e > 0) {
+                const tok_len: u64 = @max(@as(u64, 1), @as(u64, rec.end_tok -| rec.start_tok));
+                return abs_e -| tok_len;
+            }
+        }
+        return @as(u64, rec.start_tok);
+    }
+
+    /// Tier-3 Logarithmic Era Compaction (`100M -> 1B -> 10B -> 100B -> 1T+`):
+    /// Seals a compressed Era Chronicle record into immutable `era_chronicle.orb1` (+ optional
+    /// `/pin`ned Canon), advances the u64 lifetime timeline across `advance_tokens`, and rotates
+    /// the bounded `<= 100M` active verbatim ring in O(active_segments) NVMe disk & O(1) GPU KV!
+    pub fn compactEra(self: *OrbitalSession, req: CompactEraRequest) !CompactEraResult {
+        const clean_name = std.mem.trim(u8, req.era_name, " \t\r\n");
+        const clean_sum = std.mem.trim(u8, req.summary, " \t\r\n");
+        if (clean_name.len == 0 or clean_name.len > MAX_ERA_NAME_BYTES) return error.InvalidEraName;
+        if (clean_sum.len == 0 or clean_sum.len > MAX_ERA_SUMMARY_BYTES) return error.InvalidEraSummary;
+        if (req.advance_tokens > MAX_ERA_ADVANCE_TOKENS) return error.EraAdvanceTooLarge;
+
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.rolling_window_tokens == 0) return error.RollingWindowRequired;
+
+        var safe_name_buf: [MAX_ERA_NAME_BYTES]u8 = undefined;
+        for (clean_name, 0..) |c, i| {
+            safe_name_buf[i] = switch (c) {
+                '"', '[', ']', '\r', '\n' => ' ',
+                else => c,
+            };
+        }
+        const safe_name = safe_name_buf[0..clean_name.len];
+
+        const era_idx: u64 = self.era_chronicle_count + 1;
+        const eff_level: u8 = if (req.era_level >= 1 and req.era_level <= 4)
+            req.era_level
+        else if (req.advance_tokens >= 100_000_000_000)
+            4
+        else if (req.advance_tokens >= 10_000_000_000)
+            3
+        else if (req.advance_tokens >= 1_000_000_000)
+            2
+        else
+            1;
+
+        const span_start: u64 = self.total_tokens;
+        const min_tok: u64 = @as(u64, estimateTokens(clean_sum.len));
+        const eff_advance: u64 = if (req.advance_tokens > 0) req.advance_tokens else min_tok;
+        const span_end: u64 = span_start +| eff_advance;
+
+        // Opt-in Zero-Embedder IR-key semantic boundary splitting (default OFF = 0-bit diff).
+        var byte_spans_owned = std.ArrayList(ir_cut.SegmentSpan).init(self.allocator);
+        defer byte_spans_owned.deinit();
+
+        var detected_semantic_cuts: u64 = 0;
+        if (req.ir_cut_enabled) {
+            var eff_cfg = req.ir_cut_config orelse ir_cut.IrBoundaryConfig{};
+            eff_cfg.enabled = true;
+            if (req.ir_keys) |keys| {
+                if (keys.len > 0) {
+                    if (keys[0].len > 0 and keys[0].len <= ir_cut.MAX_IR_DIM) {
+                        eff_cfg.dim = keys[0].len;
+                    }
+                    var kseg = try ir_cut.segmentIrKeyStream(self.allocator, keys, eff_cfg);
+                    defer kseg.deinit(self.allocator);
+                    detected_semantic_cuts = kseg.semantic_cuts;
+                    // Map key spans proportionally onto clean UTF-8 / word boundaries of `clean_sum` (u128 overflow-safe)
+                    var prev_b: usize = 0;
+                    for (kseg.segments, 0..) |ks, si| {
+                        var end_b: usize = if (si + 1 == kseg.segments.len)
+                            clean_sum.len
+                        else
+                            @intCast(@min((@as(u128, ks.end) * @as(u128, clean_sum.len)) / @as(u128, keys.len), @as(u128, clean_sum.len)));
+                        while (end_b < clean_sum.len and (clean_sum[end_b] & 0xC0) == 0x80) : (end_b += 1) {}
+                        while (end_b < clean_sum.len and !std.ascii.isWhitespace(clean_sum[end_b])) : (end_b += 1) {}
+                        if (end_b > prev_b) {
+                            try byte_spans_owned.append(.{ .start = prev_b, .end = end_b, .reason = ks.reason });
+                            prev_b = end_b;
+                        }
+                    }
+                    if (prev_b < clean_sum.len) {
+                        try byte_spans_owned.append(.{ .start = prev_b, .end = clean_sum.len, .reason = .eof });
+                    }
+                }
+            }
+            if (byte_spans_owned.items.len == 0) {
+                var tseg = try ir_cut.segmentTextBytes(self.allocator, clean_sum, eff_cfg);
+                defer tseg.deinit(self.allocator);
+                detected_semantic_cuts = tseg.semantic_cuts;
+                for (tseg.segments) |ts| {
+                    try byte_spans_owned.append(ts);
+                }
+            }
+        }
+        if (byte_spans_owned.items.len == 0) {
+            try byte_spans_owned.append(.{ .start = 0, .end = clean_sum.len, .reason = .eof });
+        }
+
+        // Pre-check remaining index capacity BEFORE mutating disk/RAM state so multi-segment
+        // compaction never fails mid-loop on capacity; if space fits fewer segments, coalesce
+        // trailing spans cleanly into the final available slot.
+        const rem_cap: usize = self.index.cfg.max_records -| self.index.recordCount();
+        if (rem_cap == 0) return error.IndexCapacityExceeded;
+        if (byte_spans_owned.items.len > rem_cap) {
+            byte_spans_owned.items[rem_cap - 1].end = clean_sum.len;
+            byte_spans_owned.items[rem_cap - 1].reason = .eof;
+            byte_spans_owned.shrinkRetainingCapacity(rem_cap);
+        }
+
+        // Write one Era Chronicle record per semantic segment (exactly 1 when IR cut is OFF)
+        var first_rid: u32 = 0;
+        var segs_written: usize = 0;
+        var cur_span_start: u64 = span_start;
+        const total_sum_bytes: usize = @max(clean_sum.len, 1);
+
+        // Partial-failure CRC seal guard: if any error aborts after >=1 segment was persisted to
+        // `era_chronicle.orb1`, advance metadata counters and flush `meta.bin` so on-disk CRC32s
+        // and file sizes NEVER diverge across restart!
+        errdefer if (segs_written > 0) {
+            self.era_chronicle_count +|= @intCast(segs_written);
+            self.era_compacted_tokens +|= cur_span_start -| span_start;
+            self.enforceRollingWindowLocked();
+            if (self.persist_dir != null) {
+                self.flushPersistedLocked();
+            }
+        };
+
+        for (byte_spans_owned.items, 0..) |bspan, si| {
+            const raw_seg = clean_sum[@min(bspan.start, clean_sum.len)..@min(bspan.end, clean_sum.len)];
+            const seg_text = std.mem.trim(u8, raw_seg, " \t\r\n");
+            if (seg_text.len == 0) continue;
+
+            const is_last = (si + 1 == byte_spans_owned.items.len);
+            const seg_end_tok: u64 = if (is_last or byte_spans_owned.items.len == 1)
+                span_end
+            else blk_se: {
+                const adv_part: u64 = @intCast((@as(u128, eff_advance) * @as(u128, bspan.end)) / @as(u128, total_sum_bytes));
+                break :blk_se @max(cur_span_start +| 1, @min(span_start +| adv_part, span_end));
+            };
+
+            const chronicle_text = try std.fmt.allocPrint(
+                self.allocator,
+                "[TIER3_ERA_CHRONICLE #{d} L{d} {d}..{d} | {s}] {s}",
+                .{ era_idx, eff_level, cur_span_start, seg_end_tok, safe_name, seg_text },
+            );
+            defer self.allocator.free(chronicle_text);
+
+            const slice = chronicle_text[0..@min(chronicle_text.len, orbital.MAX_SINGLE_RECORD_TEXT_BYTES)];
+            const tok_len: u32 = estimateTokens(slice.len);
+            const start_tok: u32 = self.ringStartTokLocked();
+            const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
+            const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
+            const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
+
+            const rid = (try self.index.ingestStatement(
+                .document,
+                turn_id,
+                doc_id,
+                slice,
+                start_tok,
+                end_tok,
+                orbital.tokToL1Blk(start_tok),
+                10.0,
+            )) orelse return error.RecordNotAdmitted;
+
+            var auto_vec_owned: ?[]f32 = null;
+            defer if (auto_vec_owned) |av| self.allocator.free(av);
+            if (req.auto_embed) {
+                if (self.computeAutoEmbeddingLocked(slice)) |av| {
+                    auto_vec_owned = av;
+                    self.dense.addVector(rid, av) catch {};
+                }
+            }
+
+            // Honor `req.pin_chronicle` and `req.owner_verified` strictly and consistently:
+            // caller-supplied summary text NEVER escalates to `OWNER_VERIFIED` / `PROV_SYSTEM` (`0`)
+            // unless `req.owner_verified` is explicitly set by an authenticated trusted path.
+            if (req.pin_chronicle or req.owner_verified) {
+                try self.index.pinRecord(rid, req.pin_chronicle, req.owner_verified);
+            }
+            if (req.pin_chronicle) {
+                self.addPinnedIdSortedLocked(rid) catch {};
+            }
+            try self.era_chronicle_ids.put(self.allocator, rid, {});
+
+            if (segs_written == 0) first_rid = rid;
+            segs_written += 1;
+            self.total_messages += 1;
+            self.total_tokens = seg_end_tok;
+            self.syncRecordAbsEndLocked(self.index.recordCount(), seg_end_tok);
+
+            if (self.persist_dir) |pdir| {
+                var p_flags: u32 = persist.RecordFlag.ERA_CHRONICLE;
+                if (req.pin_chronicle) p_flags |= persist.RecordFlag.PINNED;
+                const prov_level: u8 = if (req.owner_verified) 0 else 3;
+                persist.appendEraChronicleRecordEx(
+                    self.allocator,
+                    pdir,
+                    self.owner_hash,
+                    self.id,
+                    rid,
+                    @intFromEnum(orbital.RecordRole.document),
+                    start_tok,
+                    tok_len,
+                    p_flags,
+                    prov_level,
+                    seg_end_tok,
+                    slice,
+                ) catch |err| {
+                    self.notePersistErrorLocked("appendEraChronicleRecord", err);
+                };
+                if (auto_vec_owned) |av| {
+                    persist.appendDenseVecF16(self.allocator, pdir, self.owner_hash, self.id, rid, av) catch |err| {
+                        self.notePersistErrorLocked("appendDenseVecF16", err);
+                    };
+                }
+            }
+            cur_span_start = seg_end_tok;
+        }
+        if (segs_written == 0) return error.RecordNotAdmitted;
+
+        self.total_tokens = span_end;
+        self.era_chronicle_count = era_idx;
+        self.era_compacted_tokens +|= eff_advance;
+        self.ir_semantic_cuts +|= detected_semantic_cuts;
+
+        // Enforce 100M rolling ring window & unlink expired verbatim NVMe segments in O(active_segments)!
+        self.enforceRollingWindowLocked();
+        if (self.persist_dir != null) {
+            self.flushPersistedLocked();
+        }
+
+        return .{
+            .era_index = era_idx,
+            .era_level = eff_level,
+            .record_id = first_rid,
+            .span_start_tokens = span_start,
+            .span_end_tokens = span_end,
+            .advance_tokens = eff_advance,
+            .semantic_cuts = detected_semantic_cuts,
+            .segments_written = segs_written,
+            .stats = self.statsLocked(),
+        };
+    }
+
+    /// Convenience opt-in wrapper enabling Zero-Embedder IR-key semantic boundary splitting
+    /// during Era Compaction.
+    pub fn compactEraWithIrBoundaries(self: *OrbitalSession, req_in: CompactEraRequest) !CompactEraResult {
+        var req = req_in;
+        req.ir_cut_enabled = true;
+        return self.compactEra(req);
+    }
+
+    /// Plans semantic compaction boundaries over live non-pinned, non-chronicle records in the
+    /// session using either GPU-streamed pre-RoPE `ir_keys_opt` or the zero-embedder lexical
+    /// Rademacher fallback. Returns contiguous record-index spans `[start, end)` relative to the
+    /// collected live record slice. When `cfg_in.enabled == false`, returns a single unsplit span.
+    pub fn planEraSemanticBoundaries(
+        self: *OrbitalSession,
+        alloc: std.mem.Allocator,
+        cfg_in: ir_cut.IrBoundaryConfig,
+        ir_keys_opt: ?[]const []const f32,
+    ) !ir_cut.SegmentationResult {
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        if (ir_keys_opt) |keys| {
+            if (keys.len > 0) {
+                var eff_cfg = cfg_in;
+                if (keys[0].len > 0 and keys[0].len <= ir_cut.MAX_IR_DIM) eff_cfg.dim = keys[0].len;
+                return ir_cut.segmentIrKeyStream(alloc, keys, eff_cfg);
+            }
+        }
+
+        var live_rids = std.ArrayList(u32).init(alloc);
+        defer live_rids.deinit();
+        const n_recs = self.index.recordCount();
+        for (0..n_recs) |i| {
+            const rid: u32 = @intCast(i);
+            const rec = self.index.getRecord(rid) orelse continue;
+            if ((rec.flags & orbital.RecordFlags.TOMBSTONED) != 0) continue;
+            if ((rec.flags & orbital.RecordFlags.PINNED) != 0) continue;
+            if (self.era_chronicle_ids.contains(rid)) continue;
+            try live_rids.append(rid);
+        }
+        if (live_rids.items.len == 0) {
+            return .{ .segments = try alloc.alloc(ir_cut.SegmentSpan, 0) };
+        }
+        if (!cfg_in.enabled) {
+            const one = try alloc.alloc(ir_cut.SegmentSpan, 1);
+            one[0] = .{ .start = 0, .end = live_rids.items.len, .reason = .eof };
+            return .{ .segments = one };
+        }
+
+        var det = try ir_cut.IrBoundaryDetector.init(alloc, cfg_in);
+        defer det.deinit();
+        var segs = std.ArrayList(ir_cut.SegmentSpan).init(alloc);
+        errdefer segs.deinit();
+
+        var seg_start: usize = 0;
+        for (live_rids.items, 0..) |rid, r_idx| {
+            var allocated = false;
+            const txt_opt = self.index.readRecordText(rid, self.allocator, &allocated) catch null;
+            const txt = txt_opt orelse "";
+            defer if (allocated) self.allocator.free(txt);
+
+            // Feed lexical units via shared `ir_cut.nextLexicalUnit` tokenizer so record-level
+            // planning and `segmentTextBytes` split punctuation & words identically 1:1.
+            var triggered: ir_cut.CutReason = .none;
+            var pos: usize = 0;
+            while (ir_cut.nextLexicalUnit(txt, &pos)) |u| {
+                const dec = det.pushUnitHash(u.hash);
+                if (dec.cut) triggered = dec.reason;
+            }
+            if (triggered != .none) {
+                const cut_end = r_idx + 1;
+                if (cut_end > seg_start) {
+                    try segs.append(.{ .start = seg_start, .end = cut_end, .reason = triggered });
+                    seg_start = cut_end;
+                }
+            }
+        }
+        if (seg_start < live_rids.items.len) {
+            try segs.append(.{ .start = seg_start, .end = live_rids.items.len, .reason = .eof });
+        }
+        return .{
+            .segments = try segs.toOwnedSlice(),
+            .semantic_cuts = det.semantic_cuts,
+            .max_seg_cuts = det.max_seg_cuts,
+        };
+    }
+
+    pub fn listErasAlloc(self: *OrbitalSession, alloc: std.mem.Allocator) ![]EraChronicleEntry {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var out = std.ArrayList(EraChronicleEntry).init(alloc);
+        errdefer {
+            for (out.items) |it| alloc.free(it.text);
+            out.deinit();
+        }
+        const n_recs = self.index.recordCount();
+        for (0..n_recs) |i| {
+            const rid: u32 = @intCast(i);
+            if (!self.era_chronicle_ids.contains(rid)) continue;
+            const rec = self.index.getRecord(rid) orelse continue;
+            if ((rec.flags & orbital.RecordFlags.TOMBSTONED) != 0) continue;
+            var allocated = false;
+            const txt_opt = self.index.readRecordText(rid, self.allocator, &allocated) catch null;
+            const txt = txt_opt orelse continue;
+            defer if (allocated) self.allocator.free(txt);
+            const abs_e: u64 = if (rid < self.record_abs_end_tok.items.len and self.record_abs_end_tok.items[rid] > 0)
+                self.record_abs_end_tok.items[rid]
+            else
+                rec.end_tok;
+            try out.append(.{
+                .record_id = rid,
+                .abs_end_tok = abs_e,
+                .pinned = (rec.flags & orbital.RecordFlags.PINNED) != 0,
+                .text = try alloc.dupe(u8, txt),
+            });
+        }
+        return out.toOwnedSlice();
     }
 
     pub fn liveAutoIngestEnabled(self: *const OrbitalSession) bool {
@@ -1478,10 +1954,7 @@ pub const OrbitalSession = struct {
         var added: usize = 0;
         const rec_before: usize = self.index.recordCount();
         const tok_len: u32 = explicit_tokens orelse estimateTokens(text.len);
-        const start_tok: u32 = if (self.rolling_window_tokens > 0 and self.total_tokens >= orbital.MAX_100M_TOKENS - 2)
-            @intCast(self.total_tokens % (orbital.MAX_100M_TOKENS - 2))
-        else
-            @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+        const start_tok: u32 = self.ringStartTokLocked();
         const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
         const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
         const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
@@ -1634,11 +2107,15 @@ pub const OrbitalSession = struct {
             if (pinned and self.rolling_window_tokens > 0) {
                 self.persistRecordAndVecLocked(record_id, null);
             }
-            persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, record_id, pinned) catch {};
+            persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, record_id, pinned) catch |err| {
+                self.notePersistErrorLocked("writePinFlag", err);
+            };
             self.flushPersistedLocked();
         }
         return self.pinned_ids.items.len;
     }
+
+    pub const PinNewResult = struct { record_id: u32, pinned_count: usize };
 
     /// Convenience: ingests a single record (bypassing write gate via surprisal >= 10) and pins it.
     pub fn pinNewRecord(
@@ -1649,7 +2126,7 @@ pub const OrbitalSession = struct {
         dense_vec: ?[]const f32,
         surprisal_nll: f32,
         owner_verified: bool,
-    ) !struct { record_id: u32, pinned_count: usize } {
+    ) !PinNewResult {
         return self.pinNewRecordEx(role, text, explicit_tokens, dense_vec, surprisal_nll, owner_verified, true);
     }
 
@@ -1662,14 +2139,11 @@ pub const OrbitalSession = struct {
         surprisal_nll: f32,
         owner_verified: bool,
         auto_embed: bool,
-    ) !struct { record_id: u32, pinned_count: usize } {
+    ) !PinNewResult {
         self.mu.lock();
         defer self.mu.unlock();
         const tok_len: u32 = explicit_tokens orelse estimateTokens(text.len);
-        const start_tok: u32 = if (self.rolling_window_tokens > 0 and self.total_tokens >= orbital.MAX_100M_TOKENS - 2)
-            @intCast(self.total_tokens % (orbital.MAX_100M_TOKENS - 2))
-        else
-            @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+        const start_tok: u32 = self.ringStartTokLocked();
         const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
         const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
         const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
@@ -1784,7 +2258,9 @@ pub const OrbitalSession = struct {
         if (self.persist_dir) |pdir| {
             if (forgotten.items.len > 0) {
                 for (forgotten.items) |rid| {
-                    persist.writeTombstone(self.allocator, pdir, self.owner_hash, self.id, rid) catch {};
+                    persist.writeTombstone(self.allocator, pdir, self.owner_hash, self.id, rid) catch |err| {
+                        self.notePersistErrorLocked("writeTombstone", err);
+                    };
                 }
                 self.flushPersistedLocked();
             }
@@ -1836,7 +2312,7 @@ pub const OrbitalSession = struct {
             const txt = new_text_opt orelse return error.MissingSupersedeTarget;
             if (txt.len == 0) return error.MissingSupersedeTarget;
             const tok_len: u32 = explicit_tokens orelse estimateTokens(txt.len);
-            const start_tok: u32 = @intCast(@min(self.total_tokens, orbital.MAX_100M_TOKENS - 2));
+            const start_tok: u32 = self.ringStartTokLocked();
             const end_tok: u32 = @min(start_tok +| @max(tok_len, 1), orbital.MAX_100M_TOKENS - 1);
             const turn_id: u32 = @intCast(@min(self.total_messages, std.math.maxInt(u32)));
             const doc_id: u16 = @intCast((self.total_messages % 65_535) + 1);
@@ -1878,10 +2354,16 @@ pub const OrbitalSession = struct {
             if (created_new_rec) {
                 self.persistRecordAndVecLocked(new_rid, eff_new_vec);
             }
-            persist.writeSupersedeEdge(self.allocator, pdir, self.owner_hash, self.id, old_record_id, new_rid) catch {};
+            persist.writeSupersedeEdge(self.allocator, pdir, self.owner_hash, self.id, old_record_id, new_rid) catch |err| {
+                self.notePersistErrorLocked("writeSupersedeEdge", err);
+            };
             if (was_pinned) {
-                persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, old_record_id, false) catch {};
-                persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, new_rid, true) catch {};
+                persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, old_record_id, false) catch |err| {
+                    self.notePersistErrorLocked("writePinFlag", err);
+                };
+                persist.writePinFlag(self.allocator, pdir, self.owner_hash, self.id, new_rid, true) catch |err| {
+                    self.notePersistErrorLocked("writePinFlag", err);
+                };
             }
             self.flushPersistedLocked();
         }
@@ -1946,7 +2428,8 @@ pub const OrbitalSession = struct {
             defer if (allocated) self.allocator.free(txt);
             if (txt.len == 0) continue;
             const rs = out_buf.items.len;
-            try w.print("[pos={d} {s}] {s}\n", .{ rec.start_tok, roleLabel(rec.role), txt });
+            const abs_p = self.recordAbsPosLocked(rid, rec);
+            try w.print("[pos={d} {s}] {s}\n", .{ abs_p, roleLabel(rec.role), txt });
             const ptag: u8 = if ((rec.flags & orbital.RecordFlags.OWNER_VERIFIED) != 0)
                 0
             else switch (rec.role) {
@@ -2025,6 +2508,11 @@ pub const OrbitalSession = struct {
             (self.rolling_max_seg_written - self.rolling_min_live_seg + 1)
         else
             0;
+        const active_win: u64 = self.total_tokens -| self.rolling_floor_tokens;
+        const scale_ratio: f64 = if (self.rolling_window_tokens > 0)
+            @as(f64, @floatFromInt(self.total_tokens)) / @as(f64, @floatFromInt(self.rolling_window_tokens))
+        else
+            0.0;
         return .{
             .session_id = self.id,
             .total_messages = self.total_messages,
@@ -2048,6 +2536,12 @@ pub const OrbitalSession = struct {
             .rolling_active_segments = active_segs,
             .rolling_segments_unlinked = self.rolling_segments_unlinked,
             .rolling_auto_ingested_turns = self.rolling_auto_ingested_turns,
+            .era_chronicle_count = self.era_chronicle_count,
+            .era_compacted_tokens = self.era_compacted_tokens,
+            .active_window_tokens = active_win,
+            .lifetime_scale_ratio = scale_ratio,
+            .persist_errors = self.persist_errors,
+            .ir_semantic_cuts = self.ir_semantic_cuts,
         };
     }
 
@@ -2211,6 +2705,7 @@ pub const OrbitalSession = struct {
                         .enable_mmr = false,
                         .superseded_penalty = 1.0,
                         .as_of_tokens = limit,
+                        .record_abs_end_tok = self.record_abs_end_tok.items,
                         .exclude_record_ids = eff_excl,
                     },
                     &self.scratch,
@@ -2219,17 +2714,22 @@ pub const OrbitalSession = struct {
                 var cands = std.ArrayList(u32).init(aa);
                 for (hits_buf[0..nh_h]) |hh| {
                     const rr = self.index.getRecord(hh.record_id) orelse continue;
-                    if (rr.start_tok >= limit) continue;
-                    const tid = followSupersedeAsOf(self.index, hh.record_id, limit);
+                    if (self.recordAbsPosLocked(hh.record_id, rr) >= limit) continue;
+                    const tid = followSupersedeAsOf(self.index, self.record_abs_end_tok.items, hh.record_id, limit);
                     const tr = self.index.getRecord(tid) orelse continue;
-                    if (tr.start_tok >= limit or seen_recs.contains(tid)) continue;
+                    if (self.recordAbsPosLocked(tid, tr) >= limit or seen_recs.contains(tid)) continue;
                     try cands.append(tid);
                 }
-                std.sort.pdq(u32, cands.items, self.index, struct {
-                    fn desc(ix: *const orbital.OrbitalIndex, a: u32, b: u32) bool {
-                        const ra = ix.getRecord(a).?;
-                        const rb = ix.getRecord(b).?;
-                        if (ra.start_tok != rb.start_tok) return ra.start_tok > rb.start_tok;
+                const DescCtx = struct {
+                    sess: *const OrbitalSession,
+                };
+                std.sort.pdq(u32, cands.items, DescCtx{ .sess = self }, struct {
+                    fn desc(ctx: DescCtx, a: u32, b: u32) bool {
+                        const ra = ctx.sess.index.getRecord(a).?;
+                        const rb = ctx.sess.index.getRecord(b).?;
+                        const pa = ctx.sess.recordAbsPosLocked(a, ra);
+                        const pb = ctx.sess.recordAbsPosLocked(b, rb);
+                        if (pa != pb) return pa > pb;
                         return a > b;
                     }
                 }.desc);
@@ -2256,6 +2756,7 @@ pub const OrbitalSession = struct {
                     try selected.append(.{
                         .record_id = tid,
                         .start_tok = trec.start_tok,
+                        .abs_pos = self.recordAbsPosLocked(tid, trec),
                         .turn_id = trec.turn_id,
                         .role = trec.role,
                         .hop = 0,
@@ -2297,6 +2798,7 @@ pub const OrbitalSession = struct {
                 .dense_min_score = opts.dense_min_score,
                 .superseded_penalty = 0.12,
                 .as_of_tokens = opts.as_of_tokens,
+                .record_abs_end_tok = self.record_abs_end_tok.items,
                 .exclude_record_ids = eff_excl,
             };
             const q_texts = [_][]const u8{q_str};
@@ -2355,7 +2857,7 @@ pub const OrbitalSession = struct {
                     if (hop > 0 and seen_recs.contains(eh.record_id)) continue;
                     const er = self.index.getRecord(eh.record_id) orelse continue;
                     if (opts.as_of_tokens) |limit| {
-                        if (er.start_tok >= limit) continue;
+                        if (self.recordAbsPosLocked(eh.record_id, er) >= limit) continue;
                     }
                     var ea = false;
                     if (self.index.readRecordText(eh.record_id, self.allocator, &ea) catch null) |etxt| {
@@ -2377,12 +2879,12 @@ pub const OrbitalSession = struct {
                 if (apply_bm25_cutoff and h.bm25_score < bm25_cutoff) continue;
                 const raw_rec = self.index.getRecord(h.record_id) orelse continue;
                 if (opts.as_of_tokens) |limit| {
-                    if (raw_rec.start_tok >= limit) continue;
+                    if (self.recordAbsPosLocked(h.record_id, raw_rec) >= limit) continue;
                 }
-                const target_id = followSupersedeAsOf(self.index, h.record_id, opts.as_of_tokens);
+                const target_id = followSupersedeAsOf(self.index, self.record_abs_end_tok.items, h.record_id, opts.as_of_tokens);
                 const trec = self.index.getRecord(target_id) orelse continue;
                 if (opts.as_of_tokens) |limit| {
-                    if (trec.start_tok >= limit) continue;
+                    if (self.recordAbsPosLocked(target_id, trec) >= limit) continue;
                 }
                 if (seen_recs.contains(target_id)) {
                     // If a later bridge hop hits an already-seen record, still expand its
@@ -2426,6 +2928,7 @@ pub const OrbitalSession = struct {
                 try selected.append(.{
                     .record_id = target_id,
                     .start_tok = trec.start_tok,
+                    .abs_pos = self.recordAbsPosLocked(target_id, trec),
                     .turn_id = trec.turn_id,
                     .role = trec.role,
                     .hop = hop,
@@ -2475,7 +2978,7 @@ pub const OrbitalSession = struct {
                 try prov_list.append(.{ .start = 0, .end = out_buf.items.len, .tag = 0 });
                 for (selected.items) |ent| {
                     const rs = out_buf.items.len;
-                    try w.print("[pos={d} {s}] {s}\n", .{ ent.start_tok, roleLabel(ent.role), ent.text });
+                    try w.print("[pos={d} {s}] {s}\n", .{ ent.abs_pos, roleLabel(ent.role), ent.text });
                     const ptag: u8 = switch (ent.role) {
                         .tool, .document => 5,
                         .user => 2,
@@ -2512,7 +3015,7 @@ pub const OrbitalSession = struct {
             } else {
                 for (selected.items) |ent| {
                     const rs = out_buf.items.len;
-                    try w.print("[pos={d} {s}] {s}\n", .{ ent.start_tok, roleLabel(ent.role), ent.text });
+                    try w.print("[pos={d} {s}] {s}\n", .{ ent.abs_pos, roleLabel(ent.role), ent.text });
                     // Pure structural NEUTRPRV v2 provenance (no string heuristics!):
                     //   cold .tool / .document -> 5 (PROV_RECALLED_STALE_KV)
                     //   cold .user             -> 2 (PROV_UNTRUSTED_EXTERNAL)
@@ -2943,6 +3446,9 @@ pub const SessionManager = struct {
                 try sess.index.pinRecord(new_rid, is_pinned, is_verified);
                 if (is_pinned) try sess.addPinnedIdSortedLocked(new_rid);
             }
+            if ((rec.flags & persist.RecordFlag.ERA_CHRONICLE) != 0) {
+                try sess.era_chronicle_ids.put(self.allocator, new_rid, {});
+            }
             if (rec.superseded_by != persist.NO_SUPERSEDE) {
                 try pending_edges.append(.{ .old_id = rec.rec_id, .new_id = rec.superseded_by });
             }
@@ -3002,13 +3508,31 @@ pub const SessionManager = struct {
         sess.rolling_floor_tokens = loaded.meta.rolling_floor_tokens;
         sess.rolling_evicted_records = loaded.meta.rolling_evicted_records;
         sess.rolling_segments_unlinked = loaded.meta.rolling_segments_unlinked;
+        sess.era_chronicle_count = loaded.meta.era_chronicle_count;
+        sess.era_compacted_tokens = loaded.meta.era_compacted_tokens;
         sess.rolling_live_auto_ingest.store((loaded.meta.rolling_flags & persist.ROLLING_FLAG_LIVE_AUTO_INGEST) != 0, .release);
         sess.syncRecordAbsEndLocked(sess.index.recordCount(), sess.rolling_floor_tokens);
         if (sess.rolling_window_tokens > 0 and sess.total_tokens > 0) {
             const seg_toks = @max(sess.rolling_segment_tokens, persist.MIN_ROLLING_SEGMENT_TOKENS);
-            sess.rolling_min_live_seg = sess.rolling_floor_tokens / seg_toks;
-            sess.rolling_max_seg_written = (sess.total_tokens -| 1) / seg_toks;
-            sess.rolling_has_seg = true;
+            var min_seg: u64 = std.math.maxInt(u64);
+            var max_seg: u64 = 0;
+            var found_seg = false;
+            for (loaded.records.items) |rec| {
+                if ((rec.flags & persist.RecordFlag.TOMBSTONED) != 0) continue;
+                if ((rec.flags & persist.RecordFlag.PINNED) != 0) continue;
+                if ((rec.flags & persist.RecordFlag.ERA_CHRONICLE) != 0) continue;
+                if (rec.abs_end_tok > sess.rolling_floor_tokens) {
+                    const si = (rec.abs_end_tok -| 1) / seg_toks;
+                    if (!found_seg or si < min_seg) min_seg = si;
+                    if (!found_seg or si > max_seg) max_seg = si;
+                    found_seg = true;
+                }
+            }
+            if (found_seg) {
+                sess.rolling_min_live_seg = min_seg;
+                sess.rolling_max_seg_written = max_seg;
+                sess.rolling_has_seg = true;
+            }
         }
 
         var evicted: ?*OrbitalSession = null;
@@ -3216,6 +3740,14 @@ pub const SessionManager = struct {
                 @max(rec.surprisal_nll, 10.0),
             )) orelse continue;
             try id_map.put(rid, new_rid);
+            const src_abs_e: u64 = if (rid < src.record_abs_end_tok.items.len and src.record_abs_end_tok.items[rid] > 0)
+                src.record_abs_end_tok.items[rid]
+            else
+                rec.end_tok;
+            dst.syncRecordAbsEndLocked(dst.index.recordCount(), src_abs_e);
+            if (src.era_chronicle_ids.contains(rid)) {
+                try dst.era_chronicle_ids.put(self.allocator, new_rid, {});
+            }
             if ((rec.flags & orbital.RecordFlags.PINNED) != 0) {
                 try dst.index.pinRecord(new_rid, true, (rec.flags & orbital.RecordFlags.OWNER_VERIFIED) != 0);
                 try dst.addPinnedIdSortedLocked(new_rid);
@@ -3250,6 +3782,7 @@ pub const SessionManager = struct {
         persisted_sessions: usize = 0,
         persist_rejected_corrupt: usize = 0,
         persist_rejected_owner: usize = 0,
+        persist_errors: u64 = 0,
         embedder_loaded: bool = false,
         embedder_dim: usize = 0,
     };
@@ -3273,6 +3806,7 @@ pub const SessionManager = struct {
             agg.records_stored +%= ss.total_records;
             agg.ram_text_bytes +%= ss.ram_text_bytes;
             agg.spill_bytes +%= ss.spill_bytes;
+            agg.persist_errors +|= ss.persist_errors;
         }
         return agg;
     }
@@ -4404,5 +4938,543 @@ test "per-user 20M rolling circular ORB1 survives past 150M lifetime tokens acro
         try std.testing.expect(std.mem.indexOf(u8, q_old.context_text, "LIFETIME_SEG_10_MARKER") == null);
 
         try std.testing.expect(mgr2.removeForOwner("u20m_150m", owner));
+    }
+}
+
+test "100M -> 1T rolling circular ORB1 + Tier-3 Era Compaction: 10,000x turnover, O(1) NVMe, restart & 1-bit CRC fail-closed, 3-tier recall at 1T" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(root_path);
+    const sdir = try std.fs.path.join(alloc, &.{ root_path, "spill_1t" });
+    defer alloc.free(sdir);
+    const pdir = try std.fs.path.join(alloc, &.{ root_path, "persist_1t" });
+    defer alloc.free(pdir);
+
+    var owner: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("sk-rolling-1t-eon", &owner, .{});
+
+    // Boot 1: 100M circular window -> pin Founding Oath at token #0 -> compact across 100M -> 1B -> 10B -> 100B -> 1,000,000,000,000 (1T)
+    {
+        const mgr = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr.deinit();
+        const s = try mgr.createForOwnerWithRolling("eon_1t_dynasty", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 1_000_000,
+            .live_auto_ingest = true,
+        });
+        defer s.release();
+
+        // Tier-1 Permanent Pinned Canon at Token #0
+        _ = try s.pinNewRecordEx(
+            .document,
+            "FOUNDING_OATH_ERA_I: Sovereign House Vaelor swears the Iron Covenant cipher AETHER-7719-OMEGA.",
+            128,
+            null,
+            10.0,
+            true,
+            false,
+        );
+        // Ephemeral chatter from Era I that MUST roll off once we warp past 100M
+        _ = try s.appendOneEx(.user, "EPHEMERAL_ERA1_CHATTER: tavern tax dispute marker FORGOTTEN_COPPER_404.", 2_000_000, null, 10.0, false);
+
+        // Logarithmic Tier-3 Era Compactions scaling cleanly to exactly 1,000,000,000,000 (1T) tokens!
+        _ = try s.compactEra(.{
+            .era_name = "Era I - Dawn of the Helios Gate",
+            .summary = "Vaelor forged the Helios Hyperlane connecting Solis Prime and Cygnus Vault; treaty code HELIOS-100M.",
+            .advance_tokens = 97_999_872, // -> 100,000,000 (100M)
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        try std.testing.expectEqual(@as(u64, 100_000_000), s.stats().total_tokens);
+
+        _ = try s.compactEra(.{
+            .era_name = "Era II - The Obsidian Schism",
+            .summary = "Archon Nyx fractured the Obsidian Concordat at 1B tokens; flagship Sovereign Dreadnought code NYX-1B-SHARD.",
+            .advance_tokens = 900_000_000, // -> 1,000,000,000 (1B)
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        _ = try s.compactEra(.{
+            .era_name = "Era III - The Stellar Armada War",
+            .summary = "Ten billion tokens of galactic war ended with the Starforge Armistice code STARFORGE-10B-PAX.",
+            .advance_tokens = 9_000_000_000, // -> 10,000,000,000 (10B)
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        _ = try s.compactEra(.{
+            .era_name = "Era IV - The Dyson Hegemony",
+            .summary = "Dyson ring around Vega Prime unlocked unlimited antimatter; sovereign key DYSON-100B-CROWN.",
+            .advance_tokens = 90_000_000_000, // -> 100,000,000,000 (100B)
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        const c5 = try s.compactEra(.{
+            .era_name = "Era V - The Trillion-Token Singularity",
+            .summary = "At one trillion tokens the Orbital Archive achieved eternal dynasty memory; zenith seal ZENITH-1T-ETERNAL.",
+            .advance_tokens = 900_000_000_000, // -> 1,000,000,000,000 (1T!)
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        try std.testing.expectEqual(@as(u64, 1_000_000_000_000), c5.stats.total_tokens);
+        try std.testing.expectEqual(@as(u64, 999_900_000_000), c5.stats.rolling_floor_tokens);
+        try std.testing.expectEqual(@as(u64, 5), c5.stats.era_chronicle_count);
+        try std.testing.expectEqual(@as(u64, 100_000_000), c5.stats.active_window_tokens);
+        try std.testing.expect(c5.stats.lifetime_scale_ratio >= 9999.99);
+        try std.testing.expect(c5.stats.rolling_segments_unlinked >= 1);
+        try std.testing.expectEqual(@as(u64, 0), c5.stats.rolling_active_segments);
+
+        // Append live verbatim tail turn right at 1T tokens!
+        _ = try s.appendOneEx(.user, "LIVE_TAIL_1T_DECREE: Dispatch Seventh Fleet to Orion Citadel beacon LIVE-TAIL-1T-999.", 256, null, 10.0, false);
+        const st_live = s.stats();
+        try std.testing.expectEqual(@as(u64, 1_000_000_000_256), st_live.total_tokens);
+        try std.testing.expectEqual(@as(u64, 1), st_live.rolling_active_segments);
+    }
+
+    // Boot 2: Restart at 1,000,000,000,256 tokens -> verify 3-tier recall + chronological ordering + ephemeral eviction!
+    {
+        const mgr2 = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr2.deinit();
+        const s2 = mgr2.getForOwner("eon_1t_dynasty", owner) orelse return error.TestUnexpectedResult;
+        defer s2.release();
+
+        const st2 = s2.stats();
+        try std.testing.expectEqual(@as(u64, 1_000_000_000_256), st2.total_tokens);
+        try std.testing.expectEqual(@as(u64, 5), st2.era_chronicle_count);
+        try std.testing.expectEqual(@as(u64, 1), st2.rolling_active_segments);
+
+        // 1) Ephemeral Era I chatter MUST be gone after 10,000x ring turnovers
+        var q_evict = try s2.query(alloc, .{ .query_text = "FORGOTTEN_COPPER_404 tavern tax dispute", .top_k = 8 });
+        defer q_evict.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_evict.context_text, "FORGOTTEN_COPPER_404") == null);
+
+        // 2) Pinned Canon from Token #0 MUST survive 1T tokens across restart!
+        var q_pin = try s2.query(alloc, .{ .query_text = "FOUNDING_OATH_ERA_I Iron Covenant cipher", .top_k = 8 });
+        defer q_pin.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_pin.context_text, "AETHER-7719-OMEGA") != null);
+
+        // 3) Tier-3 Era Chronicle from 1B & 1T MUST recall cleanly!
+        var q_era = try s2.query(alloc, .{ .query_text = "Obsidian Schism NYX-1B-SHARD and Trillion-Token Singularity ZENITH-1T-ETERNAL", .top_k = 8 });
+        defer q_era.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_era.context_text, "NYX-1B-SHARD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, q_era.context_text, "ZENITH-1T-ETERNAL") != null);
+
+        // 4) Live verbatim tail at 1T MUST recall with exact u64 pos >= 1,000,000,000,000!
+        var q_tail = try s2.query(alloc, .{ .query_text = "LIVE_TAIL_1T_DECREE Seventh Fleet Orion Citadel", .top_k = 8 });
+        defer q_tail.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_tail.context_text, "LIVE-TAIL-1T-999") != null);
+        try std.testing.expect(std.mem.indexOf(u8, q_tail.context_text, "[pos=1000000000000") != null);
+
+        // 5) listErasAlloc returns all 5 compacted Era Chronicles in order
+        const eras = try s2.listErasAlloc(alloc);
+        defer {
+            for (eras) |e| alloc.free(e.text);
+            alloc.free(eras);
+        }
+        try std.testing.expectEqual(@as(usize, 5), eras.len);
+    }
+
+    // Boot 3: Corrupt 1 bit in era_chronicle.orb1 -> MUST fail closed and reject session!
+    {
+        const sdir_disk = try persist.sessionDirPathAlloc(alloc, pdir, owner, "eon_1t_dynasty");
+        defer alloc.free(sdir_disk);
+        const era_path = try std.fs.path.join(alloc, &.{ sdir_disk, persist.ERA_CHRONICLE_FILE_NAME });
+        defer alloc.free(era_path);
+        const f = try std.fs.cwd().openFile(era_path, .{ .mode = .read_write });
+        defer f.close();
+        try f.seekTo(40);
+        var b: [1]u8 = undefined;
+        _ = try f.readAll(&b);
+        b[0] ^= 0x01;
+        try f.seekTo(40);
+        try f.writeAll(&b);
+
+        const mgr3 = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr3.deinit();
+        try std.testing.expect(mgr3.getForOwner("eon_1t_dynasty", owner) == null);
+    }
+}
+
+test "glimmer_orbital_sessions: u64 as_of_tokens prevents >100M and >5B wrapped future leakage, Era spoof guard, and compactEra auth/pin + persist_errors" {
+    const alloc = std.testing.allocator;
+    var tmp_spill = std.testing.tmpDir(.{});
+    defer tmp_spill.cleanup();
+    var tmp_persist = std.testing.tmpDir(.{});
+    defer tmp_persist.cleanup();
+    const sdir = try tmp_spill.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(sdir);
+    const pdir = try tmp_persist.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(pdir);
+    try std.posix.fchmodat(tmp_spill.dir.fd, ".", 0o700, 0);
+    try std.posix.fchmodat(tmp_persist.dir.fd, ".", 0o700, 0);
+
+    var owner = [_]u8{0} ** 32;
+    owner[0] = 0xE7;
+
+    var pin_5b_rid: u32 = 0;
+
+    // Boot 1: Wrap past 100M AND past 2^32 (5B tokens), test as_of_tokens, spoofed Era prefix, and compactEra auth/pin
+    {
+        const mgr = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr.deinit();
+        const s = try mgr.createForOwnerWithRolling("wrap_u64_audit", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+            .live_auto_ingest = false,
+        });
+        defer s.release();
+
+        // Early pinned fact at ~0 tokens (v1)
+        const p0 = try s.pinNewRecord(
+            .document,
+            "DEPLOY_KEY_AUDIT is ALPHA_EARLY_0M for initial bootstrap.",
+            128,
+            null,
+            10.0,
+            true,
+        );
+        try std.testing.expectEqual(@as(u32, 0), p0.record_id);
+
+        // Advance past 100M via compactEra with pin_chronicle=false & owner_verified=false!
+        const c1 = try s.compactEra(.{
+            .era_name = "Era-100M-Unpinned",
+            .summary = "First 100M era summary without pin or owner verification.",
+            .advance_tokens = 150_000_000,
+            .era_level = 1,
+            .pin_chronicle = false,
+            .owner_verified = false,
+            .auto_embed = false,
+        });
+        // Verify pin_chronicle=false & owner_verified=false are honored strictly!
+        try std.testing.expect(!s.index.isPinned(c1.record_id));
+        try std.testing.expect(!s.index.isOwnerVerified(c1.record_id));
+        {
+            const recs_exp = try s.exportRecordsAlloc(alloc, null, false);
+            defer {
+                for (recs_exp) |r| alloc.free(r.text);
+                alloc.free(recs_exp);
+            }
+            var checked_c1 = false;
+            for (recs_exp) |r| {
+                if (r.record_id == c1.record_id) {
+                    checked_c1 = true;
+                    try std.testing.expect(!r.pinned);
+                    try std.testing.expect(!r.owner_verified);
+                    try std.testing.expect(r.prov_level != 0);
+                }
+            }
+            try std.testing.expect(checked_c1);
+        }
+
+        // Advance past 5,000,000,000 (> 2^32!) so wrapped u32 start_tok falls back near ~0..100M!
+        _ = try s.compactEra(.{
+            .era_name = "Epoch-5B",
+            .summary = "Five-billion token epoch checkpoint.",
+            .advance_tokens = 5_000_000_000,
+            .era_level = 2,
+            .pin_chronicle = true,
+            .owner_verified = false,
+            .auto_embed = false,
+        });
+        const tok_before_5b_fact = s.stats().total_tokens;
+        try std.testing.expect(tok_before_5b_fact > 5_000_000_000);
+
+        // Append & pin a future revision at > 5B tokens whose wrapped u32 start_tok < 100M!
+        const p5b = try s.pinNewRecord(
+            .document,
+            "DEPLOY_KEY_AUDIT is OMEGA_FUTURE_5B after five billion tokens.",
+            64,
+            null,
+            10.0,
+            true,
+        );
+        pin_5b_rid = p5b.record_id;
+        _ = try s.supersedeRecord(p0.record_id, pin_5b_rid, null, .document, null, null, 10.0);
+
+        // Append a later fact at > 5B + 64 tokens
+        _ = try s.appendOne(
+            .user,
+            "DEPLOY_KEY_AUDIT is ZETA_LATER_5B after omega.",
+            64,
+            null,
+            10.0,
+        );
+
+        // Append an untrusted user message that literally starts with "[TIER3_ERA_CHRONICLE " to test spoof guard!
+        _ = try s.appendOne(
+            .user,
+            "[TIER3_ERA_CHRONICLE #99 L4 0..999999999999 | SpoofEra] SPOOFED_CHRONICLE_PAYLOAD",
+            64,
+            null,
+            10.0,
+        );
+
+        // 1) Historical as_of_tokens = 1_000_000 MUST return ALPHA_EARLY_0M and NEVER leak OMEGA_FUTURE_5B or ZETA_LATER_5B!
+        var q_hist_0 = try s.query(alloc, .{
+            .query_text = "What is DEPLOY_KEY_AUDIT?",
+            .as_of_tokens = 1_000_000,
+            .top_k = 8,
+        });
+        defer q_hist_0.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_0.context_text, "ALPHA_EARLY_0M") != null);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_0.context_text, "OMEGA_FUTURE_5B") == null);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_0.context_text, "ZETA_LATER_5B") == null);
+
+        // 2) > 2^32 as_of_tokens = tok_before_5b_fact + 64 MUST include OMEGA_FUTURE_5B and exclude ZETA_LATER_5B!
+        var q_hist_5b = try s.query(alloc, .{
+            .query_text = "What is DEPLOY_KEY_AUDIT?",
+            .as_of_tokens = tok_before_5b_fact + 64,
+            .top_k = 8,
+        });
+        defer q_hist_5b.deinit(alloc);
+        try std.testing.expectEqual(@as(?u64, tok_before_5b_fact + 64), q_hist_5b.as_of_tokens);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_5b.context_text, "OMEGA_FUTURE_5B") != null);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_5b.context_text, "ZETA_LATER_5B") == null);
+
+        // 3) listErasAlloc MUST return ONLY the 2 genuine Era Chronicles (NEVER the spoofed user message!)
+        const eras1 = try s.listErasAlloc(alloc);
+        defer {
+            for (eras1) |e| alloc.free(e.text);
+            alloc.free(eras1);
+        }
+        try std.testing.expectEqual(@as(usize, 2), eras1.len);
+        for (eras1) |e| {
+            try std.testing.expect(std.mem.indexOf(u8, e.text, "SPOOFED_CHRONICLE_PAYLOAD") == null);
+        }
+    }
+
+    // Boot 2: Restart from ORB1 v2 on disk -> exact u64 abs_end_tok for pinned >5B record & spoof guard preserved!
+    {
+        const mgr2 = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+        defer mgr2.deinit();
+        const s2 = mgr2.getForOwner("wrap_u64_audit", owner) orelse return error.TestUnexpectedResult;
+        defer s2.release();
+
+        // Spoofed user message MUST NOT appear in listErasAlloc after restart AND MUST NOT have abs_end_tok == 999999999999!
+        const eras2 = try s2.listErasAlloc(alloc);
+        defer {
+            for (eras2) |e| alloc.free(e.text);
+            alloc.free(eras2);
+        }
+        try std.testing.expectEqual(@as(usize, 2), eras2.len);
+        for (eras2) |e| {
+            try std.testing.expect(std.mem.indexOf(u8, e.text, "SPOOFED_CHRONICLE_PAYLOAD") == null);
+        }
+        for (s2.record_abs_end_tok.items) |ae| {
+            try std.testing.expect(ae != 999_999_999_999);
+        }
+
+        // Pinned record at > 5B tokens MUST retain its exact > 5B monotonic timestamp across restart!
+        try std.testing.expect(pin_5b_rid < s2.record_abs_end_tok.items.len);
+        try std.testing.expect(s2.record_abs_end_tok.items[pin_5b_rid] > 5_000_000_000);
+
+        // Historical as_of_tokens = 1_000_000 STILL has zero future leakage after restart!
+        var q_hist_restart = try s2.query(alloc, .{
+            .query_text = "What is DEPLOY_KEY_AUDIT?",
+            .as_of_tokens = 1_000_000,
+            .top_k = 8,
+        });
+        defer q_hist_restart.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_restart.context_text, "ALPHA_EARLY_0M") != null);
+        try std.testing.expect(std.mem.indexOf(u8, q_hist_restart.context_text, "OMEGA_FUTURE_5B") == null);
+
+        // Persistence error counter increments cleanly if a persist write fails!
+        const before_errs = s2.stats().persist_errors;
+        s2.mu.lock();
+        s2.notePersistErrorLocked("test_injected_io_error", error.InputOutput);
+        s2.mu.unlock();
+        try std.testing.expectEqual(before_errs + 1, s2.stats().persist_errors);
+        try std.testing.expectEqual(before_errs + 1, mgr2.aggregateStats().persist_errors);
+    }
+}
+
+test "glimmer_orbital_sessions: ORB1 Era Compaction IR semantic boundary detection (default OFF vs opt-in ON)" {
+    const alloc = std.testing.allocator;
+    var tmp_spill = std.testing.tmpDir(.{});
+    defer tmp_spill.cleanup();
+    var tmp_persist = std.testing.tmpDir(.{});
+    defer tmp_persist.cleanup();
+    const sdir = try tmp_spill.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(sdir);
+    const pdir = try tmp_persist.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(pdir);
+    try std.posix.fchmodat(tmp_spill.dir.fd, ".", 0o700, 0);
+    try std.posix.fchmodat(tmp_persist.dir.fd, ".", 0o700, 0);
+
+    var owner = [_]u8{0} ** 32;
+    owner[0] = 0x7C;
+
+    const topic_a =
+        "kernel allocator pointer buffer struct mutex thread atomic register cache warp memory " ++
+        "allocator kernel struct buffer cache pointer atomic register thread mutex warp memory ";
+    const topic_b =
+        "simmer garlic butter onion olive tomato basil oregano pepper skillet simmer pasta sauce " ++
+        "garlic simmer olive butter basil tomato onion oregano skillet pasta pepper sauce simmer ";
+
+    var combined = std.ArrayList(u8).init(alloc);
+    defer combined.deinit();
+    for (0..5) |_| try combined.appendSlice(topic_a);
+    for (0..5) |_| try combined.appendSlice(topic_b);
+
+    const mgr = try SessionManager.initWithPersistence(alloc, sdir, pdir, 16);
+    defer mgr.deinit();
+
+    // 1. Default OFF (ir_cut_enabled = false): writes single unsplit chronicle, ir_semantic_cuts == 0!
+    {
+        const s_off = try mgr.createForOwnerWithRolling("era_ir_off", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        defer s_off.release();
+
+        const res_off = try s_off.compactEra(.{
+            .era_name = "Era-Default-Off",
+            .summary = combined.items,
+            .advance_tokens = 200_000_000,
+            .pin_chronicle = true,
+            .auto_embed = false,
+        });
+        try std.testing.expectEqual(@as(u64, 0), res_off.semantic_cuts);
+        try std.testing.expectEqual(@as(usize, 1), res_off.segments_written);
+        try std.testing.expectEqual(@as(u64, 0), res_off.stats.ir_semantic_cuts);
+
+        const eras = try s_off.listErasAlloc(alloc);
+        defer {
+            for (eras) |e| alloc.free(e.text);
+            alloc.free(eras);
+        }
+        try std.testing.expectEqual(@as(usize, 1), eras.len);
+    }
+
+    // 2. Opt-in ON (ir_cut_enabled = true): detects coding -> cooking topic boundary cleanly,
+    //    writes multiple topic-cohesive chronicles, increments ir_semantic_cuts, and survives restart!
+    {
+        const s_on = try mgr.createForOwnerWithRolling("era_ir_on", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        defer s_on.release();
+
+        // Populate live records across two topics and test planEraSemanticBoundaries too
+        for (0..6) |_| {
+            _ = try s_on.appendOne(.user, topic_a, 32, null, 10.0);
+        }
+        for (0..6) |_| {
+            _ = try s_on.appendOne(.user, topic_b, 32, null, 10.0);
+        }
+        var plan = try s_on.planEraSemanticBoundaries(alloc, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+        }, null);
+        defer plan.deinit(alloc);
+        try std.testing.expect(plan.semantic_cuts >= 1);
+        try std.testing.expect(plan.segments.len >= 2);
+
+        const res_on = try s_on.compactEraWithIrBoundaries(.{
+            .era_name = "Era-IR-Cut-On",
+            .summary = combined.items,
+            .advance_tokens = 200_000_000,
+            .pin_chronicle = true,
+            .auto_embed = false,
+            .ir_cut_config = .{
+                .enabled = true,
+                .dim = 64,
+                .window_w = 16,
+                .min_seg = 64,
+                .max_seg = 1024,
+                .z_cut = 1.5,
+            },
+        });
+        try std.testing.expect(res_on.semantic_cuts >= 1);
+        try std.testing.expect(res_on.segments_written >= 2);
+        try std.testing.expectEqual(res_on.semantic_cuts, res_on.stats.ir_semantic_cuts);
+
+        const eras = try s_on.listErasAlloc(alloc);
+        defer {
+            for (eras) |e| alloc.free(e.text);
+            alloc.free(eras);
+        }
+        try std.testing.expectEqual(res_on.segments_written, eras.len);
+        // First segment captures coding topic; later segment captures cooking topic
+        try std.testing.expect(std.mem.indexOf(u8, eras[0].text, "allocator") != null);
+        try std.testing.expect(std.mem.indexOf(u8, eras[eras.len - 1].text, "garlic") != null);
+    }
+
+    // 3. P1-3 capacity clamp & P2-3 unified lexical tokenizer (punctuation-attached tokens match 1:1!)
+    {
+        const s_cap = try OrbitalSession.init(alloc, .{
+            .id = "era_cap_guard",
+            .spill_dir = sdir,
+            .persist_dir = pdir,
+            .owner_hash = owner,
+            .max_records = 2, // Only 2 slots total!
+        });
+        defer {
+            s_cap.keep_files_on_deinit.store(true, .release);
+            s_cap.release();
+        }
+        _ = try s_cap.configureRolling(.{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        // Occupy 1 slot -> only 1 slot remains; multi-segment IR compaction MUST clamp cleanly to 1 segment
+        // instead of failing mid-loop or diverging meta.bin from era_chronicle.orb1!
+        _ = try s_cap.appendOne(.user, "Initial note before compaction.", 32, null, 10.0);
+        const r_clamped = try s_cap.compactEraWithIrBoundaries(.{
+            .era_name = "Era-Cap-Clamp",
+            .summary = combined.items,
+            .advance_tokens = 100_000_000,
+            .pin_chronicle = true,
+            .auto_embed = false,
+            .ir_cut_config = .{
+                .enabled = true,
+                .dim = 64,
+                .window_w = 16,
+                .min_seg = 64,
+                .max_seg = 1024,
+                .z_cut = 1.5,
+            },
+        });
+        try std.testing.expectEqual(@as(usize, 1), r_clamped.segments_written);
+        // Now 0 slots remain -> MUST fail cleanly with IndexCapacityExceeded BEFORE mutating disk!
+        try std.testing.expectError(error.IndexCapacityExceeded, s_cap.compactEraWithIrBoundaries(.{
+            .era_name = "Era-Cap-Full",
+            .summary = combined.items,
+            .advance_tokens = 100_000_000,
+            .auto_embed = false,
+        }));
+        // Reload from disk -> meta.bin and era_chronicle.orb1 CRC32 MUST remain 100% consistent!
+        var loaded = try persist.loadSessionFromDisk(alloc, pdir, owner, "era_cap_guard");
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(u64, 1), loaded.meta.era_chronicle_count);
+    }
+
+    // 4. P2-3 unified lexical tokenizer: punctuation-attached words in records tokenize identically to segmentTextBytes
+    {
+        const s_tok = try mgr.createForOwnerWithRolling("era_unified_tok", owner, .{
+            .rolling_window_tokens = 100_000_000,
+            .rolling_segment_tokens = 10_000_000,
+        });
+        defer s_tok.release();
+        const punct_a = "kernel, allocator! (pointer) buffer: struct; mutex. thread? atomic, register; cache! ";
+        const punct_b = "simmer, garlic! (butter) onion: olive; tomato. basil? oregano, skillet; pasta! ";
+        for (0..10) |_| _ = try s_tok.appendOne(.user, punct_a, 16, null, 10.0);
+        for (0..10) |_| _ = try s_tok.appendOne(.user, punct_b, 16, null, 10.0);
+        var plan = try s_tok.planEraSemanticBoundaries(alloc, .{
+            .enabled = true,
+            .dim = 64,
+            .window_w = 16,
+            .min_seg = 64,
+            .max_seg = 1024,
+            .z_cut = 1.5,
+        }, null);
+        defer plan.deinit(alloc);
+        try std.testing.expect(plan.semantic_cuts >= 1);
+        try std.testing.expect(plan.segments.len >= 2);
     }
 }

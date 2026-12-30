@@ -5,8 +5,8 @@ Runtime `STRATA_*`, `NEUTR_*`, and `GLIMMER_*` environment variable inventory (e
 
 ## Summary
 
-- **Total documented runtime variables:** **774** (`627` `STRATA_*`, `138` `NEUTR_*`, `9` `GLIMMER_*`)
-- **Directly scanned by `tools/audit_env_vars.py`:** **758** unique variables (**1248** references across **274** source files)
+- **Total documented runtime variables:** **805** (`651` `STRATA_*`, `142` `NEUTR_*`, `12` `GLIMMER_*`)
+- **Directly scanned by `tools/audit_env_vars.py`:** **789** unique variables (**1304** references across **286** source files)
 - **Wrapper-only & indirect/table-driven keys:** **16** (11 local typed wrappers + 5 indirect/table-driven keys)
 - **Safety classes:** each entry is classified into one of four tiers:
   - `lossless`: preserves strict `0.000000 KL` / exact parity or configures server/path plumbing.
@@ -39,9 +39,10 @@ Per `AGENTS.md` Section 4, runtime configuration should be parsed **once** at en
 | [AMD HIP](#amd-hip) | 82 | 82 | 0 | 0 |
 | [Additional Runtime Variables](#additional-runtime-variables-synced-with-auditenvvarspy---check-docs) | 131 | 112 | 10 | 9 |
 | [V16 Runtime Tuning Keys](#v16-runtime-tuning-keys-lossless-0000000-kl) | 22 | 22 | 0 | 0 |
-| [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 40 | 29 | 11 | 0 |
+| [V17 Runtime Tuning Keys](#v17-runtime-tuning-keys-lossless-0000000-kl) | 49 | 37 | 11 | 1 |
+| [V17 Hyper Subsystem Runtime Keys](#v17-hyper-subsystem-runtime-keys) | 22 | 16 | 4 | 2 |
 | [Indirect / Table-Driven Keys](#indirect-table-driven-keys-not-literal-in-getenv) | 5 | 5 | 0 | 0 |
-| **Total** | **774** | **627** | **138** | **9** |
+| **Total** | **805** | **651** | **142** | **12** |
 
 ## Loader/Quant
 
@@ -851,7 +852,7 @@ Total: **22** variable(s).
 
 ## V17 Runtime Tuning Keys (Lossless 0.000000 KL)
 
-Total: **40** variable(s).
+Total: **49** variable(s).
 
 | Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
 |---|---|---|---:|---|---|
@@ -896,6 +897,82 @@ Total: **40** variable(s).
 | `NEUTR_ASYNC_GRAMMAR` | `auto` (`off\|auto\|on`) | `lossless` | 2 | `zig/src/cli_config.zig:837` | Async mid-graph `MappedHost` grammar delivery mode at full `W > 1` (`auto` = arbitrary regex/CFG/Lark/GBNF/JSON-Schema and Glimmer complex-schema fallback; `on` = also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through mailbox; `off` = disabled; overridden by `--async-grammar`) |
 | `NEUTR_GRAMMAR_TIMEOUT_MS` | `500` (`10..30000`) | `lossless` | 2 | `engines/qwen/qwen_config.h:322` | GPU watchdog timeout in milliseconds for async `MappedHost` grammar mailbox response before fail-closed stop |
 | `NEUTR_GRAMMAR_MAX_COMPACT_ROWS` | `128` (`16..512`) | `lossless` | 2 | `engines/qwen/qwen_config.h:323` | Maximum deduplicated compact bitmask rows per staging frame in the async `MappedHost` grammar mailbox |
+| `STRATA_TMA_SPLITK_REDUCE` | `0 (off)` (`0\|1\|2`) | `perf-tuning` | 2 | `engines/common/strata_blackwell_tma_splitk.cuh:87` | Opt-in 1-wave Split-K BF16 decode GEMM in Qwen dispatch (`1` = Blackwell `sm_120a`/`sm_121a` hardware 2-D TMA reduce with deterministic two-stage fallback on `sm_86`/`sm_89` or when `STRATA_DETERMINISTIC=1`; `2` = explicit deterministic two-stage Split-K) |
+| `STRATA_SM_QUOTA_COUNT` | `0 (off)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:336` | Explicit hardware SM quota count for CUDA 12.4+/13.5 Green Context / Locality Domain process stream partitioning |
+| `STRATA_SM_QUOTA_PCT` | `0.0 (off)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:337` | Percentage `(0..100]` of GPU SMs for hardware Green Context process stream partitioning (overridden by `STRATA_SM_QUOTA_COUNT`) |
+| `STRATA_LOCALITY_DOMAIN_ID` | `-1 (unset)` | `lossless` | 1 | `engines/common/strata_locality_domain_compat.cuh:338` | Target CUDA 13.5+ Locality Domain ID (`0..15`) for hardware SM partition affinity |
+| `STRATA_SM_QUOTA_IGNORE_COSCHED` | `0 (off)` | `perf-tuning` | 1 | `engines/common/strata_locality_domain_compat.cuh:343` | Allow fine SM split granularity ignoring coscheduled SM alignment when creating Green Context SM quota partitions |
+| `STRATA_SM_QUOTA_SUPPLEMENTAL_SMS` | `1 (on)` | `perf-tuning` | 1 | `engines/common/strata_locality_domain_compat.cuh:344` | Allow CUDA 13.5+ supplemental SMs flag when splitting SMs inside a requested locality domain |
+| `STRATA_RESSERVE_MEXT` | `0 (off)` | `experimental` | 1 | `engines/common/quant/quant_dispatch.cuh:16` | Opt-in ResServe M-Ext two-pass base+residue NVFP4 decode precision recovery (`arXiv:2611.08713`) for raw `GGML_NVFP4` matrices |
+| `GLIMMER_HYPERFLASH_MAX_HOPS` | `2` (`1..4`) | `lossless` | 1 | `engines/glimmer/glimmer_flash_cabi_lifecycle.cuh:55` | Maximum Bellman-gated Reflexive Multi-Hop Hyper-Flash cascade hops (`2` = default CascadeDF2 M=32; `3` or `4` opts into Tree-64 3/4-hop cascade + `M64_SAM_EXTEND`) |
+
+## V17 Hyper Subsystem Runtime Keys
+
+Total: **22** variable(s). All opt-in (`default OFF` unless enabled via parent master toggle); strictly isolated between `:8085` lossless (`0.000000 KL`) and `:8086` experimental tiers.
+
+| Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
+|---|---|---|---:|---|---|
+| `NEUTR_HYPER_GRAMMAR` | `0 (off)` | `lossless` | 1 | `zig/src/glimmer_server.zig:232` | Enables `0.000000 KL` Hyper-Grammar forced-run prefix splicing for deterministic grammar/tool-call spans (`WarpPDA` + mailbox) |
+| `NEUTR_HYPER_GRAMMAR_MAX_RUN` | `32` (`1..63`) | `lossless` | 1 | `zig/src/glimmer_server.zig:244` | Maximum deterministic forced-run token length spliced per speculative step when `NEUTR_HYPER_GRAMMAR=1` |
+| `NEUTR_HYPER_GRAMMAR_SINGLETON` | `0 (off)` | `lossless` | 2 | `zig/src/glimmer_server.zig:237` | Enables zero-byte `MappedHost` mailbox singleton sentinel `-(3 + forced_tok_id)` skipping 25-31 KiB 1-hot bitmask DMA when `allowed == 1` |
+| `NEUTR_HYPER_PREFIX_PREFETCH` | `0 (off)` | `lossless` | 2 | `zig/src/glimmer_server.zig:251` | Enables `0.000000 KL` Value-of-Information (VoI)-gated tool-turn `O_DIRECT` NVMe prefix prefetch + background `NTLK` staging (`1.25x` VMM headroom guard) |
+| `STRATA_HYPERMOE_TREE_CTRL` | `0 (off)` | `lossless` | 2 | `engines/qwen/qwen_config.h:399` | Qwen4 Hyper-MoE Mode A (`0.000000 KL`): Coupon-Collector Bellman speculative tree-width controller (`M* in {4, 8, 16, 24, 32}`) paired with `kGdnMaxPendS=32` |
+| `STRATA_HYPERMOE_DRAM_BW_GBPS` | `240.0` (`40.0..4000.0`) | `perf-tuning` | 2 | `engines/qwen/qwen_config.h:400` | Sustained DRAM bandwidth (GB/s) parameter for the Hyper-MoE Mode A Coupon-Collector Bellman cost model |
+| `STRATA_HYPERMOE_MASS_EPS` | `0.0` (`0.0..0.40`) | `experimental` | 2 | `engines/qwen/qwen_config.h:401` | Qwen4 Hyper-MoE Mode B (`> 0.0` enables): depth-aware router-mass expert pruning epsilon restricted to the 24 audited safe middle GDN layers (`k_l(m) in [min_k, 8]`) |
+| `STRATA_HYPERMOE_DEPTH_GAMMA` | `0.12` (`0.0..0.50`) | `experimental` | 2 | `engines/qwen/qwen_config.h:402` | Hyper-MoE Mode B speculative verification depth slope scaling allowed pruned tail mass along tree depth |
+| `STRATA_HYPERMOE_MIN_K` | `2` (`2..8`) | `experimental` | 2 | `engines/qwen/qwen_config.h:403` | Hyper-MoE Mode B minimum retained routed experts per token on eligible safe middle GDN layers |
+| `STRATA_HYPERLOOP` | `0 (off)` | `experimental` | 2 | `engines/qwen/qwen_config.h:404` | Qwen4 Hyper-Loop master toggle enabling Bellman reflexive loop depth, lockstep batch halting, hole-free multi-bank floor, U-Loop suffix spans, and LatentLoop early-pass thinning |
+| `STRATA_HYPERLOOP_MAX_T` | `4` (`1..8`) | `experimental` | 2 | `engines/qwen/qwen_config.h:405` | Maximum reflexive loop depth `T_max` when `STRATA_HYPERLOOP=1` |
+| `STRATA_HYPERLOOP_COST_LAMBDA` | `0.15` (`0.0..10.0`) | `experimental` | 2 | `engines/qwen/qwen_config.h:406` | Bellman marginal per-pass compute cost penalty (`lambda`) controlling reflexive loop depth selection and mid-loop velocity halting |
+| `STRATA_HYPERLOOP_ULOOP` | `1 (on when HYPERLOOP=1)` | `experimental` | 2 | `engines/qwen/qwen_config.h:407` | Enables U-Loop non-uniform intermediate suffix spans with anchored re-entry (`arXiv:2612.41726`), strictly gated on hole-free KV/GDN bank and anchor-manifold safety invariants |
+| `STRATA_HYPERLOOP_EARLY_TOPK` | `4` (`2..8`) | `experimental` | 2 | `engines/qwen/qwen_config.h:408` | LatentLoop early-visit MoE routed expert count on non-final passes (final pass always executes full `K=8`) |
+| `STRATA_HYPERLMHEAD_SHORTLIST` | `0 (off)` | `experimental` | 2 | `engines/qwen/qwen_config.h:409` | Qwen4 Hyper-LMHead Tier B (`:8086` fast mode): Ancestral Tree-Walk `32K + 1K DynCtx` shortlist guard with row-compacted complement fallback |
+| `STRATA_HYPERLMHEAD_MARGIN` | `0.50` (`0.0..10.0`) | `experimental` | 2 | `engines/qwen/qwen_config.h:410` | Hyper-LMHead Tier B ancestral-path `z_(1) - z_(2)` logit margin threshold below which a path row enters complement fallback |
+| `STRATA_HYPERLMHEAD_PTOP1` | `0.15` (`0.0..1.0`) | `experimental` | 2 | `engines/qwen/qwen_config.h:411` | Hyper-LMHead Tier B ancestral-path active-shortlist top-1 probability threshold below which a path row enters complement fallback |
+| `STRATA_HYPERLMHEAD_MAX_FB_ROWS` | `2` (`1..16`) | `experimental` | 2 | `engines/qwen/qwen_config.h:412` | Hyper-LMHead Tier B maximum compacted uncertain accepted-path rows scored against `V \ V_short` before escalating to full `248K` fallback |
+| `STRATA_HYPERLMHEAD_ZERO_MAT` | `0 (off)` | `lossless` | 1 | `engines/glimmer/glimmer_config.h:724` | Glimmer Hyper-LMHead Tier A (`0.000000 KL`, `:8085` and `:8086`): zero-materialization `Tree-64` online Philox-4x32-10 ZE epilogue with exact single-row fallback |
+| `STRATA_HYPERLMHEAD_TIERB` | `0 (off)` | `experimental` | 1 | `engines/glimmer/glimmer_config.h:725` | Glimmer Hyper-LMHead Tier B (`:8086` only): ancestral tree-walk `32K + 1K DynCtx` shortlist with row-compacted `M_fb <= 2` complement `Cond-IF` fallback |
+| `GLIMMER_HYPERPREFILL_MULTIQ32` | `0 (off)` | `lossless` | 1 | `engines/glimmer/glimmer_config.h:726` | Glimmer Hyper-Prefill Path 1 (`0.000000 KL`, `:8085` and `:8086`): `MultiQ-32` (`32 Q/CTA`) Global NoPE FlashAttention-2 prefill reducing Global KV DRAM reads `8x` |
+| `GLIMMER_HYPERPREFILL_QSA4M` | `0 (off)` | `experimental` | 1 | `engines/glimmer/glimmer_config.h:727` | Glimmer Hyper-Prefill Path 2 (`:8086` only): Centroid-Radius Cauchy-Schwarz mass-certified `QSA-4M` sparse Global NoPE prefill |
+
+## V17 IR Coherence & Attention Monitor Runtime Keys
+
+Total: **24** variable(s). All opt-in (`default OFF`); strictly blocked on `:8085` lossless / deterministic tiers (`0`-bit diff when OFF).
+
+| Env Var | Default | Safety Class | Refs | First Definition Site | Notes |
+|---|---|---|---:|---|---|
+| `STRATA_QSA_IR_BAND` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:93` | Enables Infrared-Band pre-RoPE subspace (`M_IR`) + per-head mean-centered block centroids + exact min/max envelope scoring in QSA / QSA-4M (`:8086` only) |
+| `STRATA_QSA_IR_CENTROID_W` | `0.5` (`0.0..8.0`) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:98` | Blend weight applied to the mean-centered normalized centroid dot product when `STRATA_QSA_IR_BAND=1` |
+| `STRATA_QSA_PR_TOPK` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:223` | Enables `O(K)` Participation-Ratio adaptive Top-K (`PR_*`) dynamic sparse KV block budget in Glimmer QSA-4M / Hyper-Prefill and Qwen4 QSA (`:8086` only) |
+| `STRATA_QSA_PR_TAU` | `1.0` (`0.05..16.0`) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:224` | Softmax temperature multiplier (`tau * sigma`) for `PR_*` effective support computation |
+| `STRATA_QSA_PR_GAMMA` | `1.5` (`0.5..8.0`) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:225` | Safety multiplier `ceil(gamma * PR_*)` converting effective support to retained middle block count `k_eff` |
+| `STRATA_QSA_PR_KMIN` | `16` (`1..1024`; `32` Qwen) | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:226` | Minimum retained middle block count floor under `STRATA_QSA_PR_TOPK=1` |
+| `STRATA_QSA_IR_CUT` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:405` | Enables zero-embedder sliding-window pre-RoPE IR-key cosine semantic boundary detection on GPU QSA/QSA-4M streams (`:8086` only) |
+| `STRATA_QSA_IR_CUT_W` | `16` (`2..128`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:406` | Sliding half-window length `w` (tokens/blocks) for GPU IR-key cosine `cos(K_{t-2w:t-w}, K_{t-w:t})` |
+| `STRATA_QSA_IR_CUT_MIN_SEG` | `64` (`4..65536`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:407` | Minimum segment length before an online Welford cosine drop can trigger a semantic cut |
+| `STRATA_QSA_IR_CUT_MAX_SEG` | `1024` (`min_seg..262144`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:408` | Maximum segment length before a forced cap cut is emitted |
+| `STRATA_QSA_IR_CUT_Z` | `1.5` (`0.1..8.0`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:409` | Welford z-score drop threshold `rho_t < mu_{t-1} - z_c * sigma_{t-1}` for GPU IR boundary cuts |
+| `STRATA_ORB1_IR_CUT` | `0 (off)` | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:91` | Enables zero-embedder IR semantic boundary splitting for `:8086` `ORB1` Era Compaction (`era_chronicle.orb1`) and live-tail chunking |
+| `STRATA_ORB1_IR_CUT_W` | `16` (`1..256`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:92` | Sliding half-window width `w` for Zig `ORB1` IR semantic boundary detection |
+| `STRATA_ORB1_IR_CUT_MIN_SEG` | `64` (`1..65536`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:93` | Minimum segment length for Zig `ORB1` IR semantic boundary cuts |
+| `STRATA_ORB1_IR_CUT_MAX_SEG` | `1024` (`min_seg..65536`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:94` | Maximum segment length before a forced cut in Zig `ORB1` IR semantic boundary detection |
+| `STRATA_ORB1_IR_CUT_Z` | `1.5` (`0.1..10.0`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:95` | Welford z-score drop threshold `z_c` for Zig `ORB1` IR semantic boundary detection |
+| `STRATA_HYPERLOOP_ATTN_MONITOR` | `0 (off)` | `experimental` | 2 | `engines/common/strata_ir_coherence.cuh:604` | Enables training-free robust Median/MAD attention `Lock` vs. `Mirror` monitor feeding Qwen4 `STRATA_HYPERLOOP=1` depth escalation (`:8086` only) |
+| `STRATA_ATTN_LOCK_Z_THRESH` | `2.0` (`0.25..10.0`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:605` | Robust z-score excess floor `P_u` required for isolated attention `Lock` classification |
+| `STRATA_ATTN_LOCK_R_MIN` | `0.08` (`0.01..0.99`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:606` | Minimum peak isolation ratio `s_u = (P_u - D_u) / P_u` required for attention `Lock` |
+| `STRATA_ATTN_LOCK_M_COH` | `0.20` (`0.01..0.99`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:607` | Minimum top-1 vs. top-2 excess coherence margin `M_2` required for attention `Lock` |
+| `STRATA_ATTN_LOCK_PR_MAX` | `6.0` (`1.1..64.0`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:608` | Maximum effective support `PR_*(e)` for sharp attention `Lock` |
+| `STRATA_ATTN_LOCK_PEAK_PAD` | `2` (`0..16`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:611` | Block neighborhood radius excluded around dominant peak `j_u` when computing distractor ceiling `D_u` |
+| `STRATA_ATTN_MIRROR_M3_MIN` | `0.15` (`0.01..0.99`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:609` | Minimum forward/reverse geometric-mean dominance ratio `M_3` for `Mirror` echo detection |
+| `STRATA_ATTN_MIRROR_SYM_TH` | `0.68` (`0.10..0.999`) | `experimental` | 1 | `engines/common/strata_ir_coherence.cuh:610` | Normalized forward/reverse geometric symmetry floor triggering `Mirror` depth escalation |
+| `STRATA_ORB1_IR_CUT_SNAP_R` | `0 (off)` (`0..64`) | `experimental` | 1 | `zig/src/ir_boundary_cut.zig:103` | Local cosine-minimum boundary snap radius (`rho_bar(x*) + 1e-4 < rho_bar(x) => x <- x*`) refining semantic `ORB1` cuts (`:8086` only; forced `0` on `:8085`) |
+| `STRATA_SELKV_OUTPUT_CERT` | `0 (off)` | `experimental` | 1 | `engines/glimmer/strata_glimmer_selective_kv.cuh:120` | Enables value-aware output-ball radius certification and anytime incremental cold-block pull in Glimmer `--selective-kv` (`:8086` superluminal only) |
+| `STRATA_SELKV_OUTPUT_EPS` | `0.05` (`1e-6..2.0`) | `experimental` | 1 | `engines/glimmer/strata_glimmer_selective_kv.cuh:121` | Maximum certified output L2 error radius allowed before anytime cold-block pull or exact fallback under `STRATA_SELKV_OUTPUT_CERT=1` |
+| `STRATA_SELKV_ANYTIME_PULL_K` | `4` (`0..16`) | `experimental` | 1 | `engines/glimmer/strata_glimmer_selective_kv.cuh:122` | Maximum highest-slack cold blocks incrementally pulled into the exact active set before full exact fallback under `STRATA_SELKV_OUTPUT_CERT=1` |
+| `STRATA_HYPERLMHEAD_ARGMAX_CERT` | `0 (off)` | `experimental` | 2 | `engines/qwen/strata_qwen_hyperlmhead.cuh:93` | Enables exact greedy argmax margin certificate gating in Qwen4 and Glimmer Tier B shortlist ancestral tree-walk (`:8086` only; preserves OOV fail-closed) |
+| `STRATA_HYPERLMHEAD_PERT_RADIUS` | `0.0` (`0.0..10.0`) | `experimental` | 2 | `engines/qwen/strata_qwen_hyperlmhead.cuh:94` | Output-ball perturbation radius `R` for Tier B shortlist+complement exact greedy argmax certification (`:8086` only) |
+| `STRATA_HYPERLOOP_ARGMAX_CERT` | `0 (off)` | `experimental` | 1 | `engines/qwen/strata_qwen_hyperloop.cuh:78` | Enables exact greedy argmax early-exit halt certificate in Qwen4 Hyper-Loop mid-loop halting (`:8086` only) |
+| `STRATA_HYPERLOOP_WDIFF_BOUND` | `2.0` (`0.01..100.0`) | `experimental` | 1 | `engines/qwen/strata_qwen_hyperloop.cuh:82` | All-challenger upper bound on `max_{j != k} ||w_j - w_k||_2` (e.g. `2 * max_v ||w_v||_2`, NOT runner-up-only `||w_2 - w_1||_2`) used by `STRATA_HYPERLOOP_ARGMAX_CERT=1` to certify early-exit argmax preservation across the full vocabulary |
 
 ## Indirect / Table-Driven Keys (Not Literal in `getenv`)
 
@@ -911,6 +988,6 @@ These 5 variables appear as string constants/tables passed indirectly to `getenv
 
 ## Build-Script & Non-Prefixed Env Vars (Out of Primary Count)
 
-For reference, the following build-time and toolchain variables are excluded from the 774-variable runtime count above:
+For reference, the following build-time and toolchain variables are excluded from the 805-variable runtime count above:
 
 - **Build scripts (`build_cuda.sh`, `build_glimmer_cuda.sh`, `build_hip.sh`):** `STRATA_CUDA_ARCH`, `STRATA_HIP_ARCH`, `STRATA_SPILL_AUDIT`, `STRATA_SPILL_AUDIT_MAX_SPILLS`, `STRATA_SPILL_BASELINE`, `STRATA_REQUIRE_CABI_EXPORTS`, `NVCC`, `HIPCC`, `ROCM_PATH`, `ROCM_LIB`, `CLANG_OFFLOAD_BUNDLER`, `LLVM_READOBJ`, `LLVM_OBJDUMP`.

@@ -197,6 +197,7 @@ GLIMMER_API int32_t glimmer_gpu_prefix_load(
   // Rebuild :8086 QSA-4M / QSA / NoPe-Gist metadata from restored global KV!
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (!h->is_tp()) {
+    h->hyperprefill_qsa_ws.reset_slot(slot_id);
     if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
       h->qsa4m.rebuild_slot(h->kv, slot_id, ps.seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
@@ -745,6 +746,7 @@ GLIMMER_API int32_t glimmer_host_prefix_load(
     }
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
     if (!h->is_tp()) {
+      h->hyperprefill_qsa_ws.reset_slot(slot_id);
       if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
         h->qsa4m.rebuild_slot(h->kv, slot_id, hdr.seq_len, h->stream);
       } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
@@ -925,6 +927,65 @@ GLIMMER_API int32_t glimmer_telemetry(
   return GLIMMER_OK;
 }
 
+GLIMMER_API int32_t glimmer_gpu_mem_info(
+    const GlimmerHandle* h,
+    uint64_t* out_free_bytes,
+    uint64_t* out_total_bytes) {
+  if (!h || (!out_free_bytes && !out_total_bytes)) return GLIMMER_ERR_INVALID_ARG;
+  // NEW-P2-3: Save/restore caller's active CUDA device; on multi-GPU TP handles return
+  // the tightest `min(free_bytes)` and `min(total_bytes)` across all active TP ranks!
+  int prev_dev = -1;
+  const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!had_prev) (void)cudaGetLastError();
+  struct DevRestoreGuard {
+    int  dev;
+    bool active;
+    ~DevRestoreGuard() {
+      if (active) {
+        if (cudaSetDevice(dev) != cudaSuccess) (void)cudaGetLastError();
+      }
+    }
+  } restore_guard{prev_dev, had_prev};
+
+  if (h->is_tp() && h->tp != nullptr && h->tp->tp_size > 0) {
+    uint64_t min_free  = ~0ULL;
+    uint64_t min_total = ~0ULL;
+    for (int32_t r = 0; r < h->tp->tp_size; ++r) {
+      if (cudaSetDevice(h->tp->dev_ids[r]) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return GLIMMER_ERR_CUDA;
+      }
+      size_t fb = 0, tb = 0;
+      if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return GLIMMER_ERR_CUDA;
+      }
+      const uint64_t fb64 = static_cast<uint64_t>(fb);
+      const uint64_t tb64 = static_cast<uint64_t>(tb);
+      if (fb64 < min_free)  min_free  = fb64;
+      if (tb64 < min_total) min_total = tb64;
+    }
+    if (out_free_bytes)  *out_free_bytes  = min_free;
+    if (out_total_bytes) *out_total_bytes = min_total;
+    return GLIMMER_OK;
+  }
+
+  if (h->tp_dev0 >= 0) {
+    if (cudaSetDevice(h->tp_dev0) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return GLIMMER_ERR_CUDA;
+    }
+  }
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return GLIMMER_ERR_CUDA;
+  }
+  if (out_free_bytes)  *out_free_bytes  = static_cast<uint64_t>(free_b);
+  if (out_total_bytes) *out_total_bytes = static_cast<uint64_t>(total_b);
+  return GLIMMER_OK;
+}
+
 GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h) {
   if (!h) return;
   h->prefill_ms_total            = 0.0;
@@ -962,10 +1023,16 @@ GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h) {
   h->cached_cascade_m32_df2_steps = 0ULL;
   h->cached_cascade_m32_sam_steps = 0ULL;
   h->cached_orbital_injected_tot  = 0ULL;
+  for (int i = 0; i < glimmer_hyperflash::kNumHyperFlashModes; ++i) h->cached_hf_step_counts[i] = 0ULL;
+  for (int i = 0; i < 3; ++i) h->cached_hf_w5_counts[i] = 0ULL;
   if (h->spline_bank.is_initialized()) (void)h->spline_bank.reset_audit(h->stream);
   if (h->spec_state.initialized())     (void)h->spec_state.reset_stats(h->stream);
   if (h->spec_state.d_cascade_step_counts != nullptr) {
     (void)cudaMemsetAsync(h->spec_state.d_cascade_step_counts, 0, 3u * sizeof(uint64_t), h->stream);
+  }
+  if (h->spec_state.d_hf_step_counts != nullptr) {
+    (void)cudaMemsetAsync(h->spec_state.d_hf_step_counts, 0,
+                          glimmer_hyperflash::kNumHyperFlashModes * sizeof(uint64_t), h->stream);
   }
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (h->qsa4m.d_orbital_injected_total != nullptr) {
@@ -1050,6 +1117,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
   if (kv_mode == GLIMMER_KV_QSA) {
     if (h->stream) (void)cudaStreamSynchronize(h->stream);
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->narmer_orbital.destroy();
     h->orbital_ring.destroy();
     h->nvme_pager.destroy();
@@ -1127,6 +1195,8 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     h->graph_kv_mode       = h->kv_mode;
 
     // Pre-map slot 0 and rebuild summaries for any already-prefilled slots
+    h->hyperprefill_qsa_ws.reset_all();
+    h->qsa4m.configure_coherence_8086(h->make_qsa4m_config(), h->stream);
     (void)h->qsa4m.ensure_slot_capacity(0, std::max<int32_t>(16, h->slot_seq_len[0]), h->stream);
     for (int32_t s = 0; s < h->max_slots; ++s) {
       if (h->slot_seq_len[s] > 0) {
@@ -1143,6 +1213,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
   if (kv_mode == GLIMMER_KV_NARMER_NOPE) {
     if (h->stream) (void)cudaStreamSynchronize(h->stream);
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->narmer_orbital.destroy();
     h->orbital_ring.destroy();
     h->nvme_pager.destroy();
@@ -1215,6 +1286,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     // (e.g. from a previous ORBITAL_QSA / ORBITAL_KIVI2 session) are stale: always start fresh.
     // ORBITAL_KIVI2 never uses the NVMe slab pager (cold tier is Zig ORB1), so free it too.
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->nvme_pager.destroy();
     if (!want_qsa) {
       h->orbital_ring.destroy();
@@ -1266,6 +1338,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
     h->invalidate_graphs();
     h->graph_kv_mode       = h->kv_mode;
     if (want_qsa) {
+      h->qsa4m.configure_coherence_8086(h->make_qsa4m_config(), h->stream);
       std::fprintf(stderr,
           "[glimmer:8086] ORBITAL_KIVI2 (INT2-g64 + QSA-4M + Orbital Ring) active: 13L x 2H x 128D blk64 (max_ctx=%d, thresh=%d, orbital_slots=%d, global_vmm_pages=0)\n",
           h->max_ctx, h->qsa4m_threshold, h->orbital_ring.n_slots);
@@ -1287,6 +1360,7 @@ GLIMMER_API int32_t glimmer_set_kv_mode(
   if (kv_mode == GLIMMER_KV_NARMER_ORBITAL) {
     if (h->stream) (void)cudaStreamSynchronize(h->stream);
     h->qsa4m.destroy();
+    h->hyperprefill_qsa_ws.reset_all();
     h->kivi2_rt.destroy();
 
     const char* spill_dir = std::getenv("STRATA_GLIMMER_NVME_DIR");
@@ -1569,6 +1643,70 @@ GLIMMER_API int32_t glimmer_get_wave5_telemetry(void* h_raw, GlimmerWave5Telemet
   out->orbital_blocks_injected_total = 0ULL;
   out->nope_gist_compactions_total   = 0ULL;
 #endif
+  return GLIMMER_OK;
+}
+
+GLIMMER_API int32_t glimmer_get_hyperflash_stats(const void* h_raw, GlimmerHyperFlashStats* out) {
+  const auto* h = static_cast<const GlimmerHandle*>(h_raw);
+  if (!h || !out) return GLIMMER_ERR_INVALID_ARG;
+  std::memset(out, 0, sizeof(*out));
+  out->enabled  = (!h->is_tp() && h->cascade_df2_enabled != 0) ? 1 : 0;
+  out->max_hops = (!h->is_tp() && h->cascade_df2_enabled != 0) ? h->hyperflash_max_hops : 1;
+
+  // Capture-safe & VMM-sleep-safe telemetry readback matching glimmer_get_wave5_telemetry.
+  const bool stream_capturing = h->is_stream_capturing();
+  if (!stream_capturing && h->sleep_level == 0) {
+    if (h->spec_state.d_hf_step_counts != nullptr) {
+      uint64_t hf_cnt[glimmer_hyperflash::kNumHyperFlashModes] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+      if (cudaMemcpyAsync(hf_cnt, h->spec_state.d_hf_step_counts, sizeof(hf_cnt),
+                          cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
+          cudaStreamSynchronize(h->stream) == cudaSuccess) {
+        for (int i = 0; i < glimmer_hyperflash::kNumHyperFlashModes; ++i) {
+          h->cached_hf_step_counts[i] = hf_cnt[i];
+        }
+      }
+    }
+    if (h->spec_state.d_cascade_step_counts != nullptr) {
+      uint64_t w5_cnt[3] = {0ULL, 0ULL, 0ULL};
+      if (cudaMemcpyAsync(w5_cnt, h->spec_state.d_cascade_step_counts, sizeof(w5_cnt),
+                          cudaMemcpyDeviceToHost, h->stream) == cudaSuccess &&
+          cudaStreamSynchronize(h->stream) == cudaSuccess) {
+        for (int i = 0; i < 3; ++i) h->cached_hf_w5_counts[i] = w5_cnt[i];
+      }
+    }
+  }
+
+  const uint64_t hf_sum = h->cached_hf_step_counts[0] + h->cached_hf_step_counts[1] +
+                          h->cached_hf_step_counts[2] + h->cached_hf_step_counts[3] +
+                          h->cached_hf_step_counts[4] + h->cached_hf_step_counts[5];
+  if (hf_sum > 0ULL) {
+    out->hyperflash_hop1_steps  = h->cached_hf_step_counts[0];
+    out->hyperflash_hop2_steps  = h->cached_hf_step_counts[1];
+    out->hyperflash_hop3_steps  = h->cached_hf_step_counts[2];
+    out->hyperflash_hop4_steps  = h->cached_hf_step_counts[3];
+    out->hyperflash_sam32_steps = h->cached_hf_step_counts[4];
+    out->hyperflash_sam64_steps = h->cached_hf_step_counts[5];
+  } else {
+    // Mirror Wave 5 CascadeDF2 counters when running in 2-hop default mode (GLIMMER_HYPERFLASH_MAX_HOPS=2)
+    out->hyperflash_hop1_steps  = h->cached_hf_w5_counts[0];
+    out->hyperflash_hop2_steps  = h->cached_hf_w5_counts[1];
+    out->hyperflash_sam32_steps = h->cached_hf_w5_counts[2];
+  }
+
+  const uint64_t total_steps =
+      out->hyperflash_hop1_steps + out->hyperflash_hop2_steps +
+      out->hyperflash_hop3_steps + out->hyperflash_hop4_steps +
+      out->hyperflash_sam32_steps + out->hyperflash_sam64_steps;
+  if (total_steps > 0ULL) {
+    const double weighted_hops =
+        1.0 * static_cast<double>(out->hyperflash_hop1_steps +
+                                  out->hyperflash_sam32_steps +
+                                  out->hyperflash_sam64_steps) +
+        2.0 * static_cast<double>(out->hyperflash_hop2_steps) +
+        3.0 * static_cast<double>(out->hyperflash_hop3_steps) +
+        4.0 * static_cast<double>(out->hyperflash_hop4_steps);
+    out->hyperflash_mean_hops = weighted_hops / static_cast<double>(total_steps);
+  }
   return GLIMMER_OK;
 }
 
@@ -2091,6 +2229,7 @@ GLIMMER_API int32_t glimmer_wave8_mmap_brain_load(void* h_raw, int32_t slot_id, 
 
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   if (!h->is_tp()) {
+    h->hyperprefill_qsa_ws.reset_slot(slot_id);
     if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
       h->qsa4m.rebuild_slot(h->kv, slot_id, seq_len, h->stream);
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {

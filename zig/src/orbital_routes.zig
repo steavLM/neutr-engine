@@ -24,6 +24,7 @@ const api_v2 = @import("glimmer_api_v2_wire.zig");
 const cabi = @import("cabi.zig");
 const glimmer_tpl = @import("glimmer_template.zig");
 const vision_mod = @import("vision.zig");
+const ir_cut = @import("ir_boundary_cut.zig");
 
 const ServerCtx = server_ctx.ServerCtx;
 const sendJson = server_ctx.sendJson;
@@ -454,7 +455,7 @@ pub fn resolveRecalledMedia(
     allocator: std.mem.Allocator,
     sess: *orbital_sessions.OrbitalSession,
     recalled: []const orbital_sessions.RecalledRecordRef,
-    as_of_tokens: ?u32,
+    as_of_tokens: ?u64,
     env: MediaRecallEnv,
     max_media: usize,
 ) !ResolvedMedia {
@@ -1102,10 +1103,7 @@ pub fn maybeRewriteMessagesForOrbitalSessionEx(
         qvecs_slice_opt = qvec_views[0..n_mv];
     }
 
-    const as_of_tok: ?u32 = if (findOrbitalOpt(obj, "orbital_as_of_tokens")) |av|
-        (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, orbital.MAX_100M_TOKENS)) else null)
-    else
-        null;
+    const as_of_tok: ?u64 = parseU64Flexible(findOrbitalOpt(obj, "orbital_as_of_tokens"));
     const max_hops: u8 = if (findOrbitalOpt(obj, "orbital_max_hops")) |hv|
         (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
     else
@@ -1511,7 +1509,7 @@ pub fn parseRollingConfigJson(
 
 pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats) !void {
     try w.print(
-        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d}",
+        ",\"rolling_window_tokens\":{d},\"rolling_segment_tokens\":{d},\"rolling_floor_tokens\":{d},\"live_auto_ingest\":{s},\"rolling_evicted_records\":{d},\"rolling_evicted_tokens\":{d},\"rolling_active_segments\":{d},\"rolling_segments_unlinked\":{d},\"rolling_auto_ingested_turns\":{d},\"era_chronicle_count\":{d},\"era_compacted_tokens\":{d},\"active_window_tokens\":{d},\"lifetime_scale_ratio\":{d:.4},\"persist_errors\":{d},\"ir_semantic_cuts\":{d}",
         .{
             ss.rolling_window_tokens,
             ss.rolling_segment_tokens,
@@ -1522,6 +1520,12 @@ pub fn writeRollingStatsFieldsJson(w: anytype, ss: orbital_sessions.SessionStats
             ss.rolling_active_segments,
             ss.rolling_segments_unlinked,
             ss.rolling_auto_ingested_turns,
+            ss.era_chronicle_count,
+            ss.era_compacted_tokens,
+            ss.active_window_tokens,
+            ss.lifetime_scale_ratio,
+            ss.persist_errors,
+            ss.ir_semantic_cuts,
         },
     );
 }
@@ -1569,7 +1573,7 @@ fn sendErrorJsonMaybeHead(
     try sendJsonMaybeHead(writer, status, body.items, is_head);
 }
 
-fn parseU64Flexible(val_opt: ?std.json.Value) ?u64 {
+pub fn parseU64Flexible(val_opt: ?std.json.Value) ?u64 {
     const v = val_opt orelse return null;
     return switch (v) {
         .integer => |iv| if (iv >= 0) @intCast(iv) else null,
@@ -1665,6 +1669,152 @@ pub fn handleMemoryOpsSubroute(
     writer: anytype,
 ) !bool {
     const is_head = std.mem.eql(u8, method, "HEAD");
+
+    if (std.mem.eql(u8, sub, "/compact-era")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorJsonMaybeHead(allocator, writer, 405, "Method not allowed", "invalid_request_error", is_head);
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJson(allocator, writer, 404, "Session not found", "not_found_error");
+            return true;
+        };
+        defer sess.release();
+        if (!grammar_pda.validateJsonNestingDepth(body_bytes, api_v2.MAX_RESPONSES_JSON_DEPTH)) {
+            try sendErrorJson(allocator, writer, 400, "JSON nesting depth exceeds maximum allowed limit", "invalid_request_error");
+            return true;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body_bytes, .{}) catch {
+            try sendErrorJson(allocator, writer, 400, "Invalid JSON body", "invalid_request_error");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendErrorJson(allocator, writer, 400, "Body must be JSON object", "invalid_request_error");
+            return true;
+        }
+        const obj = parsed.value.object;
+        const era_name = server_ctx.jsonNonEmptyStr(obj, "era_name") orelse {
+            try sendErrorJson(allocator, writer, 400, "Missing 'era_name'", "invalid_request_error");
+            return true;
+        };
+        const summary = server_ctx.jsonNonEmptyStr(obj, "summary") orelse {
+            try sendErrorJson(allocator, writer, 400, "Missing 'summary'", "invalid_request_error");
+            return true;
+        };
+        const advance_tokens: u64 = parseU64Flexible(obj.get("advance_tokens")) orelse 0;
+        const era_level_u64: u64 = parseU64Flexible(obj.get("era_level")) orelse 0;
+        const era_level: u8 = @intCast(@min(era_level_u64, 4));
+        const pin_chronicle: bool = if (obj.get("pin_chronicle")) |pv| (if (pv == .bool) pv.bool else true) else true;
+        const owner_verified: bool = if (obj.get("owner_verified")) |ov| (ov == .bool and ov.bool) else false;
+        const auto_embed: bool = if (obj.get("auto_embed")) |aev| (if (aev == .bool) aev.bool else true) else true;
+
+        // `/compact_era` is strictly :8086-only; honor STRATA_ORB1_IR_CUT* env defaults when
+        // omitted, and reject non-boolean `ir_cut_enabled` values with HTTP 400.
+        const env_ir = ir_cut.configFromEnv(true);
+        var ir_cut_req: bool = env_ir.enabled;
+        if (obj.get("ir_cut_enabled")) |iv| {
+            if (iv != .bool) {
+                try sendErrorJson(allocator, writer, 400, "'ir_cut_enabled' must be a boolean", "invalid_request_error");
+                return true;
+            }
+            ir_cut_req = iv.bool;
+        }
+        var ir_cfg = env_ir;
+        ir_cfg.enabled = ir_cut_req;
+
+        const cres = sess.compactEra(.{
+            .era_name = era_name,
+            .summary = summary,
+            .advance_tokens = advance_tokens,
+            .era_level = era_level,
+            .pin_chronicle = pin_chronicle,
+            .owner_verified = owner_verified,
+            .auto_embed = auto_embed,
+            .ir_cut_enabled = ir_cut_req,
+            .ir_cut_config = ir_cfg,
+        }) catch |err| {
+            const code: u16 = switch (err) {
+                error.RollingWindowRequired,
+                error.InvalidEraName,
+                error.InvalidEraSummary,
+                error.EraAdvanceTooLarge,
+                error.InvalidIrDim,
+                error.InvalidWindowWidth,
+                error.InvalidMinSeg,
+                error.InvalidMaxSeg,
+                error.InvalidZCut,
+                => 400,
+                else => 500,
+            };
+            try sendErrorJson(allocator, writer, code, @errorName(err), "invalid_request_error");
+            return true;
+        };
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.print(
+            ",\"era_index\":{d},\"era_level\":{d},\"record_id\":{d},\"span_start_tokens\":{d},\"span_end_tokens\":{d},\"advance_tokens\":{d},\"semantic_cuts\":{d},\"segments_written\":{d},\"total_tokens\":{d},\"total_records\":{d},\"spill_bytes\":{d}",
+            .{
+                cres.era_index,
+                cres.era_level,
+                cres.record_id,
+                cres.span_start_tokens,
+                cres.span_end_tokens,
+                cres.advance_tokens,
+                cres.semantic_cuts,
+                cres.segments_written,
+                cres.stats.total_tokens,
+                cres.stats.total_records,
+                cres.stats.spill_bytes,
+            },
+        );
+        try writeRollingStatsFieldsJson(ow, cres.stats);
+        try ow.writeByte('}');
+        try sendJson(writer, 200, out.items, "");
+        return true;
+    }
+
+    if (std.mem.eql(u8, sub, "/eras")) {
+        if (!std.mem.eql(u8, method, "GET") and !is_head) {
+            try sendErrorJson(allocator, writer, 405, "Method not allowed", "invalid_request_error");
+            return true;
+        }
+        const sess = mgr.getForOwner(sid, owner_hash) orelse {
+            try sendErrorJsonMaybeHead(allocator, writer, 404, "Session not found", "not_found_error", is_head);
+            return true;
+        };
+        defer sess.release();
+        const ss = sess.stats();
+        const eras = try sess.listErasAlloc(allocator);
+        defer {
+            for (eras) |e| allocator.free(e.text);
+            allocator.free(eras);
+        }
+        var out = std.ArrayList(u8).init(allocator);
+        defer out.deinit();
+        const ow = out.writer();
+        try ow.writeAll("{\"session_id\":");
+        try std.json.stringify(sess.id, .{}, ow);
+        try ow.print(",\"total_tokens\":{d}", .{ss.total_tokens});
+        try writeRollingStatsFieldsJson(ow, ss);
+        try ow.writeAll(",\"eras\":[");
+        for (eras, 0..) |e, i| {
+            if (i > 0) try ow.writeByte(',');
+            try ow.print("{{\"record_id\":{d},\"abs_end_tok\":{d},\"pinned\":{s},\"text\":", .{
+                e.record_id,
+                e.abs_end_tok,
+                if (e.pinned) "true" else "false",
+            });
+            try std.json.stringify(e.text, .{}, ow);
+            try ow.writeByte('}');
+        }
+        try ow.writeAll("]}");
+        try sendJsonMaybeHead(writer, 200, out.items, is_head);
+        return true;
+    }
 
     if (std.mem.eql(u8, sub, "/config")) {
         if (!std.mem.eql(u8, method, "PATCH") and !std.mem.eql(u8, method, "POST")) {
@@ -2224,10 +2374,7 @@ pub fn handleOrb2Subroute(
             };
             try ids.append(bid);
         }
-        const as_of_tok: ?u32 = if (parseU64Flexible(obj.get("as_of_tokens"))) |v|
-            @intCast(@min(v, orbital.MAX_100M_TOKENS))
-        else
-            null;
+        const as_of_tok: ?u64 = parseU64Flexible(obj.get("as_of_tokens"));
         const active_vit_hash = parseU64Flexible(obj.get("active_vit_hash")) orelse 0;
         const max_vis: u32 = @intCast(@min(parseU64Flexible(obj.get("max_vision_tokens")) orelse 4096, 1_000_000));
         const max_vid: u32 = @intCast(@min(parseU64Flexible(obj.get("video_max_tokens")) orelse 8192, 1_000_000));
@@ -2620,10 +2767,7 @@ pub fn handleOrbitalSessionRequestForOwner(
             for (0..n_mv) |i| qvec_views[i] = qm[i];
             qvecs_slice_opt = qvec_views[0..n_mv];
         }
-        const as_of_tok: ?u32 = if (obj.get("as_of_tokens")) |av|
-            (if (av == .integer and av.integer >= 0) @intCast(@min(av.integer, orbital.MAX_100M_TOKENS)) else null)
-        else
-            null;
+        const as_of_tok: ?u64 = parseU64Flexible(obj.get("as_of_tokens"));
         const max_hops: u8 = if (obj.get("max_hops")) |hv|
             (if (hv == .integer and hv.integer >= 1) @intCast(@min(hv.integer, orbital_sessions.MAX_SESSION_HOPS)) else 5)
         else
@@ -4807,5 +4951,54 @@ test "per-user rolling circular ORB1 HTTP routes: POST create, PATCH /config liv
         try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, "\"rolling_window_tokens\":50000000") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, "\"live_auto_ingest\":false") != null);
+    }
+
+    // 6. P2-2: /compact-era rejects non-boolean ir_cut_enabled with HTTP 400 and exposes semantic_cuts/segments_written
+    {
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(
+            alloc,
+            true,
+            mgr,
+            owner_a,
+            "POST",
+            "/v1/orbital/sessions/u20m/compact-era",
+            "{\"era_name\":\"BadBool\",\"summary\":\"hello world\",\"ir_cut_enabled\":\"yes\"}",
+            out.writer(),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 400") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "'ir_cut_enabled' must be a boolean") != null);
+    }
+    {
+        const topic_a = "kernel allocator pointer buffer struct mutex thread atomic register cache ";
+        const topic_b = "simmer garlic butter onion olive tomato basil oregano skillet pasta ";
+        var body = std.ArrayList(u8).init(alloc);
+        defer body.deinit();
+        try body.appendSlice("{\"era_name\":\"TwoTopics\",\"advance_tokens\":100000000,\"ir_cut_enabled\":true,\"auto_embed\":false,\"summary\":\"");
+        for (0..12) |_| try body.appendSlice(topic_a);
+        for (0..12) |_| try body.appendSlice(topic_b);
+        try body.appendSlice("\"}");
+
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try handleOrbitalSessionRequestForOwner(
+            alloc,
+            true,
+            mgr,
+            owner_a,
+            "POST",
+            "/v1/orbital/sessions/u20m/compact-era",
+            body.items,
+            out.writer(),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "HTTP/1.1 200") != null);
+        const json_start = std.mem.indexOf(u8, out.items, "\r\n\r\n").? + 4;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items[json_start..], .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        try std.testing.expect(o.get("semantic_cuts").?.integer >= 1);
+        try std.testing.expect(o.get("segments_written").?.integer >= 2);
+        try std.testing.expectEqual(o.get("semantic_cuts").?.integer, o.get("ir_semantic_cuts").?.integer);
     }
 }

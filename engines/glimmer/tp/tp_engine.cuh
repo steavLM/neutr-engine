@@ -99,6 +99,7 @@ struct TpRankState {
   int32_t      v_local        = 101024;
 
   cudaStream_t stream         = nullptr;
+  strata::locality_domain::ProcessSmQuotaPartitioner sm_quota{};
   bool         owns_stream    = true;
   bool         owns_embed     = true;
   size_t       weight_vram    = 0;
@@ -231,7 +232,18 @@ struct TpRankState {
 
     attn_ws.destroy();
     kv.destroy();
-    if (owns_stream && stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    if (sm_quota.active) {
+      // NEW-P2-4: Clear non-sticky per-rank SM-quota override on teardown!
+      glimmer_hw::set_sm_quota_override(dev_id, 0);
+    }
+    if (sm_quota.active && sm_quota.owns_stream) {
+      stream      = nullptr;
+      owns_stream = false;
+      sm_quota.destroy();
+    } else {
+      if (owns_stream && stream) { cudaStreamDestroy(stream); stream = nullptr; }
+      sm_quota.destroy();
+    }
   }
 };
 
@@ -472,7 +484,8 @@ struct GlimmerTpEngine {
       auto& rk = ranks[r];
       rk.rank           = r;
       rk.dev_id         = dev_ids[r];
-      rk.sm_count       = tp_device_sm_count(rk.dev_id);
+      const int32_t phys_sms = glimmer_hw::glimmer_device_profile(rk.dev_id).num_sms;
+      rk.sm_count       = glimmer_hw::glimmer_device_profile(rk.dev_id).effective_sms();
       rk.hq_local       = GLIMMER_NUM_HEADS / tp_size;      // 16 / 8 / 4
       rk.kv_head_global = (r * GLIMMER_NUM_KV_HEADS) / tp_size;  // 0 or 1
       rk.q_dim_loc      = rk.hq_local * kTpHd;              // 2048 / 1024 / 512
@@ -488,11 +501,18 @@ struct GlimmerTpEngine {
         rk.stream      = r0_stream;
         rk.owns_stream = false;
       } else {
-        if (cudaStreamCreateWithFlags(&rk.stream, cudaStreamNonBlocking) != cudaSuccess) {
-          destroy();
-          return false;
+        // P1-7 / NEW-P2-4: Bind non-rank-0 TP worker streams to Green Context SM quota when configured!
+        if (rk.sm_quota.try_init_from_env(&rk.stream, rk.dev_id) && rk.sm_quota.active) {
+          rk.sm_count = rk.sm_quota.effective_sms(phys_sms);
+          glimmer_hw::set_sm_quota_override(rk.dev_id, rk.sm_count);
+          rk.owns_stream = true;
+        } else {
+          if (cudaStreamCreateWithFlags(&rk.stream, cudaStreamNonBlocking) != cudaSuccess) {
+            destroy();
+            return false;
+          }
+          rk.owns_stream = true;
         }
-        rk.owns_stream = true;
       }
       // Pre-warm ALL TMA & TC opt-in SMEM attributes (BOTH OBF=true & OBF=false) on this GPU!
       tp_prewarm_optin_smem_for_current_device();

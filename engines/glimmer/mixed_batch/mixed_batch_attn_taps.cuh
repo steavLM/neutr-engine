@@ -1018,7 +1018,7 @@ static inline void launch_mixed_attention_gated(
                        : (graph_safe ? (desc.max_tokens <= kMaxTreeLen)
                                      : (desc.host_M_total <= kMaxTreeLen));
 
-  const int32_t dyn_tile_cap = std::max<int32_t>(192, glimmer_hw::glimmer_device_profile().num_sms * 2);
+  const int32_t dyn_tile_cap = std::max<int32_t>(192, glimmer_hw::glimmer_device_profile().effective_sms() * 2);
   int32_t grid_tiles = graph_safe
                            ? std::min<int32_t>(desc.max_tiles, dyn_tile_cap)
                            : (is_glob ? desc.host_global_tiles : desc.host_swa_tiles);

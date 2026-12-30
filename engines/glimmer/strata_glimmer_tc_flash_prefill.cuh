@@ -50,6 +50,7 @@
 
 #include "../common/strata_arch_macros.h"
 #include "strata_glimmer_attn_kv.cuh"
+#include "strata_glimmer_hyperprefill.cuh"
 
 namespace glimmer_tc_prefill {
 
@@ -2525,7 +2526,8 @@ static inline void launch_glimmer_tc_flash_prefill_raw(
     float attn_scale = kAttnScale,
     cudaStream_t stream = nullptr,
     __half* pre_f16_out = nullptr,
-    bool keep_kv_in_l2 = false) {
+    bool keep_kv_in_l2 = false,
+    bool enable_multiq32 = false) {
   if (M <= 0) return;
   if (is_swa) {
     static const bool use_swa_br8 = []() {
@@ -2552,6 +2554,14 @@ static inline void launch_glimmer_tc_flash_prefill_raw(
           d_pos0, pos0_host, M, attn_scale, pre_f16_out);
     }
   } else if (is_nvfp4) {
+    // Hyper-Prefill Path 1 (opt-in GLIMMER_HYPERPREFILL_MULTIQ32=1, strict 0.000000 KL exact):
+    // 4 Q/warp x 8 warps = 32 Q/CTA, 8x fewer Global NVFP4 KV loads & dequant ops, 32 KiB SMEM!
+    if (enable_multiq32 && M >= 32) {
+      glimmer_hyperprefill::launch_glimmer_tc_flash_prefill_global_multiq32(
+          q, gate, gate_stride, attn_out, kv_base, cur_kv_stage,
+          d_pos0, pos0_host, M, attn_scale, stream, pre_f16_out, keep_kv_in_l2);
+      return;
+    }
     static const bool use_br16 = []() {
       const char* ev = std::getenv("NEUTR_TC_PF_BR16");
       return (ev != nullptr && std::atoi(ev) != 0);
@@ -2671,7 +2681,8 @@ static inline void launch_glimmer_tc_flash_prefill(
     float attn_scale = kAttnScale,
     cudaStream_t stream = nullptr,
     __half* pre_f16_out = nullptr,
-    bool keep_kv_in_l2 = false) {
+    bool keep_kv_in_l2 = false,
+    bool enable_multiq32 = false) {
   if (M <= 0) return;
   const bool is_glob  = glimmer_attn::is_global_layer(layer_id);
   const bool is_nvfp4 = is_glob && (kv.cfg.global_mode == glimmer_attn::GlobalKVMode::NVFP4_UNIT);
@@ -2683,12 +2694,41 @@ static inline void launch_glimmer_tc_flash_prefill(
 
   launch_glimmer_tc_flash_prefill_raw(
       q, gate, gate_stride, attn_out, kv_ptr, cur_kv_stage_opt,
-      d_pos0, pos0_host, M, !is_glob, is_nvfp4, attn_scale, stream, pre_f16_out, keep_kv_in_l2);
+      d_pos0, pos0_host, M, !is_glob, is_nvfp4, attn_scale, stream, pre_f16_out,
+      keep_kv_in_l2, enable_multiq32);
 
   if (!is_glob && commit_swa_after && cur_kv_stage_opt != nullptr) {
     glimmer_attn::launch_commit_swa_staged_kv(
         cur_kv_stage_opt, kv, layer_id, slot_id, d_pos0, pos0_host, nullptr, M, stream);
   }
+}
+
+// Opt-in (:8086 ONLY) Hyper-Prefill Path 2 certified 64-token block-sparse Global NoPE prefill
+static inline void launch_glimmer_tc_flash_prefill_hyper_qsa4m(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    int32_t gate_stride,
+    __nv_bfloat16* attn_out,
+    glimmer_attn::GlimmerHybridKVCache& kv,
+    int32_t layer_id,
+    int32_t slot_id,
+    const int32_t* d_pos0,
+    int32_t pos0_host,
+    int32_t M,
+    const int32_t* d_sel_blk64,
+    const int32_t* d_cnt_blk64,
+    int32_t sel_cap,
+    float attn_scale = kAttnScale,
+    cudaStream_t stream = nullptr,
+    __half* pre_f16_out = nullptr,
+    bool keep_kv_in_l2 = false) {
+  if (M <= 0) return;
+  const void* kv_ptr = static_cast<const void*>(kv.global_nvfp4_ptr(slot_id, layer_id));
+  glimmer_hyperprefill::launch_glimmer_tc_flash_prefill_global_qsa4m_certified(
+      q, gate, gate_stride, attn_out, kv_ptr,
+      static_cast<const glimmer_attn::BF16TokenKV*>(nullptr),
+      d_pos0, pos0_host, M, attn_scale, d_sel_blk64, d_cnt_blk64, sel_cap,
+      stream, pre_f16_out, keep_kv_in_l2);
 }
 
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED

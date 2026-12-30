@@ -454,6 +454,11 @@ GLIMMER_API int32_t glimmer_telemetry(
     const GlimmerHandle* h,
     GlimmerTelemetry* out);
 
+GLIMMER_API int32_t glimmer_gpu_mem_info(
+    const GlimmerHandle* h,
+    uint64_t* out_free_bytes,
+    uint64_t* out_total_bytes);
+
 GLIMMER_API void glimmer_reset_telemetry(GlimmerHandle* h);
 
 /* ============================================================================
@@ -490,6 +495,21 @@ GLIMMER_API int32_t glimmer_set_cascade_df2(void* h, int32_t enable);
 GLIMMER_API void*   glimmer_get_orbital_ring_ptr(void* h, int32_t* out_max_slots);
 
 GLIMMER_API int32_t glimmer_get_wave5_telemetry(void* h, GlimmerWave5Telemetry* out);
+
+/* Reflexive Adaptive Multi-Hop Hyper-Flash (1x..4x DFlash-2 + Tree-64 + SAM-64) Telemetry */
+typedef struct GlimmerHyperFlashStats {
+  int32_t  enabled;                 /* offset  0: 1 if cascade_df2 + hyperflash active */
+  int32_t  max_hops;                /* offset  4: configured GLIMMER_HYPERFLASH_MAX_HOPS (1..4) */
+  uint64_t hyperflash_hop1_steps;   /* offset  8: Mode 0 (M16_1HOP) */
+  uint64_t hyperflash_hop2_steps;   /* offset 16: Mode 1 (M32_2HOP) */
+  uint64_t hyperflash_hop3_steps;   /* offset 24: Mode 2 (M48_3HOP) */
+  uint64_t hyperflash_hop4_steps;   /* offset 32: Mode 3 (M64_4HOP) */
+  uint64_t hyperflash_sam32_steps;  /* offset 40: Mode 4 (M32_SAM_EXTEND) */
+  uint64_t hyperflash_sam64_steps;  /* offset 48: Mode 5 (M64_SAM_EXTEND) */
+  double   hyperflash_mean_hops;    /* offset 56: weighted mean DFlash hops across steps */
+} GlimmerHyperFlashStats;
+
+GLIMMER_API int32_t glimmer_get_hyperflash_stats(const void* h, GlimmerHyperFlashStats* out);
 
 /* Opt-in per-token NEUTRPRV v2 provenance span descriptor (:8086 Superluminal ONLY; 12 B) */
 typedef struct GlimmerProvSpan {
@@ -545,6 +565,10 @@ GLIMMER_API int32_t glimmer_slot_cached_argmax(const GlimmerHandle* h, int32_t s
 
 #if defined(__cplusplus)
 static_assert(sizeof(GlimmerWave5Telemetry) == 72, "GlimmerWave5Telemetry must be 72B");
+static_assert(sizeof(GlimmerHyperFlashStats) == 64, "GlimmerHyperFlashStats must be 64B");
+static_assert(offsetof(GlimmerHyperFlashStats, hyperflash_hop1_steps) == 8, "GlimmerHyperFlashStats.hop1 offset");
+static_assert(offsetof(GlimmerHyperFlashStats, hyperflash_sam64_steps) == 48, "GlimmerHyperFlashStats.sam64 offset");
+static_assert(offsetof(GlimmerHyperFlashStats, hyperflash_mean_hops) == 56, "GlimmerHyperFlashStats.mean_hops offset");
 static_assert(sizeof(GlimmerProvSpan) == 12, "GlimmerProvSpan must be 12B");
 static_assert(sizeof(GlimmerVisionCacheStats) == 48, "GlimmerVisionCacheStats must be 48B");
 static_assert(offsetof(GlimmerVisionCacheStats, max_bytes) == 8, "GlimmerVisionCacheStats.max_bytes offset");
@@ -559,6 +583,7 @@ static_assert(offsetof(GlimmerKvCodecStats, encode_ms_total) == 64, "GlimmerKvCo
 static_assert(offsetof(GlimmerKvCodecStats, decode_ms_total) == 72, "GlimmerKvCodecStats.decode_ms_total offset");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(GlimmerWave5Telemetry) == 72, "GlimmerWave5Telemetry must be 72B");
+_Static_assert(sizeof(GlimmerHyperFlashStats) == 64, "GlimmerHyperFlashStats must be 64B");
 _Static_assert(sizeof(GlimmerProvSpan) == 12, "GlimmerProvSpan must be 12B");
 _Static_assert(sizeof(GlimmerVisionCacheStats) == 48, "GlimmerVisionCacheStats must be 48B");
 _Static_assert(sizeof(GlimmerTpStats) == 168, "GlimmerTpStats ABI size (168B)");

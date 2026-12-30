@@ -47,6 +47,7 @@ struct GlimmerHandle {
   float                          hyperdrive_eps     = 0.0f;
   int32_t                        hyperdrive_max_k   = 15;
 
+  strata::locality_domain::ProcessSmQuotaPartitioner sm_quota_partitioner{};
   cudaStream_t                   stream             = nullptr;
   cudaStream_t                   dynctx_cap_stream  = nullptr;
   size_t                         weight_vram_bytes  = 0;
@@ -74,6 +75,15 @@ struct GlimmerHandle {
   glimmer_mixed::GlimmerMixedAttnWorkspace  batch_attn_ws;
   glimmer_engine::BatchRowSampleDesc*       d_batch_sample_descs = nullptr;  // [64]
   int32_t*                                  d_emitted_masked     = nullptr;  // [64] (glimmer::kSpecTree64Nodes)
+  int32_t*                                  d_sam_seed_stage     = nullptr;  // [8192] = 32 KiB dedicated SAM seed staging (H1)
+  int32_t*                                  h_sam_seed_pinned    = nullptr;  // [4 * 8192] = 128 KiB event-guarded host-pinned bounce ring
+  cudaEvent_t                               ev_sam_seed_h2d[glimmer_hf_policy::kSamSeedPinnedRingSlots]{};
+  bool                                      sam_seed_ring_armed[glimmer_hf_policy::kSamSeedPinnedRingSlots]{};
+  uint32_t                                  sam_seed_ring_cursor = 0u;
+  glimmer_hyperlmhead::HyperLmHeadWorkspace hyperlm_ws{};                    // Opt-in Tier A / Tier B Hyper-LMHead (0 B when off)
+  glimmer_hyperprefill::HyperPrefillQsa4MWorkspace hyperprefill_qsa_ws{};    // Opt-in Path 2 certified QSA-4M prefill (0 B when off)
+  mutable bool                              warned_hyperlm_tierb_8085 = false;
+  mutable bool                              warned_hyperprefill_qsa4m_guard = false;
 
   // Wave 4-N5 Grace 20-Core NVLink-C2C / PCIe Coherent Mailbox + 0-us Cancel Mask Arena
   glimmer_grace::GlimmerGraceCoherentArena  grace_arena;
@@ -105,6 +115,9 @@ struct GlimmerHandle {
   int32_t                                   kv_mode                      = GLIMMER_KV_FULL_VMM;
   uint64_t                                  kv_tier_commit_hash          = 0ULL;
   int32_t                                   cascade_df2_enabled          = 1;
+  int32_t                                   hyperflash_max_hops          = 2;
+  mutable uint64_t                          cached_hf_step_counts[glimmer_hyperflash::kNumHyperFlashModes] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+  mutable uint64_t                          cached_hf_w5_counts[3]       = {0ULL, 0ULL, 0ULL};
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   int32_t                                   qsa4m_threshold              = glimmer_qsa4m::kSuperluminalQsa4MThresh;
   glimmer_qsa4m::GlimmerOrbitalCoherentRing orbital_ring;
@@ -254,6 +267,7 @@ struct GlimmerHandle {
   int32_t*                       d_inj_new_kv_len   = nullptr;  // [32]
   glimmer::GlimmerNgramSamPool   sam_pool;
   bool                           sam_ready          = false;
+  bool                           sam_shared_seeded  = false;
   int32_t                        sam_shared_slot    = -1;
 
   // Optional 50L ViT-G/14 Vision Encoder (0.0 MiB idle VRAM!)
@@ -577,6 +591,21 @@ struct GlimmerHandle {
     batch_desc.destroy();
     cf(d_batch_sample_descs);
     cf(d_emitted_masked);
+    cf(d_sam_seed_stage);
+    for (int32_t i = 0; i < glimmer_hf_policy::kSamSeedPinnedRingSlots; ++i) {
+      if (ev_sam_seed_h2d[i] != nullptr) {
+        (void)cudaEventDestroy(ev_sam_seed_h2d[i]);
+        ev_sam_seed_h2d[i] = nullptr;
+      }
+      sam_seed_ring_armed[i] = false;
+    }
+    if (h_sam_seed_pinned != nullptr) {
+      (void)cudaFreeHost(h_sam_seed_pinned);
+      h_sam_seed_pinned = nullptr;
+    }
+    sam_seed_ring_cursor = 0u;
+    hyperlm_ws.destroy();
+    hyperprefill_qsa_ws.destroy();
 
     glimmer_tc::free_nvfp4_act(&act_h_nv);
     glimmer_tc::free_nvfp4_act(&act_i_nv);
@@ -606,7 +635,17 @@ struct GlimmerHandle {
     kv.destroy();
 
     if (dynctx_cap_stream) { cudaStreamDestroy(dynctx_cap_stream); dynctx_cap_stream = nullptr; }
-    if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    if (sm_quota_partitioner.active) {
+      // NEW-P2-4: Clear non-sticky SM-quota override so subsequent handles see full physical SMs!
+      glimmer_hw::set_sm_quota_override(tp_dev0, 0);
+    }
+    if (sm_quota_partitioner.active && sm_quota_partitioner.owns_stream) {
+      stream = nullptr;
+      sm_quota_partitioner.destroy();
+    } else {
+      if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+      sm_quota_partitioner.destroy();
+    }
   }
 
   ~GlimmerHandle() { destroy_all(); }
@@ -777,7 +816,11 @@ struct GlimmerHandle {
       if (dynctx.init_from_ranked_ids(
               lm_weight_view(), ranked_ids.data(), v_short, max_slots, max_slots, stream)) {
         if (!dynctx_cap_stream) {
-          (void)cudaStreamCreateWithFlags(&dynctx_cap_stream, cudaStreamNonBlocking);
+          if (sm_quota_partitioner.active) {
+            (void)sm_quota_partitioner.create_aux_stream(&dynctx_cap_stream, cudaStreamNonBlocking);
+          } else {
+            (void)cudaStreamCreateWithFlags(&dynctx_cap_stream, cudaStreamNonBlocking);
+          }
         }
         weight_vram_bytes += dynctx.vram_bytes;
         const auto lmv = lm_weight_view();
@@ -925,6 +968,7 @@ struct GlimmerHandle {
   void teardown_wave5_kv_modes() {
     if (stream) (void)cudaStreamSynchronize(stream);
     qsa4m.destroy();
+    hyperprefill_qsa_ws.reset_all();
     narmer_orbital.destroy();
     orbital_ring.destroy();
     nvme_pager.destroy();
@@ -980,20 +1024,14 @@ struct GlimmerHandle {
     // cap of 60 silently dropped every later live hit. Honor the full C2C ring (4 sink + 64 local +
     // 128 orbital <= 512 still leaves >= 316 QSA slots). Opt-down via STRATA_QSA4M_MAX_FORCED.
     c.max_forced_orbital = glimmer_qsa4m::kMaxOrbitalForced;
-    auto parse_env_range = [](const char* name, int32_t min_v, int32_t max_v, int32_t& dst) noexcept {
-      if (const char* e = std::getenv(name)) {
-        char* end = nullptr;
-        const long v = std::strtol(e, &end, 10);
-        // Ignore empty / non-numeric / out-of-range values (atoi would silently map garbage -> 0).
-        if (end != e && *end == '\0' && v >= min_v && v <= max_v) {
-          dst = static_cast<int32_t>(v);
-        }
-      }
-    };
-    parse_env_range("STRATA_QSA4M_MAX_FORCED", 0, glimmer_qsa4m::kMaxOrbitalForced, c.max_forced_orbital);
-    parse_env_range("STRATA_QSA4M_TOP_L3", 1, glimmer_qsa4m::kMaxTopL3Cap, c.top_l3);
-    parse_env_range("STRATA_QSA4M_TOP_L2", 1, glimmer_qsa4m::kMaxTopL2Cap, c.top_l2);
-    parse_env_range("STRATA_QSA4M_TOP_L1", 1, glimmer_qsa4m::kMaxTopL1Cap, c.top_l1);
+    c.max_forced_orbital = strata_env_int(
+        "STRATA_QSA4M_MAX_FORCED", c.max_forced_orbital, 0, glimmer_qsa4m::kMaxOrbitalForced);
+    c.top_l3 = strata_env_int("STRATA_QSA4M_TOP_L3", c.top_l3, 1, glimmer_qsa4m::kMaxTopL3Cap);
+    c.top_l2 = strata_env_int("STRATA_QSA4M_TOP_L2", c.top_l2, 1, glimmer_qsa4m::kMaxTopL2Cap);
+    c.top_l1 = strata_env_int("STRATA_QSA4M_TOP_L1", c.top_l1, 1, glimmer_qsa4m::kMaxTopL1Cap);
+    // Opt-in :8086 IR-band centered box scoring, PR_* adaptive Top-K, and IR boundary cuts
+    // (strictly guarded by `c.is_superluminal_armed()`; default OFF = 0-bit diff on :8085!)
+    c.apply_coherence_env_8086();
     if (qsa4m_threshold < 4096) {
       c.sink_blks  = std::max<int32_t>(1, std::min<int32_t>(4, qsa4m_threshold / 64));
       c.local_blks = std::max<int32_t>(1, std::min<int32_t>(64, qsa4m_threshold / 64));
@@ -1595,6 +1633,9 @@ struct GlimmerHandle {
     slot_draft_k_hint[slot_id] = 0;
     wave9_ctrl.reset_slot(slot_id, GLIMMER_EFFORT_MEDIUM);
     if (slot_id == 0) {
+      // Clear per-request shared-hint Burst-1 unlock latch so subsequent hintless
+      // cold-prose / effort=none requests do not inherit stale Burst-1 unlock!
+      sam_shared_seeded = false;
       wave8_active_k_star_slot0 = hyperdrive_max_k;
       if (wave9_online.ready) {
         (void)wave9_online.reset_session(0x5B51BEEF2026ULL, stream);
@@ -2101,6 +2142,12 @@ struct GlimmerHandle {
     const int32_t eff_total_max_out = std::min<int32_t>({
         max_out_tokens, rem_ctx, glimmer_warppda_graph::kMaxMultiOut
     });
+    // Fixed M=16 WarpPdaGraphRunner CUDA Graph capture vs M<=64 WarpPdaSparseLmWorkspace (P2-9):
+    // WarpPdaGraphRunner captures fixed M=16 single-hop DFlash-2 (K=15) plans matching the
+    // 128-byte WarpPdaCommitPacket ABI, while WarpPdaSparseLmWorkspace (kWarpPdaMaxM=64)
+    // handles eager / Hyper-Flash Tree-32/48/64 sparse grammar LM-head rounds.
+    static_assert(glimmer_warppda_graph::kGraphVerifyM <= glimmer_lmhead_0kl::kWarpPdaMaxM,
+                  "WarpPDA graph capture M must fit within WarpPdaSparseLmWorkspace kWarpPdaMaxM=64");
     const int32_t eff_m_cap = std::min<int32_t>({
         glimmer_warppda_graph::kGraphVerifyM, eff_total_max_out, rem_ctx
     });
@@ -2707,7 +2754,8 @@ struct GlimmerHandle {
     wave8_warp_pda_spliced_tokens += static_cast<uint64_t>(mpkt.committed_forced);
     wave8_warp_pda_masked_steps   += static_cast<uint64_t>(mpkt.committed_stochastic);
     spec_rounds                   += rds;
-    drafts_offered                += rds * static_cast<uint64_t>(eff_k);
+    drafts_offered                += glimmer_hf_policy::compute_burst_drafts_offered(
+                                         mpkt.rounds_executed, eff_k, eff_k + 1, mpkt.n_accepted);
     drafts_accepted               += static_cast<uint64_t>(mpkt.n_accepted);
     if (out_n_tokens) *out_n_tokens = n_comm;
     if (out_accepted) *out_accepted = mpkt.n_accepted;
@@ -2799,7 +2847,8 @@ struct GlimmerHandle {
       bool                 allow_hyperdrive_shortlist = false,
       const __half*        pre_x_f16 = nullptr,
       const int32_t*       d_draft_toks_opt = nullptr,
-      cudaGraph_t          root_graph_opt = nullptr);
+      cudaGraph_t          root_graph_opt = nullptr,
+      const int32_t*       d_tree_parent_opt = nullptr);
 
   bool fetch_audit_once(glimmer_neutr::GlimmerNeutrAuditSnapshot* out) const;
 

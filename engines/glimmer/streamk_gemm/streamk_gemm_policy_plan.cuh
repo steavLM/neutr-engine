@@ -430,7 +430,7 @@ struct GlimmerL2InversionPolicy {
     const size_t n_lines = bytes >> 8;
     if (n_lines == 0) return 0;
     const int32_t ctas = std::min<int32_t>(
-        glimmer_hw::glimmer_device_profile(device_id).num_sms,
+        glimmer_hw::glimmer_device_profile(device_id).effective_sms(),
         static_cast<int32_t>((n_lines + 255) >> 8));
     if (ctas > 0) {
       k_l2_prefetch_next_shard<<<dim3(ctas), dim3(256), 0, stream>>>(W_next.q_tiles, n_lines);

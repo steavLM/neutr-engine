@@ -607,7 +607,8 @@ void k_ple_gate_value_batch(const float* __restrict__ key_n, const float* __rest
 }
 
 // Multi-token PLE dilated depthwise causal conv (kern=4, dil=3, hist=9) + SiLU + residual add
-// Keeps 9-float history in registers across all M tokens -> exact match to M=1!
+// Zero local stack arrays (`st[16]/st0[16]/w[8]` eliminated via direct L1-cached history lookback
+// + single end-of-kernel state shift -> 0 B stack, 0-ULP bit-exact match to M=1!).
 // V8 Level 4: supports top-2 root tree branching (tree_alt_start > 0) and alt-branch rollback replay (alt_replay_cnt > 0).
 __global__ __launch_bounds__(256)
 void k_ple_conv_add_batch(const float* __restrict__ norm_c, const float* __restrict__ gated,
@@ -618,51 +619,113 @@ void k_ple_conv_add_batch(const float* __restrict__ norm_c, const float* __restr
                           int32_t tree_alt_start = 0, int32_t alt_replay_start = 0, int32_t alt_replay_cnt = 0) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   float ex = 0.0f, tl = 0.0f;
-  if (c < hc_dim) {
+  if (c < hc_dim && kern > 0) {
     const int hist = (kern - 1) * dil;  // 9
     float* st_g = conv_state + static_cast<size_t>(c) * hist;
     const float* wc = conv_w + static_cast<size_t>(c) * kern;
-    float st[16];
-    for (int j = 0; j < hist; ++j) st[j] = st_g[j];
-    float w[8];
-    for (int k = 0; k < kern; ++k) w[k] = wc[k];
 
-    auto step_m = [&](int m) {
+    auto eval_linear_m = [&](int m) {
       const size_t off = static_cast<size_t>(m) * hc_dim + c;
-      const float cur = norm_c[off];
+      const float cur = __ldg(norm_c + off);
       float acc = 0.0f;
       for (int k = 0; k < kern - 1; ++k) {
-        const int idx = hist - (kern - 1 - k) * dil;
-        acc = fmaf(w[k], st[idx], acc);
+        const int sm = m - (kern - 1 - k) * dil;
+        const float sv = (sm < 0)
+            ? st_g[hist + sm]
+            : __ldg(norm_c + static_cast<size_t>(sm) * hc_dim + c);
+        acc = fmaf(__ldg(wc + k), sv, acc);
       }
-      acc = fmaf(w[kern - 1], cur, acc);
-      for (int j = 0; j < hist - 1; ++j) st[j] = st[j + 1];
-      st[hist - 1] = cur;
-      if (res_hc != nullptr) {
-        const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
-        res_hc[off] = res_hc[off] + gated[off] + conv_act;
-      }
+      acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
+      const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
+      res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
     };
 
     if (alt_replay_cnt > 0) {
-      step_m(0);
-      for (int j = 0; j < alt_replay_cnt; ++j) step_m(alt_replay_start + j);
+      const int n_rep = 1 + alt_replay_cnt;
+      if (res_hc != nullptr) {
+        for (int t = 0; t < n_rep; ++t) {
+          const int m = (t == 0) ? 0 : (alt_replay_start + t - 1);
+          const size_t off = static_cast<size_t>(m) * hc_dim + c;
+          const float cur = __ldg(norm_c + off);
+          float acc = 0.0f;
+          for (int k = 0; k < kern - 1; ++k) {
+            const int sm_t = t - (kern - 1 - k) * dil;
+            float sv;
+            if (sm_t < 0) {
+              sv = st_g[hist + sm_t];
+            } else {
+              const int src_m = (sm_t == 0) ? 0 : (alt_replay_start + sm_t - 1);
+              sv = __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+            }
+            acc = fmaf(__ldg(wc + k), sv, acc);
+          }
+          acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
+          const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
+          res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
+        }
+      }
+      // Single ascending shift by n_rep >= 2: hist + (n_rep - hist + j) = j + n_rep > j (never aliases unread st_g).
+      for (int j = 0; j < hist; ++j) {
+        const int src_t = n_rep - hist + j;
+        if (src_t < 0) {
+          st_g[j] = st_g[hist + src_t];
+        } else {
+          const int src_m = (src_t == 0) ? 0 : (alt_replay_start + src_t - 1);
+          st_g[j] = __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+        }
+      }
     } else if (tree_alt_start > 0 && tree_alt_start < M) {
-      step_m(0);
-      float st0[16];
-      for (int j = 0; j < hist; ++j) st0[j] = st[j];
-      for (int m = tree_alt_start; m < M; ++m) step_m(m);
-      for (int j = 0; j < hist; ++j) st[j] = st0[j];
-      for (int m = 1; m < tree_alt_start; ++m) step_m(m);
+      if (res_hc != nullptr) {
+        eval_linear_m(0);
+        // Alt branch: logical sequence is [st_g..., norm_c[0], norm_c[tree_alt_start..M-1]] (state discarded after).
+        for (int m = tree_alt_start; m < M; ++m) {
+          const int log_t = 1 + (m - tree_alt_start);
+          const size_t off = static_cast<size_t>(m) * hc_dim + c;
+          const float cur = __ldg(norm_c + off);
+          float acc = 0.0f;
+          for (int k = 0; k < kern - 1; ++k) {
+            const int sm_t = log_t - (kern - 1 - k) * dil;
+            float sv;
+            if (sm_t < 0) {
+              sv = st_g[hist + sm_t];
+            } else if (sm_t == 0) {
+              sv = __ldg(norm_c + c);
+            } else {
+              sv = __ldg(norm_c + static_cast<size_t>(tree_alt_start + sm_t - 1) * hc_dim + c);
+            }
+            acc = fmaf(__ldg(wc + k), sv, acc);
+          }
+          acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
+          const float conv_act = eval_silu(is_neutr, tbl, acc, &ex, &tl);
+          res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
+        }
+        for (int m = 1; m < tree_alt_start; ++m) eval_linear_m(m);
+      }
+      // Final conv_state reflects main trunk tokens [0 .. tree_alt_start - 1] (tree_alt_start >= 1).
+      for (int j = 0; j < hist; ++j) {
+        const int src_m = tree_alt_start - hist + j;
+        st_g[j] = (src_m < 0)
+            ? st_g[hist + src_m]
+            : __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+      }
     } else {
-      for (int m = 0; m < M; ++m) step_m(m);
+      if (res_hc != nullptr) {
+        for (int m = 0; m < M; ++m) eval_linear_m(m);
+      }
+      if (M > 0) {
+        for (int j = 0; j < hist; ++j) {
+          const int src_m = M - hist + j;
+          st_g[j] = (src_m < 0)
+              ? st_g[hist + src_m]
+              : __ldg(norm_c + static_cast<size_t>(src_m) * hc_dim + c);
+        }
+      }
     }
-    for (int j = 0; j < hist; ++j) st_g[j] = st[j];
   }
   if (is_neutr && res_hc != nullptr) warp_record_telemetry(ex, tl, d_ex, d_tl, CH_PLE_SILU_CONV);
 }
 
-// V12.5 Parallel 2D PLE dilated depthwise causal conv + SMEM SiLU + residual add (0-ULP bit-exact!)
+// V12.5 Parallel 2D PLE dilated depthwise causal conv + SMEM SiLU + residual add (0-ULP bit-exact, 0 B stack!)
 // Grid: dim3((hc_dim + 255) / 256, (M + 63) / 64), Block: 256 thr, 13.8 KB SMEM -> 6.3 ms -> ~0.4 ms!
 __global__ __launch_bounds__(256)
 void k_ple_conv_add_prefill(
@@ -685,28 +748,22 @@ void k_ple_conv_add_prefill(
   }
 
   float ex = 0.0f, tl = 0.0f;
-  if (c < hc_dim) {
+  if (c < hc_dim && kern > 0) {
     const int hist = (kern - 1) * dil;
     const float* st_g = conv_state + static_cast<size_t>(c) * hist;
     const float* wc = conv_w + static_cast<size_t>(c) * kern;
-    float w[8];
-    for (int k = 0; k < kern; ++k) w[k] = __ldg(wc + k);
-    float st[16];
-    for (int j = 0; j < hist; ++j) {
-      const int sm = m0 - hist + j;
-      st[j] = (sm < 0) ? __ldg(st_g + (hist + sm)) : __ldg(norm_c + static_cast<size_t>(sm) * hc_dim + c);
-    }
     for (int m = m0; m < m1; ++m) {
       const size_t off = static_cast<size_t>(m) * hc_dim + c;
       const float cur = __ldg(norm_c + off);
       float acc = 0.0f;
       for (int k = 0; k < kern - 1; ++k) {
-        const int idx = hist - (kern - 1 - k) * dil;
-        acc = fmaf(w[k], st[idx], acc);
+        const int sm = m - (kern - 1 - k) * dil;
+        const float sv = (sm < 0)
+            ? __ldg(st_g + (hist + sm))
+            : __ldg(norm_c + static_cast<size_t>(sm) * hc_dim + c);
+        acc = fmaf(__ldg(wc + k), sv, acc);
       }
-      acc = fmaf(w[kern - 1], cur, acc);
-      for (int j = 0; j < hist - 1; ++j) st[j] = st[j + 1];
-      st[hist - 1] = cur;
+      acc = fmaf(__ldg(wc + (kern - 1)), cur, acc);
       const float conv_act = eval_fast_silu_smem(is_neutr, acc, silu_r, &s_silu, tbl, &ex, &tl);
       res_hc[off] = res_hc[off] + __ldg(gated + off) + conv_act;
     }
@@ -1278,7 +1335,7 @@ void k_ple_conv_state_save(
           w_down.qtype == GGML_Q8_P && w_up.qtype == GGML_Q8_P &&
           w_down.cols == 8192 && w_down.row_bytes == 8704 && w_down.rows == 256 &&
           w_up.cols == 256 && w_up.row_bytes == 272 && hc == 4 && H == 2048 &&
-          strata_cuda_num_sms() >= 80 &&
+          strata_qwen_effective_num_sms() >= 80 &&
           (!w_inj || w_inj->qtype == GGML_BF16 || w_inj->qtype == GGML_F32) &&
           fuse_comb->y_xn_h == reinterpret_cast<__half*>(d_xn);
       const bool can_try_v17_fc =
@@ -1808,7 +1865,7 @@ void k_ple_conv_state_save(
     const int32_t f16in_min_m = strata_no_f16in_m23() ? 4 : 2;
 #ifndef STRATA_HIP_AMD
     const bool v17_m1_enter =
-        (M == 1 && strata_hc_v17_m1_enabled() && can_v17_2k_hc && strata_cuda_num_sms() >= 80 &&
+        (M == 1 && strata_hc_v17_m1_enabled() && can_v17_2k_hc && strata_qwen_effective_num_sms() >= 80 &&
          !is_nvfp4_hc && !force_cublas_hc && !v125_hc_s8_mma &&
          all_trunk_mixed_nvfp4 && d_hc_gate != nullptr &&
          (active_fuse_comb_v17 != nullptr || !skip_rmsnorm || fp16_xn_ready));
@@ -2161,7 +2218,7 @@ void k_ple_conv_state_save(
               return !(e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N'));
             }();
             if (!strata_no_m9_hc() && !strata_no_hc_turbo() &&
-                strata_cuda_num_sms() >= 80 && M >= v17_min_m && M <= 16 && gy == 1 &&
+                strata_qwen_effective_num_sms() >= 80 && M >= v17_min_m && M <= 16 && gy == 1 &&
                 w_down.qtype == GGML_Q8_P && w_up.qtype == GGML_Q8_P &&
                 w_down.cols == 8192 && w_down.row_bytes == 8704 && w_down.rows == 256 &&
                 w_up.cols == 256 && w_up.row_bytes == 272 && hc == 4 && (H & 3) == 0 &&
@@ -2310,11 +2367,11 @@ void k_ple_conv_state_save(
           // [W8-A / M9-1A] On 48-SM GB10 (cols=8192), SK=8 yields 17*8=136 CTAs (94% SM util) for M<=8,
           // while M>=9 already saturates multi-wave occupancy at SK=4 without extra SK-reduce traffic!
           static const bool no_w8_hc_v127 = (getenv("STRATA_NO_W8_HC") && atoi(getenv("STRATA_NO_W8_HC")) != 0);
-          const bool hi_sm_sk10 = (strata_cuda_num_sms() >= 80 && (w_down.cols % 5120) == 0);
-          const bool hi_sm_sk5  = (strata_cuda_num_sms() >= 80 && (w_down.cols % 2560) == 0);
-          const bool hi_sm_sk8  = (strata_cuda_num_sms() >= 80 && (w_down.cols % 4096) == 0 &&
+          const bool hi_sm_sk10 = (strata_qwen_effective_num_sms() >= 80 && (w_down.cols % 5120) == 0);
+          const bool hi_sm_sk5  = (strata_qwen_effective_num_sms() >= 80 && (w_down.cols % 2560) == 0);
+          const bool hi_sm_sk8  = (strata_qwen_effective_num_sms() >= 80 && (w_down.cols % 4096) == 0 &&
                                    static_cast<size_t>(8) * (w_down.rows + inj_rows) <= static_cast<size_t>(w_down.cols));
-          const bool lo_sm_sk8  = (!no_w8_hc_v127 && strata_cuda_num_sms() < 80 &&
+          const bool lo_sm_sk8  = (!no_w8_hc_v127 && strata_qwen_effective_num_sms() < 80 &&
                                    (w_down.cols % 4096) == 0 &&
                                    static_cast<size_t>(8) * (w_down.rows + inj_rows) <= static_cast<size_t>(w_down.cols));
           if (hi_sm_sk10 && M <= 40) {
@@ -2413,7 +2470,7 @@ void k_ple_conv_state_save(
         // Fix #4B: Case A fast path for hc_lr=16 (SK=8 -> 160 CTAs) and hc_lr=32 (SK=4 -> 144 CTAs)
         // with fused last-CTA reduction+SiLU+y_inj and wide aligned evict-first HC_UP (0.0 KL).
         const bool fast_bf16_case_a =
-            (!strata_no_hc_fast_bf16() && strata_cuda_num_sms() >= 80 && M >= 1 && M <= 8 &&
+            (!strata_no_hc_fast_bf16() && strata_qwen_effective_num_sms() >= 80 && M >= 1 && M <= 8 &&
              (w_down.rows == 16 || w_down.rows == 32) && w_up.cols == w_down.rows &&
              w_down.cols == hc * H && (w_down.cols & 511) == 0 &&
              (reinterpret_cast<uintptr_t>(w_down.ptr) & 15u) == 0u &&
@@ -2588,7 +2645,7 @@ void k_ple_conv_state_save(
           }
         };
         static const bool no_w8_hc_bf16 = (getenv("STRATA_NO_W8_HC") && atoi(getenv("STRATA_NO_W8_HC")) != 0);
-        const bool lo_sm_sk8_bf16 = (!no_w8_hc_bf16 && !strata_no_m9_hc() && strata_cuda_num_sms() < 80 &&
+        const bool lo_sm_sk8_bf16 = (!no_w8_hc_bf16 && !strata_no_m9_hc() && strata_qwen_effective_num_sms() < 80 &&
                                      (w_down.cols % 1024) == 0 &&
                                      static_cast<size_t>(8) * (w_down.rows + inj_rows) <= static_cast<size_t>(w_down.cols));
         if (M <= 8 && lo_sm_sk8_bf16) run_hc_bf16(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, 1);
@@ -2668,7 +2725,7 @@ void k_ple_conv_state_save(
       auto run_down = [&](auto bm_tag, int32_t off, int32_t cnt) {
         constexpr int BM = decltype(bm_tag)::value;
         if (use_nvfp4_down) {
-          if (strata_cuda_num_sms() >= 80 && w_down.cols >= 4096) {
+          if (strata_qwen_effective_num_sms() >= 80 && w_down.cols >= 4096) {
             k_hc_down_inject_silu_nvfp4_f32<BM, 256><<<w_down.rows + inj_rows, 256, 0, stream>>>(
                 w_down.ptr, w_down.rows, w_down.row_bytes,
                 inj_ptr, inj_qt, inj_rows, inj_rb,
@@ -2687,7 +2744,7 @@ void k_ple_conv_state_save(
 #ifndef STRATA_HIP_AMD
           // [M9-1A] High-BW sm_121a Q8_P HC_DOWN (BM=1: 2-row register-pipelined 256-bit v8.b32 L2::evict_first +
           // 32 KiB XOR-swizzled SMEM x + PDL = 0.961 ms @ 193.3 GB/s; BM=2..3: tiled SMEM x + L2::evict_first + PDL)
-          const int32_t sms_dn = strata_cuda_num_sms();
+          const int32_t sms_dn = strata_qwen_effective_num_sms();
           const int tot_r_m9 = w_down.rows + inj_rows;
           const int g_dn_m9  = std::min(tot_r_m9, 3 * sms_dn);
           const bool inj_align_ok = (!w_inj || ((w_inj->row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(w_inj->ptr) & 15) == 0));
@@ -2783,7 +2840,7 @@ void k_ple_conv_state_save(
             }
           } else
 #endif
-          if (strata_cuda_num_sms() >= 80 && w_down.cols >= 4096) {
+          if (strata_qwen_effective_num_sms() >= 80 && w_down.cols >= 4096) {
             k_hc_down_inject_silu_q8p_f32<BM, 256><<<w_down.rows + inj_rows, 256, 0, stream>>>(
                 w_down.ptr, w_down.rows, w_down.row_bytes,
                 inj_ptr, inj_qt, inj_rows, inj_rb,
@@ -2809,7 +2866,7 @@ void k_ple_conv_state_save(
           // [LANE-B] Planar-BF16 P5 dispatch for M=1..8 fused hc_down+inject+SiLU
 #ifndef STRATA_HIP_AMD
           const bool fast_bf16_dn =
-              (!strata_no_hc_fast_bf16() && strata_cuda_num_sms() >= 80 &&
+              (!strata_no_hc_fast_bf16() && strata_qwen_effective_num_sms() >= 80 &&
                (w_down.rows == 16 || w_down.rows == 32) &&
                w_down.cols == hc * H && (w_down.cols & 511) == 0 &&
                (reinterpret_cast<uintptr_t>(w_down.ptr) & 15u) == 0u &&
@@ -2890,7 +2947,7 @@ void k_ple_conv_state_save(
     if (w_up.qtype == GGML_Q8_P && w_up.cols <= 512 && (w_up.cols % 32 == 0) && hc <= 4) {  // [W6-C]
       const bool use_cp2 = ((H & 7) == 0 && hc == 4 && w_up.cols <= 320 && w_up.row_bytes <= 384 &&
                             (w_up.row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(w_up.ptr) & 15) == 0);
-      const int32_t sms = strata_cuda_num_sms();
+      const int32_t sms = strata_qwen_effective_num_sms();
       const int blocks_x = use_cp2 ? std::min(H / 8, 4 * sms) : ((H + 15) / 16);
       auto run_up_q8 = [&](auto bm_tag, int32_t off, int32_t cnt) {
         constexpr int BM = decltype(bm_tag)::value;
@@ -3020,7 +3077,7 @@ void k_ple_conv_state_save(
       const int blocks_x = (H + 7) / 8;
 #ifndef STRATA_HIP_AMD
       const bool fast_bf16_up =
-          (!strata_no_hc_fast_bf16() && strata_cuda_num_sms() >= 80 &&
+          (!strata_no_hc_fast_bf16() && strata_qwen_effective_num_sms() >= 80 &&
            (w_up.cols == 16 || w_up.cols == 32) &&
            (w_up.p5_bf16_active != 0u || w_up.row_bytes == w_up.cols * 2) &&
            ((reinterpret_cast<uintptr_t>(w_up.ptr) &
@@ -3216,9 +3273,17 @@ void k_ple_conv_state_save(
 #endif
     strata_ws_rank_slot() = ep_rank;
     if (M > 16) l2_pin.pin_default(stream);  // [M9-1A] Prefill / large batch resets single-slot GDN L2 pin (graph-capture safe)
-    const int32_t eff_loop_T = (!loop_pack.loaded)
+    // [NEW-P0-2] Never silently upgrade eff_loop_T behind callers' backs when loop_T_override == 0;
+    // callers resolve Hyper-Loop T explicitly via resolve_single_loop_passes() / select_hyperloop_batch_passes(),
+    // ensure scratch_cap_m >= M, and pass loop_T_override explicitly. Enforce a hard defensive clamp here!
+    int32_t eff_loop_T = (!loop_pack.loaded)
         ? 1
-        : loop_pack.clamp_passes((loop_T_override > 0) ? loop_T_override : (batch_seqs ? 1 : cur_single_loop_passes));
+        : ((loop_T_override > 0)
+               ? loop_pack.clamp_passes(loop_T_override)
+               : (batch_seqs ? 1 : loop_pack.clamp_passes(cur_single_loop_passes)));
+    if (eff_loop_T >= 2 && M > loop_pack.scratch_cap_m) {
+      eff_loop_T = 1;
+    }
     const int H = cfg.hidden, hc = cfg.hc_count, hc_dim = hc * H;
     const int Hk = cfg.gdn_key_heads, Hv = cfg.gdn_value_heads;
     const int dk = cfg.gdn_key_dim, dv = cfg.gdn_value_dim;
@@ -3424,6 +3489,7 @@ void k_ple_conv_state_save(
       bool run_mixer_before;
       bool force_no_fuse_next;
       bool is_final_core_pass;
+      bool use_anchored_reentry = false;  // [NEW-P1-3(b)] True ONLY on contracted U-Loop spans!
     };
     static constexpr int32_t kMaxLoopSchedSteps = 256;
     LoopStep loop_sched[kMaxLoopSchedSteps]{};
@@ -3610,11 +3676,24 @@ void k_ple_conv_state_save(
         const bool is_end = (il0 == cs - 1);
         push_loop_step(LoopStep{il0, 0, is_end, false, false, false, false, false, is_end, true});
       }
+      const int32_t lp_n_state_slots = loop_pack.num_state_slots();
+      // [P0-B2 + P1-1 + P1-B6] Contracted U-Loop intermediate spans are gated strictly on BOTH
+      // hole-free KV/GDN banks (no unwritten [cs..span_start) holes or ep=1 desync) AND
+      // manifold-aligned U-Loop activation (`STRATA_HYPERLOOP=1 && STRATA_HYPERLOOP_ULOOP=1`).
+      const bool uloop_manifold_aligned = (hyperloop_cfg.enabled && hyperloop_cfg.uloop_enabled && loop_pack.loaded);
+      const strata::hyperloop::ULoopSafetyCaps uloop_caps{
+          /*kv_gdn_hole_free_bank=*/(lp_n_state_slots == 0),
+          /*anchor_manifold_aligned=*/uloop_manifold_aligned};
       for (int32_t p = 0; p < eff_loop_T; ++p) {
         const bool is_last_p = (p == eff_loop_T - 1);
-        for (int32_t il0 = cs; il0 < ce; ++il0) {
-          const bool is_first_c = (il0 == cs);
-          const bool is_last_c  = (il0 == ce - 1);
+        const auto u_span = strata::hyperloop::build_uloop_span(
+            p, eff_loop_T, cs, ce, hyperloop_cfg.enabled && hyperloop_cfg.uloop_enabled,
+            lp_n_state_slots, uloop_caps);
+        const int32_t span_beg = u_span.span_start;
+        const int32_t span_end = ce;  // Hard invariant: span_end == core_end ALWAYS (preserves save_sprev/LoopCD)
+        for (int32_t il0 = span_beg; il0 < span_end; ++il0) {
+          const bool is_first_c = (il0 == span_beg);
+          const bool is_last_c  = (il0 == span_end - 1);
           const bool next_is_mix = (p >= 1 && !is_last_c && loop_pack.has_mixer(il0 + 1));
           const bool no_fuse = is_last_c || next_is_mix;
           push_loop_step(LoopStep{
@@ -3627,6 +3706,7 @@ void k_ple_conv_state_save(
               (p >= 1 && loop_pack.has_mixer(il0)),
               no_fuse,
               is_last_p,
+              (p >= 1 && is_first_c && u_span.contracted),
           });
         }
       }
@@ -3852,7 +3932,23 @@ void k_ple_conv_state_save(
         if (loop_pass >= 2 && loop_vel_tau_env > 0.0f && M <= 256) {
           loop_pack.compute_residual_vel(M, stream);
         }
-        loop_pack.run_workspace_entry(eff_loop_T, loop_pass, M, cfg.rms_eps, d_res_hc, cublas, stream);
+        // [P1-1 + NEW-P1-3(b)] Live U-Loop Anchored Re-Entry (arXiv:2612.41726 Eq. 5-6) ONLY on
+        // genuinely contracted U-Loop spans (lstep.use_anchored_reentry == true); full uncontracted
+        // core passes preserve trained loop_pack.run_workspace_entry(...)!
+        if (res_is_bf16 && d_res_hc_bf16 != nullptr) {
+          const int64_t n_res = static_cast<int64_t>(M) * hc_dim;
+          k_bf16_to_f32_vec<<<((n_res >> 2) + 255) / 256, 256, 0, stream>>>(d_res_hc_bf16, d_res_hc, n_res);
+          res_is_bf16 = false;
+        }
+        if (lstep.use_anchored_reentry && hyperloop_cfg.enabled && hyperloop_cfg.uloop_enabled &&
+            loop_pack.d_anchor != nullptr && eff_loop_T >= 2 && loop_pass >= 1) {
+          const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(hc_dim);
+          const float eta = 1.0f / static_cast<float>(eff_loop_T);
+          strata::hyperloop::k_hyperloop_anchored_reentry<<<static_cast<uint32_t>((n_elems + 255u) / 256u), 256, 0, stream>>>(
+              loop_pack.d_anchor, d_res_hc, n_elems, eta);
+        } else {
+          loop_pack.run_workspace_entry(eff_loop_T, loop_pass, M, cfg.rms_eps, d_res_hc, cublas, stream);
+        }
         res_is_bf16 = false;
         invalidate_next_attn_caches();
       }
@@ -4390,7 +4486,7 @@ void k_ple_conv_state_save(
             fuse_next_inj || want_next_e4m3_xn || res_is_bf16 ||
             (!next_fp16_only && !m1_v17_fc2) || next_fp8_only || bf16_next != nullptr ||
             use_prefill_hc || (!allow_batch_f16in && !m1_v17_fc2) || v125_hc_s8_mma || !all_trunk_mixed_nvfp4 ||
-            H != 2048 || hc != 4 || M < m_min || M > 16 || strata_cuda_num_sms() < 80 ||
+            H != 2048 || hc != 4 || M < m_min || M > 16 || strata_qwen_effective_num_sms() < 80 ||
             cublas == nullptr || d_fp16_w == nullptr || d_fp16_x == nullptr || d_hc_gate == nullptr ||
             d_hc_down_tmp == nullptr || d_hc_down_cnt == nullptr ||
             d_res_hc == nullptr || cur_inj == nullptr || d_xn == nullptr ||
@@ -4858,6 +4954,92 @@ void k_ple_conv_state_save(
       if (lstep.save_anchor_after) {
         flush_pending_next_comb();
         loop_pack.save_anchor(d_res_hc, res_is_bf16 ? d_res_hc_bf16 : nullptr, M, stream);
+      }
+      // [P1-1 + NEW-P1-3(a),(c)] Legacy mid-loop velocity early-exit gate (opt-in STRATA_HYPERLOOP=1):
+      // Strictly gated to non-prefill, non-trained-horizon passes (eff_loop_T > trained_max_passes && loop_pass >= 1)
+      // so trained horizons ({1, base_T}) are governed solely by pre-step Bellman selection with zero stale d_s_prev
+      // reads on loop_pass==0 and zero early prefill halts; also enforces P0-B1 hole-free floor & DFlash2 protection.
+      if (lc_mode == 0 && hyperloop_cfg.enabled && loop_pack.loaded && !cd_active && loop_half_mode == 0 &&
+          !(df2.loaded && df2.enabled) &&
+          !is_any_batch_prefill && lm_mode != 1 && lm_mode != 2 &&
+          eff_loop_T > loop_pack.trained_max_passes && loop_pass >= 1 && loop_pass < eff_loop_T - 1 &&
+          il == loop_pack.core_end - 1 && loop_pack.d_s_prev != nullptr && loop_pack.d_tok_vel != nullptr &&
+          M > 0 && M <= 256) {
+        const int32_t hl_min_hf_T = strata::hyperloop::hole_free_min_loop_passes(
+            eff_loop_T, loop_pack.num_state_slots(), /*has_bank_clone=*/false);
+        cudaStreamCaptureStatus hl_cap = cudaStreamCaptureStatusNone;
+        const bool hl_capturing = (stream != nullptr &&
+                                   cudaStreamIsCapturing(stream, &hl_cap) == cudaSuccess &&
+                                   hl_cap != cudaStreamCaptureStatusNone);
+        if (!hl_capturing && (loop_pass + 1 >= hl_min_hf_T)) {
+          flush_pending_next_comb();
+          k_loop_residual_velocity_res<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+              d_res_hc, res_is_bf16 ? d_res_hc_bf16 : nullptr, loop_pack.d_s_prev, hc_dim, loop_pack.d_tok_vel);
+          float h_vel_hl[256]{};
+          float h_p1_hl[256]{};
+          if (batch_seqs) {
+            float mean_batch_p1 = 0.5f;
+            if (!slot_last_top1_prob.empty() && h_b_slot_ids_pinned != nullptr && B_seqs > 0) {
+              double sum_p1 = 0.0;
+              int32_t cnt_p1 = 0;
+              for (int32_t bi = 0; bi < B_seqs; ++bi) {
+                const int32_t sid_b = (h_bp_slot_ids != nullptr) ? h_bp_slot_ids[bi] : h_b_slot_ids_pinned[bi];
+                if (sid_b >= 0 && static_cast<size_t>(sid_b) < slot_last_top1_prob.size()) {
+                  sum_p1 += static_cast<double>(slot_last_top1_prob[static_cast<size_t>(sid_b)]);
+                  ++cnt_p1;
+                }
+              }
+              if (cnt_p1 > 0) mean_batch_p1 = static_cast<float>(sum_p1 / static_cast<double>(cnt_p1));
+            }
+            for (int32_t m_i = 0; m_i < M; ++m_i) h_p1_hl[m_i] = mean_batch_p1;
+            if (h_bp_slot_ids != nullptr && h_bp_tok_off != nullptr && !slot_last_top1_prob.empty()) {
+              for (int32_t bi = 0; bi < B_seqs; ++bi) {
+                const int32_t sid_b = h_bp_slot_ids[bi];
+                const float p_b = (sid_b >= 0 && static_cast<size_t>(sid_b) < slot_last_top1_prob.size())
+                    ? slot_last_top1_prob[static_cast<size_t>(sid_b)] : mean_batch_p1;
+                const int32_t t0 = std::max<int32_t>(0, h_bp_tok_off[bi]);
+                const int32_t t1 = std::min<int32_t>(M, h_bp_tok_off[bi + 1]);
+                for (int32_t m_i = t0; m_i < t1; ++m_i) h_p1_hl[m_i] = p_b;
+              }
+            } else if (!use_ragged && seqs_S > 0 && h_b_slot_ids_pinned != nullptr && !slot_last_top1_prob.empty()) {
+              for (int32_t m_i = 0; m_i < M; ++m_i) {
+                const int32_t bi = m_i / seqs_S;
+                if (bi >= 0 && bi < B_seqs) {
+                  const int32_t sid_b = h_b_slot_ids_pinned[bi];
+                  if (sid_b >= 0 && static_cast<size_t>(sid_b) < slot_last_top1_prob.size()) {
+                    h_p1_hl[m_i] = slot_last_top1_prob[static_cast<size_t>(sid_b)];
+                  }
+                }
+              }
+            }
+          } else {
+            for (int32_t m_i = 0; m_i < M; ++m_i) h_p1_hl[m_i] = single_last_top1_prob;
+          }
+          if (cudaMemcpyAsync(h_vel_hl, loop_pack.d_tok_vel, static_cast<size_t>(M) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+              cudaStreamSynchronize(stream) == cudaSuccess) {
+            const bool hl_keep_going = (M == 1)
+                ? strata::hyperloop::should_continue_loop_pass(
+                      loop_pass, eff_loop_T, h_vel_hl[0], h_p1_hl[0], hyperloop_cfg, hl_min_hf_T)
+                : strata::hyperloop::should_continue_loop_pass_batch(
+                      loop_pass, eff_loop_T, h_vel_hl, h_p1_hl, M, hyperloop_cfg, hl_min_hf_T);
+            if (!hl_keep_going) {
+              loop_pack.apply_loop_cd(
+                  d_res_hc, res_is_bf16 ? d_res_hc_bf16 : nullptr, M, loop_pass + 1, cfg.rms_eps,
+                  batch_seqs ? nullptr : d_single_loop_cd_omega,
+                  batch_seqs ? d_b_loop_cd_omega : nullptr,
+                  batch_seqs ? d_b_slot_ids : nullptr,
+                  batch_seqs ? r_tok_bi : nullptr,
+                  seqs_S, stream);
+              invalidate_next_attn_caches();
+              while (step_i + 1 < loop_n_steps && loop_sched[step_i + 1].pass > loop_pass) {
+                ++step_i;
+              }
+              prof_mark(p_comb);
+              continue;
+            }
+          }
+        }
       }
       // [Wave 16-C + Weitzman Pandora's Box] Adaptive velocity early-exit gate (default WZ-Hyb0.5-ExpDP min_T=3):
       // Evaluates delta_p = ||s_p - s_{p-1}|| / (||s_{p-1}|| + 1e-6) at end of Core pass p >= 2 BEFORE overwriting d_s_prev;

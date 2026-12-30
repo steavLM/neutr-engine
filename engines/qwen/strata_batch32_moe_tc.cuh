@@ -825,43 +825,18 @@ void k_b32_moe_gu_p6_tc(
   const int32_t tot_tiles = (n_slabs > 0) ? (s_u_act * n_slabs) : 0;
   const bool ef_on  = (moe_ef & 1u) != 0u;
   const bool ef_fix = (moe_ef & 2u) == 0u;
-  const uint64_t ef_pol = ef_on ? strata_l2_evict_first_policy() : 0ULL;
 
   const int tid    = threadIdx.x;
   const int wid    = tid >> 5;
   const int lane   = tid & 31;
-  const int grp    = lane >> 2;  // 0..7
-  const int t4     = lane & 3;   // 0..3
   const int t128   = tid & 127;
   const bool is_u  = (tid >= 128);
-  const int wm4    = wid & 3;    // 0..3 (warps 0..3 = Gate 64 rows, warps 4..7 = Up 64 rows!)
 
-  const int ra0    = wm4 * 16 + grp;
-  const int ra8    = ra0 + 8;
-
-  const int nb16   = hidden >> 4;
-  const int nb64   = hidden >> 6;
-  const int cols4  = hidden >> 2;
-  const int cols8  = hidden >> 3;
   const int q_rb   = hidden >> 1;
   const int s6_rb  = nvfp4_p6_s6_row_bytes(hidden);
   const int p6_rb  = q_rb + s6_rb;
-  const int q_u4_h  = (4 * q_rb) >> 4;
-  const int s6_u4_h = (4 * s6_rb) >> 4;
-  const int n_k_tiles = (nb16 + 31) >> 5;
+  const int n_k_tiles = ((hidden >> 4) + 31) >> 5;
 
-  // MMA cooperative loader coordinates (threads 0..127 -> Gate, 128..255 -> Up!)
-  const int l_row16 = t128 >> 3;   // 0..15 (4 passes -> 64 rows!)
-  const int l_col8  = t128 & 7;    // 0..7  (8 x uint4 = 128B full cache line!)
-  const int sc_row  = t128 >> 1;   // 0..63 (all 64 Gate + 64 Up rows in 1 simultaneous pass!)
-  const int sc_col  = t128 & 1;    // 0..1
-  const int b_ti16  = tid >> 4;    // 0..15 (16 tokens/pass for x_h uint4!)
-  const int b_tj16  = tid & 15;    // 0..15 (16 x uint4 = 128 halfs)
-  const int b_ti8   = tid >> 5;    // 0..7  (8 tokens/pass for x_f32 float4)
-  const int b_tj8   = tid & 31;    // 0..31 (32 x float4 = 128 floats)
-
-  const float4* const x4 = reinterpret_cast<const float4*>(x_f32);
-  const uint4*  const x8 = reinterpret_cast<const uint4*>(x_h);
   const bool cold_fits = (p6_rb <= MAX_COLD_RB && n_k_tiles <= MAX_COLD_KT && ((inter & 3) == 0));
   const bool cold1_fits = (pers_cold1 != 0u &&
                            p6_rb <= kB32Qwen4GuP6Rb && n_k_tiles <= kB32Qwen4MaxColdKt &&
@@ -893,7 +868,26 @@ void k_b32_moe_gu_p6_tc(
     if (cnt >= tc_min_cnt || !cold_fits) {
       // =======================================================================
       // HOT PATH: Split-Gate/Up Blackwell FP16 Tensor Core MMA (K=256 = 128B/row!)
+      // Keep MMA coordinate/pointer live ranges local to avoid sm_86/sm_89 spills.
       // =======================================================================
+      const int grp     = lane >> 2;
+      const int t4      = lane & 3;
+      const int wm4     = wid & 3;
+      const int ra0     = wm4 * 16 + grp;
+      const int ra8     = ra0 + 8;
+      const int nb64    = hidden >> 6;
+      const int cols4   = hidden >> 2;
+      const int cols8   = hidden >> 3;
+      const int l_row16 = t128 >> 3;
+      const int l_col8  = t128 & 7;
+      const int sc_row  = t128 >> 1;
+      const int sc_col  = t128 & 1;
+      const int b_ti16  = tid >> 4;
+      const int b_tj16  = tid & 15;
+      const int b_ti8   = tid >> 5;
+      const int b_tj8   = tid & 31;
+      const float4* const x4 = reinterpret_cast<const float4*>(x_f32);
+      const uint4*  const x8 = reinterpret_cast<const uint4*>(x_h);
       const uint8_t* const my_exp = is_u ? u_exp : g_exp;
       const uint32_t my_bo4 = static_cast<uint32_t>(is_u ? p6_ubo : p6_gbo) * 0x01010101u;
       const int r0 = r_cta + ra0;
@@ -901,11 +895,11 @@ void k_b32_moe_gu_p6_tc(
       const int sc_rg = min(r_cta + sc_row, inter - 1);
       const uint8_t* const my_sc_rp = my_exp + static_cast<size_t>(inter) * q_rb + static_cast<size_t>(sc_rg) * s6_rb;
 
-      auto prefetch_gu = [&](int stage, int k0, uint64_t cur_ef) {
+      auto prefetch_gu = [&](int stage, int k0, bool use_ef) {
         const int n_sub = (k0 + 4 <= nb64) ? 4 : (nb64 - k0);
         // On EVEN 128B halves of a 256B L2 burst (k0 & 4 == 0), keep L2::256B warm for the odd half!
         // On ODD  128B halves (k0 & 4 != 0), evict the completed 256B line only on the final token pass!
-        const uint64_t pol = ((k0 & 4) != 0) ? cur_ef : 0ULL;
+        const uint64_t pol = (use_ef && ((k0 & 4) != 0)) ? strata_l2_evict_first_policy() : 0ULL;
         if (l_col8 < (n_sub << 1)) {
           #pragma unroll
           for (int p = 0; p < 4; ++p) {
@@ -919,14 +913,14 @@ void k_b32_moe_gu_p6_tc(
         cp_async_commit_v9();
       };
 
-      auto run_mma_tiles = [&](auto nt_tag, int rem, uint64_t cur_ef) {
+      auto run_mma_tiles = [&](auto nt_tag, int rem, bool use_ef) {
         constexpr int NT = decltype(nt_tag)::value;  // 1 (<=8), 2 (<=16), 3 (<=24), 4 (<=32)
         constexpr int M_TILE = NT * 8;
         float fa[NT * 4];  // Warps 0..3 hold Gate, Warps 4..7 hold Up (HALF registers!)
         #pragma unroll
         for (int i = 0; i < NT * 4; ++i) fa[i] = 0.0f;
 
-        if (nb64 > 0) prefetch_gu(0, 0, cur_ef);
+        if (nb64 > 0) prefetch_gu(0, 0, use_ef);
 
         if constexpr (NT == 1) {
           // Double-buffered s_b2[2][8][264] (8,448 B <= 8,704 B) fuses kh=0..1 into K=256 (barriers 23 -> 11 for H=2048).
@@ -985,7 +979,7 @@ void k_b32_moe_gu_p6_tc(
             }
             cp_async_wait_v9<0>();
             __syncthreads();
-            if (k0 + 4 < nb64) prefetch_gu(next, k0 + 4, cur_ef);
+            if (k0 + 4 < nb64) prefetch_gu(next, k0 + 4, use_ef);
 
             const int n_pairs = n_sub << 1;
             const int sc_a_base = (((k0 & 7) >> 2) ^ ((grp >> 2) & 1)) << 4;
@@ -993,7 +987,11 @@ void k_b32_moe_gu_p6_tc(
             const uint8_t (*s_as_cur)[32]  = is_u ? smem.mma.s_as_u          : smem.mma.s_as_g;
             const int tok_b = grp;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#else
             #pragma unroll
+#endif
             for (int p = 0; p < 8; ++p) {
               if (p >= n_pairs) break;
               const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&s_as_cur[ra0][sc_a_base + (p << 1)]);
@@ -1107,7 +1105,7 @@ void k_b32_moe_gu_p6_tc(
             if (kh == 0) {
               cp_async_wait_v9<0>();
               __syncthreads();
-              if (k0 + 4 < nb64) prefetch_gu(next, k0 + 4, cur_ef);  // overlaps BOTH kh=0 & kh=1!
+              if (k0 + 4 < nb64) prefetch_gu(next, k0 + 4, use_ef);  // overlaps BOTH kh=0 & kh=1!
             } else {
               __syncthreads();
             }
@@ -1119,7 +1117,11 @@ void k_b32_moe_gu_p6_tc(
             const uint2 sc0 = *reinterpret_cast<const uint2*>(&s_as_cur[ra0][sc_a_base]);
             const uint2 sc8 = *reinterpret_cast<const uint2*>(&s_as_cur[ra8][sc_a_base]);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#else
             #pragma unroll
+#endif
             for (int p = 0; p < 4; ++p) {
               if (p >= n_pairs) break;
               const uint16_t sc0_p = (p < 2) ? static_cast<uint16_t>((sc0.x >> (p << 4)) & 0xFFFFu)
@@ -1223,7 +1225,7 @@ void k_b32_moe_gu_p6_tc(
 
       for (int base = 0; base < cnt; base += 32) {
         const int rem = min(32, cnt - base);
-        const uint64_t cur_ef = (ef_fix && (base + 32 < cnt)) ? 0ULL : ef_pol;
+        const bool cur_ef = ef_on && !(ef_fix && (base + 32 < cnt));
         if (tid < 32) {
           const int idx = (tid < rem) ? (base + tid) : base;
           const int ev = sorted_entry[off + idx];
@@ -1243,6 +1245,9 @@ void k_b32_moe_gu_p6_tc(
       // =======================================================================
       const int n_rt = min(8, (inter - r_cta) >> 3);
       if (n_rt <= 0) continue;
+      const int nb16    = hidden >> 4;
+      const int cols4   = hidden >> 2;
+      const int cols8   = hidden >> 3;
       const int q_u4_8  = (8 * q_rb) >> 4;
       const int s6_u4_8 = (8 * s6_rb) >> 4;
       const uint8_t* const exp_p = is_u ? u_exp : g_exp;
@@ -1257,7 +1262,8 @@ void k_b32_moe_gu_p6_tc(
         const int row0 = r_cta + (it << 3);
         const uint8_t* const q_src  = exp_p + static_cast<size_t>(row0) * q_rb;
         const uint8_t* const s6_src = exp_p + static_cast<size_t>(inter) * q_rb + static_cast<size_t>(row0) * s6_rb;
-        for (int i = t128; i < q_u4_8;  i += 128) cp_async_cg_16_moe_ef(dst + (i << 4), q_src + (i << 4), ef_pol);
+        const uint64_t q_pol = ef_on ? strata_l2_evict_first_policy() : 0ULL;
+        for (int i = t128; i < q_u4_8;  i += 128) cp_async_cg_16_moe_ef(dst + (i << 4), q_src + (i << 4), q_pol);
         for (int i = t128; i < s6_u4_8; i += 128) cp_async_cg_16_moe_ef(dst + (8 * q_rb) + (i << 4), s6_src + (i << 4), 0ULL);
         cp_async_commit_v9();
       };
@@ -1267,7 +1273,7 @@ void k_b32_moe_gu_p6_tc(
 #endif
 
       if (x_h != nullptr) {
-        const uint4* xrow = x8 + static_cast<size_t>(tm0) * cols8;
+        const uint4* xrow = reinterpret_cast<const uint4*>(x_h) + static_cast<size_t>(tm0) * cols8;
         for (int j = tid; j < cols8; j += 256) {
           const int blk16 = j >> 1;
           const int t_idx = blk16 >> 5;
@@ -1280,7 +1286,7 @@ void k_b32_moe_gu_p6_tc(
           smem.cold1.s_xh2[t_idx][sp + 3][sl] = *reinterpret_cast<const __half2*>(&xv.w);
         }
       } else {
-        const float4* xrow = x4 + static_cast<size_t>(tm0) * cols4;
+        const float4* xrow = reinterpret_cast<const float4*>(x_f32) + static_cast<size_t>(tm0) * cols4;
         for (int j = tid; j < cols4; j += 256) {
           const int blk16 = j >> 2;
           const int t_idx = blk16 >> 5;
@@ -1324,7 +1330,11 @@ void k_b32_moe_gu_p6_tc(
         const uint32_t* const s32_1 = reinterpret_cast<const uint32_t*>(half_p + 8 * q_rb + (w4 + 4) * s6_rb);
 
         float acc0 = 0.0f, acc1 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+        #pragma unroll 1
+#else
         #pragma unroll
+#endif
         for (int t = 0; t < kB32Qwen4MaxColdKt; ++t) {
           if (t >= n_k_tiles) break;
           const int k_blk = (t << 5) + lane;
@@ -1391,28 +1401,35 @@ void k_b32_moe_gu_p6_tc(
       // =======================================================================
       const int n_rt = min(16, (inter - r_cta) >> 2);
       if (n_rt <= 0) continue;
+      const int nb16    = hidden >> 4;
+      const int cols4   = hidden >> 2;
+      const int cols8   = hidden >> 3;
+      const int q_u4_h  = (4 * q_rb) >> 4;
+      const int s6_u4_h = (4 * s6_rb) >> 4;
       const uint8_t* const exp_p = is_u ? u_exp : g_exp;
       const float   w_s2 = (wid >= 4) ? p6_us2 : p6_gs2;
       const uint8_t w_bo = (wid >= 4) ? p6_ubo : p6_gbo;
 
-      auto issue_cold_tile = [&](int it, int st, uint64_t c_ef) {
+      auto issue_cold_tile = [&](int it, int st, bool use_ef) {
         uint8_t* const dst = smem.cold.s_gu[st] + (is_u ? (4 * p6_rb) : 0);
         const int row0 = r_cta + (it << 2);
         const uint8_t* const q_src  = exp_p + static_cast<size_t>(row0) * q_rb;
         const uint8_t* const s6_src = exp_p + static_cast<size_t>(inter) * q_rb + static_cast<size_t>(row0) * s6_rb;
-        for (int i = t128; i < q_u4_h; i += 128)  cp_async_cg_16_moe_ef(dst + (i << 4), q_src + (i << 4), c_ef);
+        const uint64_t q_pol = use_ef ? strata_l2_evict_first_policy() : 0ULL;
+        for (int i = t128; i < q_u4_h; i += 128)  cp_async_cg_16_moe_ef(dst + (i << 4), q_src + (i << 4), q_pol);
         // Keep tiny 384B s6 tile cache-resident (0ULL) so tile it doesn't evict tile it+1's shared 256B boundary line.
         for (int i = t128; i < s6_u4_h; i += 128) cp_async_cg_16_moe_ef(dst + (4 * q_rb) + (i << 4), s6_src + (i << 4), 0ULL);
         cp_async_commit_v9();
       };
 
-      auto run_cold_chunk = [&](auto bm_tag, int rem, uint64_t c_ef) {
+      auto run_cold_chunk = [&](auto bm_tag, int rem, bool use_ef) {
         constexpr int BM = decltype(bm_tag)::value;
-        issue_cold_tile(0, 0, c_ef);
+        issue_cold_tile(0, 0, use_ef);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        if (n_rt > 1) issue_cold_tile(1, 1, c_ef);
+        if (n_rt > 1) issue_cold_tile(1, 1, use_ef);
 #endif
         if (x_h != nullptr) {
+          const uint4* const x8 = reinterpret_cast<const uint4*>(x_h);
           #pragma unroll
           for (int m = 0; m < BM; ++m) {
             const uint4* xrow = x8 + static_cast<size_t>(s_tm[m]) * cols8;
@@ -1429,6 +1446,7 @@ void k_b32_moe_gu_p6_tc(
             }
           }
         } else {
+          const float4* const x4 = reinterpret_cast<const float4*>(x_f32);
           #pragma unroll
           for (int m = 0; m < BM; ++m) {
             const float4* xrow = x4 + static_cast<size_t>(s_tm[m]) * cols4;
@@ -1459,7 +1477,7 @@ void k_b32_moe_gu_p6_tc(
           // 1 __syncthreads() per row tile (n_rt+1 total vs 2*n_rt) via double-buffered s_gate[2] + s_up[2].
           cp_async_wait_v9<0>();
           __syncthreads();
-          if (it + 1 < n_rt) issue_cold_tile(it + 1, st ^ 1, c_ef);
+          if (it + 1 < n_rt) issue_cold_tile(it + 1, st ^ 1, use_ef);
 #endif
           if (it > 0 && lane == 0 && wid < 4) {
             const int prev_st = st ^ 1;
@@ -1482,7 +1500,11 @@ void k_b32_moe_gu_p6_tc(
           #pragma unroll
           for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+          #pragma unroll 1
+#else
           #pragma unroll
+#endif
           for (int t = 0; t < MAX_COLD_KT; ++t) {
             if (t >= n_k_tiles) break;
             const int k_blk = (t << 5) + lane;
@@ -1525,7 +1547,7 @@ void k_b32_moe_gu_p6_tc(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
           if (it + 2 < n_rt) {
             __syncthreads();
-            issue_cold_tile(it + 2, st, c_ef);
+            issue_cold_tile(it + 2, st, use_ef);
           }
 #endif
           st ^= 1;
@@ -1546,7 +1568,7 @@ void k_b32_moe_gu_p6_tc(
 
       for (int base = 0; base < cnt; base += 3) {
         const int rem = min(3, cnt - base);
-        const uint64_t c_ef = (ef_fix && (base + 3 < cnt)) ? 0ULL : ef_pol;
+        const bool c_ef = ef_on && !(ef_fix && (base + 3 < cnt));
         if (tid < 3) {
           const int idx = (tid < rem) ? (base + tid) : base;
           const int ev = sorted_entry[off + idx];
@@ -1577,7 +1599,7 @@ void k_b32_moe_gu_p6_tc(
 //     loading `act_f32` ONCE for all 256 rows!
 // =============================================================================
 template <int MAX_COLD_T3 = 2, bool ALLOW_COLD1 = false>
-__global__ __launch_bounds__(256, 3)
+__global__ __launch_bounds__(256, 2)
 void k_b32_moe_down_p6_tc(
     const uint8_t* __restrict__ down_base, int64_t down_exp_bytes,
     const int32_t* __restrict__ d_n_unique,
@@ -1641,16 +1663,12 @@ void k_b32_moe_down_p6_tc(
   const int32_t tot_tiles = (n_slabs > 0) ? (s_u_act * n_slabs) : 0;
 
   const int tid    = threadIdx.x;
-  const int wid    = tid >> 5;
-  const int lane   = tid & 31;
   const int q_rb   = inter >> 1;
   const int s6_rb  = nvfp4_p6_s6_row_bytes(inter);
 
   const bool ef_on  = (moe_ef & 1u) != 0u;
   const bool ef_fix = (moe_ef & 2u) == 0u;
   const uint64_t ef_pol = ef_on ? strata_l2_evict_first_policy() : 0ULL;
-  const float4* const x4 = reinterpret_cast<const float4*>(act_f32);
-  const uint4*  const xh8 = reinterpret_cast<const uint4*>(act_h);
   const bool cold_fits = ((q_rb + s6_rb) <= MAX_COLD_W_RB && (inter >> 4) <= (MAX_COLD_T3 * 16) && ((hidden & 15) == 0));
   const bool cold1_fits = ALLOW_COLD1 &&
                           ((q_rb + s6_rb) <= COLD1_W_RB && (inter >> 4) <= (COLD1_T3 * 16) && ((hidden & 31) == 0));
@@ -1693,6 +1711,8 @@ void k_b32_moe_down_p6_tc(
       // HOT PATH: 2 x 128-Row Blackwell FP16 Tensor Core MMA + Coalesced Epilogue
       // Keep tid/scale/policy live ranges local to cut peak registers under reg=80.
       // =======================================================================
+      const int wid    = tid >> 5;
+      const int lane   = tid & 31;
       const int grp    = lane >> 2;
       const int t4     = lane & 3;
       const int ra0    = wid * 16 + grp;
@@ -1706,6 +1726,8 @@ void k_b32_moe_down_p6_tc(
       const int sc_col = tid & 1;    // 0..1
       const int b_ti8  = tid >> 5;   // 0..7
       const int b_tj8  = tid & 31;   // 0..31
+      const float4* const x4  = reinterpret_cast<const float4*>(act_f32);
+      const uint4*  const xh8 = reinterpret_cast<const uint4*>(act_h);
 
       auto run_sub_slab = [&](auto nt_tag, int r_cta, int rem, bool load_sb_full, uint64_t cur_ef) {
         constexpr int NT = decltype(nt_tag)::value;
@@ -1910,7 +1932,11 @@ void k_b32_moe_down_p6_tc(
               }
             }
           } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#else
             #pragma unroll
+#endif
             for (int p = 0; p < 4; ++p) {
               if (p >= n_pairs) break;
               const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&smem.mma.s_as[ra0][sc_a_base + (p << 1)]);
@@ -2067,7 +2093,6 @@ void k_b32_moe_down_p6_tc(
       const int hw     = tid >> 4;
       const int lane16 = tid & 15;
       const int nb16   = inter >> 4;
-      const int cols4  = inter >> 2;
       const int n_rt   = min(8, (hidden - r_base) >> 5);
       if (n_rt <= 0) continue;
 
@@ -2092,6 +2117,7 @@ void k_b32_moe_down_p6_tc(
 
       if (act_h != nullptr) {
         const int cols8 = inter >> 3;
+        const uint4* const xh8 = reinterpret_cast<const uint4*>(act_h);
         for (int j = tid; j < cols8; j += 256) {
           const int b16  = j >> 1;
           const int ti_l = b16 >> 4;
@@ -2104,6 +2130,8 @@ void k_b32_moe_down_p6_tc(
           smem.cold1.s_xh2[ti_l][sp_l + 3][ln_l] = *reinterpret_cast<const __half2*>(&xv.w);
         }
       } else {
+        const int cols4 = inter >> 2;
+        const float4* const x4 = reinterpret_cast<const float4*>(act_f32);
         for (int j = tid; j < cols4; j += 256) {
           const int b16  = j >> 2;
           const int ti_l = b16 >> 4;
@@ -2210,7 +2238,6 @@ void k_b32_moe_down_p6_tc(
       const int hw        = tid >> 4;
       const int lane16    = tid & 15;
       const int nb16      = inter >> 4;
-      const int cols4     = inter >> 2;
       const int n_rt = min(16, (hidden - r_base) >> 4);
       if (n_rt <= 0) continue;
 
@@ -2235,6 +2262,7 @@ void k_b32_moe_down_p6_tc(
 #endif
         if (act_h != nullptr) {
           const int cols8 = inter >> 3;
+          const uint4* const xh8 = reinterpret_cast<const uint4*>(act_h);
           for (int j = tid; j < cols8; j += 256) {
             const int b16 = j >> 1;
             const int ti_l = b16 >> 4;
@@ -2250,6 +2278,8 @@ void k_b32_moe_down_p6_tc(
             }
           }
         } else {
+          const int cols4 = inter >> 2;
+          const float4* const x4 = reinterpret_cast<const float4*>(act_f32);
           for (int j = tid; j < cols4; j += 256) {
             const int b16 = j >> 2;
             const int ti_l = b16 >> 4;
@@ -2283,15 +2313,13 @@ void k_b32_moe_down_p6_tc(
           if (it + 1 < n_rt) issue_cold_w(it + 1, st ^ 1, c_ef);
 #endif
 
-          const uint8_t* const qp  = smem.cold.s_w[st] + hw * q_rb;
-          const uint32_t* const s32 = reinterpret_cast<const uint32_t*>(smem.cold.s_w[st] + 16 * q_rb + hw * s6_rb);
-          const int r = r_base + (it << 4) + hw;
+          const uint8_t* const qp = smem.cold.s_w[st] + hw * q_rb;
 
           float acc[BM];
           #pragma unroll
           for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
-          // Unroll only for T3<=2; T3>=3 stays unrolled=1 to avoid live-range hoisting & eliminate 8B/16B spills at reg=80.
+          // Unroll only for T3<=2; T3>=3 stays unrolled=1 and computes s32/r lazily to eliminate 8B spills at reg=80.
           if constexpr (MAX_COLD_T3 >= 3) {
             #pragma unroll 1
             for (int ti = 0; ti < MAX_COLD_T3; ++ti) {
@@ -2313,6 +2341,7 @@ void k_b32_moe_down_p6_tc(
                     }
                   }
                 }
+                const uint32_t* const s32 = reinterpret_cast<const uint32_t*>(smem.cold.s_w[st] + 16 * q_rb + hw * s6_rb);
                 const float bs = b32_fp8_scale_to_f32_for_fp4(nvfp4_p6_get_u8(s32, k_blk, p6_bo));
                 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
@@ -2322,7 +2351,12 @@ void k_b32_moe_down_p6_tc(
               }
             }
           } else {
+            const uint32_t* const s32 = reinterpret_cast<const uint32_t*>(smem.cold.s_w[st] + 16 * q_rb + hw * s6_rb);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#else
             #pragma unroll
+#endif
             for (int ti = 0; ti < MAX_COLD_T3; ++ti) {
               const int k_blk = (ti << 4) + lane16;
               if (k_blk < nb16) {
@@ -2352,6 +2386,7 @@ void k_b32_moe_down_p6_tc(
             }
           }
 
+          const int r = r_base + (it << 4) + hw;
           const float p6_s2 = __ldg(down_p6_s2 + eid);
           #pragma unroll
           for (int m = 0; m < BM; ++m) {
@@ -2734,7 +2769,11 @@ __device__ __forceinline__ void b32_moe_gu_p6_tc_r32_body(
             const uint8_t (*s_as_cur)[32]  = is_u ? smem.mma.s_as_u          : smem.mma.s_as_g;
             const __half* xh_row = x_h + static_cast<size_t>(s_tm[grp]) * hidden + (k0 << 6) + (t4 << 1);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#else
             #pragma unroll
+#endif
             for (int p = 0; p < 8; ++p) {
               if (p >= n_pairs) break;
               const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&s_as_cur[ra0][sc_a_base + (p << 1)]);
@@ -2931,19 +2970,18 @@ __device__ __forceinline__ void b32_moe_gu_p6_tc_r32_body(
                 const int sc_a_base = (((k0 & 7) >> 2) ^ ((grp >> 2) & 1)) << 4;
                 const uint8_t (*s_aq_cur)[128] = is_u ? smem.mma.buf.aq.u[stage] : smem.mma.buf.aq.g[stage];
                 const uint8_t (*s_as_cur)[32]  = is_u ? smem.mma.s_as_u          : smem.mma.s_as_g;
-                const uint4 sc0 = *reinterpret_cast<const uint4*>(&s_as_cur[ra0][sc_a_base]);
-                const uint4 sc8 = *reinterpret_cast<const uint4*>(&s_as_cur[ra8][sc_a_base]);
-                const uint32_t sc0_w[4] = {sc0.x, sc0.y, sc0.z, sc0.w};
-                const uint32_t sc8_w[4] = {sc8.x, sc8.y, sc8.z, sc8.w};
                 const __half* xh_r0 = x_h + static_cast<size_t>(s_tm[grp]) * hidden + (k0 << 6) + (t4 << 1);
                 const __half* xh_r1 = x_h + static_cast<size_t>(s_tm[8 + grp]) * hidden + (k0 << 6) + (t4 << 1);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                #pragma unroll 1
+#else
                 #pragma unroll
+#endif
                 for (int c16 = 0; c16 < 8; ++c16) {
                   if (c16 >= n_pairs) break;
-                  const uint32_t sh = (c16 & 1) << 4;
-                  const uint16_t sc0_p = static_cast<uint16_t>((sc0_w[c16 >> 1] >> sh) & 0xFFFFu);
-                  const uint16_t sc8_p = static_cast<uint16_t>((sc8_w[c16 >> 1] >> sh) & 0xFFFFu);
+                  const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&s_as_cur[ra0][sc_a_base + (c16 << 1)]);
+                  const uint16_t sc8_p = *reinterpret_cast<const uint16_t*>(&s_as_cur[ra8][sc_a_base + (c16 << 1)]);
                   __half2 hs0_e, hs0_o, hs8_e, hs8_o;
                   b32_fp8x2_scale_to_h2_pair(sc0_p, hs0_e, hs0_o);
                   b32_fp8x2_scale_to_h2_pair(sc8_p, hs8_e, hs8_o);
@@ -3249,7 +3287,11 @@ __device__ __forceinline__ void b32_moe_gu_p6_tc_r32_body(
           const float w_s2_1 = my_is_raw ? *reinterpret_cast<const float*>(qp1 + my_s2_off) : w_s2;
 
           float acc0 = 0.0f, acc1 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+          #pragma unroll 1
+#else
           #pragma unroll
+#endif
           for (int t = 0; t < kB32Qwen4MaxColdKt; ++t) {
             if (t >= n_k_tiles) break;
             const int k_blk = (t << 5) + lane;
@@ -3449,7 +3491,11 @@ __device__ __forceinline__ void b32_moe_gu_p6_tc_r32_body(
             #pragma unroll
             for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#else
             #pragma unroll
+#endif
             for (int t = 0; t < kB32Qwen4MaxColdKt; ++t) {
               if (t >= n_k_tiles) break;
               const int k_blk = (t << 5) + lane;
@@ -3586,7 +3632,7 @@ void k_b32_moe_gu_p6_tc_r32(
 
 template <bool MIXED_P6 = false, bool GU_2STG = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-__global__ __launch_bounds__(128, 3)
+__global__ __launch_bounds__(128, (MIXED_P6 && GU_2STG) ? 2 : 3)
 #else
 __global__ __launch_bounds__(128, GU_2STG ? 5 : 4)
 #endif
@@ -3722,6 +3768,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
   };
 #else
   constexpr bool pdl_waited = true;
+  (void)pdl_waited;
   auto ensure_pdl_wait = [&]() {};
 #endif
   const int r_base = static_cast<int>(blockIdx.x) * 128;
@@ -3750,14 +3797,9 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
   }
 
   const int tid    = threadIdx.x;
-  const int wid    = tid >> 5;
-  const int lane   = tid & 31;
   const int q_rb   = inter >> 1;
   const int s6_rb  = nvfp4_p6_s6_row_bytes(inter);
   const int eff_raw_rb = MIXED_P6 ? ((raw_rb > 0) ? raw_rb : nvfp4_row_bytes(inter)) : q_rb;
-  const int my_s2_off  = MIXED_P6 ? nvfp4_s2_off(inter) : 0;
-  const int n_gu_slabs = (inter + 31) >> 5;
-  const int n_dn_slabs = (hidden + 127) >> 7;
   const bool ef_on  = (moe_ef & 1u) != 0u;
   const bool ef_fix = (moe_ef & 2u) == 0u;
   const uint64_t ef_pol = ef_on ? strata_l2_evict_first_policy() : 0ULL;
@@ -3783,13 +3825,13 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
     const int eid = is_shexp ? -1 : grp_eid[g_rt];
     const bool use_acc = (!is_shexp && moe_out_acc != nullptr);
     float* const dst_out = is_shexp ? shexp.out_f32 : moe_down_tmp;
-    const float4* const x4  = reinterpret_cast<const float4*>(is_shexp ? shexp.act_f32 : act_f32);
     const __half* const src_act_h = is_shexp ? shexp.act_h : act_h;
-    const uint4*  const xh8 = reinterpret_cast<const uint4*>(src_act_h);
 
     auto wait_gu_group = [&]() {
       if (gu_done != nullptr) {
         if (tid == 0) {
+          const int n_gu_slabs = (inter + 31) >> 5;
+          const int n_dn_slabs = (hidden + 127) >> 7;
           const uint32_t want = static_cast<uint32_t>(n_gu_slabs);
           while (b32_ld_acq_u32(&gu_done[g]) < want) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -3833,6 +3875,8 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                                                               : static_cast<size_t>(eid) * down_exp_bytes));
 
     if (cnt >= tc_min_cnt || !cold_fits || is_raw) {
+      const int wid    = tid >> 5;
+      const int lane   = tid & 31;
       const int grp    = lane >> 2;
       const int t4     = lane & 3;
       const int ra0    = wid * 16 + grp;
@@ -3867,12 +3911,14 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
         cp_async_commit_v9();
       };
 
-      const float s2_r0 = is_raw
-          ? __ldg(reinterpret_cast<const float*>(d_exp + static_cast<size_t>(min(r_base + ra0, hidden - 1)) * my_rb + my_s2_off))
-          : p6_s2;
-      const float s2_r8 = is_raw
-          ? __ldg(reinterpret_cast<const float*>(d_exp + static_cast<size_t>(min(r_base + ra8, hidden - 1)) * my_rb + my_s2_off))
-          : p6_s2;
+      // Defer s2 loads to epilogue so MIXED_P6 keeps 2-3 fewer live registers across the k0 MMA loop.
+      auto load_ep_s2 = [&](int r_loc, float p6_val) -> float {
+        if (is_raw) {
+          return __ldg(reinterpret_cast<const float*>(
+              d_exp + static_cast<size_t>(min(r_base + r_loc, hidden - 1)) * my_rb + nvfp4_s2_off(inter)));
+        }
+        return p6_val;
+      };
 
       for (int base = 0; base < cnt; base += M_MAX) {
         const int rem = min(M_MAX, cnt - base);
@@ -3936,7 +3982,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
               const int sc_a_base = ((((k0 & 7) >> 2) ^ ((grp >> 2) & 1)) << 4) + ((k0 & 2) << 2);
               const __half* ah_row = ah_base + (k0 << 6);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+              #pragma unroll 1
+#else
               #pragma unroll
+#endif
               for (int p = 0; p < 4; ++p) {
                 if (p >= n_pairs) break;
                 const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&smem.mma.s_as[ra0][sc_a_base + (p << 1)]);
@@ -3979,6 +4029,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
           } else {
             auto s_bf = reinterpret_cast<__half (*)[520]>(smem.mma.s_b);
             if (src_act_h != nullptr) {
+              const uint4* const xh8 = reinterpret_cast<const uint4*>(src_act_h);
               #pragma unroll
               for (int h = 0; h < 2; ++h) {
                 const int j = b_tj8 + (h << 5);
@@ -3989,6 +4040,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                 *reinterpret_cast<uint4*>(&s_bf[b_ti8][j << 3]) = xv;
               }
             } else {
+              const float4* const x4 = reinterpret_cast<const float4*>(is_shexp ? shexp.act_f32 : act_f32);
               #pragma unroll
               for (int h = 0; h < 4; ++h) {
                 const int j = b_tj8 + (h << 5);
@@ -4008,6 +4060,9 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
               }
             }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            #pragma unroll 1
+#endif
             for (int k0 = 0; k0 < nb64; k0 += 2) {
               const int stage = (k0 >> 1) & 1;
               const int n_sub = (k0 + 2 <= nb64) ? 2 : (nb64 - k0);
@@ -4018,7 +4073,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
               const int n_pairs = n_sub << 1;
               const int sc_a_base = ((((k0 & 7) >> 2) ^ ((grp >> 2) & 1)) << 4) + ((k0 & 2) << 2);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+              #pragma unroll 1
+#else
               #pragma unroll
+#endif
               for (int p = 0; p < 4; ++p) {
                 if (p >= n_pairs) break;
                 const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&smem.mma.s_as[ra0][sc_a_base + (p << 1)]);
@@ -4065,6 +4124,8 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
 
           __syncthreads();
           {
+            const float s2_r0 = load_ep_s2(ra0, p6_s2);
+            const float s2_r8 = load_ep_s2(ra8, p6_s2);
             const int tok0 = t4 << 1;
             const int tok1 = tok0 + 1;
             if (use_acc) {
@@ -4104,7 +4165,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                 const __half* ah_r0 = ah_b0 + (k0 << 6);
                 const __half* ah_r1 = ah_b1 + (k0 << 6);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                #pragma unroll 1
+#else
                 #pragma unroll
+#endif
                 for (int p = 0; p < 4; ++p) {
                   if (p >= n_pairs) break;
                   const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&smem.mma.s_as[ra0][sc_a_base + (p << 1)]);
@@ -4152,6 +4217,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                 if ((k0 & 3) == 0) {
                   const int n_k256_sub = (k0 + 4 <= nb64) ? 4 : (nb64 - k0);
                   if (src_act_h != nullptr) {
+                    const uint4* const xh8 = reinterpret_cast<const uint4*>(src_act_h);
                     const int b_lim8 = n_k256_sub << 3;
                     #pragma unroll
                     for (int to = 0; to < 16; to += 8) {
@@ -4163,6 +4229,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                       *reinterpret_cast<uint4*>(&smem.mma.s_b[ti][b_tj8 << 3]) = xv;
                     }
                   } else {
+                    const float4* const x4 = reinterpret_cast<const float4*>(is_shexp ? shexp.act_f32 : act_f32);
                     const int b_lim4 = n_k256_sub << 4;
                     #pragma unroll
                     for (int to = 0; to < 16; to += 8) {
@@ -4195,7 +4262,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                 const int sc_a_base = ((((k0 & 7) >> 2) ^ ((grp >> 2) & 1)) << 4) + ((k0 & 2) << 2);
                 const int sb_k_off = (k0 & 2) << 6;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                #pragma unroll 1
+#else
                 #pragma unroll
+#endif
                 for (int p = 0; p < 4; ++p) {
                   if (p >= n_pairs) break;
                   const uint16_t sc0_p = *reinterpret_cast<const uint16_t*>(&smem.mma.s_as[ra0][sc_a_base + (p << 1)]);
@@ -4251,6 +4322,9 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
             }
 
             __syncthreads();
+            {
+            const float s2_r0 = load_ep_s2(ra0, p6_s2);
+            const float s2_r8 = load_ep_s2(ra8, p6_s2);
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
               const int tok0 = (t << 3) + (t4 << 1);
@@ -4268,6 +4342,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
                 smem.mma.buf.s_out[tok0][ra8] = fd[4 * t + 2] * s2_r8;
                 smem.mma.buf.s_out[tok1][ra8] = fd[4 * t + 3] * s2_r8;
               }
+            }
             }
             __syncthreads();
           }
@@ -4364,6 +4439,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
       ensure_pdl_wait();
 
       if (src_act_h != nullptr) {
+        const uint4* const xh8 = reinterpret_cast<const uint4*>(src_act_h);
         for (int j = tid; j < cols8; j += 256) {
           const int b16  = j >> 1;
           const int ti_l = b16 >> 4;
@@ -4380,6 +4456,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
           smem.cold1.s_xh2[ti_l][sp_l + 3][ln_l] = *reinterpret_cast<const __half2*>(&xv.w);
         }
       } else {
+        const float4* const x4 = reinterpret_cast<const float4*>(is_shexp ? shexp.act_f32 : act_f32);
         for (int j = tid; j < cols4; j += 256) {
           const int b16  = j >> 2;
           const int ti_l = b16 >> 4;
@@ -4417,7 +4494,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
         const uint32_t* const s32_1 = reinterpret_cast<const uint32_t*>(smem.cold1.s_w[st] + 32 * q_rb + (hw + 16) * s6_rb);
 
         float acc0 = 0.0f, acc1 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+        #pragma unroll 1
+#else
         #pragma unroll
+#endif
         for (int ti = 0; ti < MAX_COLD_T3; ++ti) {
           const int k_blk = (ti << 4) + lane16;
           if (k_blk < nb16) {
@@ -4495,9 +4576,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
       }
       __syncthreads();
       // Coalesced warp-0 float4 / red.v4.f32 epilogue (4 consecutive 128B lines vs 32 scattered stores!).
+      const int wid_c1  = tid >> 5;
+      const int lane_c1 = tid & 31;
       const int n_rows_c1 = n_rt << 5;
-      if (wid == 0 && (lane << 2) < n_rows_c1) {
-        const int c4 = lane << 2;
+      if (wid_c1 == 0 && (lane_c1 << 2) < n_rows_c1) {
+        const int c4 = lane_c1 << 2;
         const float4 ov = *reinterpret_cast<const float4*>(&smem.cold1.s_out_c1[c4]);
         if (use_acc) {
           float* const dst = &moe_out_acc[static_cast<size_t>(tok0_reg) * hidden + r_base + c4];
@@ -4554,6 +4637,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
 #endif
         }
         if (src_act_h != nullptr) {
+          const uint4* const xh8 = reinterpret_cast<const uint4*>(src_act_h);
           for (int j = tid; j < cols8; j += 256) {
             const int b16  = j >> 1;
             const int ti_l = b16 >> 4;
@@ -4569,6 +4653,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
             }
           }
         } else {
+          const float4* const x4 = reinterpret_cast<const float4*>(is_shexp ? shexp.act_f32 : act_f32);
           for (int j = tid; j < cols4; j += 256) {
             const int b16  = j >> 2;
             const int ti_l = b16 >> 4;
@@ -4601,13 +4686,16 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
 
           const uint8_t* const qp   = smem.cold.s_w[st] + hw * q_rb;
           const uint32_t* const s32 = reinterpret_cast<const uint32_t*>(smem.cold.s_w[st] + 16 * q_rb + hw * s6_rb);
-          const int r = r_base + (it << 4) + hw;
 
           float acc[BM];
           #pragma unroll
           for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+          #pragma unroll 1
+#else
           #pragma unroll
+#endif
           for (int ti = 0; ti < MAX_COLD_T3; ++ti) {
             const int k_blk = (ti << 4) + lane16;
             if (k_blk < nb16) {
@@ -4650,6 +4738,7 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
             }
           }
 
+          const int r = r_base + (it << 4) + hw;
           #pragma unroll
           for (int m = 0; m < BM; ++m) {
             float v = acc[m];
@@ -4726,7 +4815,11 @@ __device__ __forceinline__ void b32_moe_down_p6_tc_s128_body(
 }
 
 template <bool VEC4 = false, bool MIXED_P6 = false, bool SLIM_ACT_H = false>
-__global__ __launch_bounds__(256, SLIM_ACT_H ? 4 : 3)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__global__ __launch_bounds__(256, (MIXED_P6 && !SLIM_ACT_H) ? 1 : 2)
+#else
+__global__ __launch_bounds__(256, SLIM_ACT_H ? 4 : (MIXED_P6 ? 2 : 3))
+#endif
 void k_b32_moe_down_p6_tc_s128(
     const uint8_t* __restrict__ down_base, int64_t down_exp_bytes,
     const int32_t* __restrict__ d_n_unique,
@@ -4774,7 +4867,11 @@ void k_b32_moe_down_p6_tc_s128(
 }
 
 template <bool VEC4 = false, bool MIXED_P6 = false, bool SLIM_ACT_H = false>
-__global__ __launch_bounds__(256, SLIM_ACT_H ? 4 : 3)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__global__ __launch_bounds__(256, 2)
+#else
+__global__ __launch_bounds__(256, SLIM_ACT_H ? 4 : (MIXED_P6 ? 1 : 3))
+#endif
 void k_b32_moe_down_p6_tc_s128_m16(
     const uint8_t* __restrict__ down_base, int64_t down_exp_bytes,
     const int32_t* __restrict__ d_n_unique,

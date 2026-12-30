@@ -171,7 +171,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     if (h->is_kivi2_mode()) {
       if (!h->kivi2_rt.prepare_batch_descs(
               n_active, slot_ids, h->stream, &h->attn_ws,
-              glimmer_hw::glimmer_device_profile().num_sms)) {
+              glimmer_hw::glimmer_device_profile().effective_sms())) {
         return GLIMMER_ERR_OOM;
       }
     }
@@ -200,6 +200,7 @@ GLIMMER_API int32_t glimmer_slot_decode_batch(
     if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
       for (int32_t b = 0; b < n_active; ++b) {
         h->qsa4m.update_layers(h->kv, 0, kNumGlobLayers, slot_ids[b], nullptr, h_pos[b], 1, 0, h->stream);
+        h->hyperprefill_qsa_ws.clamp_slot_sealed_floor(slot_ids[b], h_pos[b]);
       }
     } else if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_QSA && h->qsa_cache.ready) {
       for (int32_t b = 0; b < n_active; ++b) {
@@ -597,8 +598,13 @@ static int32_t run_spec_devloop_slot0(
       eff_k, eff_rounds, eff_max_out, temperature, top_p, top_k, min_p,
       seed_in, eos_ids_or_null, n_eos);
 
-  // Guard CascadeDF2 against context edge (requires M = 32 headroom across burst,
-  // or M = 64 when Grace C2C W=64 wide verification is active on spec_runner!)
+  // Guard Reflexive Hyper-Flash (M=64 headroom) & CascadeDF2 (M=32 or Grace W=64 headroom) against context edge!
+  if (rcfg.enable_cascade_df2 && rcfg.hyperflash_max_hops >= 3 &&
+      !(eff_max_out > kMaxSpecBlock && rem_ctx >= kMaxHyperFlashBlock &&
+        pos0 + eff_max_out + kMaxHyperFlashBlock <= h->max_ctx)) {
+    rcfg.hyperflash_max_hops     = 2;
+    rcfg.hyperflash_cfg.max_hops = 2;
+  }
   const bool cascade_w64_eligible =
       rcfg.enable_cascade_df2 && !need_async_gram &&
       (h->spec_runner != nullptr && h->spec_runner->d_grace_mailbox != nullptr);
@@ -645,20 +651,21 @@ static int32_t run_spec_devloop_slot0(
     rcfg.max_new_tokens     = eff_max_out;
   }
 
+  const bool hf_m64_eligible = rcfg.enable_cascade_df2 && (rcfg.hyperflash_max_hops >= 3);
   const bool cascade_w64_active =
       rcfg.enable_cascade_df2 && !need_async_gram &&
       (h->spec_runner != nullptr && h->spec_runner->d_grace_mailbox != nullptr);
   const int32_t active_verify_m =
       (rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? rcfg.tree64_m_budget :
-      (cascade_w64_active)                       ? glimmer_wave9::kTree64Nodes :
+      (hf_m64_eligible || cascade_w64_active)    ? kMaxHyperFlashBlock :
       (rcfg.enable_cascade_df2)                  ? kMaxCascadeBlock :
       (glimmer::is_spec_tree_mode(rcfg.mode))    ? glimmer::kSpecTreeNodes :
                                                    (rcfg.draft_k + 1);
-  // Set pad_block = 64 whenever SPEC_GREEDY_TREE64 or CascadeDF2 W=64 is eligible so VMM pre-maps full M<=64 pages!
+  // Set pad_block = 64 whenever SPEC_GREEDY_TREE64, Hyper-Flash M<=64, or CascadeDF2 W=64 is active!
   const int32_t pad_block =
-      (rcfg.mode == glimmer::SPEC_GREEDY_TREE64 || cascade_w64_active) ? glimmer_wave9::kTree64Nodes :
-      (rcfg.enable_cascade_df2)                                        ? kMaxCascadeBlock :
-                                                                         kMaxSpecBlock;
+      (rcfg.mode == glimmer::SPEC_GREEDY_TREE64 || hf_m64_eligible || cascade_w64_active)
+          ? glimmer_wave9::kTree64Nodes
+          : (rcfg.enable_cascade_df2 ? kMaxCascadeBlock : kMaxSpecBlock);
 
   // Ensure even the FINAL round of a multi-round WHILE burst NEVER writes verify slots past max_ctx!
   if (pos0 + eff_max_out + active_verify_m - 1 > h->max_ctx) {
@@ -920,6 +927,9 @@ static int32_t run_spec_devloop_slot0(
   }
 
   h->slot_seq_len[0]     = res.new_pos0;
+  // NEW-P1-1: Clamp Hyper-Prefill QSA-4M sealed watermark to `pos0 & ~63` because speculative
+  // decode commits KV tokens >= pos0 without re-sealing block-64 boxes; next Turn prefill catches up!
+  h->hyperprefill_qsa_ws.clamp_slot_sealed_floor(0, pos0);
   if (h->is_kivi2_mode()) {
     h->check_graph_invalidation();
   }
@@ -934,8 +944,16 @@ static int32_t run_spec_devloop_slot0(
   h->decode_ms_total     += std::chrono::duration<double, std::milli>(t1 - t0).count();
   h->decode_tokens_total += static_cast<uint64_t>(res.n_emitted);
   h->spec_rounds         += static_cast<uint64_t>(std::max<int32_t>(1, res.rounds_executed));
-  h->drafts_offered      += static_cast<uint64_t>(std::max<int32_t>(1, res.rounds_executed)) *
-                            static_cast<uint64_t>(rcfg.draft_k);
+  {
+    const int32_t active_verify_m = rcfg.enable_cascade_df2
+        ? glimmer_hf_policy::hyperflash_target_m_for_hops(rcfg.hyperflash_max_hops)
+        : ((rcfg.mode == glimmer::SPEC_GREEDY_TREE64) ? rcfg.tree64_m_budget : (rcfg.draft_k + 1));
+    // P2-9: Feed exact device-accumulated `res.drafts_offered` (from `d_stats->drafted`) so dynamic
+    // M16_1HOP / M32 / M48 / M64_SAM_EXTEND bursts report exact drafts_offered!
+    h->drafts_offered    += glimmer_hf_policy::compute_burst_drafts_offered(
+                                res.rounds_executed, rcfg.draft_k, active_verify_m,
+                                res.n_accepted, res.drafts_offered);
+  }
   h->drafts_accepted     += static_cast<uint64_t>(res.n_accepted);
   h->sam_hits            += static_cast<uint64_t>(res.sam_bypass_rounds);
   if (rcfg.mode == glimmer::SPEC_GREEDY_TREE64) {
@@ -947,7 +965,7 @@ static int32_t run_spec_devloop_slot0(
     const int32_t rds_obs = std::max<int32_t>(1, res.rounds_executed);
     const int32_t avg_acc = (res.n_accepted + (rds_obs >> 1)) / rds_obs;
     const int8_t  b51_budget_ok = (eff_max_out >= h->wave9_ctrl.cfg.b51_min_gen_tokens) ? 1 : 0;
-    h->wave9_ctrl.observe_round(0, avg_acc, obs_root_p1, b51_budget_ok, rds_obs);
+    h->wave9_ctrl.observe_round(0, avg_acc, obs_root_p1, b51_budget_ok, rds_obs, res.sam_bypass_rounds);
   }
 
   if (out_n_tokens) *out_n_tokens = res.n_emitted;
@@ -1243,7 +1261,7 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
     }
     h_plan_local.num_seqs       = n_active;
     h_plan_local.force_n_splits = (h->deterministic || max_pos < 512) ? 1 : 0;
-    h_plan_local.reserved0      = glimmer_hw::glimmer_device_profile().num_sms;
+    h_plan_local.reserved0      = glimmer_hw::glimmer_device_profile().effective_sms();
     for (int32_t b = 0; b < n_active; ++b) {
       h_plan_local.seqs[b] = glimmer_mixed::make_verify_linear_seq(
           slot_ids[b], h_pos[b], B_stride, /*commit_swa=*/false, /*capture_tap=*/true);
@@ -1494,6 +1512,7 @@ GLIMMER_API int32_t glimmer_dflash_batch_step(
     if (!h->is_tp()) {
       if (h->is_superluminal_tier() && h->kv_mode == GLIMMER_KV_ORBITAL_QSA && h->qsa4m.ready) {
         h->qsa4m.update_layers(h->kv, 0, kNumGlobLayers, sid, nullptr, pos0, emit_n, 0, h->stream);
+        h->hyperprefill_qsa_ws.clamp_slot_sealed_floor(sid, pos0);
       } else if (qsa_on) {
         glimmer_qsa::launch_glimmer_qsa_update_all_layers(
             h->kv, h->qsa_cache, sid, nullptr, pos0, emit_n, h->stream);
@@ -1622,17 +1641,85 @@ GLIMMER_API void glimmer_sam_seed(
     int32_t n_tokens,
     int32_t shared) {
   if (!h || !h->sam_ready || !tokens || n_tokens <= 0) return;
-  const int32_t target_slot = (shared != 0 && h->sam_shared_slot >= 0) ? h->sam_shared_slot : 0;
+  const bool use_shared = (shared != 0 && h->sam_shared_slot >= 0);
+  const int32_t target_slot = use_shared ? h->sam_shared_slot : 0;
+  // H1 + O1: Stage via dedicated 32 KiB device buffer (never clobber h->d_tok_ids) +
+  // event-guarded 4-slot host-pinned bounce ring (100% lifetime-safe even if an external
+  // C ABI caller passes cudaHostAlloc memory and frees immediately after returning!),
+  // insert a `-1` boundary sentinel once between consecutive shared hints, and run
+  // parallel `<<<32, 256>>>` 3..8-gram ingest with ZERO host `cudaStreamSynchronize` stall!
+  int32_t* stage_buf = (h->d_sam_seed_stage != nullptr) ? h->d_sam_seed_stage : h->d_tok_ids;
+  const int32_t stage_cap = (h->d_sam_seed_stage != nullptr)
+      ? glimmer_hf_policy::kSamSeedStageTokens : h->prefill_chunk_cap;
+  const bool use_pinned_ring =
+      (h->h_sam_seed_pinned != nullptr) &&
+      (stage_cap <= glimmer_hf_policy::kSamSeedStageTokens);
+
+  // Fallback lifetime check if host-pinned bounce ring was unavailable: detect pinned/managed
+  // caller memory via cudaPointerGetAttributes so we copy through a local pageable bounce
+  // (which cudaMemcpyAsync drains synchronously before returning, preventing caller UAF).
+  bool caller_is_pinned_fallback = false;
+  if (!use_pinned_ring) {
+    cudaPointerAttributes attr{};
+    const cudaError_t ae = cudaPointerGetAttributes(&attr, tokens);
+    if (ae == cudaSuccess) {
+      caller_is_pinned_fallback =
+          (attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeManaged);
+    } else {
+      (void)cudaGetLastError();  // Unregistered pageable host pointer on older CUDA runtimes
+    }
+  }
+  std::vector<int32_t> pageable_bounce;
+
   int32_t done = 0;
   while (done < n_tokens) {
-    const int32_t chunk = std::min<int32_t>(h->prefill_chunk_cap, n_tokens - done);
-    cudaMemcpyAsync(h->d_tok_ids, tokens + done,
-                    static_cast<size_t>(chunk) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, h->stream);
-    h->sam_pool.enqueue_ingest(target_slot, h->d_tok_ids, chunk, h->stream);
+    const int32_t chunk = std::min<int32_t>(stage_cap, n_tokens - done);
+    const size_t  bytes = static_cast<size_t>(chunk) * sizeof(int32_t);
+    if (use_pinned_ring) {
+      const uint32_t b = h->sam_seed_ring_cursor &
+                         static_cast<uint32_t>(glimmer_hf_policy::kSamSeedPinnedRingSlots - 1);
+      h->sam_seed_ring_cursor = (b + 1u) &
+                                static_cast<uint32_t>(glimmer_hf_policy::kSamSeedPinnedRingSlots - 1);
+      if (h->sam_seed_ring_armed[b] && h->ev_sam_seed_h2d[b] != nullptr) {
+        if (cudaEventSynchronize(h->ev_sam_seed_h2d[b]) != cudaSuccess) return;
+      }
+      int32_t* h_slot = h->h_sam_seed_pinned +
+                        static_cast<size_t>(b) * static_cast<size_t>(glimmer_hf_policy::kSamSeedStageTokens);
+      std::memcpy(h_slot, tokens + done, bytes);
+      if (cudaMemcpyAsync(stage_buf, h_slot, bytes, cudaMemcpyHostToDevice, h->stream) != cudaSuccess) {
+        return;
+      }
+      if (h->ev_sam_seed_h2d[b] != nullptr &&
+          cudaEventRecord(h->ev_sam_seed_h2d[b], h->stream) == cudaSuccess) {
+        h->sam_seed_ring_armed[b] = true;
+      }
+    } else if (caller_is_pinned_fallback) {
+      pageable_bounce.assign(tokens + done, tokens + done + chunk);
+      if (cudaMemcpyAsync(stage_buf, pageable_bounce.data(), bytes,
+                          cudaMemcpyHostToDevice, h->stream) != cudaSuccess) {
+        return;
+      }
+    } else {
+      if (cudaMemcpyAsync(stage_buf, tokens + done, bytes,
+                          cudaMemcpyHostToDevice, h->stream) != cudaSuccess) {
+        return;
+      }
+    }
+    if (use_shared) {
+      h->sam_pool.enqueue_shared_ingest_parallel(
+          target_slot, stage_buf, chunk, /*insert_sentinel=*/(done == 0), h->stream);
+    } else {
+      h->sam_pool.enqueue_ingest(target_slot, stage_buf, chunk, h->stream);
+    }
     done += chunk;
   }
-  (void)cudaStreamSynchronize(h->stream);
+  if (use_shared) {
+    h->sam_shared_seeded = true;
+  }
+  // NEW-P2-1: Do NOT increment `h->slot_sam_len[0]` when `shared == 0`!
+  // `slot_sam_len[0]` tracks the exact KV `pos0` anchor-ingestion watermark checked at
+  // `run_spec_devloop_slot0` (`if (h->slot_sam_len[0] == pos0)`), whereas `glimmer_sam_seed`
+  // injects auxiliary draft hints without advancing KV `pos0`.
 }
 
 }  // extern "C"

@@ -11,14 +11,14 @@ help:
 	@echo "  make preflight            Run full local gate (hygiene + audit + test-host + zig-test + zig-build)"
 	@echo "  make hygiene              Run SPDX, license, path, slang, link, secret, and syntax checks"
 	@echo "  make audit                Run env-var doc sync, arch-macro, and split-plan structural audits"
-	@echo "  make test-host            Build and run all 22 host C++20 unit tests + Python tooling/packer tests"
+	@echo "  make test-host            Build and run all 31 host C++20 unit tests + Python tooling/packer tests"
 	@echo "  make zig-build            Build native Zig server (ReleaseFast; override ISA with ZIG_CPU=x86_64_v3|baseline)"
 	@echo "  make zig-test             Run native Zig unit tests"
-	@echo "  make verify-lean          Verify all 6 Lean 4 formal certificates (-DwarningAsError=true)"
+	@echo "  make verify-lean          Verify all 7 Lean 4 formal certificates (-DwarningAsError=true)"
 	@echo "  make glimmer-cuda         Build Muse Glimmer 1.5 CUDA engine (0 B strict spill + C ABI check)"
 	@echo "  make glimmer-superluminal Build Muse Glimmer 1.5 CUDA engine with :8086 superluminal headers"
 	@echo "  make glimmer-test         Build Muse Glimmer 1.5 CUDA engine + parity test binary"
-	@echo "  make qwen-cuda            Build Qwen 3.8 / Qwen 4 CUDA engine (strict C ABI + per-arch spill ratchet)"
+	@echo "  make qwen-cuda            Build Qwen 3.8 / Qwen 4 CUDA engine (0 B strict spill + strict C ABI check)"
 	@echo "  make qwen-hip             Build Qwen 3.8 / Qwen 4 ROCm/HIP engine (HIP_ARCH=$(HIP_ARCH))"
 	@echo "  make clean                Remove build outputs and caches"
 
@@ -87,7 +87,16 @@ test-host:
 	run_cpp test_shadow_suffix -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_shadow_suffix.cpp; \
 	run_cpp test_lossless_kv_codec -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_lossless_kv_codec.cpp; \
 	run_cpp test_grammar_mailbox -Wall -Wextra -Wpedantic -Werror -pthread -DNDEBUG -Iengines/common tests/common/test_grammar_mailbox.cpp; \
-	run_cpp test_neutr_cartridge -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include tests/common/test_neutr_cartridge.cpp
+	run_cpp test_neutr_cartridge -Wall -Wextra -Wpedantic -Werror -pthread -Icartridges/include tests/common/test_neutr_cartridge.cpp; \
+	run_cpp test_nvfp4_precision -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_nvfp4_precision.cpp; \
+	run_cpp test_loop_spec -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_loop_spec.cpp; \
+	run_cpp test_param_graph_locality -Wall -Wextra -Wpedantic -Werror -DNDEBUG -DSTRATA_HOST_ONLY_TEST -Iengines/common -x c++ tests/common/test_param_graph_locality.cu; \
+	run_cpp test_qwen_hyper_suite -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/qwen tests/qwen/test_qwen_hyper_suite.cpp; \
+	run_cpp test_glimmer_hyper_suite -Wall -Wextra -Wpedantic -Werror -Iengines/common -Iengines/glimmer tests/glimmer/test_glimmer_hyper_suite.cpp; \
+	run_cpp test_ir_coherence -Wall -Wextra -Wpedantic -Werror -Iengines/common tests/common/test_ir_coherence.cpp; \
+	run_cpp test_output_cert -Wall -Wextra -Wpedantic -Werror -Iengines/common tests/common/test_output_cert.cpp; \
+	run_cpp test_head_prune_ridge -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tests/common/test_head_prune_ridge.cpp; \
+	run_cpp neutr_precision_cli -Wall -Wextra -Wpedantic -Werror -DNDEBUG -Iengines/common tools/neutr_precision_cli.cpp
 
 verify-lean:
 	@for cert in formal/lean/NeuTRGlimmer*Cert.lean; do \
@@ -105,14 +114,8 @@ glimmer-test:
 	STRATA_SPILL_AUDIT=strict ./engines/glimmer/build_glimmer_cuda.sh --arch "$(CUDA_ARCH)" --test
 
 qwen-cuda:
-	@if [ -f "tools/spill_baselines/qwen_$(CUDA_ARCH).json" ]; then \
-	  STRATA_CUDA_ARCH="$(CUDA_ARCH)" STRATA_CABI_CHECK=strict \
-	    STRATA_SPILL_AUDIT=ratchet STRATA_SPILL_BASELINE="tools/spill_baselines/qwen_$(CUDA_ARCH).json" \
-	    ./engines/qwen/build_cuda.sh; \
-	else \
-	  STRATA_CUDA_ARCH="$(CUDA_ARCH)" STRATA_CABI_CHECK=strict \
-	    STRATA_SPILL_AUDIT=report ./engines/qwen/build_cuda.sh; \
-	fi
+	STRATA_CUDA_ARCH="$(CUDA_ARCH)" STRATA_CABI_CHECK=strict \
+	  STRATA_SPILL_AUDIT=strict ./engines/qwen/build_cuda.sh
 
 qwen-hip:
 	STRATA_HIP_ARCH="$(HIP_ARCH)" ./engines/qwen/build_hip.sh

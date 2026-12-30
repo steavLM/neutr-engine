@@ -32,6 +32,7 @@
 #include "ggml_quant_kernels.cuh"
 #include "neutr_splines.cuh"
 #include "neutr_dist_comm.cuh"
+#include "../common/strata_ir_coherence.cuh"
 
 #ifdef STRATA_GPU
 #define NEUTR_GRAMMAR_MAILBOX_DEFINE_KERNELS

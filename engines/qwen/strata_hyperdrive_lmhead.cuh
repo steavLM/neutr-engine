@@ -328,52 +328,36 @@ __device__ __forceinline__ float hd_warp_dot_nvfp4_row(
             static_cast<size_t>(row_id) * static_cast<size_t>(s6_rb))
       : nullptr;
 
-  auto dot_blk16_f4 = [](uint32_t lo, uint32_t hi, float4 a0, float4 a1, float4 a2, float4 a3) -> float {
-    float2 w = hd_fp4x2_to_f2(static_cast<uint8_t>(lo));
-    float g = w.x * a0.x;
+  // Split 16-element NVFP4 block into two sequential 8-element steps (0-ULP bit-exact FMA order,
+  // halves live activation registers 16 -> 8 so sm_86/89 never spills in dyn-ctx split score!).
+  auto dot_blk8_f4 = [](uint32_t w32, float4 a0, float4 a1, float g, bool first) -> float {
+    float2 w = hd_fp4x2_to_f2(static_cast<uint8_t>(w32));
+    g = first ? (w.x * a0.x) : fmaf(w.x, a0.x, g);
     g = fmaf(w.y, a0.y, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(lo >> 8));
+    w = hd_fp4x2_to_f2(static_cast<uint8_t>(w32 >> 8));
     g = fmaf(w.x, a0.z, g);
     g = fmaf(w.y, a0.w, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(lo >> 16));
+    w = hd_fp4x2_to_f2(static_cast<uint8_t>(w32 >> 16));
     g = fmaf(w.x, a1.x, g);
     g = fmaf(w.y, a1.y, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(lo >> 24));
+    w = hd_fp4x2_to_f2(static_cast<uint8_t>(w32 >> 24));
     g = fmaf(w.x, a1.z, g);
     g = fmaf(w.y, a1.w, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(hi));
-    g = fmaf(w.x, a2.x, g);
-    g = fmaf(w.y, a2.y, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(hi >> 8));
-    g = fmaf(w.x, a2.z, g);
-    g = fmaf(w.y, a2.w, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(hi >> 16));
-    g = fmaf(w.x, a3.x, g);
-    g = fmaf(w.y, a3.y, g);
-    w = hd_fp4x2_to_f2(static_cast<uint8_t>(hi >> 24));
-    g = fmaf(w.x, a3.z, g);
-    g = fmaf(w.y, a3.w, g);
     return g;
   };
 
-  auto load_blk16_linear = [&](int elem_off, float4& a0, float4& a1, float4& a2, float4& a3) {
+  auto load_blk8_linear = [&](int elem_off, float4& a0, float4& a1) {
     if (x_row != nullptr) {
       const float4* x4 = reinterpret_cast<const float4*>(x_row + elem_off);
-      a0 = x4[0]; a1 = x4[1]; a2 = x4[2]; a3 = x4[3];
+      a0 = x4[0]; a1 = x4[1];
     } else {
       const __half2* xh2 = reinterpret_cast<const __half2*>(x_h_row + elem_off);
       const float2 f0 = __half22float2(__ldg(xh2 + 0));
       const float2 f1 = __half22float2(__ldg(xh2 + 1));
       const float2 f2 = __half22float2(__ldg(xh2 + 2));
       const float2 f3 = __half22float2(__ldg(xh2 + 3));
-      const float2 f4 = __half22float2(__ldg(xh2 + 4));
-      const float2 f5 = __half22float2(__ldg(xh2 + 5));
-      const float2 f6 = __half22float2(__ldg(xh2 + 6));
-      const float2 f7 = __half22float2(__ldg(xh2 + 7));
       a0 = make_float4(f0.x, f0.y, f1.x, f1.y);
       a1 = make_float4(f2.x, f2.y, f3.x, f3.y);
-      a2 = make_float4(f4.x, f4.y, f5.x, f5.y);
-      a3 = make_float4(f6.x, f6.y, f7.x, f7.y);
     }
   };
 
@@ -394,34 +378,50 @@ __device__ __forceinline__ float hd_warp_dot_nvfp4_row(
         sc_b0 = static_cast<uint8_t>(sc2);
         sc_b1 = static_cast<uint8_t>(sc2 >> 8);
       }
-      float4 a0, a1, a2, a3;
+      float4 a0, a1;
       if (x_transposed_f4 != nullptr) {
         a0 = x_transposed_f4[0 * nb32 + b2];
         a1 = x_transposed_f4[1 * nb32 + b2];
-        a2 = x_transposed_f4[2 * nb32 + b2];
-        a3 = x_transposed_f4[3 * nb32 + b2];
       } else {
-        load_blk16_linear(b2 << 5, a0, a1, a2, a3);
+        load_blk8_linear(b2 << 5, a0, a1);
       }
-      acc = fmaf(dot_blk16_f4(q16.x, q16.y, a0, a1, a2, a3), hd_fp8_e4m3_to_fp32(sc_b0), acc);
+      float g0 = dot_blk8_f4(q16.x, a0, a1, 0.0f, true);
+      if (x_transposed_f4 != nullptr) {
+        a0 = x_transposed_f4[2 * nb32 + b2];
+        a1 = x_transposed_f4[3 * nb32 + b2];
+      } else {
+        load_blk8_linear((b2 << 5) + 8, a0, a1);
+      }
+      g0 = dot_blk8_f4(q16.y, a0, a1, g0, false);
+      acc = fmaf(g0, hd_fp8_e4m3_to_fp32(sc_b0), acc);
+
       if (x_transposed_f4 != nullptr) {
         a0 = x_transposed_f4[4 * nb32 + b2];
         a1 = x_transposed_f4[5 * nb32 + b2];
-        a2 = x_transposed_f4[6 * nb32 + b2];
-        a3 = x_transposed_f4[7 * nb32 + b2];
       } else {
-        load_blk16_linear((b2 << 5) + 16, a0, a1, a2, a3);
+        load_blk8_linear((b2 << 5) + 16, a0, a1);
       }
-      acc = fmaf(dot_blk16_f4(q16.z, q16.w, a0, a1, a2, a3), hd_fp8_e4m3_to_fp32(sc_b1), acc);
+      float g1 = dot_blk8_f4(q16.z, a0, a1, 0.0f, true);
+      if (x_transposed_f4 != nullptr) {
+        a0 = x_transposed_f4[6 * nb32 + b2];
+        a1 = x_transposed_f4[7 * nb32 + b2];
+      } else {
+        load_blk8_linear((b2 << 5) + 24, a0, a1);
+      }
+      g1 = dot_blk8_f4(q16.w, a0, a1, g1, false);
+      acc = fmaf(g1, hd_fp8_e4m3_to_fp32(sc_b1), acc);
     }
   } else {
     const int nb16 = K >> 4;
     for (int b = lane; b < nb16; b += 32) {
       const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(rp + (b << 3)));
       const uint8_t sc_b = p6_active ? hd_nvfp4_p6_get_u8_ldg(s32, b, p6_bo) : __ldg(sc_ptr + b);
-      float4 a0, a1, a2, a3;
-      load_blk16_linear(b << 4, a0, a1, a2, a3);
-      acc = fmaf(dot_blk16_f4(q8.x, q8.y, a0, a1, a2, a3), hd_fp8_e4m3_to_fp32(sc_b), acc);
+      float4 a0, a1;
+      load_blk8_linear(b << 4, a0, a1);
+      float g = dot_blk8_f4(q8.x, a0, a1, 0.0f, true);
+      load_blk8_linear((b << 4) + 8, a0, a1);
+      g = dot_blk8_f4(q8.y, a0, a1, g, false);
+      acc = fmaf(g, hd_fp8_e4m3_to_fp32(sc_b), acc);
     }
   }
   const float s2 = (p6_active || uniform_s2 > 0.0f)
@@ -1533,6 +1533,9 @@ void k_hd_dyn_ctx_split_score(
   __shared__ int32_t s_mask_flags;
   __shared__ int32_t s_ban_tok_id;
   __shared__ float   s_close_bias;
+  __shared__ int32_t s_draft_id;
+  __shared__ float   s_v1[8], s_v2[8], s_vn[8], s_lm[8], s_ls[8], s_dl[8];
+  __shared__ int32_t s_i1[8], s_in[8], s_df[8];
   if (tid == 0) {
     int32_t mf = 0, bt = -1;
     float   cb = 0.0f;
@@ -1547,21 +1550,22 @@ void k_hd_dyn_ctx_split_score(
     s_mask_flags = mf;
     s_close_bias = cb;
     s_ban_tok_id = bt;
+    s_draft_id   = (d_draft_toks != nullptr) ? __ldg(d_draft_toks + m) : -1;
+  }
+  if (lane == 0) {
+    s_v1[wid] = -1e30f;
+    s_v2[wid] = -1e30f;
+    s_i1[wid] = -1;
+    s_vn[wid] = -1e30f;
+    s_in[wid] = -1;
+    s_lm[wid] = -1e30f;
+    s_ls[wid] = 0.0f;
+    s_dl[wid] = -1e30f;
+    s_df[wid] = 0;
   }
   __syncthreads();
 
-  const int32_t draft_id = (d_draft_toks != nullptr) ? __ldg(d_draft_toks + m) : -1;
   const int32_t* dyn_ids = d_dyn_ctx_ids + static_cast<size_t>(sid) * static_cast<size_t>(dyn_ctx_stride);
-
-  float   w_v1   = -1e30f;
-  float   w_v2   = -1e30f;
-  int32_t w_i1   = -1;
-  float   w_vn   = -1e30f;
-  int32_t w_in   = -1;
-  float   w_lm   = -1e30f;
-  float   w_ls   = 0.0f;
-  float   w_dl   = -1e30f;
-  int32_t w_dfnd = 0;
 
   for (int32_t i = i0 + wid; i < i1; i += 8) {
     const int32_t row_id = __ldg(dyn_ids + i);
@@ -1578,51 +1582,45 @@ void k_hd_dyn_ctx_split_score(
           w_ptr, qtype, row_bytes, V_full, K, p6_active, p6_bo, uniform_s2, row_id, x_use, x_h_row, lane);
     }
 
+    // Update lane-0 per-warp accumulators directly in SMEM (saves 10 live regs across dot loop -> 0 B spill!).
     if (lane == 0) {
       const float lv = hd_apply_full_mask(row_id, raw_lv, s_mask_flags, s_close_bias, s_ban_tok_id);
-      if (row_id == draft_id) {
-        w_dfnd = 1;
-        w_dl   = lv;
+      if (row_id == s_draft_id) {
+        s_df[wid] = 1;
+        s_dl[wid] = lv;
       }
       if (lv > -1e29f) {
-        if (lv > w_v1 || (lv == w_v1 && (w_i1 < 0 || row_id < w_i1))) {
-          w_v2 = w_v1;
-          w_v1 = lv;
-          w_i1 = row_id;
-        } else if (lv > w_v2) {
-          w_v2 = lv;
+        const float   cur_v1 = s_v1[wid];
+        const int32_t cur_i1 = s_i1[wid];
+        if (lv > cur_v1 || (lv == cur_v1 && (cur_i1 < 0 || row_id < cur_i1))) {
+          s_v2[wid] = cur_v1;
+          s_v1[wid] = lv;
+          s_i1[wid] = row_id;
+        } else if (lv > s_v2[wid]) {
+          s_v2[wid] = lv;
         }
         if (row_id != kQwenEosId0 && row_id != kQwenEosId1) {
-          if (lv > w_vn || (lv == w_vn && (w_in < 0 || row_id < w_in))) {
-            w_vn = lv;
-            w_in = row_id;
+          const float   cur_vn = s_vn[wid];
+          const int32_t cur_in = s_in[wid];
+          if (lv > cur_vn || (lv == cur_vn && (cur_in < 0 || row_id < cur_in))) {
+            s_vn[wid] = lv;
+            s_in[wid] = row_id;
           }
         }
         if constexpr (COMPUTE_LSE) {
-          if (lv > w_lm) {
-            w_ls = (w_ls > 0.0f) ? (w_ls * __expf(w_lm - lv) + 1.0f) : 1.0f;
-            w_lm = lv;
-          } else if (w_ls > 0.0f) {
-            w_ls += __expf(lv - w_lm);
+          const float cur_lm = s_lm[wid];
+          const float cur_ls = s_ls[wid];
+          if (lv > cur_lm) {
+            s_ls[wid] = (cur_ls > 0.0f) ? (cur_ls * __expf(cur_lm - lv) + 1.0f) : 1.0f;
+            s_lm[wid] = lv;
+          } else if (cur_ls > 0.0f) {
+            s_ls[wid] = cur_ls + __expf(lv - cur_lm);
           }
         }
       }
     }
   }
 
-  __shared__ float   s_v1[8], s_v2[8], s_vn[8], s_lm[8], s_ls[8], s_dl[8];
-  __shared__ int32_t s_i1[8], s_in[8], s_df[8];
-  if (lane == 0) {
-    s_v1[wid] = w_v1;
-    s_v2[wid] = w_v2;
-    s_i1[wid] = w_i1;
-    s_vn[wid] = w_vn;
-    s_in[wid] = w_in;
-    s_lm[wid] = w_lm;
-    s_ls[wid] = w_ls;
-    s_dl[wid] = w_dl;
-    s_df[wid] = w_dfnd;
-  }
   __syncthreads();
 
   if (wid == 0) {
@@ -3075,7 +3073,8 @@ struct TargetLmHeadShortlist {
 #endif
       , int32_t*         out_corr_tok        = nullptr,
       const typename hd_non_deduced<SlotParamsT>::type* slot_params = nullptr,
-      int32_t            S_uniform           = 1
+      int32_t            S_uniform           = 1,
+      float*             out_short_only_log_z = nullptr
   ) const {
     if (!active || M <= 0) return;
     const bool has_dyn =
@@ -3094,6 +3093,14 @@ struct TargetLmHeadShortlist {
           , fallback_cond_handle
 #endif
           , out_corr_tok, slot_params, S_uniform, ptop1_thresh_ov);
+      if (out_short_only_log_z != nullptr) {
+        float* lz_src = out_log_z ? out_log_z : (compute_lse ? d_log_z_short : nullptr);
+        if (lz_src != nullptr) {
+          (void)cudaMemcpyAsync(out_short_only_log_z, lz_src,
+                                static_cast<size_t>(M) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream);
+        }
+      }
       return;
     }
 
@@ -3125,6 +3132,14 @@ struct TargetLmHeadShortlist {
           draft_l_ptr, nullptr, out_accepted, row_fb_ptr, any_fb_ptr,
           out_corr_tok, d_fallback_count, slot_params, S_uniform,
           0.0f, d_noeos_logit, d_any_dyn_hit, nullptr);
+    }
+
+    if (out_short_only_log_z != nullptr && log_z_ptr != nullptr && (compute_lse || log_z_ptr != nullptr)) {
+      // [P1-5] Snapshot pure V_short LSE BEFORE dyn_ctx merges V_dyn \ V_short so complement scoring
+      // over V \ V_short combines strictly disjoint partitions (0 +ln(2) double-count!).
+      (void)cudaMemcpyAsync(out_short_only_log_z, log_z_ptr,
+                            static_cast<size_t>(M) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream);
     }
 
     // Step 2 + 3: Dynamic context scoring + exact online LSE/draft merge + fallback detection + graph cond!

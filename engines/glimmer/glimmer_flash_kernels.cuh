@@ -103,6 +103,7 @@ static inline int32_t resolve_prefill_chunk_cap(
 }
 static constexpr int32_t kMaxSpecBlock       = 16;   // 1 anchor + 15 drafts
 static constexpr int32_t kMaxCascadeBlock    = 32;   // Wave 5 CascadeDF2 Tree-32 block
+static constexpr int32_t kMaxHyperFlashBlock = 64;   // Reflexive Hyper-Flash Tree-64 block
 static constexpr int32_t kMaxBatchSpecTokens = 512;  // <= 512 packed batch spec tokens (e.g. 32x16 or 64x8)
 static_assert(kMaxSlots * 2 <= kMaxBatchSpecTokens, "d_argmax_ids must hold staged burst prefill tokens");
 static_assert(kMaxSlots <= kBatchLogitsRows, "kMaxSlots must fit in kBatchLogitsRows");
@@ -270,7 +271,8 @@ void k_glimmer_commit_all_swa_staged_batch(
 }
 
 // Mask tail entries [n_comm .. max_len) of d_emitted to -1 so DynCtx GPU ingest is 100% WHILE-graph safe!
-__global__ __launch_bounds__(32)
+// Supports up to 64 tokens (Hyper-Flash Tree-64 / M64_SAM_EXTEND) in a single launch (O2).
+__global__ __launch_bounds__(64)
 void k_glimmer_mask_emitted_tail(
     const int32_t* __restrict__ d_src,
     const int32_t* __restrict__ d_n_comm,

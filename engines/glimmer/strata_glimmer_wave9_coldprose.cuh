@@ -49,6 +49,7 @@
 #include <cstring>
 
 #include "glimmer_config.h"
+#include "glimmer_hyperflash_policy.h"
 #include "glimmer_cabi.h"
 #include "glimmer_wave8_cabi.h"
 #include "glimmer_device_profile.cuh"
@@ -243,7 +244,8 @@ struct Wave9ColdProseController {
       int32_t n_accepted,
       float   calibrated_root_p1 = -1.0f,
       int8_t  b51_budget_ok      = -1,
-      int32_t rds_obs            = 1) noexcept {
+      int32_t rds_obs            = 1,
+      int32_t sam_bypass_rounds  = 0) noexcept {
     if (sid < 0 || sid >= kMaxSlots) return;
     auto& st = slots[sid];
     const float obs = static_cast<float>(std::max<int32_t>(0, n_accepted));
@@ -261,6 +263,11 @@ struct Wave9ColdProseController {
           : a_base;
       st.acc_ema = (1.0f - a) * st.acc_ema + a * obs;
     }
+    // SAM bypass rounds skip DFlash-2 so d_root_p1 remains sentinel (< 0); lift confidence to 0.99f
+    // so M64_SAM_EXTEND and Hyper-Flash unlock immediately rather than stalling in cold-prose mode.
+    glimmer_hf_policy::update_wave9_sam_bypass_confidence(
+        st.acc_ema, st.last_root_p1, obs, calibrated_root_p1,
+        cfg.high_acc_ema_thresh, cfg.wide_root_p1_thresh, sam_bypass_rounds);
     // High-acceptance structured streak (JSON/tool-call/math/code): promote immediately to
     // high_acc_ema_thresh when a burst averages >= 6 accepted drafts/round on a confident root
     // (or >= 7 on any non-cold root) so short structured responses unlock CascadeDF2 M=32 on burst 2.
@@ -349,8 +356,10 @@ struct Wave9ColdProseController {
       int32_t sid,
       float   temperature,
       int32_t hyperdrive_mode,
-      int32_t max_new_tokens    = 256,
-      bool    kv_allows_cascade = true) const noexcept {
+      int32_t max_new_tokens      = 256,
+      bool    kv_allows_cascade   = true,
+      int32_t hyperflash_max_hops = 2,
+      bool    shared_sam_seeded   = false) const noexcept {
     Wave9ColdProseDecision d{};
     d.draft_k           = kFullDraftK;  // ALWAYS 15!
     d.tree_logit_temp   = cfg.tree_logit_temp;
@@ -371,7 +380,7 @@ struct Wave9ColdProseController {
     const bool allow_b51 = cfg.enable_b51_on_coldprose && b51_len_ok;
 
     // Sampled modes (T > kSpecGreedyTempEps): preserve lossless ZE (:8085) / MZE (:8086) / Rejection (OFF) at K=15!
-    // On :8085 SAFE (SPEC_SAMPLED_ZE), unlock CascadeDF2 (W=16 / W=32 / W=64 exact Exponential-Race / ZE, 0.000000 KL)!
+    // On :8085 SAFE (SPEC_SAMPLED_ZE), unlock CascadeDF2 & multi-hop Hyper-Flash (exact Exponential-Race / ZE, 0.000000 KL)!
     if (temperature > glimmer::kSpecGreedyTempEps) {
       if (hyperdrive_mode == GLIMMER_HYPERDRIVE_OFF) {
         d.mode = glimmer::SPEC_SAMPLED_REJECTION;
@@ -382,20 +391,18 @@ struct Wave9ColdProseController {
       }
       d.enable_b51    = false;
       d.viterbi_gamma = 0.0f;
-      if (d.mode == glimmer::SPEC_SAMPLED_ZE && kv_allows_cascade && max_new_tokens > 16) {
-        const char* m32_ev = std::getenv("NEUTR_CASCADE_M32");
-        const bool disable_cascade_1x_highsm =
-            (m32_ev != nullptr &&
-             (std::strcmp(m32_ev, "0") == 0 || std::strcmp(m32_ev, "off") == 0 ||
-              std::strcmp(m32_ev, "false") == 0));
-        const bool skip_cascade_1x_highsm =
-            (detected_sms > 64 && cfg.tp_world_size <= 1 && disable_cascade_1x_highsm);
-        d.enable_cascade_df2 = !skip_cascade_1x_highsm;
-        if (d.enable_cascade_df2) {
-          d.tree64_m_budget = 32;
-        }
-      } else {
-        d.enable_cascade_df2 = false;
+      const char* m32_ev = std::getenv("NEUTR_CASCADE_M32");
+      const bool disable_cascade_1x_highsm =
+          (m32_ev != nullptr &&
+           (std::strcmp(m32_ev, "0") == 0 || std::strcmp(m32_ev, "off") == 0 ||
+            std::strcmp(m32_ev, "false") == 0));
+      const bool skip_cascade_1x_highsm =
+          (detected_sms > 64 && cfg.tp_world_size <= 1 && disable_cascade_1x_highsm);
+      const bool is_ze_mode = (d.mode == glimmer::SPEC_SAMPLED_ZE);
+      d.enable_cascade_df2 = glimmer_hf_policy::should_unlock_ze_hyperflash(
+          is_ze_mode, kv_allows_cascade, max_new_tokens, skip_cascade_1x_highsm);
+      if (d.enable_cascade_df2) {
+        d.tree64_m_budget = glimmer_hf_policy::hyperflash_target_m_for_hops(hyperflash_max_hops);
       }
       return d;
     }
@@ -426,6 +433,30 @@ struct Wave9ColdProseController {
         high_acc_ema_hit &&
         (is_rtx5090_1x() || st.last_root_p1 >= cfg.deep_root_p1_thresh);
 
+    const char* m32_ev = std::getenv("NEUTR_CASCADE_M32");
+    const bool disable_cascade_1x_highsm =
+        (m32_ev != nullptr &&
+         (std::strcmp(m32_ev, "0") == 0 || std::strcmp(m32_ev, "off") == 0 ||
+          std::strcmp(m32_ev, "false") == 0));
+    const bool skip_cascade_1x_highsm =
+        (detected_sms > 64 && cfg.tp_world_size <= 1 && disable_cascade_1x_highsm);
+
+    // Burst-1 / shared-SAM-seeded Hyper-Flash unlock: do NOT lock out Hyper-Flash behind
+    // cold-prose SPEC_GREEDY_TREE64 when GLIMMER_HYPERFLASH_MAX_HOPS >= 3 or shared SAM has
+    // seeded draft hints (the device-side Bellman VoI gate safely stops at M=16 on hard tokens).
+    if (glimmer_hf_policy::should_unlock_greedy_hyperflash(
+            kv_allows_cascade, max_new_tokens, hyperflash_max_hops, st.rounds_seen,
+            effort_none_locked, is_cold_or_low, is_high_acc, cfg.prefer_cascade_on_high,
+            skip_cascade_1x_highsm, shared_sam_seeded)) {
+      d.mode               = glimmer::SPEC_GREEDY_TREE16;
+      d.tree64_m_budget    = glimmer_hf_policy::hyperflash_target_m_for_hops(hyperflash_max_hops);
+      d.topology           = glimmer_tree64::TOPOLOGY_DEEP_SPINE_CODE_MATH;
+      d.viterbi_gamma      = 0.35f;
+      d.enable_b51         = false;
+      d.enable_cascade_df2 = true;
+      return d;
+    }
+
     if (is_cold_or_low) {
       d.mode               = glimmer::SPEC_GREEDY_TREE64;
       // On 1x RTX 5090 (sm_120a, 1.79 TB/s), use M=32 ONLY when truly cold (p1 < 0.65),
@@ -440,27 +471,12 @@ struct Wave9ColdProseController {
       d.enable_b51         = allow_b51;
       d.enable_cascade_df2 = false;
     } else if (is_high_acc) {
-      const char* m32_ev = std::getenv("NEUTR_CASCADE_M32");
-      const bool disable_cascade_1x_highsm =
-          (m32_ev != nullptr &&
-           (std::strcmp(m32_ev, "0") == 0 || std::strcmp(m32_ev, "off") == 0 ||
-            std::strcmp(m32_ev, "false") == 0));
-      const bool skip_cascade_1x_highsm = (detected_sms > 64 && cfg.tp_world_size <= 1 && disable_cascade_1x_highsm);
-      if (cfg.prefer_cascade_on_high && kv_allows_cascade && max_new_tokens > 24 && !skip_cascade_1x_highsm) {
-        d.mode               = glimmer::SPEC_GREEDY_TREE16;
-        d.tree64_m_budget    = 32;
-        d.topology           = glimmer_tree64::TOPOLOGY_DEEP_SPINE_CODE_MATH;
-        d.viterbi_gamma      = 0.35f;
-        d.enable_b51         = false;
-        d.enable_cascade_df2 = true;
-      } else {
-        d.mode               = glimmer::SPEC_GREEDY_TREE64;
-        d.tree64_m_budget    = hardware_deep_m();
-        d.topology           = glimmer_tree64::TOPOLOGY_DEEP_SPINE_CODE_MATH;
-        d.viterbi_gamma      = 0.35f;
-        d.enable_b51         = false;
-        d.enable_cascade_df2 = false;
-      }
+      d.mode               = glimmer::SPEC_GREEDY_TREE64;
+      d.tree64_m_budget    = hardware_deep_m();
+      d.topology           = glimmer_tree64::TOPOLOGY_DEEP_SPINE_CODE_MATH;
+      d.viterbi_gamma      = 0.35f;
+      d.enable_b51         = false;
+      d.enable_cascade_df2 = false;
     } else {
       // Regime 3: Moderate Acceptance (2.5 <= acc_ema < 5.0) -> Auto/Balanced OmniTrie-64!
       // Restrict B5-1 online head strictly to Regime 1 cold prose (`is_cold_or_low`) to avoid
@@ -481,9 +497,11 @@ struct Wave9ColdProseController {
       glimmer::GlimmerSpecRoundConfig& rcfg,
       int32_t                         hyperdrive_mode,
       bool                            has_b51_head      = false,
-      bool                            kv_allows_cascade = true) const noexcept {
+      bool                            kv_allows_cascade = true,
+      bool                            shared_sam_seeded = false) const noexcept {
     const Wave9ColdProseDecision d = decide(
-        sid, rcfg.temperature, hyperdrive_mode, rcfg.max_new_tokens, kv_allows_cascade);
+        sid, rcfg.temperature, hyperdrive_mode, rcfg.max_new_tokens,
+        kv_allows_cascade, rcfg.hyperflash_max_hops, shared_sam_seeded);
     rcfg.mode                      = d.mode;
     // A3C2-P1-1: only force K=15 when OmniTrie-64 or CascadeDF2 is selected; preserve caller draft_k otherwise!
     if (d.mode == glimmer::SPEC_GREEDY_TREE64 || d.enable_cascade_df2 || rcfg.draft_k <= 0) {

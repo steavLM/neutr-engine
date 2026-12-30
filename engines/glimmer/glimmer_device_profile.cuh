@@ -36,7 +36,8 @@ static constexpr int32_t kMaxCachedDevices = 16;
 
 struct GlimmerDeviceProfile {
   int32_t device_id                    = 0;
-  int32_t num_sms                      = 48;
+  int32_t num_sms                      = 48;     // True physical hardware SM count (immutable; used for chip-tier checks!)
+  int32_t effective_num_sms            = 0;      // Non-sticky Green Context / SM-quota override (0 = full physical num_sms)
   int32_t major                        = 12;
   int32_t minor                        = 1;
   int32_t integrated                   = 0;
@@ -52,11 +53,18 @@ struct GlimmerDeviceProfile {
   bool    l2_persist_enabled           = false;
   int32_t env_ctas_override            = 0;
 
+  // Active SM budget for persistent grid sizing (respects Green Context SM quota
+  // override when set, while keeping physical `num_sms` intact for chip-tier checks!).
+  inline int32_t effective_sms() const noexcept {
+    return (effective_num_sms > 0 && effective_num_sms < num_sms) ? effective_num_sms : num_sms;
+  }
+
   // Generic persistent CTA count capped at max_work (if > 0)
   inline int32_t persistent_ctas(int32_t sm_mult = 1, int32_t max_work = 0) const noexcept {
+    const int32_t sms = effective_sms();
     int32_t ctas = (env_ctas_override > 0)
                        ? env_ctas_override
-                       : std::max<int32_t>(1, num_sms * std::max<int32_t>(1, sm_mult));
+                       : std::max<int32_t>(1, sms * std::max<int32_t>(1, sm_mult));
     if (max_work > 0 && ctas > max_work) ctas = max_work;
     return std::max<int32_t>(1, ctas);
   }
@@ -71,7 +79,7 @@ struct GlimmerDeviceProfile {
                                                      : env_ctas_override);
     }
     const int32_t mult = (num_sms > 64 && M <= 32) ? 2 : 1;
-    const int32_t target = num_sms * mult;
+    const int32_t target = effective_sms() * mult;
     return std::max<int32_t>(1, (n_work_items > 0) ? std::min<int32_t>(target, n_work_items) : target);
   }
 
@@ -98,7 +106,7 @@ struct GlimmerDeviceProfile {
     } else {
       mult = (M <= 32) ? 2 : 1;
     }
-    const int32_t target = num_sms * mult;
+    const int32_t target = effective_sms() * mult;
     return std::max<int32_t>(1, (n_row_tiles > 0) ? std::min<int32_t>(target, n_row_tiles) : target);
   }
 
@@ -137,13 +145,13 @@ struct GlimmerDeviceProfile {
       }();
       mult = env_gu_m1_mult;
     }
-    const int32_t target = num_sms * mult;
+    const int32_t target = effective_sms() * mult;
     return std::max<int32_t>(1, (n_inter_tiles > 0) ? std::min<int32_t>(target, n_inter_tiles) : target);
   }
 
   // DFlash-2 Fused W2-202K Top-64 CTA count (3 CTAs/SM up to cap=512: 144 on GB10, 510 on RTX 5090!)
   inline int32_t w2_fused_ctas(int32_t n_tiles, int32_t cap = 512) const noexcept {
-    const int32_t target = std::min<int32_t>(num_sms * 3, cap);
+    const int32_t target = std::min<int32_t>(effective_sms() * 3, cap);
     return std::max<int32_t>(1, (n_tiles > 0) ? std::min<int32_t>(target, n_tiles) : target);
   }
 
@@ -151,19 +159,21 @@ struct GlimmerDeviceProfile {
   //   - GB10 (48 SMs): <=256->4, <=1024->12, <=4096->24, >4096->48 (identical to Wave 4!)
   //   - RTX 5090 (170 SMs): <=256->14, <=1024->42, <=4096->64, >4096->64 (128 CTAs!)
   inline int32_t attn_m1_splits(int32_t eff_ctx, int32_t max_splits) const noexcept {
-    int32_t ns = 4;
-    if (eff_ctx <= 256)       ns = std::max<int32_t>(4, num_sms / 12);
-    else if (eff_ctx <= 1024) ns = std::max<int32_t>(12, num_sms / 4);
-    else if (eff_ctx <= 4096) ns = std::max<int32_t>(24, num_sms / 2);
-    else                      ns = std::max<int32_t>(48, num_sms);
+    const int32_t sms = effective_sms();
+    int32_t ns = 1;
+    if (eff_ctx <= 256)       ns = std::max<int32_t>(1, sms / 12);
+    else if (eff_ctx <= 1024) ns = std::max<int32_t>(1, sms / 4);
+    else if (eff_ctx <= 4096) ns = std::max<int32_t>(1, sms / 2);
+    else                      ns = std::max<int32_t>(1, sms);
     return std::min<int32_t>(ns, max_splits);
   }
 
-  // Attention M=2..16 target CTA count (1x/2x/3x num_sms -> 48/96/144 on GB10, 170/340/510 on 5090!)
+  // Attention M=2..16 target CTA count (1x/2x/3x effective_sms -> 48/96/144 on GB10, 170/340/510 on 5090!)
   inline int32_t attn_mb_target_ctas(int32_t eff_ctx) const noexcept {
-    if (eff_ctx <= 512)  return num_sms;
-    if (eff_ctx <= 4096) return num_sms * 2;
-    return num_sms * 3;
+    const int32_t sms = effective_sms();
+    if (eff_ctx <= 512)  return sms;
+    if (eff_ctx <= 4096) return sms * 2;
+    return sms * 3;
   }
 
   // Multi-CTA Gumbel-Max / ZE / MZE / CascadeDF2 verifier splits:
@@ -172,7 +182,7 @@ struct GlimmerDeviceProfile {
   inline int32_t verify_gumbel_splits(
       int32_t batch_size, int32_t nodes_per_seq, int32_t max_splits) const noexcept {
     const int32_t base = std::max<int32_t>(1, batch_size * nodes_per_seq);
-    const int32_t want = (num_sms + base - 1) / base;
+    const int32_t want = (effective_sms() + base - 1) / base;
     return std::max<int32_t>(1, std::min<int32_t>(want, max_splits));
   }
 
@@ -258,10 +268,10 @@ struct GlimmerDeviceProfile {
   }
 };
 
-inline const GlimmerDeviceProfile& glimmer_device_profile(int32_t dev_id = -1) noexcept {
-  static std::mutex          s_mu;
+inline GlimmerDeviceProfile& glimmer_device_profile_mutable(int32_t dev_id = -1) noexcept {
+  static std::mutex           s_mu;
   static GlimmerDeviceProfile s_cache[kMaxCachedDevices]{};
-  static std::atomic<bool>   s_ready[kMaxCachedDevices]{};
+  static std::atomic<bool>    s_ready[kMaxCachedDevices]{};
 
   int32_t d = dev_id;
   if (d < 0) {
@@ -325,6 +335,23 @@ inline const GlimmerDeviceProfile& glimmer_device_profile(int32_t dev_id = -1) n
   s_cache[d] = p;
   s_ready[d].store(true, std::memory_order_release);
   return s_cache[d];
+}
+
+inline const GlimmerDeviceProfile& glimmer_device_profile(int32_t dev_id = -1) noexcept {
+  return glimmer_device_profile_mutable(dev_id);
+}
+
+// P1-7 / NEW-P2-4: Non-sticky Green Context / Locality Domain SM quota override.
+// Preserves physical hardware `p.num_sms` (so chip-tier checks like `num_sms > 64` remain
+// exact on 170-SM GPUs even under a small quota!) while steering persistent grid sizers via
+// `p.effective_sms()`. Pass `eff_sms <= 0` on handle teardown to restore full physical SMs.
+inline void set_sm_quota_override(int32_t dev_id, int32_t eff_sms) noexcept {
+  GlimmerDeviceProfile& p = glimmer_device_profile_mutable(dev_id);
+  if (eff_sms <= 0 || eff_sms >= p.num_sms) {
+    p.effective_num_sms = 0;
+  } else {
+    p.effective_num_sms = eff_sms;
+  }
 }
 
 }  // namespace glimmer_hw

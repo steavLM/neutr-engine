@@ -824,24 +824,35 @@
 
     const bool do_b1_prof = (decode_profile_mode > 0 && decode_prof_b1_cnt == 3);
     if (decode_profile_mode > 0) ++decode_prof_b1_cnt;
-    const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
+    // [NEW-P0-2] Resolve eff_loop_T explicitly, guarantee scratch_cap_m >= 1, and pass explicit loop_T_override!
+    const int32_t orig_base_T = (loop_pack.loaded && cur_single_loop_passes > 1)
         ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
+    int32_t eff_loop_T = resolve_single_loop_passes();
+    if (eff_loop_T >= 2 && loop_pack.scratch_cap_m < 1) {
+      bool realloced = false;
+      if (!loop_pack.ensure_scratch_cap(1, stream, &realloced)) {
+        eff_loop_T = 1;
+      } else if (realloced) {
+        destroy_loop_graphs();
+      }
+    }
     const bool use_b1_lm6 = (out_logits == nullptr && eff_loop_T == 1 && can_use_fused_lm_plain(1));
     const int32_t b1_lm_mode = use_b1_lm6 ? 6 : 0;
     // [M9-1A] Pin B=1 contiguous GDN recurrent state S in GB10 18 MiB persisting L2 BEFORE graph launch!
     pin_gdn_state_cached(-2, d_gdn_S_slab, d_gdn_S_slab_bytes);
     if (do_b1_prof) {
       b8_prof_force_step = true;
-      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp);
+      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
       b8_prof_force_step = false;
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                !loop_pack.adaptive_halt_active(eff_loop_T)) {
       if (eff_loop_T == 1) {
         if (use_b1_lm6) {
           if (!graph_b1_lm6_captured) {
             graph_b1_lm6_captured = true;
             if (try_capture_and_instantiate_graph(stream, &decode_graph_b1_lm6, &decode_graph_b1_lm6_exec, "b1_decode_lm6", [&]() {
-                  enqueue_cuda_forward_batch(1, 6, false, has_mtp);
+                  enqueue_cuda_forward_batch(1, 6, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
                 })) {
               stats.cuda_graph_captured = 1;
             }
@@ -849,13 +860,13 @@
           if (decode_graph_b1_lm6_exec != nullptr) {
             CUDA_CHECK(cudaGraphLaunch(decode_graph_b1_lm6_exec, stream));
           } else {
-            enqueue_cuda_forward_batch(1, 6, false, has_mtp);
+            enqueue_cuda_forward_batch(1, 6, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
           }
         } else {
           if (!graph_captured[1]) {
             graph_captured[1] = true;
             if (try_capture_and_instantiate_graph(stream, &decode_graphs[1], &decode_graph_execs[1], "b1_decode", [&]() {
-                  enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+                  enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
                 })) {
               stats.cuda_graph_captured = 1;
             }
@@ -863,7 +874,7 @@
           if (decode_graph_execs[1] != nullptr) {
             CUDA_CHECK(cudaGraphLaunch(decode_graph_execs[1], stream));
           } else {
-            enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+            enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, 1);
           }
         }
       } else {
@@ -871,7 +882,7 @@
         if (!loop_graph_captured[ep][1]) {
           loop_graph_captured[ep][1] = true;
           if (try_capture_and_instantiate_graph(stream, &loop_decode_graphs[ep][1], &loop_decode_graph_execs[ep][1], "b1_loop_decode", [&]() {
-                enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+                enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
               })) {
             stats.cuda_graph_captured = 1;
           }
@@ -879,17 +890,18 @@
         if (loop_decode_graph_execs[ep][1] != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(loop_decode_graph_execs[ep][1], stream));
         } else {
-          enqueue_cuda_forward_batch(1, 0, false, has_mtp);
+          enqueue_cuda_forward_batch(1, 0, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
         }
       }
     } else if (cfg.exec_mode == 0 && cfg.use_cuda_graph && ep_graph_safe() &&
+               !hyperloop_cfg.enabled &&
                try_launch_loop_cond_halt_graph(
                    strata::LOOP_COND_KIND_SINGLE_DECODE, eff_loop_T, 1,
                    has_mtp ? 1u : 0u,
-                   0, false, has_mtp, false, 1, 0, 0, 0, []() {})) {
+                   0, false, has_mtp, false, 1, 0, 0, eff_loop_T, []() {})) {
       stats.cuda_graph_captured = 1;
     } else {
-      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp);
+      enqueue_cuda_forward_batch(1, b1_lm_mode, false, has_mtp, false, 1, 0, false, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, eff_loop_T);
     }
 
     if (has_mtp && d_mtp_rin_hist && pos >= 0 && pos < cfg.max_context) {
@@ -898,12 +910,56 @@
     if (df2.loaded && df2.enabled) {
       df2.run_inject_accepted(cublas, pos, 1, cfg.use_cuda_graph, cfg.is_neutr, d_tbl, d_excess, d_tail, stream);
     }
+    // [P0-1] Exact zero-hole KV/GDN/QSA bank propagation strictly when Hyper-Loop runs exec_T == 1 < orig_base_T!
+    if (hyperloop_cfg.enabled && loop_pack.loaded && orig_base_T >= 2 && eff_loop_T == 1) {
+      propagate_hyperloop_banks_single(pos, 1, orig_base_T, 1);
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(h_next_toks_pinned, d_next_toks, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    float h_step_margin = single_last_margin;
+    const bool read_hl_margin =
+        (hyperloop_cfg.enabled && b1_lm_mode == 6 && !hyperlmhead_cfg.enabled &&
+         lm_head.qtype == GGML_NVFP4 && d_flm_margin != nullptr);
+    if (read_hl_margin) {
+      CUDA_CHECK(cudaMemcpyAsync(&h_step_margin, d_flm_margin, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    // [Track D Item #4 + NEW-P1-2] Zero-extra-sync single-seq QSA attention Lock/Mirror score slice gated on exact want_single_qsa_layer preconditions!
+    int32_t single_mon_n = 0;
+    const bool sample_qsa_mon_single =
+        (hyperloop_attn_mon_cfg.enabled && hyperloop_cfg.enabled && h_qsa_mon_u16 != nullptr &&
+         qsa_enabled && qsa_loaded && qsa_n_full > 0 &&
+         d_qsa_blk_k != nullptr && d_qsa_raw_k != nullptr &&
+         (use_nvfp4_kv || use_fp8_kv || use_fp16_kv) &&
+         d_qsa_scores_u != nullptr && 1 <= qsa_score_tile_m);
+    if (sample_qsa_mon_single) {
+      const int32_t max_blks = std::max<int32_t>(1, cfg.max_context >> 2);
+      const int32_t nb = std::min<int32_t>(max_blks, (pos + 1) >> 2);
+      if (nb > kQsaTopkBlks) {
+        single_mon_n = std::min<int32_t>(nb, strata::coherence::kMaxMonitorBlocks);
+        const int32_t b_start = nb - single_mon_n;
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_qsa_mon_u16, d_qsa_scores_u + static_cast<size_t>(b_start),
+            static_cast<size_t>(single_mon_n) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+      }
+    }
     if (out_logits) {
       CUDA_CHECK(cudaMemcpyAsync(out_logits, d_logits, static_cast<size_t>(cfg.vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (read_hl_margin && std::isfinite(h_step_margin) && h_step_margin >= 0.0f) {
+      single_last_margin = h_step_margin;
+      const float clamped_m = std::min<float>(20.0f, h_step_margin);
+      single_last_top1_prob = 1.0f / (1.0f + std::exp(-clamped_m));
+    }
+    if (hyperloop_attn_mon_cfg.enabled) {
+      if (sample_qsa_mon_single && single_mon_n >= 2) {
+        float mon_f32[strata::coherence::kMaxMonitorBlocks]{};
+        for (int32_t k = 0; k < single_mon_n; ++k) mon_f32[k] = qsa_u16_to_f32_host(h_qsa_mon_u16[k]);
+        (void)update_single_attn_monitor(mon_f32, single_mon_n);
+      } else {
+        single_attn_escalate = false;
+      }
+    }
     single_last_res_hc_valid = (d_single_last_res_hc != nullptr);
     single_last_argmax_tok = h_next_toks_pinned[0];
     return h_next_toks_pinned[0];
@@ -1145,12 +1201,21 @@
       CUDA_CHECK(cudaMemcpyAsync(d_step_toks, h_step_toks_pinned, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaMemcpyAsync(d_step_pos, h_step_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-      const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
+      // Prefill MUST ALWAYS execute at full base_T (cur_single_loop_passes) so prompt KV/GDN/QSA
+      // across all active loop banks ep=-1..base_T-2 and DFlash2 prompt taps match base_T natively!
+      // [P2-1] Reset confidence & attn monitor on BOTH fresh (start_pos==0) AND continuation (start_pos>0) prefills!
+      if (off == 0) {
+        single_last_top1_prob = 0.5f;
+        single_last_margin    = 1.0f;
+        single_attn_escalate  = false;
+      }
+      int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
           ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
       if (eff_loop_T >= 2 && M > loop_pack.scratch_cap_m) {
         bool realloced = false;
         if (!loop_pack.ensure_scratch_cap(M, stream, &realloced)) {
-          fprintf(stderr, "[STRATA-LOOP] ERROR: failed to grow loop scratch to M=%d\n", M);
+          fprintf(stderr, "[STRATA-LOOP] ERROR: failed to grow loop scratch to M=%d; clamping eff_loop_T=1\n", M);
+          eff_loop_T = 1;
         } else if (realloced) {
           destroy_loop_graphs();
           for (auto& kv : prefill_graphs) {
@@ -1160,7 +1225,12 @@
           prefill_graphs.clear();
         }
       }
-      if (use_graph_now && !loop_pack.adaptive_halt_active(eff_loop_T)) {
+      // [P2-10] Reset d_qsa_guide_n_sel to -1 before chunks where QSA guide will NOT populate it!
+      if ((qsa_sp || M >= 16) && d_qsa_guide_n_sel) {
+        CUDA_CHECK(cudaMemsetAsync(d_qsa_guide_n_sel, 0xFF,
+                                   static_cast<size_t>(kMaxBatchVerM) * sizeof(int32_t), stream));
+      }
+      if (use_graph_now && !hyperloop_cfg.enabled && !loop_pack.adaptive_halt_active(eff_loop_T)) {
         const uint64_t gkey = (static_cast<uint64_t>(eff_loop_T & 0xF) << 28) |
                               (static_cast<uint64_t>(w3_fp4_prefill_mode() & 3) << 24) |
                               (static_cast<uint64_t>(M) << 5) | (static_cast<uint64_t>(qsa_sp ? 1 : 0) << 4) |
@@ -1170,19 +1240,20 @@
           cudaGraph_t pg = nullptr;
           cudaGraphExec_t pe = nullptr;
           (void)try_capture_and_instantiate_graph(stream, &pg, &pe, "single_prefill", [&]() {
-            enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
+            enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off, nullptr, nullptr, nullptr, eff_loop_T);
           });
           it = prefill_graphs.emplace(gkey, std::make_pair(pg, pe)).first;
         }
         if (it != prefill_graphs.end() && it->second.second != nullptr) {
           CUDA_CHECK(cudaGraphLaunch(it->second.second, stream));
         } else {
-          enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off);
+          enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off, nullptr, nullptr, nullptr, eff_loop_T);
         }
       } else {
         enqueue_cuda_forward_batch(M, lm_mode, false, has_mtp, false, 1, 0, qsa_sp, 0, nullptr, nullptr, start_pos + off, nullptr,
                                    use_defer_ple ? +finish_ple_and_kick_next : nullptr,
-                                   use_defer_ple ? &defer_ctx : nullptr);
+                                   use_defer_ple ? &defer_ctx : nullptr,
+                                   eff_loop_T);
       }
       if (ple_preloaded) std::swap(ple_cur_buf, ple_nxt_buf);
 
@@ -1221,14 +1292,16 @@
           mtp_kv_len = start_pos + off + kv_cnt;
         }
         if (is_last && mtp_qsa_share_enabled && qsa_enabled && qsa_loaded && d_mtp_qsa_sel_blks) {
-          if (!qsa_sp && M < 16) {
+          // [P2-10] M==1 tail chunk already snapshotted d_mtp_qsa_sel_blks + d_qsa_guide_n_sel[0] directly
+          // inside qwen_attn_gdn.cu; only snapshot from guide for 2 <= M < 16!
+          if (!qsa_sp && M > 1 && M < 16) {
             const int32_t* src_blks = d_qsa_guide_sel_blks ? d_qsa_guide_sel_blks : d_qsa_sel_blks;
             const int32_t* src_nsel = d_qsa_guide_n_sel ? d_qsa_guide_n_sel : d_qsa_n_sel;
             k_mtp_qsa_snapshot_single<<<1, 256, 0, stream>>>(
                 src_blks, src_nsel, d_step_pos, M - 1,
                 d_mtp_qsa_sel_blks, d_mtp_qsa_n_sel, d_mtp_qsa_tail0,
                 1, mtp_qsa_min_ctx, mtp_qsa_local_win);
-          } else if (!qsa_sp) {
+          } else if (!qsa_sp && M >= 16) {
             invalidate_single_mtp_qsa();
           }
         }
@@ -1320,15 +1393,21 @@
     if (n_vis > 0 && (!vis_embeds || !vis_tok_idx)) return -1;
     if (!ensure_single_kv_mapped(start_pos + n_toks + 64)) return -1;
 
-    const int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes >= 2)
-                                   ? loop_pack.clamp_passes(cur_single_loop_passes)
-                                   : 1;
+    // [P2-1] Reset confidence & attn monitor on BOTH fresh (start_pos==0) AND continuation (start_pos>0) prefills!
+    single_last_top1_prob = 0.5f;
+    single_last_margin    = 1.0f;
+    single_attn_escalate  = false;
+    int32_t eff_loop_T = (loop_pack.loaded && cur_single_loop_passes > 1)
+        ? loop_pack.clamp_passes(cur_single_loop_passes) : 1;
     const int32_t chunk_sz = std::max<int32_t>(16, std::min<int32_t>(scratch_max_m, prefill_chunk_m));
     if (!ensure_vision_staging(std::min(chunk_sz, n_toks), std::max<int32_t>(1, n_vis))) return -1;
     if (eff_loop_T >= 2) {
       bool realloc_lp = false;
-      loop_pack.ensure_scratch_cap(std::min(chunk_sz, n_toks), stream, &realloc_lp);
-      if (realloc_lp) destroy_loop_graphs();
+      if (!loop_pack.ensure_scratch_cap(std::min(chunk_sz, n_toks), stream, &realloc_lp)) {
+        eff_loop_T = 1;
+      } else if (realloc_lp) {
+        destroy_loop_graphs();
+      }
     }
     if (df2.loaded && df2.enabled) {
       if (df2.ensure_feat_cap(std::min(chunk_sz, n_toks))) {
@@ -1700,7 +1779,10 @@ static void w8b_auto_load_l20_probe(strata::Qwen38Engine* eng, int32_t n_shards,
 static void hd_auto_build_target_shortlist(strata::Qwen38Engine* eng, int32_t n_shards,
                                            const char* const* shard_paths) {
   if (!eng || !eng->cfg.use_cuda || eng->lm_head.ptr == nullptr) return;
-  const int32_t req_rows = strata::hyperdrive::TargetLmHeadShortlist::env_target_shortlist_rows();
+  int32_t req_rows = strata::hyperdrive::TargetLmHeadShortlist::env_target_shortlist_rows();
+  if (req_rows <= 0 && eng->hyperlmhead_cfg.enabled) {
+    req_rows = eng->hyperlmhead_cfg.shortlist_vocab;  // Hyper-LMHead Tier B default 32K shortlist
+  }
   if (req_rows <= 0 || req_rows >= eng->cfg.vocab) return;
   std::string cache_dir;
   if (shard_paths && n_shards > 0) {
@@ -3761,6 +3843,8 @@ int32_t strata_slot_loopd_pipeline(
 #if defined(STRATA_GPU) && !defined(STRATA_HIP_AMD) && STRATA_ENABLE_LOOPD_ENABLED
   if (!handle || !sp || !out_toks) return -1;
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  // [P1-2] Keep Hyper-Loop slots on unified {1, base_T} routing with hole-free bank propagation.
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) return -1;
   STRATA_SET_DEV(eng);
   strata::StrataLoopDPipeline* pipe = nullptr;
   {
@@ -3895,6 +3979,8 @@ int32_t strata_slot_loop_self_spec(
 #if defined(STRATA_GPU) && STRATA_ENABLE_LOOP_SELF_SPEC_ENABLED
   if (!handle || !sp || !out_toks) return -1;
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  // [P1-2] Keep Hyper-Loop slots on unified {1, base_T} routing with hole-free bank propagation.
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) return -1;
   STRATA_SET_DEV(eng);
   strata::LoopSelfSpecState* hv = nullptr;
   {
@@ -3931,6 +4017,8 @@ int32_t strata_slot_ponder_on_fork(
 #if defined(STRATA_GPU) && STRATA_ENABLE_LOOP_SELF_SPEC_ENABLED
   if (!handle || !sp || !out_toks) return -1;
   auto* eng = static_cast<strata::Qwen38Engine*>(handle);
+  // [P1-2] Keep Hyper-Loop slots on unified {1, base_T} routing with hole-free bank propagation.
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) return -1;
   STRATA_SET_DEV(eng);
   strata::LoopSelfSpecState* hv = nullptr;
   {
@@ -4012,6 +4100,12 @@ int32_t strata_slot_spec_devloop(
   //   STRATA_LOOP_SELF_SPEC=2 -> Pure AR (T=1 -> Half-Verify, zero DFlash2) for T >= 2
   //   STRATA_LOOP_SELF_SPEC=3 -> (Default) Cascaded for T >= 3 (T=2 stays on direct path
   //                              when DFlash2 is loaded; auto Pure AR for T >= 2 if !df2.loaded)
+  // Hyper-Loop unified-routing guard: when STRATA_HYPERLOOP=1 on a looped slot (sl_T >= 2), bypass
+  // LoopD / Ponder-on-Fork / LoopSelfSpec / StrataSpecDevLoop so ALL decode routes through
+  // cuda_slot_spec_step_batch / cuda_slot_step_batch with unified Bellman depth + exact bank cloning!
+  if (eng->hyperloop_cfg.enabled && eng->loop_pack.loaded && eng->get_slot_loop_passes(slot_id) >= 2) {
+    return -1;
+  }
 #if STRATA_ENABLE_LOOPD_ENABLED
   // [LANE-F] Opt-in Track-1/2 LoopD Cross-Depth L12..L27 Pipeline (default OFF: STRATA_LOOPD_PIPE=0)
   static const int32_t loopd_pipe_en = []() {
@@ -4217,6 +4311,14 @@ int32_t strata_slot_spec_devloop(
       int32_t S_wide = (eff_tier >= static_cast<int32_t>(neutr_spec::WIDE_VERIFY_64) &&
                         best_len >= 36 &&
                         (sp->slot_max_k == 0 || sp->slot_max_k >= 63)) ? 64 : 32;
+      if (eng->hypermoe_cfg.tree_ctrl_enabled) {
+        // Hyper-MoE Mode A (0.000000 KL): prevent blind M=64 MoE unique-expert thrash via Coupon-Collector Bellman.
+        const float q_hat_w = strata::hypermoe::q_hat_from_ema_acc(
+            std::min<float>(static_cast<float>(best_len), static_cast<float>(strata::kGdnMaxPendS)));
+        const int32_t m_star_w = eng->hypermoe_select_verify_width(
+            q_hat_w, std::min<int32_t>(S_wide, strata::kGdnMaxPendS));
+        if (m_star_w >= 18) S_wide = std::min<int32_t>(S_wide, m_star_w);
+      }
       auto wide_fits = [&](int32_t s_try) -> bool {
         if (pos0 + s_try >= eng->cfg.max_context) return false;
         if (s_try > eng->batch_ver_cap || s_try > eng->scratch_max_m || s_try > strata::kMaxBatchVerM) return false;
@@ -4442,16 +4544,21 @@ int32_t strata_slot_spec_devloop(
           eng->h_b_m_acc_pinned[0] = m_acc;
           CUDA_CHECK(cudaMemcpyAsync(eng->d_b_m_acc, eng->h_b_m_acc_pinned, sizeof(int32_t),
                                      cudaMemcpyHostToDevice, eng->stream));
+          const bool use_defer_wide = (eng->gdn_defer_ready(1) && S_run <= strata::kGdnMaxPendS);
           if (m_acc < S_run) {
-            eng->cuda_rollback_batch_seqs(1, S_run, false, 1, nullptr, nullptr, /*skip_deferred_gdn=*/false, S_run);
+            eng->cuda_rollback_batch_seqs(1, S_run, false, 1, nullptr, nullptr, /*skip_deferred_gdn=*/use_defer_wide, S_run);
           }
-          if (eng->gdn_defer_enabled && eng->d_b_gdn_pend_cnt && eng->d_b_gdn_pend_alt) {
-            strata::k_gdn_clear_pend_cnt<<<1, 32, 0, eng->stream>>>(
-                eng->d_b_gdn_pend_cnt, eng->d_b_gdn_pend_alt, eng->d_b_slot_ids, 1);
-          }
-          if (eng->d_b_gdn_S_buf_idx && eng->d_b_gdn_S_bak) {
-            strata::k_gdn_flip_accepted_buf_idx<<<1, 64, 0, eng->stream>>>(
-                eng->d_b_gdn_S_buf_idx, eng->d_b_slot_ids, eng->d_b_m_acc, 1, S_run, nullptr, nullptr);
+          if (use_defer_wide) {
+            eng->cuda_commit_deferred_gdn(1, S_run, false, 1, 0, 0, nullptr, nullptr, S_run);
+          } else {
+            if (eng->gdn_defer_enabled && eng->d_b_gdn_pend_cnt && eng->d_b_gdn_pend_alt) {
+              strata::k_gdn_clear_pend_cnt<<<1, 32, 0, eng->stream>>>(
+                  eng->d_b_gdn_pend_cnt, eng->d_b_gdn_pend_alt, eng->d_b_slot_ids, 1);
+            }
+            if (eng->d_b_gdn_S_buf_idx && eng->d_b_gdn_S_bak) {
+              strata::k_gdn_flip_accepted_buf_idx<<<1, 64, 0, eng->stream>>>(
+                  eng->d_b_gdn_S_buf_idx, eng->d_b_slot_ids, eng->d_b_m_acc, 1, S_run, nullptr, nullptr);
+            }
           }
 
           const bool df2_was_synced = (eng->df2.loaded && eng->df2.enabled &&
@@ -4550,12 +4657,15 @@ int32_t strata_slot_spec_devloop_batch(
 #ifdef STRATA_GPU
   eng->reset_l2_pin_cache();
 #endif
-  // [Wave 16-C] Weight-tied PLT unrolling (T > trained_max_passes) or adaptive velocity halting
-  // cleanly falls back to host step loop (cuda_slot_step_batch) rather than shared-GDN spec devloop.
+  // [Wave 16-C] Weight-tied PLT unrolling (T > trained_max_passes), adaptive velocity halting,
+  // or Hyper-Loop on any looped slot (sl_T >= 2) falls back cleanly to cuda_slot_spec_step_batch /
+  // cuda_slot_step_batch so unified Bellman depth + exact bank propagation govern every step.
   if (eng->loop_pack.loaded) {
     for (int32_t b = 0; b < B; ++b) {
       const int32_t sl_T_sdl = eng->get_slot_loop_passes(slot_ids[b]);
-      if (sl_T_sdl > eng->loop_pack.trained_max_passes || eng->loop_pack.adaptive_halt_active(sl_T_sdl)) {
+      if ((eng->hyperloop_cfg.enabled && sl_T_sdl >= 2) ||
+          sl_T_sdl > eng->loop_pack.trained_max_passes ||
+          eng->loop_pack.adaptive_halt_active(sl_T_sdl)) {
         return -1;
       }
     }
@@ -5937,7 +6047,7 @@ int32_t strata_sleep(void* handle, int32_t level) {
     // 2. Release physical backing of read-only VMM weight slabs (keeping VA intact!)
     //    Level 1 preserves host RAM backup (for fast wake); Level 2 discards (for weight reload).
     const bool exp_preserve_l1 = (eng->cfg.exec_mode == 0);
-    bool bb_slept = false, exp_slept = false, mtp_slept = false;
+    bool bb_slept = false, exp_slept = false;
     if (eng->vmm_backbone_slab && eng->vmm_backbone_slab->active()) {
       if (!eng->vmm_backbone_slab->sleep(level, true)) return -2;
       bb_slept = true;
@@ -5955,9 +6065,7 @@ int32_t strata_sleep(void* handle, int32_t level) {
         if (bb_slept) (void)eng->vmm_backbone_slab->wake(eng->stream, false);
         return -2;
       }
-      mtp_slept = true;
     }
-    (void)mtp_slept;
 
     // In tiered-cache mode (exec_mode == 1), cold host arena still owns expert weights; reset cache directory.
     if (eng->cfg.exec_mode != 0) {

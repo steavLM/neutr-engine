@@ -8,8 +8,8 @@
 static inline int32_t choose_1wave_rmsnorm_tiles_per_row(int32_t M, int32_t D) {
   const int32_t max_blk512 = std::max<int32_t>(1, (D + 511) / 512);  // 13 for H=6656
   const auto& hw = glimmer_hw::glimmer_device_profile();
-  // Keep total CTAs <= 2 * num_sms (strictly 1 occupancy wave at 64 threads/CTA!)
-  const int32_t per_row = std::max<int32_t>(1, (hw.num_sms * 2) / std::max<int32_t>(1, M));
+  // Keep total CTAs <= 2 * effective_sms (strictly 1 occupancy wave at 64 threads/CTA!)
+  const int32_t per_row = std::max<int32_t>(1, (hw.effective_sms() * 2) / std::max<int32_t>(1, M));
   return std::min<int32_t>(max_blk512, per_row);
 }
 

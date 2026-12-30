@@ -792,6 +792,11 @@ pub fn main() !void {
         );
         std.process.exit(2);
     }
+    // Propagate explicit --hyperdrive lossless (or port 8085) into STRATA_HYPERDRIVE_PRESET
+    // before engine load so CUDA loader firewalls force-disable any stale non-lossless env vars.
+    if (!opts.hyperdrive_tier.isLossy() or opts.common.port == 8085) {
+        _ = setenv("STRATA_HYPERDRIVE_PRESET", "lossless", 1);
+    }
 
     var auto_max_slots: ?usize = null;
     if (opts.common.max_context_auto or opts.common.kv_mode_auto or !opts.common.max_slots_set) {

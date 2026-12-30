@@ -1189,6 +1189,7 @@ __global__ void k_sbm_reduce_hbar_f32(
     for (int k = 0; k < K_exp; ++k) {
       const int e = m * K_exp + k;
       const int eid = __ldg(sel_ids + e);
+      if (eid < 0) continue;
       const float w = __ldg(sel_weights + e) * (alpha_dn ? __ldg(alpha_dn + eid) : 1.0f);
       const float4 hv = __ldg(h4 + static_cast<size_t>(e) * I4 + c4);
       a.x = fmaf(w, hv.x, a.x);
@@ -1226,6 +1227,7 @@ __global__ void k_sbm_reduce_hbar_to_nvfp4(
     for (int k = 0; k < K_exp; ++k) {
       const int e = m * K_exp + k;
       const int eid = __ldg(sel_ids + e);
+      if (eid < 0) continue;
       const float w = __ldg(sel_weights + e) * (alpha_dn ? __ldg(alpha_dn + eid) : 1.0f);
       const float4 hv = __ldg(h4 + static_cast<size_t>(e) * I4 + c4);
       a.x = fmaf(w, hv.x, a.x);
@@ -1790,7 +1792,7 @@ void k_sbm_v_gu_p6_2048(
 // =============================================================================
 
 template <int CTA_ROWS = 32, int MAX_COLS = 512>
-__global__ SBM_LAUNCH_BOUNDS(256, 4)
+__global__ SBM_LAUNCH_BOUNDS(256, (MAX_COLS <= 512) ? 4 : 2)
 void k_sbm_v_dn_p6_512(
     const uint8_t* __restrict__ v_base,
     int32_t v_stride,

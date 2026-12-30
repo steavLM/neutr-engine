@@ -42,7 +42,7 @@ static inline int32_t choose_tree64_num_splits(
   const int32_t eff_len = is_swa ? std::min<int32_t>(ctx_len, kSwaWindow) : ctx_len;
   const int32_t num_q_tiles = std::max<int32_t>(1, (M + 7) / 8);
   const int32_t base_ctas   = kHkv * num_q_tiles;
-  const int32_t num_sms     = glimmer_hw::glimmer_device_profile().num_sms;
+  const int32_t num_sms     = glimmer_hw::glimmer_device_profile().effective_sms();
   // Target >= 2 CTAs/SM co-residency (96 CTAs on GB10, 340 CTAs on RTX 5090), minimum 6 splits!
   const int32_t target_ctas = num_sms * 2;
   int32_t sp = (target_ctas + base_ctas - 1) / base_ctas;

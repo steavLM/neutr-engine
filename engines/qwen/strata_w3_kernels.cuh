@@ -6226,25 +6226,27 @@ void k_moe_router_union_group_fused(
   __shared__ int32_t  s_cand_id[32][kC];
   __shared__ float    s_cand_p[32][kC];
   __shared__ float    s_top10_sum[32];
-  __shared__ int32_t  s_sel_id[32][16];
-  __shared__ float    s_sel_p[32][16];
-  __shared__ uint8_t  s_chosen[512];
-  __shared__ uint32_t s_core[512];
-  __shared__ uint32_t s_score_u32[512];
-  __shared__ uint64_t s_key[512];
-  __shared__ int32_t  s_exp_cnt[512];
   __shared__ int32_t  s_w_ex[16];
   __shared__ int32_t  s_w_off[16];
   __shared__ int32_t  s_m_real;
-
-  s_core[e] = 0u;
-  s_score_u32[e] = 0u;
-  s_chosen[e] = 0u;
-  s_exp_cnt[e] = 0;
+  // Disjoint Stage-1 vs Stage-2/3 SMEM union: moves 16-float per-lane softmax scratch off GPRs (0 B spill on sm_86/89!).
+  __shared__ union {
+    float s_v[16][512];
+    struct {
+      int32_t  s_sel_id[32][16];
+      float    s_sel_p[32][16];
+      uint8_t  s_chosen[512];
+      uint32_t s_core[512];
+      uint32_t s_score_u32[512];
+      uint64_t s_key[512];
+      int32_t  s_exp_cnt[512];
+    } st23;
+  } u;
 
   // Stage 1: Per-warp parallel Softmax + Top-20 extraction (ZERO block barriers across all M rows!)
   float ex = 0.0f, tl = 0.0f;
   const int n_per_lane = (n_experts + 31) >> 5;  // 16 for n_experts=512
+  float* w_v = u.s_v[wid];
   for (int m = wid; m < M; m += 16) {
     if (d_tok_bi != nullptr && __ldg(d_tok_bi + m) < 0) {
       if (lane == 0) s_top10_sum[m] = 0.0f;
@@ -6252,13 +6254,12 @@ void k_moe_router_union_group_fused(
       continue;
     }
     const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(n_experts);
-    float v[16];
     float mx = -1e30f;
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
       const int idx = lane + (i << 5);
       const float lv = (idx < n_experts) ? __ldg(row + idx) : -1e30f;
-      v[i] = lv;
+      w_v[idx] = lv;
       if (lv > mx) mx = lv;
     }
     #pragma unroll
@@ -6270,11 +6271,11 @@ void k_moe_router_union_group_fused(
     for (int i = 0; i < 16; ++i) {
       const int idx = lane + (i << 5);
       if (idx < n_experts) {
-        const float pv = eval_exp_neg(is_neutr, tbl, TBL_EXP_ATTN, v[i] - mx, &ex, &tl);
-        v[i] = pv;
+        const float pv = eval_exp_neg(is_neutr, tbl, TBL_EXP_ATTN, w_v[idx] - mx, &ex, &tl);
+        w_v[idx] = pv;
         sm += pv;
       } else {
-        v[i] = -1.0f;
+        w_v[idx] = -1.0f;
       }
     }
     #pragma unroll
@@ -6284,7 +6285,9 @@ void k_moe_router_union_group_fused(
     const float inv_s = 1.0f / fmaxf(sm, 1e-30f);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      if (v[i] >= 0.0f) v[i] *= inv_s;
+      const int idx = lane + (i << 5);
+      const float pv = w_v[idx];
+      if (pv >= 0.0f) w_v[idx] = pv * inv_s;
     }
 
     float t10 = 0.0f;
@@ -6294,8 +6297,8 @@ void k_moe_router_union_group_fused(
       int bi = n_experts;
       #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        const float pv = v[i];
         const int idx = lane + (i << 5);
+        const float pv = w_v[idx];
         if (pv > bv || (pv == bv && idx < bi)) {
           bv = pv; bi = idx;
         }
@@ -6313,9 +6316,8 @@ void k_moe_router_union_group_fused(
         s_cand_p[m][c]  = wbv;
         if (c < K) t10 += wbv;
       }
-      #pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        if (lane + (i << 5) == wbi) v[i] = -1.0f;
+      if (lane == (wbi & 31)) {
+        w_v[wbi] = -1.0f;
       }
     }
     if (lane == 0) {
@@ -6335,6 +6337,11 @@ void k_moe_router_union_group_fused(
   for (int off = 16; off > 0; off >>= 1) loc_valid += __shfl_down_sync(0xFFFFFFFFu, loc_valid, off);
   if (lane == 0) s_w_ex[wid] = loc_valid;
   __syncthreads();
+  // Stage-1 union arm `u.s_v` is now dead; zero-init Stage-2/3 arm before the next barrier.
+  u.st23.s_core[e] = 0u;
+  u.st23.s_score_u32[e] = 0u;
+  u.st23.s_chosen[e] = 0u;
+  u.st23.s_exp_cnt[e] = 0;
   if (wid == 0) {
     int tot = (lane < 16) ? s_w_ex[lane] : 0;
     #pragma unroll
@@ -6364,33 +6371,33 @@ void k_moe_router_union_group_fused(
     if (d_tok_bi != nullptr && __ldg(d_tok_bi + m) < 0) continue;
     const int eid = s_cand_id[m][k];
     if (eid >= 0 && eid < n_experts) {
-      if (k == 0) atomicMax(&s_core[eid], 2u);
-      else if (k < g) atomicMax(&s_core[eid], 1u);
+      if (k == 0) atomicMax(&u.st23.s_core[eid], 2u);
+      else if (k < g) atomicMax(&u.st23.s_core[eid], 1u);
       const float pv = s_cand_p[m][k];
       const uint32_t qv = static_cast<uint32_t>(rintf(fmaxf(pv, 0.0f) * 8388608.0f));
-      if (qv > 0u) atomicAdd(&s_score_u32[eid], qv);
+      if (qv > 0u) atomicAdd(&u.st23.s_score_u32[eid], qv);
     }
   }
   __syncthreads();
 
   uint64_t key = 0ULL;
   if (e < n_experts) {
-    const uint32_t sc = s_score_u32[e];
-    const uint64_t top1_bit = (s_core[e] >= 2u) ? (1ULL << 63) : 0ULL;
-    const uint64_t core_bit = (s_core[e] >= 1u) ? (1ULL << 62) : 0ULL;
+    const uint32_t sc = u.st23.s_score_u32[e];
+    const uint64_t top1_bit = (u.st23.s_core[e] >= 2u) ? (1ULL << 63) : 0ULL;
+    const uint64_t core_bit = (u.st23.s_core[e] >= 1u) ? (1ULL << 62) : 0ULL;
     const uint64_t pos_bit  = (sc > 0u) ? (1ULL << 61) : 0ULL;
     key = top1_bit | core_bit | pos_bit | (static_cast<uint64_t>(sc) << 16) | static_cast<uint64_t>(511 - e);
   }
-  s_key[e] = key;
-  w3_bitonic_sort_512_desc(s_key, e);
+  u.st23.s_key[e] = key;
+  w3_bitonic_sort_512_desc(u.st23.s_key, e);
 
-  const uint64_t sv = s_key[e];
+  const uint64_t sv = u.st23.s_key[e];
   const bool is_core = ((sv >> 62) != 0ULL);
   const bool has_pos = (((sv >> 61) & 1ULL) != 0ULL);
   const bool take = (keep_core > 0) ? (is_core || (e < cap && has_pos)) : (e < cap && has_pos);
   if (take) {
     const int eid = 511 - static_cast<int>(sv & 511ULL);
-    if (eid >= 0 && eid < n_experts) s_chosen[eid] = 1u;
+    if (eid >= 0 && eid < n_experts) u.st23.s_chosen[eid] = 1u;
   }
   __syncthreads();
 
@@ -6403,7 +6410,7 @@ void k_moe_router_union_group_fused(
       for (int k = 0; k < K; ++k) {
         out_id[k] = -1;
         out_w[k]  = 0.0f;
-        s_sel_id[m][k] = -1;
+        u.st23.s_sel_id[m][k] = -1;
       }
     } else {
       const float s_top10 = s_top10_sum[m];
@@ -6411,10 +6418,10 @@ void k_moe_router_union_group_fused(
       float s_kept = 0.0f;
       for (int c = 0; c < kC && kept < k_eff; ++c) {
         const int eid = s_cand_id[m][c];
-        if (eid >= 0 && eid < n_experts && s_chosen[eid] != 0u) {
+        if (eid >= 0 && eid < n_experts && u.st23.s_chosen[eid] != 0u) {
           const float pv = s_cand_p[m][c];
-          s_sel_id[m][kept] = eid;
-          s_sel_p[m][kept]  = pv;
+          u.st23.s_sel_id[m][kept] = eid;
+          u.st23.s_sel_p[m][kept]  = pv;
           s_kept += pv;
           ++kept;
         }
@@ -6422,22 +6429,22 @@ void k_moe_router_union_group_fused(
       const float Z = (1.0f - beta) * s_top10 + beta * s_kept;
       const float inv_Z = 1.0f / fmaxf(Z, 6.103515625e-5f);
       for (int k = 0; k < kept; ++k) {
-        const int eid = s_sel_id[m][k];
+        const int eid = u.st23.s_sel_id[m][k];
         out_id[k] = eid;
-        out_w[k]  = s_sel_p[m][k] * inv_Z;
-        atomicAdd(&s_exp_cnt[eid], 1);
+        out_w[k]  = u.st23.s_sel_p[m][k] * inv_Z;
+        atomicAdd(&u.st23.s_exp_cnt[eid], 1);
       }
       for (int k = kept; k < K; ++k) {
         out_id[k] = -1;
         out_w[k]  = 0.0f;
-        s_sel_id[m][k] = -1;
+        u.st23.s_sel_id[m][k] = -1;
       }
     }
   }
   __syncthreads();
 
   // Stage 3: Exact Parallel Prefix Sum + Deterministic Ascending Grouped Tile Builder (M <= 32 => cnt[e] <= 32!)
-  const int my_cnt = (e < n_experts) ? s_exp_cnt[e] : 0;
+  const int my_cnt = (e < n_experts) ? u.st23.s_exp_cnt[e] : 0;
   const int my_has = (my_cnt > 0) ? 1 : 0;
 
   int p_has = my_has;
@@ -6488,7 +6495,7 @@ void k_moe_router_union_group_fused(
       #pragma unroll
       for (int k = 0; k < 16; ++k) {
         if (k >= K) break;
-        if (s_sel_id[m][k] == e) {
+        if (u.st23.s_sel_id[m][k] == e) {
           sorted_entry[cur++] = m * K + k;
         }
       }
@@ -7070,6 +7077,9 @@ void k_mtp_top16_pick_batch(
     int32_t grammar_bitmap_words = 0,
     int32_t grammar_bitmap_cap = 0,
     int32_t vocab_size = 0) {
+  __shared__ int32_t sid[16];
+  __shared__ float   slg[16];
+  __shared__ float   probs[16];
   const int b = blockIdx.y;
   const int lane = threadIdx.x;
   if (lane != 0) return;
@@ -7100,8 +7110,6 @@ void k_mtp_top16_pick_batch(
     }
   }
 
-  int32_t sid[16];
-  float   slg[16];
   for (int i = 0; i < 16; ++i) {
     const int32_t id = ids[i];
     sid[i] = id;
@@ -7132,7 +7140,6 @@ void k_mtp_top16_pick_batch(
   const int k_lim = (do_sample && top_k > 0 && top_k < 16) ? top_k : 16;
 
   const float max_l = slg[0];
-  float probs[16];
   float sum_p = 0.0f;
   for (int i = 0; i < 16; ++i) {
     if (i < k_lim && slg[i] > -1e29f) {
@@ -7216,7 +7223,7 @@ __device__ __forceinline__ int w3_spec_d_bin(float d) {
   return (d <= 0.0f) ? 0 : min(63, static_cast<int>(d * 3.2f));
 }
 
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void k_spec_verify_logits_batch(
     const float*          __restrict__ logits,          // [M_eff, V]
     int32_t V, int32_t M_eff, int32_t S_uniform,
@@ -7259,19 +7266,19 @@ void k_spec_verify_logits_batch(
     }
     return;
   }
-  const int s = (d_tok_s != nullptr) ? d_tok_s[m] : (m % S_uniform);
-  const SlotSpecParams sp = slot_params[b];
-  const int32_t draft_tok = row_draft_tok[m];
-  const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
 
-  const uint32_t* row_bmp = nullptr;
-  if (grammar_bitmaps != nullptr && sp.grammar_row_base >= 0 && grammar_bitmap_words > 0) {
-    const int32_t bmp_row = sp.grammar_row_base + s;
-    if (bmp_row >= 0 && bmp_row < grammar_bitmap_cap) {
-      row_bmp = grammar_bitmaps + static_cast<size_t>(bmp_row) * grammar_bitmap_words;
-    }
-  }
-
+  __shared__ SlotSpecParams  s_sp;
+  __shared__ const uint32_t* s_row_bmp;
+  __shared__ const float*    s_row;
+  __shared__ const int32_t*  s_q_ids;
+  __shared__ const float*    s_q_prs;
+  __shared__ int32_t s_draft_tok;
+  __shared__ float   s_inv_t;
+  __shared__ int32_t s_k_target;
+  __shared__ float   s_u_acc;
+  __shared__ float   s_u_res;
+  __shared__ float   s_p_top128_mass;
+  __shared__ int32_t s_full_vocab_tail;
   __shared__ float   s_wv[8];
   __shared__ int32_t s_wi[8];
   __shared__ float   s_wv_ne[8];
@@ -7301,14 +7308,39 @@ void k_spec_verify_logits_batch(
   __shared__ float   s_tail_target;
   __shared__ int32_t s_tail_tok;
 
+  if (tid == 0) {
+    s_sp = slot_params[b];
+    const int s_loc = (d_tok_s != nullptr)
+                          ? d_tok_s[m]
+                          : ((d_tok_bi == nullptr) ? (m - b * S_uniform) : (m % S_uniform));
+    const uint32_t* rbmp = nullptr;
+    if (grammar_bitmaps != nullptr && s_sp.grammar_row_base >= 0 && grammar_bitmap_words > 0) {
+      const int32_t bmp_row = s_sp.grammar_row_base + s_loc;
+      if (bmp_row >= 0 && bmp_row < grammar_bitmap_cap) {
+        rbmp = grammar_bitmaps + static_cast<size_t>(bmp_row) * grammar_bitmap_words;
+      }
+    }
+    s_row_bmp   = rbmp;
+    s_row       = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    s_draft_tok = row_draft_tok[m];
+    s_inv_t     = (s_sp.temp > 0.0f) ? (1.0f / s_sp.temp) : 0.0f;
+    s_k_target  = (s_sp.top_k > 0 && s_sp.top_k <= 128) ? s_sp.top_k : 128;
+    s_q_ids     = (row_q_ids != nullptr) ? (row_q_ids + static_cast<size_t>(m) * kSpecMaxQSupport) : nullptr;
+    s_q_prs     = (row_q_probs != nullptr) ? (row_q_probs + static_cast<size_t>(m) * kSpecMaxQSupport) : nullptr;
+    s_u_acc     = w3_rand_u01(s_sp.rng_seed, static_cast<uint64_t>(s_loc) * 2ULL + 0ULL);
+    s_u_res     = w3_rand_u01(s_sp.rng_seed, static_cast<uint64_t>(s_loc) * 2ULL + 1ULL);
+  }
+  __syncthreads();
+
   // Pass 1: find exact (max_l, argmax_id) AND exact best non-EOS token (skip if precomputed by Split-V!)
   if (precomp_max_l != nullptr && precomp_argmax != nullptr) {
     if (tid == 0) {
       s_max_l = precomp_max_l[m];
       s_argmax = precomp_argmax[m];
       if (out_noeos_tok != nullptr && precomp_noeos != nullptr) out_noeos_tok[m] = precomp_noeos[m];
-      if (draft_tok >= 0 && draft_tok < V) {
-        s_draft_l = w3_apply_think_mask(draft_tok, __ldg(row + draft_tok), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+      const int32_t dtok = s_draft_tok;
+      if (dtok >= 0 && dtok < V) {
+        s_draft_l = w3_apply_think_mask(dtok, __ldg(s_row + dtok), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
       } else {
         s_draft_l = -1e30f;
       }
@@ -7316,32 +7348,34 @@ void k_spec_verify_logits_batch(
     }
     __syncthreads();
   } else {
+    const float* row         = s_row;
+    const int32_t mask_flags = s_sp.think_mask_flags;
+    const float   close_bias = s_sp.think_close_bias;
+    const int32_t ban_tok    = s_sp.ban_tok_id;
+    const uint32_t* row_bmp  = s_row_bmp;
     float bv = -1e30f;
     int32_t bi = 0;
     float bv_ne = -1e30f;
     int32_t bi_ne = 0;
+    auto acc_pass1 = [&](int v, float raw_v) {
+      const float lv = w3_apply_think_mask(v, raw_v, mask_flags, close_bias, ban_tok, row_bmp, V);
+      if (lv > bv || (lv == bv && v < bi)) { bv = lv; bi = v; }
+      if (v != 248044 && v != 248046) {
+        if (lv > bv_ne || (lv == bv_ne && v < bi_ne)) { bv_ne = lv; bi_ne = v; }
+      }
+    };
     const int v4_tot = V >> 2;
     const float4* row4 = reinterpret_cast<const float4*>(row);
     for (int i4 = tid; i4 < v4_tot; i4 += 256) {
       const float4 q = __ldg(row4 + i4);
       const int v0 = i4 << 2;
-      const float vals[4] = {q.x, q.y, q.z, q.w};
-      #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int v = v0 + j;
-        const float lv = w3_apply_think_mask(v, vals[j], sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
-        if (lv > bv || (lv == bv && v < bi)) { bv = lv; bi = v; }
-        if (v != 248044 && v != 248046) {
-          if (lv > bv_ne || (lv == bv_ne && v < bi_ne)) { bv_ne = lv; bi_ne = v; }
-        }
-      }
+      acc_pass1(v0 + 0, q.x);
+      acc_pass1(v0 + 1, q.y);
+      acc_pass1(v0 + 2, q.z);
+      acc_pass1(v0 + 3, q.w);
     }
     for (int v = (v4_tot << 2) + tid; v < V; v += 256) {
-      const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
-      if (lv > bv || (lv == bv && v < bi)) { bv = lv; bi = v; }
-      if (v != 248044 && v != 248046) {
-        if (lv > bv_ne || (lv == bv_ne && v < bi_ne)) { bv_ne = lv; bi_ne = v; }
-      }
+      acc_pass1(v, __ldg(row + v));
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -7375,8 +7409,9 @@ void k_spec_verify_logits_batch(
         s_max_l = rv;
         s_argmax = ri;
         if (out_noeos_tok != nullptr) out_noeos_tok[m] = ri_ne;
-        if (draft_tok >= 0 && draft_tok < V) {
-          s_draft_l = w3_apply_think_mask(draft_tok, __ldg(row + draft_tok), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+        const int32_t dtok = s_draft_tok;
+        if (dtok >= 0 && dtok < V) {
+          s_draft_l = w3_apply_think_mask(dtok, __ldg(s_row + dtok), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
         } else {
           s_draft_l = -1e30f;
         }
@@ -7386,12 +7421,10 @@ void k_spec_verify_logits_batch(
     __syncthreads();
   }
 
-  const float max_l = s_max_l;
-  const int32_t argmax_id = s_argmax;
-  const float draft_l = s_draft_l;
-
   // --- Branch 1: Greedy (T <= 0) ---
-  if (sp.temp <= 0.0f) {
+  if (s_sp.temp <= 0.0f) {
+    const int32_t argmax_id = s_argmax;
+    const int32_t draft_tok = s_draft_tok;
     if (tid == 0 && out_p_nkeep != nullptr) out_p_nkeep[m] = 0;
     if (draft_tok < 0) {
       if (tid == 0) { out_accepted[m] = 0; out_corr_tok[m] = argmax_id; }
@@ -7401,15 +7434,21 @@ void k_spec_verify_logits_batch(
       if (tid == 0) { out_accepted[m] = 1; out_corr_tok[m] = argmax_id; }
       return;
     }
-    const bool try_fast = (sp.accept_top_k > 1 && sp.accept_margin > 0.0f && (max_l - draft_l) <= sp.accept_margin);
+    const float draft_l = s_draft_l;
+    const bool try_fast = (s_sp.accept_top_k > 1 && s_sp.accept_margin > 0.0f && (s_max_l - draft_l) <= s_sp.accept_margin);
     if (!try_fast) {
       if (tid == 0) { out_accepted[m] = 0; out_corr_tok[m] = argmax_id; }
       return;
     }
     // Count exact rank of draft_tok (number of tokens strictly beating draft_l)
+    const float* row         = s_row;
+    const int32_t mask_flags = s_sp.think_mask_flags;
+    const float   close_bias = s_sp.think_close_bias;
+    const int32_t ban_tok    = s_sp.ban_tok_id;
+    const uint32_t* row_bmp  = s_row_bmp;
     uint32_t gt = 0u;
     for (int v = tid; v < V; v += 256) {
-      const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+      const float lv = w3_apply_think_mask(v, __ldg(row + v), mask_flags, close_bias, ban_tok, row_bmp, V);
       if (lv > draft_l || (lv == draft_l && v < draft_tok)) ++gt;
     }
     #pragma unroll
@@ -7417,16 +7456,13 @@ void k_spec_verify_logits_batch(
     if (lane == 0) atomicAdd(&s_cnt, gt);
     __syncthreads();
     if (tid == 0) {
-      out_accepted[m] = (static_cast<int32_t>(s_cnt) < sp.accept_top_k) ? 1 : 0;
+      out_accepted[m] = (static_cast<int32_t>(s_cnt) < s_sp.accept_top_k) ? 1 : 0;
       out_corr_tok[m] = argmax_id;
     }
     return;
   }
 
   // --- Branch 2: Sampled (T > 0) — Exact Zero-Race Leviathan/Chen OR Fast Soft Verification ---
-  const float inv_t = 1.0f / sp.temp;
-  const int32_t k_target = (sp.top_k > 0 && sp.top_k <= 128) ? sp.top_k : 128;
-
   // Fast Path: Split-V Pass-2 precomputed exact Z + all active (d < 20.0f) candidates (<= 256)!
   // Skips Pass 2 & Pass 3 completely (ZERO global reads of `logits`!).
   const bool have_p2 = (precomp_part_z != nullptr && precomp_filt_cnt != nullptr &&
@@ -7456,17 +7492,17 @@ void k_spec_verify_logits_batch(
     if (tid < 64) s_hist[tid] = 0u;
     __syncthreads();
 
-    float z_loc = 0.0f;
-    const int v4_tot2 = V >> 2;
-    const float4* row4_2 = reinterpret_cast<const float4*>(row);
-    for (int i4 = tid; i4 < v4_tot2; i4 += 256) {
-      const float4 q = __ldg(row4_2 + i4);
-      const int v0 = i4 << 2;
-      const float vals[4] = {q.x, q.y, q.z, q.w};
-      #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int v = v0 + j;
-        const float lv = w3_apply_think_mask(v, vals[j], sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+    {
+      const float* row         = s_row;
+      const float max_l        = s_max_l;
+      const float inv_t        = s_inv_t;
+      const int32_t mask_flags = s_sp.think_mask_flags;
+      const float   close_bias = s_sp.think_close_bias;
+      const int32_t ban_tok    = s_sp.ban_tok_id;
+      const uint32_t* row_bmp  = s_row_bmp;
+      float z_loc = 0.0f;
+      auto acc_pass2 = [&](int v, float raw_v) {
+        const float lv = w3_apply_think_mask(v, raw_v, mask_flags, close_bias, ban_tok, row_bmp, V);
         if (lv > -1e29f) {
           const float d = (max_l - lv) * inv_t;
           if (d < 20.0f) {
@@ -7474,21 +7510,24 @@ void k_spec_verify_logits_batch(
             atomicAdd(&s_hist[w3_spec_d_bin(d)], 1u);
           }
         }
+      };
+      const int v4_tot2 = V >> 2;
+      const float4* row4_2 = reinterpret_cast<const float4*>(row);
+      for (int i4 = tid; i4 < v4_tot2; i4 += 256) {
+        const float4 q = __ldg(row4_2 + i4);
+        const int v0 = i4 << 2;
+        acc_pass2(v0 + 0, q.x);
+        acc_pass2(v0 + 1, q.y);
+        acc_pass2(v0 + 2, q.z);
+        acc_pass2(v0 + 3, q.w);
       }
-    }
-    for (int v = (v4_tot2 << 2) + tid; v < V; v += 256) {
-      const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
-      if (lv > -1e29f) {
-        const float d = (max_l - lv) * inv_t;
-        if (d < 20.0f) {
-          z_loc += expf(-d);
-          atomicAdd(&s_hist[w3_spec_d_bin(d)], 1u);
-        }
+      for (int v = (v4_tot2 << 2) + tid; v < V; v += 256) {
+        acc_pass2(v, __ldg(row + v));
       }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) z_loc += __shfl_down_sync(0xFFFFFFFFu, z_loc, off);
+      if (lane == 0) s_wv[wid] = z_loc;
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) z_loc += __shfl_down_sync(0xFFFFFFFFu, z_loc, off);
-    if (lane == 0) s_wv[wid] = z_loc;
     __syncthreads();
 
     if (wid == 0) {
@@ -7496,6 +7535,7 @@ void k_spec_verify_logits_batch(
       #pragma unroll
       for (int off = 4; off > 0; off >>= 1) z += __shfl_down_sync(0xFFFFFFFFu, z, off);
       if (lane == 0) {
+        const int32_t k_target = s_k_target;
         s_z_full = fmaxf(z, 1e-30f);
         uint32_t acc = 0u;
         int b_cut = 63;
@@ -7529,29 +7569,19 @@ void k_spec_verify_logits_batch(
     // Pass 3: Zero-race exact top-k_target collection over active (d < 20.0f) tokens!
     //   Fast path (99.9%): n_strict + n_boundary <= 256 -> ALL active candidates in bins 0..b_cut fit with ZERO drop!
     //   Overflow path: exact 6-pass bitwise IEEE-754 radix refinement on (d < 20.0f && bin == b_cut) + deterministic ascending-v tie-break!
-    const int b_cut = s_b_cut;
     if (s_n_strict + s_n_boundary == 0u) {
       // All tokens masked (s_cnt already 0)
     } else if (s_n_strict + s_n_boundary <= 256u) {
-      for (int i4 = tid; i4 < v4_tot2; i4 += 256) {
-        const float4 q = __ldg(row4_2 + i4);
-        const int v0 = i4 << 2;
-        const float vals[4] = {q.x, q.y, q.z, q.w};
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int v = v0 + j;
-          const float lv = w3_apply_think_mask(v, vals[j], sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
-          if (lv > -1e29f) {
-            const float d = (max_l - lv) * inv_t;
-            if (d < 20.0f && w3_spec_d_bin(d) <= b_cut) {
-              const uint32_t idx = atomicAdd(&s_cnt, 1u);
-              if (idx < 256u) { s_cand_l[idx] = lv; s_cand_i[idx] = v; }
-            }
-          }
-        }
-      }
-      for (int v = (v4_tot2 << 2) + tid; v < V; v += 256) {
-        const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+      const float* row         = s_row;
+      const float max_l        = s_max_l;
+      const float inv_t        = s_inv_t;
+      const int b_cut          = s_b_cut;
+      const int32_t mask_flags = s_sp.think_mask_flags;
+      const float   close_bias = s_sp.think_close_bias;
+      const int32_t ban_tok    = s_sp.ban_tok_id;
+      const uint32_t* row_bmp  = s_row_bmp;
+      auto acc_pass3 = [&](int v, float raw_v) {
+        const float lv = w3_apply_think_mask(v, raw_v, mask_flags, close_bias, ban_tok, row_bmp, V);
         if (lv > -1e29f) {
           const float d = (max_l - lv) * inv_t;
           if (d < 20.0f && w3_spec_d_bin(d) <= b_cut) {
@@ -7559,15 +7589,29 @@ void k_spec_verify_logits_batch(
             if (idx < 256u) { s_cand_l[idx] = lv; s_cand_i[idx] = v; }
           }
         }
+      };
+      const int v4_tot2 = V >> 2;
+      const float4* row4_2 = reinterpret_cast<const float4*>(row);
+      for (int i4 = tid; i4 < v4_tot2; i4 += 256) {
+        const float4 q = __ldg(row4_2 + i4);
+        const int v0 = i4 << 2;
+        acc_pass3(v0 + 0, q.x);
+        acc_pass3(v0 + 1, q.y);
+        acc_pass3(v0 + 2, q.z);
+        acc_pass3(v0 + 3, q.w);
+      }
+      for (int v = (v4_tot2 << 2) + tid; v < V; v += 256) {
+        acc_pass3(v, __ldg(row + v));
       }
       __syncthreads();
     } else {
+      // Overflow path (<0.1%): read mask/bounds directly from SMEM so peak GPRs stay <= 36 (0 B spills!).
       if (s_n_strict > 0u) {
         for (int v = tid; v < V; v += 256) {
-          const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+          const float lv = w3_apply_think_mask(v, __ldg(s_row + v), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
           if (lv > -1e29f) {
-            const float d = (max_l - lv) * inv_t;
-            if (d < 20.0f && w3_spec_d_bin(d) < b_cut) {
+            const float d = (s_max_l - lv) * s_inv_t;
+            if (d < 20.0f && w3_spec_d_bin(d) < s_b_cut) {
               const uint32_t idx = atomicAdd(&s_cnt, 1u);
               if (idx < 256u) { s_cand_l[idx] = lv; s_cand_i[idx] = v; }
             }
@@ -7578,15 +7622,14 @@ void k_spec_verify_logits_batch(
       if (tid == 0) {
         s_prefix = 0u;
         s_prefix_mask = 0u;
-        s_need = (static_cast<uint32_t>(k_target) > s_cnt) ? (static_cast<uint32_t>(k_target) - s_cnt) : 0u;
+        s_need = (static_cast<uint32_t>(s_k_target) > s_cnt) ? (static_cast<uint32_t>(s_k_target) - s_cnt) : 0u;
         s_sub_fit = 0u;
       }
       __syncthreads();
 
-      constexpr int kRadixShifts[6] = {26, 20, 14, 8, 2, 0};
       for (int rp = 0; rp < 6; ++rp) {
         if (s_need == 0u || s_sub_fit != 0u) break;
-        const int sh = kRadixShifts[rp];
+        const int sh = (rp < 5) ? (26 - rp * 6) : 0;
         const uint32_t dmask = (rp < 5) ? 63u : 3u;
         const uint32_t old_pfx = s_prefix;
         const uint32_t old_pmask = s_prefix_mask;
@@ -7594,10 +7637,10 @@ void k_spec_verify_logits_batch(
         if (tid < 64) s_hist[tid] = 0u;
         __syncthreads();
         for (int v = tid; v < V; v += 256) {
-          const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+          const float lv = w3_apply_think_mask(v, __ldg(s_row + v), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
           if (lv > -1e29f) {
-            const float d = (max_l - lv) * inv_t;
-            if (d < 20.0f && w3_spec_d_bin(d) == b_cut) {
+            const float d = (s_max_l - lv) * s_inv_t;
+            if (d < 20.0f && w3_spec_d_bin(d) == s_b_cut) {
               const uint32_t key = w3_f32_desc_key(lv);
               if ((key & old_pmask) == old_pfx) {
                 atomicAdd(&s_hist[(key >> sh) & dmask], 1u);
@@ -7631,10 +7674,10 @@ void k_spec_verify_logits_batch(
         const uint32_t dc = s_d_cut;
         if (s_sub_fit != 0u) {
           for (int v = tid; v < V; v += 256) {
-            const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+            const float lv = w3_apply_think_mask(v, __ldg(s_row + v), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
             if (lv > -1e29f) {
-              const float d = (max_l - lv) * inv_t;
-              if (d < 20.0f && w3_spec_d_bin(d) == b_cut) {
+              const float d = (s_max_l - lv) * s_inv_t;
+              if (d < 20.0f && w3_spec_d_bin(d) == s_b_cut) {
                 const uint32_t key = w3_f32_desc_key(lv);
                 if ((key & old_pmask) == old_pfx && ((key >> sh) & dmask) <= dc) {
                   const uint32_t idx = atomicAdd(&s_cnt, 1u);
@@ -7647,10 +7690,10 @@ void k_spec_verify_logits_batch(
           break;
         } else if (s_sub_acc > 0u) {
           for (int v = tid; v < V; v += 256) {
-            const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+            const float lv = w3_apply_think_mask(v, __ldg(s_row + v), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
             if (lv > -1e29f) {
-              const float d = (max_l - lv) * inv_t;
-              if (d < 20.0f && w3_spec_d_bin(d) == b_cut) {
+              const float d = (s_max_l - lv) * s_inv_t;
+              if (d < 20.0f && w3_spec_d_bin(d) == s_b_cut) {
                 const uint32_t key = w3_f32_desc_key(lv);
                 if ((key & old_pmask) == old_pfx && ((key >> sh) & dmask) < dc) {
                   const uint32_t idx = atomicAdd(&s_cnt, 1u);
@@ -7666,16 +7709,15 @@ void k_spec_verify_logits_batch(
       // Exact tie-breaker when > (256 - s_cnt) tokens have bit-identical float logit == s_prefix:
       // take the smallest `s_need` token IDs deterministically via ascending-v warp ballot!
       if (s_sub_fit == 0u && s_need > 0u) {
-        const uint32_t tie_key = s_prefix;
         for (int v0 = 0; v0 < V && s_need > 0u; v0 += 256) {
           const int v = v0 + tid;
           bool match = false;
           float lv = -1e30f;
           if (v < V) {
-            lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+            lv = w3_apply_think_mask(v, __ldg(s_row + v), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
             if (lv > -1e29f) {
-              const float d = (max_l - lv) * inv_t;
-              if (d < 20.0f && w3_spec_d_bin(d) == b_cut && w3_f32_desc_key(lv) == tie_key) match = true;
+              const float d = (s_max_l - lv) * s_inv_t;
+              if (d < 20.0f && w3_spec_d_bin(d) == s_b_cut && w3_f32_desc_key(lv) == s_prefix) match = true;
             }
           }
           const uint32_t wm = __ballot_sync(0xFFFFFFFFu, match);
@@ -7711,11 +7753,13 @@ void k_spec_verify_logits_batch(
 
     const int n_cand = min(256, static_cast<int>(s_cnt));
     // Partial selection sort for exact top k_eff (k_eff <= 128)
-    const int k_eff = min(n_cand, k_target);
+    const int k_eff = min(n_cand, static_cast<int>(s_k_target));
+    #pragma unroll 1
     for (int i = 0; i < k_eff; ++i) {
       int best = i;
       float bv2 = s_cand_l[i];
       int32_t bi2 = s_cand_i[i];
+      #pragma unroll 1
       for (int j = i + 1; j < n_cand; ++j) {
         const float cv = s_cand_l[j];
         const int32_t ci = s_cand_i[j];
@@ -7728,33 +7772,36 @@ void k_spec_verify_logits_batch(
     }
 
     if (k_eff <= 0) {
-      out_accepted[m] = (draft_tok >= 0 && draft_tok == argmax_id) ? 1 : 0;
-      out_corr_tok[m] = argmax_id;
+      out_accepted[m] = (s_draft_tok >= 0 && s_draft_tok == s_argmax) ? 1 : 0;
+      out_corr_tok[m] = s_argmax;
       if (out_p_nkeep != nullptr) out_p_nkeep[m] = 0;
     } else {
       // Build exact target distribution s_p[0..n_keep-1] with top_k, min_p, top_p (in SMEM -> zero lmem/spill!)
       float sum_k = 0.0f;
+      #pragma unroll 1
       for (int i = 0; i < k_eff; ++i) {
-        const float d_i = (max_l - s_cand_l[i]) * inv_t;
+        const float d_i = (s_max_l - s_cand_l[i]) * s_inv_t;
         const float pv = (d_i < 20.0f) ? expf(-d_i) : 0.0f;
         s_p[i] = pv;
         sum_k += pv;
       }
-      const float top_p_eff = (sp.top_p > 0.0f && sp.top_p <= 1.0f) ? sp.top_p : 1.0f;
-      const float p_top128_mass = fminf(1.0f, sum_k / s_z_full);
+      const float top_p_eff = (s_sp.top_p > 0.0f && s_sp.top_p <= 1.0f) ? s_sp.top_p : 1.0f;
+      s_p_top128_mass = fminf(1.0f, sum_k / s_z_full);
       // Full-vocab exact tail mode when unconstrained pure-T sampling spills outside top-128:
-      const bool full_vocab_tail =
-          (sp.top_k <= 0 && sp.min_p <= 0.0f && top_p_eff >= 1.0f && k_eff == k_target && p_top128_mass < 0.99999f);
+      s_full_vocab_tail =
+          (s_sp.top_k <= 0 && s_sp.min_p <= 0.0f && top_p_eff >= 1.0f && k_eff == s_k_target && s_p_top128_mass < 0.99999f) ? 1 : 0;
 
-      const float denom = (sp.top_k > 0 && sp.top_k <= 128) ? fmaxf(sum_k, 1e-30f) : s_z_full;
+      const float denom = (s_sp.top_k > 0 && s_sp.top_k <= 128) ? fmaxf(sum_k, 1e-30f) : s_z_full;
       const float inv_d = 1.0f / denom;
+      #pragma unroll 1
       for (int i = 0; i < k_eff; ++i) s_p[i] *= inv_d;
 
       int n_keep = k_eff;
-      if (!full_vocab_tail) {
-        if (sp.min_p > 0.0f) {
-          const float mp_thr = sp.min_p * s_p[0];
+      if (s_full_vocab_tail == 0) {
+        if (s_sp.min_p > 0.0f) {
+          const float mp_thr = s_sp.min_p * s_p[0];
           int nk = 1;
+          #pragma unroll 1
           for (int i = 1; i < n_keep; ++i) {
             if (s_p[i] >= mp_thr) nk = i + 1;
             else break;
@@ -7764,6 +7811,7 @@ void k_spec_verify_logits_batch(
         if (top_p_eff < 1.0f) {
           float cum = 0.0f;
           int nk = 1;
+          #pragma unroll 1
           for (int i = 0; i < n_keep; ++i) {
             cum += s_p[i];
             nk = i + 1;
@@ -7772,20 +7820,23 @@ void k_spec_verify_logits_batch(
           n_keep = nk;
         }
         float s_norm = 0.0f;
+        #pragma unroll 1
         for (int i = 0; i < n_keep; ++i) s_norm += s_p[i];
         const float inv_n = 1.0f / fmaxf(s_norm, 1e-30f);
+        #pragma unroll 1
         for (int i = 0; i < n_keep; ++i) s_p[i] *= inv_n;
       }
 
       // Export exact normalized target top-K distribution for Full-K Exact Block Verification
       // (When full_vocab_tail is active, set n_keep = 0 so host uses exact full-vocab GPU decision!)
       if (out_p_ids != nullptr && out_p_probs != nullptr && out_p_nkeep != nullptr) {
-        if (full_vocab_tail) {
+        if (s_full_vocab_tail != 0) {
           out_p_nkeep[m] = 0;
         } else {
           out_p_nkeep[m] = n_keep;
           int32_t* dst_i = out_p_ids + static_cast<size_t>(m) * 128;
           float*   dst_p = out_p_probs + static_cast<size_t>(m) * 128;
+          #pragma unroll 1
           for (int i = 0; i < n_keep; ++i) {
             dst_i[i] = s_cand_i[i];
             dst_p[i] = s_p[i];
@@ -7793,45 +7844,44 @@ void k_spec_verify_logits_batch(
         }
       }
 
-      const float u_acc = w3_rand_u01(sp.rng_seed, static_cast<uint64_t>(s) * 2ULL + 0ULL);
-      const float u_res = w3_rand_u01(sp.rng_seed, static_cast<uint64_t>(s) * 2ULL + 1ULL);
-
       // Check acceptance if draft_tok >= 0
       bool accepted = false;
-      if (draft_tok >= 0) {
+      if (s_draft_tok >= 0) {
+        const int32_t dtok = s_draft_tok;
         int32_t draft_rank = -1;
         float p_draft = 0.0f;
+        #pragma unroll 1
         for (int i = 0; i < n_keep; ++i) {
-          if (s_cand_i[i] == draft_tok) { p_draft = s_p[i]; draft_rank = i; break; }
+          if (s_cand_i[i] == dtok) { p_draft = s_p[i]; draft_rank = i; break; }
         }
-        if (full_vocab_tail && draft_rank < 0 && draft_l > -1e29f) {
-          p_draft = expf((draft_l - max_l) * inv_t) / s_z_full;
+        if (s_full_vocab_tail != 0 && draft_rank < 0 && s_draft_l > -1e29f) {
+          p_draft = expf((s_draft_l - s_max_l) * s_inv_t) / s_z_full;
           draft_rank = n_keep;
         }
         const float q_draft = fmaxf(row_draft_q ? row_draft_q[m] : 1.0f, 1e-12f);
-        const bool soft_ok = (sp.accept_soft > 0.0f) && (draft_rank >= 0);
-        const float soft_mult = soft_ok ? expf(-fminf(sp.accept_soft, 0.45f)) : 1.0f;
-        if (p_draft > 0.0f && (p_draft >= q_draft || (u_acc * soft_mult * q_draft < p_draft))) {
+        const bool soft_ok = (s_sp.accept_soft > 0.0f) && (draft_rank >= 0);
+        const float soft_mult = soft_ok ? expf(-fminf(s_sp.accept_soft, 0.45f)) : 1.0f;
+        if (p_draft > 0.0f && (p_draft >= q_draft || (s_u_acc * soft_mult * q_draft < p_draft))) {
           accepted = true;
         }
       }
 
       // Draw correction token from exact residual max(0, p - q) on reject, or bonus token from p otherwise!
       int32_t out_t = s_cand_i[0];
-      if (draft_tok >= 0 && !accepted) {
-        const int32_t* q_ids = (row_q_ids != nullptr) ? (row_q_ids + static_cast<size_t>(m) * kSpecMaxQSupport) : nullptr;
-        const float*   q_prs = (row_q_probs != nullptr) ? (row_q_probs + static_cast<size_t>(m) * kSpecMaxQSupport) : nullptr;
+      if (s_draft_tok >= 0 && !accepted) {
         float sum_r = 0.0f;
+        #pragma unroll 1
         for (int i = 0; i < n_keep; ++i) {
           const int32_t tok_i = s_cand_i[i];
           float qi = 0.0f;
-          if (q_ids != nullptr && q_prs != nullptr) {
+          if (s_q_ids != nullptr && s_q_prs != nullptr) {
+            #pragma unroll 1
             for (int qj = 0; qj < kSpecMaxQSupport; ++qj) {
-              const int32_t qtok = q_ids[qj];
+              const int32_t qtok = s_q_ids[qj];
               if (qtok < 0) break;
-              if (qtok == tok_i) { qi = q_prs[qj]; break; }
+              if (qtok == tok_i) { qi = s_q_prs[qj]; break; }
             }
-          } else if (tok_i == draft_tok) {
+          } else if (tok_i == s_draft_tok) {
             qi = row_draft_q ? row_draft_q[m] : 1.0f;
           }
           const float ri = fmaxf(0.0f, s_p[i] - qi);
@@ -7839,41 +7889,45 @@ void k_spec_verify_logits_batch(
           sum_r += ri;
         }
         float tail_r_mass = 0.0f;
-        if (full_vocab_tail) {
+        if (s_full_vocab_tail != 0) {
           float q_ov_tail = 0.0f;
-          if (q_ids != nullptr && q_prs != nullptr) {
+          if (s_q_ids != nullptr && s_q_prs != nullptr) {
+            #pragma unroll 1
             for (int qj = 0; qj < kSpecMaxQSupport; ++qj) {
-              const int32_t qtok = q_ids[qj];
+              const int32_t qtok = s_q_ids[qj];
               if (qtok < 0) break;
-              const float qpr = q_prs[qj];
+              const float qpr = s_q_prs[qj];
               if (qtok < V && qpr > 0.0f) {
                 bool in_top = false;
+                #pragma unroll 1
                 for (int i = 0; i < n_keep; ++i) { if (s_cand_i[i] == qtok) { in_top = true; break; } }
                 if (!in_top) {
-                  const float lvq = w3_apply_think_mask(qtok, __ldg(row + qtok), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
+                  const float lvq = w3_apply_think_mask(qtok, __ldg(s_row + qtok), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
                   if (lvq > -1e29f) {
-                    const float pq = expf((lvq - max_l) * inv_t) / s_z_full;
+                    const float pq = expf((lvq - s_max_l) * s_inv_t) / s_z_full;
                     q_ov_tail += fminf(pq, qpr);
                   }
                 }
               }
             }
-          } else if (draft_tok >= 0 && draft_tok < V) {
+          } else if (s_draft_tok >= 0 && s_draft_tok < V) {
             bool in_top = false;
-            for (int i = 0; i < n_keep; ++i) { if (s_cand_i[i] == draft_tok) { in_top = true; break; } }
-            if (!in_top && draft_l > -1e29f) {
-              const float pq = expf((draft_l - max_l) * inv_t) / s_z_full;
+            #pragma unroll 1
+            for (int i = 0; i < n_keep; ++i) { if (s_cand_i[i] == s_draft_tok) { in_top = true; break; } }
+            if (!in_top && s_draft_l > -1e29f) {
+              const float pq = expf((s_draft_l - s_max_l) * s_inv_t) / s_z_full;
               q_ov_tail += fminf(pq, row_draft_q ? row_draft_q[m] : 1.0f);
             }
           }
-          tail_r_mass = fmaxf(0.0f, (1.0f - p_top128_mass) - q_ov_tail);
+          tail_r_mass = fmaxf(0.0f, (1.0f - s_p_top128_mass) - q_ov_tail);
         }
         const float tot_r = sum_r + tail_r_mass;
         if (tot_r > 1e-7f) {
-          const float thr = u_res * tot_r;
-          if (thr <= sum_r || !full_vocab_tail) {
+          const float thr = s_u_res * tot_r;
+          if (thr <= sum_r || s_full_vocab_tail == 0) {
             float cum = 0.0f;
             out_t = s_cand_i[n_keep - 1];
+            #pragma unroll 1
             for (int i = 0; i < n_keep; ++i) {
               cum += s_r[i];
               if (thr <= cum) { out_t = s_cand_i[i]; break; }
@@ -7885,32 +7939,34 @@ void k_spec_verify_logits_batch(
             s_tail_target = thr - sum_r;
           }
         } else {
-          if (full_vocab_tail && u_res > p_top128_mass) {
+          if (s_full_vocab_tail != 0 && s_u_res > s_p_top128_mass) {
             out_t = s_cand_i[n_keep - 1];
             s_tail_needed = 2;
             s_tail_k_eff = n_keep;
-            s_tail_target = u_res - p_top128_mass;
+            s_tail_target = s_u_res - s_p_top128_mass;
           } else {
             float cum = 0.0f;
             out_t = s_cand_i[n_keep - 1];
+            #pragma unroll 1
             for (int i = 0; i < n_keep; ++i) {
               cum += s_p[i];
-              if (u_res <= cum) { out_t = s_cand_i[i]; break; }
+              if (s_u_res <= cum) { out_t = s_cand_i[i]; break; }
             }
           }
         }
       } else {
-        if (full_vocab_tail && u_res > p_top128_mass) {
+        if (s_full_vocab_tail != 0 && s_u_res > s_p_top128_mass) {
           out_t = s_cand_i[n_keep - 1];
           s_tail_needed = 2;
           s_tail_k_eff = n_keep;
-          s_tail_target = u_res - p_top128_mass;
+          s_tail_target = s_u_res - s_p_top128_mass;
         } else {
           float cum = 0.0f;
           out_t = s_cand_i[n_keep - 1];
+          #pragma unroll 1
           for (int i = 0; i < n_keep; ++i) {
             cum += s_p[i];
-            if (u_res <= cum) { out_t = s_cand_i[i]; break; }
+            if (s_u_res <= cum) { out_t = s_cand_i[i]; break; }
           }
         }
       }
@@ -7922,34 +7978,29 @@ void k_spec_verify_logits_batch(
   __syncthreads();
 
   // Optional parallel exact full-vocab tail draw (only when pure-T unconstrained draw lands outside top-128!)
+  // Reads all uniform scalars/pointers from SMEM to keep peak GPRs <= 36 (0 B spills on sm_86/89/120a/121a!).
   if (s_tail_needed != 0) {
-    const int k_eff_t = s_tail_k_eff;
-    const float cut_l = s_cand_l[k_eff_t - 1];
-    const int32_t cut_i = s_cand_i[k_eff_t - 1];
-    const float target = s_tail_target;
-    const bool is_res = (s_tail_needed == 1);
-    const int32_t* q_ids = (is_res && row_q_ids != nullptr) ? (row_q_ids + static_cast<size_t>(m) * kSpecMaxQSupport) : nullptr;
-    const float*   q_prs = (is_res && row_q_probs != nullptr) ? (row_q_probs + static_cast<size_t>(m) * kSpecMaxQSupport) : nullptr;
-    const float inv_z = 1.0f / s_z_full;
-
     float cum_base = 0.0f;
     for (int v0 = 0; v0 < V && s_tail_tok >= V; v0 += 256) {
       const int v = v0 + tid;
       float w_loc = 0.0f;
       if (v < V) {
-        const float lv = w3_apply_think_mask(v, __ldg(row + v), sp.think_mask_flags, sp.think_close_bias, sp.ban_tok_id, row_bmp, V);
-        if (lv > -1e29f && (lv < cut_l || (lv == cut_l && v > cut_i))) {
-          const float d = (max_l - lv) * inv_t;
-          const float pv = (d < 20.0f) ? (expf(-d) * inv_z) : 0.0f;
-          if (is_res) {
+        const float lv = w3_apply_think_mask(v, __ldg(s_row + v), s_sp.think_mask_flags, s_sp.think_close_bias, s_sp.ban_tok_id, s_row_bmp, V);
+        const int k_last = s_tail_k_eff - 1;
+        const float cut_l = s_cand_l[k_last];
+        if (lv > -1e29f && (lv < cut_l || (lv == cut_l && v > s_cand_i[k_last]))) {
+          const float d = (s_max_l - lv) * s_inv_t;
+          const float pv = (d < 20.0f) ? (expf(-d) / s_z_full) : 0.0f;
+          if (s_tail_needed == 1) {
             float qv = 0.0f;
-            if (q_ids != nullptr && q_prs != nullptr) {
+            if (s_q_ids != nullptr && s_q_prs != nullptr) {
+              #pragma unroll 1
               for (int qj = 0; qj < kSpecMaxQSupport; ++qj) {
-                const int32_t qtok = q_ids[qj];
+                const int32_t qtok = s_q_ids[qj];
                 if (qtok < 0) break;
-                if (qtok == v) { qv = q_prs[qj]; break; }
+                if (qtok == v) { qv = s_q_prs[qj]; break; }
               }
-            } else if (v == draft_tok) {
+            } else if (v == s_draft_tok) {
               qv = row_draft_q ? row_draft_q[m] : 1.0f;
             }
             w_loc = fmaxf(0.0f, pv - qv);
@@ -7972,7 +8023,7 @@ void k_spec_verify_logits_batch(
       float blk_sum = 0.0f;
       for (int w = 0; w < 8; ++w) blk_sum += s_wv[w];
       const float my_cum = cum_base + w_off + w_inc;
-      if (v < V && w_loc > 0.0f && my_cum >= target) {
+      if (v < V && w_loc > 0.0f && my_cum >= s_tail_target) {
         atomicMin(&s_tail_tok, v);
       }
       __syncthreads();
@@ -8183,54 +8234,57 @@ void k_convert_bf16_hc_up_to_fp8_mma(
   uint4*    out_base = dst_mma + blk_off * (2ULL * static_cast<size_t>(k_g32) * 32ULL);
   uint32_t* gs_base  = dst_gs  + blk_off * (2ULL * static_cast<size_t>(k_g32) * 4ULL);
 
-  for (int g = wid; g < k_g32; g += 8) {
-    const int k0 = (g << 5) + (tid4 << 2);
-    const int k1 = k0 + 16;
-    #pragma unroll
-    for (int p16 = 0; p16 < 2; ++p16) {
-      const int lr0 = p16 * 16 + gid;
-      const int lr1 = lr0 + 8;
-      const __nv_bfloat16* p0 = src + static_cast<size_t>(row_base + lr0) * K;
-      const __nv_bfloat16* p1 = src + static_cast<size_t>(row_base + lr1) * K;
-      const uint2 u00 = __ldg(reinterpret_cast<const uint2*>(p0 + k0));
-      const uint2 u01 = __ldg(reinterpret_cast<const uint2*>(p0 + k1));
-      const uint2 u10 = __ldg(reinterpret_cast<const uint2*>(p1 + k0));
-      const uint2 u11 = __ldg(reinterpret_cast<const uint2*>(p1 + k1));
+  // Flatten (g, p16) into a single un-pipelined loop (matches k_convert_bf16_to_fp8_mma's
+  // register footprint -> eliminates 8 B sm_120a/121a spill at reg=48 with better warp balance!).
+  const int n_gp = k_g32 << 1;
+  #pragma unroll 1
+  for (int gp = wid; gp < n_gp; gp += 8) {
+    const int g   = gp >> 1;
+    const int p16 = gp & 1;
+    const int k0  = (g << 5) + (tid4 << 2);
+    const int k1  = k0 + 16;
+    const int lr0 = (p16 << 4) + gid;
+    const int lr1 = lr0 + 8;
+    const __nv_bfloat16* p0 = src + static_cast<size_t>(row_base + lr0) * K;
+    const __nv_bfloat16* p1 = src + static_cast<size_t>(row_base + lr1) * K;
+    const uint2 u00 = __ldg(reinterpret_cast<const uint2*>(p0 + k0));
+    const uint2 u01 = __ldg(reinterpret_cast<const uint2*>(p0 + k1));
+    const uint2 u10 = __ldg(reinterpret_cast<const uint2*>(p1 + k0));
+    const uint2 u11 = __ldg(reinterpret_cast<const uint2*>(p1 + k1));
 
-      float am_g0 = fmaxf(w3_bf16x4_absmax(u00), w3_bf16x4_absmax(u01));
-      float am_g1 = fmaxf(w3_bf16x4_absmax(u10), w3_bf16x4_absmax(u11));
-      am_g0 = fmaxf(am_g0, __shfl_xor_sync(0xFFFFFFFFu, am_g0, 2));
-      am_g0 = fmaxf(am_g0, __shfl_xor_sync(0xFFFFFFFFu, am_g0, 1));
-      am_g1 = fmaxf(am_g1, __shfl_xor_sync(0xFFFFFFFFu, am_g1, 2));
-      am_g1 = fmaxf(am_g1, __shfl_xor_sync(0xFFFFFFFFu, am_g1, 1));
+    float am_g0 = fmaxf(w3_bf16x4_absmax(u00), w3_bf16x4_absmax(u01));
+    float am_g1 = fmaxf(w3_bf16x4_absmax(u10), w3_bf16x4_absmax(u11));
+    am_g0 = fmaxf(am_g0, __shfl_xor_sync(0xFFFFFFFFu, am_g0, 2));
+    am_g0 = fmaxf(am_g0, __shfl_xor_sync(0xFFFFFFFFu, am_g0, 1));
+    am_g1 = fmaxf(am_g1, __shfl_xor_sync(0xFFFFFFFFu, am_g1, 2));
+    am_g1 = fmaxf(am_g1, __shfl_xor_sync(0xFFFFFFFFu, am_g1, 1));
 
-      uint8_t gs0_b = 0u, gs1_b = 0u;
-      float inv0 = 0.0f, inv1 = 0.0f;
-      w3_make_fp8_g32_scale(am_g0, s_am[lr0], gs0_b, inv0);
-      w3_make_fp8_g32_scale(am_g1, s_am[lr1], gs1_b, inv1);
+    uint8_t gs0_b = 0u, gs1_b = 0u;
+    float inv0 = 0.0f, inv1 = 0.0f;
+    w3_make_fp8_g32_scale(am_g0, s_am[lr0], gs0_b, inv0);
+    w3_make_fp8_g32_scale(am_g1, s_am[lr1], gs1_b, inv1);
 
-      uint4 wv;
-      wv.x = w3_bf16x4_to_e4m3x4(u00, inv0);
-      wv.y = w3_bf16x4_to_e4m3x4(u01, inv0);
-      wv.z = w3_bf16x4_to_e4m3x4(u10, inv1);
-      wv.w = w3_bf16x4_to_e4m3x4(u11, inv1);
-      out_base[(static_cast<size_t>(g) * 2ULL + static_cast<size_t>(p16)) * 32ULL + lane] = wv;
+    uint4 wv;
+    wv.x = w3_bf16x4_to_e4m3x4(u00, inv0);
+    wv.y = w3_bf16x4_to_e4m3x4(u01, inv0);
+    wv.z = w3_bf16x4_to_e4m3x4(u10, inv1);
+    wv.w = w3_bf16x4_to_e4m3x4(u11, inv1);
+    out_base[static_cast<size_t>(gp) * 32ULL + lane] = wv;
 
-      if (tid4 == 0) {
-        s_gs[wid][gid]     = gs0_b;
-        s_gs[wid][gid + 8] = gs1_b;
-      }
-      __syncwarp();
-      if (lane < 4) {
-        const uint32_t pack =
-            static_cast<uint32_t>(s_gs[wid][lane * 2 + 0]) |
-            (static_cast<uint32_t>(s_gs[wid][lane * 2 + 1]) << 8) |
-            (static_cast<uint32_t>(s_gs[wid][8 + lane * 2 + 0]) << 16) |
-            (static_cast<uint32_t>(s_gs[wid][8 + lane * 2 + 1]) << 24);
-        gs_base[(static_cast<size_t>(g) * 2ULL + static_cast<size_t>(p16)) * 4ULL + lane] = pack;
-      }
-      __syncwarp();
+    if (tid4 == 0) {
+      s_gs[wid][gid]     = gs0_b;
+      s_gs[wid][gid + 8] = gs1_b;
     }
+    __syncwarp();
+    if (lane < 4) {
+      const uint32_t pack =
+          static_cast<uint32_t>(s_gs[wid][lane * 2 + 0]) |
+          (static_cast<uint32_t>(s_gs[wid][lane * 2 + 1]) << 8) |
+          (static_cast<uint32_t>(s_gs[wid][8 + lane * 2 + 0]) << 16) |
+          (static_cast<uint32_t>(s_gs[wid][8 + lane * 2 + 1]) << 24);
+      gs_base[static_cast<size_t>(gp) * 4ULL + lane] = pack;
+    }
+    __syncwarp();
   }
 }
 

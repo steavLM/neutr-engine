@@ -1219,7 +1219,7 @@ static inline void build_mixed_batch_desc(
                                   : std::min<int32_t>(plan.seqs[s].seq_pos0 + ql, kSwaWindow + kMaxTreeLen);
       const int32_t l2 = compute_seq_log2_splits(
           ql, max_win, base_ctas, plan.force_n_splits, desc.max_splits_per_seq,
-          plan.reserved0 > 0 ? plan.reserved0 : glimmer_hw::glimmer_device_profile().num_sms);
+          plan.reserved0 > 0 ? plan.reserved0 : glimmer_hw::glimmer_device_profile().effective_sms());
       t_acc += qb << l2;
       if (l2 > 0) {
         s_acc += ql;

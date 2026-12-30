@@ -125,6 +125,13 @@ pub fn build(b: *std.Build) void {
     grammar_mailbox_worker_tests.linkLibC();
     const run_grammar_mailbox_worker_tests = b.addRunArtifact(grammar_mailbox_worker_tests);
 
+    const ir_boundary_cut_tests = b.addTest(.{
+        .root_source_file = b.path("src/ir_boundary_cut.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_ir_boundary_cut_tests = b.addRunArtifact(ir_boundary_cut_tests);
+
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_http_common_tests.step);
@@ -136,4 +143,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_grammar_json_schema_tests.step);
     test_step.dependOn(&run_grammar_request_tests.step);
     test_step.dependOn(&run_grammar_mailbox_worker_tests.step);
+    test_step.dependOn(&run_ir_boundary_cut_tests.step);
 }

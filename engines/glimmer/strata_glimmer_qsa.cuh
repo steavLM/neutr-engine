@@ -2970,7 +2970,7 @@ static inline void launch_glimmer_qsa_select_blocks(
   const int32_t g_idx = qsa.map_global_idx(layer_id);
 
   // Target 1x..2x SMs across active GPU (48..96 CTAs on GB10; up to 128 CTAs on RTX 5090)
-  const int32_t sms = glimmer_hw::glimmer_device_profile().num_sms;
+  const int32_t sms = glimmer_hw::glimmer_device_profile().effective_sms();
   const int32_t n_l2_splits = std::max<int32_t>(1, std::min<int32_t>(kMaxSplits, sms / (num_seqs * kHkv)));
   const int32_t n_l1_splits = std::max<int32_t>(1, std::min<int32_t>(kMaxSplits, (sms * 2) / (num_seqs * kHkv)));
 
@@ -3013,7 +3013,7 @@ static inline void launch_glimmer_qsa_select_blocks(
 static inline int32_t choose_qsa_n_splits(int32_t total_q_tiles, int32_t M_total, int32_t max_M_splitk, int32_t override_splits) {
   if (M_total > max_M_splitk) return 1;
   if (override_splits > 0) return std::min<int32_t>(override_splits, kMaxSplits);
-  const int32_t sms = glimmer_hw::glimmer_device_profile().num_sms;
+  const int32_t sms = glimmer_hw::glimmer_device_profile().effective_sms();
   if (M_total == 1) return std::min<int32_t>(kMaxSplits, std::max<int32_t>(1, sms / kHkv));
   const int32_t base_ctas = kHkv * std::max<int32_t>(1, total_q_tiles);
   if (base_ctas >= sms) return 1;
@@ -3264,7 +3264,7 @@ static inline void launch_glimmer_global_attn_qsa_batched(
 
   const int32_t ns = (n_splits_override > 0)
                          ? std::min<int32_t>(n_splits_override, kMaxSplits)
-                         : std::max<int32_t>(1, std::min<int32_t>(kMaxSplits, glimmer_hw::glimmer_device_profile().num_sms / (B * kHkv)));
+                         : std::max<int32_t>(1, std::min<int32_t>(kMaxSplits, glimmer_hw::glimmer_device_profile().effective_sms() / (B * kHkv)));
   const void* kv_slot0 = static_cast<const void*>(kv.global_nvfp4_ptr(0, layer_id));
 
   glimmer_attn::launch_kernel_pdl(

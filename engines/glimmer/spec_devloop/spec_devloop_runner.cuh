@@ -58,6 +58,11 @@ struct GlimmerSpecDevLoopRunner {
     float           cascade_min_p_tail  = 0.75f;
     float           cascade_hyst        = 0.02f;
     int32_t         cascade_sam_min_len = 12;
+    int32_t         hyperflash_max_hops = 2;
+    float           hf_t_ver48_ms       = 70.0f;
+    float           hf_t_ver64_ms       = 75.0f;
+    int32_t         hf_sam64_min_len    = 24;
+    bool            use_hyperlmhead_zero_mat = false;
     bool            cascade_allow_m32   = true;
     float           cascade_m32_margin  = 0.12f;
     float           cascade_min_ratio   = 1.35f;
@@ -161,6 +166,11 @@ struct GlimmerSpecDevLoopRunner {
              cascade_min_p_tail   == o.cascade_min_p_tail &&
              cascade_hyst         == o.cascade_hyst &&
              cascade_sam_min_len  == o.cascade_sam_min_len &&
+             hyperflash_max_hops  == o.hyperflash_max_hops &&
+             hf_t_ver48_ms        == o.hf_t_ver48_ms &&
+             hf_t_ver64_ms        == o.hf_t_ver64_ms &&
+             hf_sam64_min_len     == o.hf_sam64_min_len &&
+             use_hyperlmhead_zero_mat == o.use_hyperlmhead_zero_mat &&
              cascade_allow_m32    == o.cascade_allow_m32 &&
              cascade_m32_margin   == o.cascade_m32_margin &&
              cascade_min_ratio    == o.cascade_min_ratio &&
@@ -519,8 +529,15 @@ struct GlimmerSpecDevLoopRunner {
       return cudaSuccess;
     }
     if (fallback_stream == nullptr) {
-      cudaError_t ce = cudaStreamCreateWithFlags(&fallback_stream, cudaStreamNonBlocking);
-      if (ce != cudaSuccess) return ce;
+      if (state != nullptr && state->sm_quota_partitioner != nullptr &&
+          state->sm_quota_partitioner->active) {
+        if (!state->sm_quota_partitioner->create_aux_stream(&fallback_stream, cudaStreamNonBlocking)) {
+          return cudaErrorUnknown;
+        }
+      } else {
+        cudaError_t ce = cudaStreamCreateWithFlags(&fallback_stream, cudaStreamNonBlocking);
+        if (ce != cudaSuccess) return ce;
+      }
     }
     out_stream = fallback_stream;
     return cudaSuccess;
@@ -703,8 +720,16 @@ struct GlimmerSpecDevLoopRunner {
     const bool    need_pen        = pen_lp_hooks.pen_enabled();
     const bool    need_lp         = pen_lp_hooks.logprobs_enabled();
     const bool    need_async_gram = async_gram_hooks.enabled();
-    const bool    need_logits     = is_spec_sampled_mode(cfg.mode) || !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
+    const bool    is_ze_mode      = (cfg.mode == SPEC_SAMPLED_ZE);
+    const bool    is_filtered_ze  = (cfg.top_k > 0 && cfg.top_k < cfg.vocab_size) ||
+                                    (cfg.top_p > 0.0f && cfg.top_p < 1.0f) ||
+                                    (cfg.min_p > 0.0f);
     const int32_t n_verify        = is_tree64 ? cfg.tree64_m_budget : (is_tree ? kSpecTreeNodes : (cfg.draft_k + 1));
+    const bool    use_zero_mat_ze = cfg.use_hyperlmhead_zero_mat && is_ze_mode && is_tree && !is_tree64 &&
+                                    !is_filtered_ze && (n_verify >= 1 && n_verify <= kSpecTree64Nodes) &&
+                                    !need_pen && !need_lp && !need_async_gram && cfg.target_writes_argmax;
+    const bool    need_logits     = (is_spec_sampled_mode(cfg.mode) && !use_zero_mat_ze) ||
+                                    !cfg.target_writes_argmax || need_pen || need_lp || need_async_gram;
     float*        logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
 
     if (is_tree64) {
@@ -732,7 +757,7 @@ struct GlimmerSpecDevLoopRunner {
           state->d_prev_pos0, state->d_verify_tokens);
     }
     if (count_m16_step && !is_tree64 && state->d_cascade_step_counts != nullptr) {
-      k_glimmer_cascade_count_m16<<<1u, 32u, 0, s>>>(state->d_cascade_step_counts);
+      k_glimmer_cascade_count_m16<<<1u, 32u, 0, s>>>(state->d_cascade_step_counts, state->d_hf_step_counts);
     }
 
     // Target 52-layer forward pass
@@ -757,9 +782,16 @@ struct GlimmerSpecDevLoopRunner {
                                      : (is_tree ? state->tree.view.d_tree_depth  : nullptr);
     vreq.d_tree_mask     = is_tree64 ? state->omni_tree64.view.d_tree_mask
                                      : (is_tree ? state->d_tree16_mask_u64       : nullptr);
-    vreq.d_cascade_mode  = nullptr;
-    vreq.d_verify_logits = logits_ptr;
-    vreq.d_verify_argmax = state->d_verify_argmax;
+    vreq.d_cascade_mode     = nullptr;
+    vreq.d_verify_logits    = logits_ptr;
+    vreq.d_verify_argmax    = state->d_verify_argmax;
+    vreq.ze_online_zero_mat = use_zero_mat_ze;
+    vreq.ze_temperature     = cfg.temperature;
+    vreq.ze_top_k           = cfg.top_k;
+    vreq.ze_top_p           = cfg.top_p;
+    vreq.ze_min_p           = cfg.min_p;
+    vreq.d_ze_req_seeds     = state->d_req_seeds;
+    vreq.ze_req_seed_imm    = cfg.req_seed;
 
     if (need_async_gram) {
       enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, n_verify, is_tree, s);
@@ -983,23 +1015,28 @@ struct GlimmerSpecDevLoopRunner {
           d_while_ctrl,
           state->d_stats);
     } else {
-      // SPEC_SAMPLED_ZE or SPEC_HYPERDRIVE_MZE -> Wave 4: 48-CTA/16-CTA fast verifiers + exact min_p!
-      enqueue_verify_ze_or_mze(
-          cfg.mode,
-          state->tree.view,
-          logits_ptr,
-          1,
-          kSpecTreeNodes,
-          kSpecTreeNodes,
-          cfg.vocab_size,
-          nullptr, cfg.temperature,
-          nullptr, cfg.top_k,
-          nullptr, cfg.top_p,
-          state->d_req_seeds, cfg.req_seed,
-          state->d_pos0, 0,
-          s,
-          nullptr, cfg.min_p,
-          &state->fast_verify_scratch);
+      // SPEC_SAMPLED_ZE or SPEC_HYPERDRIVE_MZE -> Tier A zero-mat ZE (0 B d_logits) or Wave 4 48-CTA verifier!
+      if (use_zero_mat_ze) {
+        glimmer_okc::k_verify_greedy_tree16<<<1u, 32u, 0, s>>>(
+            state->tree.view, state->d_verify_argmax);
+      } else {
+        enqueue_verify_ze_or_mze(
+            cfg.mode,
+            state->tree.view,
+            logits_ptr,
+            1,
+            kSpecTreeNodes,
+            kSpecTreeNodes,
+            cfg.vocab_size,
+            nullptr, cfg.temperature,
+            nullptr, cfg.top_k,
+            nullptr, cfg.top_p,
+            state->d_req_seeds, cfg.req_seed,
+            state->d_pos0, 0,
+            s,
+            nullptr, cfg.min_p,
+            &state->fast_verify_scratch);
+      }
 
       if (cfg.enable_online_calib) {
         k_glimmer_update_tree_calib<<<1u, 32u, 0, s>>>(
@@ -1620,6 +1657,399 @@ struct GlimmerSpecDevLoopRunner {
     }
   }
 
+  // Reflexive Multi-Hop Hyper-Flash eligibility (active when cascade_df2 && max_hops >= 3)
+  static inline bool is_hyperflash_eligible(const GlimmerSpecRoundConfig& cfg) noexcept {
+    return is_cascade_eligible(cfg) && (cfg.hyperflash_max_hops >= 3);
+  }
+
+  // Hyper-Flash Hop-1 DFlash-2 draft + sort + GPU/Shared/Grace SAM-64 tail probe + Bellman Gate(1)
+  void enqueue_hyperflash_hop1_dflash(
+      int32_t                       slot_id,
+      const GlimmerSpecRoundConfig& cfg,
+      cudaStream_t                  s) {
+    constexpr bool kIsDefaultDFlash = std::is_same<DraftFn, GlimmerDefaultDFlashDraftFn>::value;
+    const bool is_sampled   = is_spec_sampled_mode(cfg.mode);
+    const bool use_calib    = is_sampled && cfg.enable_online_calib;
+    const bool use_bilinear = kIsDefaultDFlash && cfg.enable_bilinear_tree;
+    const int32_t tmode = (cfg.mode == SPEC_SAMPLED_ZE)
+        ? static_cast<int32_t>(glimmer_okc::TreeBuildMode::ZERO_ENTROPY)
+        : static_cast<int32_t>(glimmer_okc::TreeBuildMode::GREEDY_CONFIDENCE);
+    const float decay = (cfg.mode == SPEC_SAMPLED_ZE) ? 1.0f : cfg.tree_depth_decay;
+
+    GlimmerNgramSamSlotState sam_st{};
+    if (sam_pool != nullptr && cfg.enable_sam_bypass && slot_id >= 0 && slot_id < sam_pool->num_slots) {
+      sam_st = sam_pool->slot_state(slot_id);
+    }
+    const bool has_tail_sam = (d_grace_mailbox != nullptr) || sam_st.valid() || (sam_shared_slot != nullptr);
+
+    GlimmerDraftRequest dreq{};
+    dreq.batch_size           = 1;
+    dreq.draft_k              = kSpecMaxDraftK;
+    dreq.mode                 = cfg.mode;
+    dreq.need_cand_probs      = true;
+    dreq.p_min                = cfg.dflash_p_min;
+    dreq.attn_splits          = cfg.dflash_attn_splits;
+    dreq.is_neutr             = cfg.is_neutr;
+    dreq.d_slot_ids           = nullptr;
+    dreq.d_anchor_toks        = state->d_anchor_tok;
+    dreq.d_pos0               = state->d_pos0;
+    dreq.d_temperatures       = state->d_temperatures;
+    dreq.d_greedy_mask        = state->d_greedy_mask;
+    dreq.d_uniforms           = nullptr;
+    dreq.d_draft_out          = state->d_draft_toks;
+    dreq.d_n_valid_out        = state->d_draft_len;
+    dreq.d_cand_ids_out       = state->d_cand_ids;
+    dreq.d_cand_q_out         = state->d_cand_q;
+    dreq.d_tau_depth          = use_calib ? state->calib.view.d_tau_depth : nullptr;
+    dreq.viterbi_gamma        = cfg.viterbi_gamma;
+    dreq.build_bilinear_tree  = use_bilinear;
+    dreq.tree_mode_int        = tmode;
+    dreq.tree_branch_thresh   = cfg.tree_branch_thresh;
+    dreq.tree_depth_decay     = decay;
+    dreq.tree_logit_temp      = cfg.tree_logit_temp;
+    dreq.ze_beta              = cfg.ze_beta;
+    dreq.d_req_seeds          = state->d_req_seeds;
+    dreq.req_seed_imm         = cfg.req_seed;
+    dreq.tree_out             = state->tree.view;
+    dreq.d_sam_toks           = state->d_draft_toks;
+    dreq.d_sam_meta           = sam_st.valid() ? state->d_sam_meta : nullptr;
+    dreq.sam_min_branch_match = kNgramSamDefaultMinMatch;
+    if (state->d_hf_ts != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 0, s);
+    }
+    draft_fn(dreq, s);
+    if (state->d_hf_ts != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 1, s);
+    }
+
+    k_glimmer_sort_cand_rows_desc<<<static_cast<uint32_t>(kSpecMaxDraftK), 32u, 0, s>>>(
+        state->d_cand_ids, state->d_cand_q, state->d_draft_toks, kSpecMaxDraftK);
+
+    if (!use_bilinear) {
+      glimmer_okc::k_build_dflash_tree16<<<1u, 32u, 0, s>>>(
+          state->d_anchor_tok, 0,
+          state->d_cand_ids, state->d_cand_q, nullptr,
+          kSpecMaxDraftK, kSpecMaxCands,
+          tmode, cfg.tree_branch_thresh, decay, cfg.tree_max_kids,
+          state->d_req_seeds, cfg.req_seed,
+          state->d_pos0, 0, cfg.ze_beta, state->tree.view);
+    }
+
+    k_glimmer_hyperflash_prep_hop_inputs<<<1u, 32u, 0, s>>>(
+        state->d_draft_toks, state->d_pos0, kSpecMaxDraftK, kSpecMaxDraftK, cfg.vocab_size,
+        state->d_hop2_anchor, state->d_hop2_pos0,
+        state->d_hf_sam_len, state->d_hf_sam_byp);
+
+    if (d_grace_mailbox != nullptr) {
+      glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, s>>>(
+          d_grace_mailbox, state->d_slot_ids, state->d_hop2_anchor, state->d_hop2_pos0,
+          1, glimmer_hyperflash::kSamMaxExtTokens, glimmer_hyperflash::kSamMaxExtTokens,
+          1, cfg.hyperflash_cfg.sam32_min_match_len,
+          state->d_hf_sam_toks, state->d_hf_sam_len, state->d_hf_sam_byp,
+          nullptr, 0, 0, nullptr);
+    }
+
+    if (sam_st.valid() || sam_shared_slot != nullptr) {
+      k_glimmer_hyperflash_gpu_sam_tail_probe<<<1u, 32u, 0, s>>>(
+          sam_st, sam_shared_slot, state->d_draft_toks, kSpecMaxDraftK,
+          cfg.hyperflash_cfg.sam32_min_match_len,
+          state->d_hf_sam_toks, state->d_hf_sam_len, state->d_hf_sam_byp);
+    }
+
+    glimmer_hyperflash::HyperFlashGateConfig gcfg = cfg.hyperflash_cfg;
+    gcfg.hop_k             = kSpecMaxDraftK;
+    gcfg.max_hops          = cfg.hyperflash_max_hops;
+    gcfg.inputs_are_logits = false;
+    gcfg.latency_mode_tag  = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
+    glimmer_hyperflash::launch_hyperflash_gate_eval(
+        1, /*hop_idx=*/1, state->d_cand_q, kSpecMaxCands, nullptr,
+        has_tail_sam ? state->d_hf_sam_len : nullptr, 0,
+        state->d_hf_lat, gcfg, state->d_hf_state,
+        state->d_hf_mode, state->d_hf_target_m, state->d_hf_continue,
+        /*next_hop_if=*/0, s);
+  }
+
+  // Hyper-Flash Hop-N (hop_idx in {2, 3, 4}) DFlash-2 draft + sort + optional Bellman Gate(hop_idx)
+  void enqueue_hyperflash_hop_n_dflash(
+      int32_t                       hop_idx,
+      const GlimmerSpecRoundConfig& cfg,
+      GlimmerCondHandle_t           h_next_hop_if,
+      cudaStream_t                  s) {
+    const bool is_sampled = is_spec_sampled_mode(cfg.mode);
+    const bool use_calib  = is_sampled && cfg.enable_online_calib;
+
+    int32_t* d_anc   = (hop_idx == 2) ? state->d_hop2_anchor     : ((hop_idx == 3) ? state->d_hop3_anchor     : state->d_hop4_anchor);
+    int32_t* d_rpos  = (hop_idx == 2) ? state->d_hop2_pos0       : ((hop_idx == 3) ? state->d_hop3_pos0       : state->d_hop4_pos0);
+    int32_t* d_dtoks = (hop_idx == 2) ? state->d_hop2_draft_toks : ((hop_idx == 3) ? state->d_hop3_draft_toks : state->d_hop4_draft_toks);
+    int32_t* d_dlen  = (hop_idx == 2) ? state->d_hop2_draft_len  : ((hop_idx == 3) ? state->d_hop3_draft_len  : state->d_hop4_draft_len);
+    int32_t* d_cids  = (hop_idx == 2) ? state->d_hop2_cand_ids   : ((hop_idx == 3) ? state->d_hop3_cand_ids   : state->d_hop4_cand_ids);
+    float*   d_cq    = (hop_idx == 2) ? state->d_hop2_cand_q     : ((hop_idx == 3) ? state->d_hop3_cand_q     : state->d_hop4_cand_q);
+
+    GlimmerDraftRequest dreq{};
+    dreq.batch_size          = 1;
+    dreq.draft_k             = kSpecMaxDraftK;
+    dreq.mode                = cfg.mode;
+    dreq.need_cand_probs     = true;
+    dreq.p_min               = cfg.dflash_p_min;
+    dreq.attn_splits         = cfg.dflash_attn_splits;
+    dreq.is_neutr            = cfg.is_neutr;
+    dreq.d_slot_ids          = nullptr;
+    dreq.d_anchor_toks       = d_anc;
+    dreq.d_pos0              = state->d_pos0;
+    dreq.d_rope_pos0         = d_rpos;
+    dreq.d_temperatures      = state->d_temperatures;
+    dreq.d_greedy_mask       = state->d_greedy_mask;
+    dreq.d_uniforms          = nullptr;
+    dreq.d_draft_out         = d_dtoks;
+    dreq.d_n_valid_out       = d_dlen;
+    dreq.d_cand_ids_out      = d_cids;
+    dreq.d_cand_q_out        = d_cq;
+    dreq.d_tau_depth         = use_calib ? state->calib.view.d_tau_depth : nullptr;
+    dreq.viterbi_gamma       = cfg.viterbi_gamma;
+    dreq.build_bilinear_tree = false;
+    draft_fn(dreq, s);
+
+    k_glimmer_sort_cand_rows_desc<<<static_cast<uint32_t>(kSpecMaxDraftK), 32u, 0, s>>>(
+        d_cids, d_cq, d_dtoks, kSpecMaxDraftK);
+
+    if (hop_idx == 2 || hop_idx == 3) {
+      int32_t* next_anc  = (hop_idx == 2) ? state->d_hop3_anchor : state->d_hop4_anchor;
+      int32_t* next_rpos = (hop_idx == 2) ? state->d_hop3_pos0   : state->d_hop4_pos0;
+      k_glimmer_hyperflash_prep_hop_inputs<<<1u, 32u, 0, s>>>(
+          d_dtoks, state->d_pos0, kSpecMaxDraftK, hop_idx * kSpecMaxDraftK, cfg.vocab_size,
+          next_anc, next_rpos, nullptr, nullptr);
+
+      glimmer_hyperflash::HyperFlashGateConfig gcfg = cfg.hyperflash_cfg;
+      gcfg.hop_k             = kSpecMaxDraftK;
+      gcfg.max_hops          = cfg.hyperflash_max_hops;
+      gcfg.inputs_are_logits = false;
+      gcfg.latency_mode_tag  = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
+      glimmer_hyperflash::launch_hyperflash_gate_eval(
+          1, hop_idx, d_cq, kSpecMaxCands, nullptr,
+          nullptr, 0,
+          state->d_hf_lat, gcfg, state->d_hf_state,
+          state->d_hf_mode, state->d_hf_target_m, state->d_hf_continue,
+          h_next_hop_if, s);
+    }
+  }
+
+  // Hyper-Flash Exact 64-Node Tree-64 Builder with PASTree Pairwise Fork Allocation
+  void enqueue_hyperflash_build_tree64(
+      int32_t                       slot_id,
+      const GlimmerSpecRoundConfig& cfg,
+      cudaStream_t                  s) {
+    const auto bmode = (cfg.mode == SPEC_SAMPLED_ZE)
+        ? glimmer_hyperflash::HyperFlashTreeBuildMode::ZERO_ENTROPY
+        : glimmer_hyperflash::HyperFlashTreeBuildMode::GREEDY_CONFIDENCE;
+    const float decay = (cfg.mode == SPEC_SAMPLED_ZE) ? 1.0f : cfg.tree_depth_decay;
+    const bool has_tail_sam = (d_grace_mailbox != nullptr) || (sam_shared_slot != nullptr) ||
+        (sam_pool != nullptr && cfg.enable_sam_bypass && slot_id >= 0 && slot_id < sam_pool->num_slots &&
+         sam_pool->slot_state(slot_id).valid());
+    glimmer_hyperflash::launch_build_hyperflash_tree64(
+        1,
+        state->d_anchor_tok, 0,
+        state->d_hf_mode, 0,
+        state->d_cand_ids,      state->d_cand_q,
+        state->d_hop2_cand_ids, state->d_hop2_cand_q,
+        state->d_hop3_cand_ids, state->d_hop3_cand_q,
+        state->d_hop4_cand_ids, state->d_hop4_cand_q,
+        /*d_pairwise_scores=*/nullptr, 0, 0, glimmer_hyperflash::kDefaultPasTreeLambda,
+        kSpecMaxDraftK, kSpecMaxCands, kSpecMaxCands,
+        cfg.vocab_size,
+        bmode,
+        state->hf_tree.view,
+        cfg.tree_branch_thresh,
+        decay,
+        cfg.ze_beta,
+        state->d_req_seeds, cfg.req_seed,
+        state->d_pos0, 0,
+        has_tail_sam ? state->d_hf_sam_toks : nullptr,
+        glimmer_hyperflash::kSamMaxExtTokens,
+        has_tail_sam ? state->d_hf_sam_len : nullptr,
+        0,
+        s);
+  }
+
+  // Hyper-Flash Target Verify (M=32, M=48, or M=64) + Strictly 0.000000 KL Tree-64 Verify & Commit
+  // (Full parity with Wave 8/v1.6 penalties, top-k logprobs, and async grammar hooks.)
+  void enqueue_hyperflash_verify_and_commit(
+      int32_t                       slot_id,
+      int32_t                       M_verify,
+      const GlimmerSpecRoundConfig& cfg,
+      float*                        ext_verify_logits,
+      GlimmerCondWhileCtrlBlock*    d_while_ctrl,
+      cudaStream_t                  s) {
+    const bool is_ze           = (cfg.mode == SPEC_SAMPLED_ZE);
+    const bool need_pen        = pen_lp_hooks.pen_enabled();
+    const bool need_lp         = pen_lp_hooks.logprobs_enabled();
+    const bool need_async_gram = async_gram_hooks.enabled();
+    const bool is_filtered_ze  = (cfg.top_k > 0 && cfg.top_k < cfg.vocab_size) ||
+                                 (cfg.top_p > 0.0f && cfg.top_p < 1.0f) ||
+                                 (cfg.min_p > 0.0f);
+    // Tier A (0.000000 KL): Zero-materialization online ZE epilogue when opt-in enabled!
+    // Unfiltered T > 0 Tree-64 draws directly into d_verify_argmax with 0 B d_logits traffic.
+    const bool use_zero_mat_ze =
+        cfg.use_hyperlmhead_zero_mat && is_ze && !is_filtered_ze &&
+        (M_verify >= 1 && M_verify <= kSpecTree64Nodes) &&
+        !need_pen && !need_lp && !need_async_gram && cfg.target_writes_argmax;
+    const bool need_logits     = (is_ze && !use_zero_mat_ze) || !cfg.target_writes_argmax ||
+                                 need_pen || need_lp || need_async_gram;
+    float*     logits_ptr      = (ext_verify_logits != nullptr) ? ext_verify_logits : state->d_verify_logits;
+    const uint32_t hf_mode_tag = is_ze ? 1u : 0u;
+
+    GlimmerVerifyRequest vreq{};
+    vreq.batch_size         = 1;
+    vreq.draft_k            = M_verify - 1;
+    vreq.n_verify_tokens    = M_verify;
+    vreq.tree_stride        = kSpecTree64Nodes;
+    vreq.mode               = cfg.mode;
+    vreq.is_tree            = true;
+    vreq.need_logits        = need_logits;
+    vreq.allow_graph        = cfg.allow_verify_graph;
+    vreq.d_slot_ids         = nullptr;
+    vreq.d_verify_tokens    = state->hf_tree.view.d_tree_tokens;
+    vreq.d_pos0             = state->d_pos0;
+    vreq.d_draft_len        = state->d_draft_len;
+    vreq.d_bypass_flag      = state->d_bypass_flag;
+    vreq.d_tree_parent      = state->hf_tree.view.d_tree_parent;
+    vreq.d_tree_depth       = state->hf_tree.view.d_tree_depth;
+    vreq.d_tree_mask        = state->hf_tree.view.d_tree_mask;
+    vreq.d_cascade_mode     = state->d_hf_mode;
+    vreq.d_verify_logits    = logits_ptr;
+    vreq.d_verify_argmax    = state->d_verify_argmax;
+    vreq.ze_online_zero_mat = use_zero_mat_ze;
+    vreq.ze_temperature     = cfg.temperature;
+    vreq.ze_top_k           = cfg.top_k;
+    vreq.ze_top_p           = cfg.top_p;
+    vreq.ze_min_p           = cfg.min_p;
+    vreq.d_ze_req_seeds     = state->d_req_seeds;
+    vreq.ze_req_seed_imm    = cfg.req_seed;
+
+    if (need_async_gram) {
+      enqueue_async_grammar_publish(vreq.d_verify_tokens, vreq.d_tree_parent, M_verify, true, s);
+    }
+
+    if (state->d_hf_ts != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 2, s);
+    }
+    target_verify_fn(vreq, s);
+    if (state->d_hf_ts != nullptr && state->d_hf_lat != nullptr) {
+      glimmer_hyperflash::launch_hyperflash_telemetry_update_from_ts(
+          state->d_hf_lat, state->d_hf_ts, state->d_bypass_flag, M_verify, hf_mode_tag, s);
+    }
+
+    if (need_pen && logits_ptr != nullptr) {
+      k_glimmer_apply_spec_penalties_exact<<<static_cast<uint32_t>(M_verify), 128u, 0, s>>>(
+          logits_ptr,
+          pen_lp_hooks.d_pen_cfgs,
+          pen_lp_hooks.d_pen_hist_tokens,
+          pen_lp_hooks.d_pen_hist_counts,
+          pen_lp_hooks.d_pen_bias_tokens,
+          pen_lp_hooks.d_pen_bias_vals,
+          state->hf_tree.view.d_tree_tokens,
+          state->hf_tree.view.d_tree_parent,
+          pen_lp_hooks.pen_slot_id,
+          pen_lp_hooks.pen_num_slots,
+          M_verify,
+          cfg.vocab_size,
+          pen_lp_hooks.include_root_in_prefix ? 1 : 0);
+    }
+
+    if (need_async_gram && logits_ptr != nullptr) {
+      enqueue_async_grammar_wait_and_mask(logits_ptr, M_verify, cfg.vocab_size, s);
+    }
+
+    if (!is_ze || use_zero_mat_ze) {
+      if (!is_ze && (need_pen || need_async_gram || !cfg.target_writes_argmax) && logits_ptr != nullptr) {
+        k_glimmer_argmax_logits<<<static_cast<uint32_t>(M_verify), 256u, 0, s>>>(
+            logits_ptr, M_verify, cfg.vocab_size, state->d_verify_argmax);
+      }
+      glimmer_hyperflash::launch_verify_hyperflash_tree64_greedy(
+          1, state->hf_tree.view, state->d_verify_argmax, s, M_verify);
+      if (is_ze && cfg.enable_online_calib) {
+        k_glimmer_update_tree_calib<<<1u, 32u, 0, s>>>(
+            state->calib.view, state->hf_tree.view.d_n_accepted, state->d_bypass_flag, 1, cfg.draft_k);
+      }
+    } else {
+      glimmer_hyperflash::launch_verify_hyperflash_tree64_ze(
+          1, state->hf_tree.view, logits_ptr, cfg.vocab_size,
+          cfg.temperature, cfg.top_k, cfg.top_p,
+          state->d_req_seeds, cfg.req_seed,
+          state->d_pos0, 0,
+          cfg.min_p, nullptr, s, M_verify);
+      if (cfg.enable_online_calib) {
+        k_glimmer_update_tree_calib<<<1u, 32u, 0, s>>>(
+            state->calib.view, state->hf_tree.view.d_n_accepted, state->d_bypass_flag, 1, cfg.draft_k);
+      }
+    }
+
+    k_glimmer_commit_verified_round<<<1u, 32u, 0, s>>>(
+        state->hf_tree.view.d_out_toks,
+        state->hf_tree.view.d_n_accepted,
+        state->hf_tree.view.d_bonus_tok,
+        state->d_draft_len,
+        state->d_bypass_flag,
+        M_verify - 1,
+        kSpecTree64Nodes,
+        static_cast<int32_t>(cfg.mode),
+        state->d_out_tokens,
+        state->max_gen,
+        state->d_out_count,
+        state->d_max_new_tokens,
+        cfg.max_new_tokens,
+        state->d_stop_ids,
+        state->d_n_stop_ids,
+        cfg.n_stop_ids,
+        state->d_anchor_tok,
+        state->d_pos0,
+        state->d_prev_pos0,
+        state->d_n_accepted,
+        state->d_total_accepted,
+        state->d_bonus_tok,
+        state->d_round_emitted,
+        state->d_round_n_emitted,
+        state->d_stop_flag,
+        d_while_ctrl,
+        state->d_stats,
+        kSpecTree64Nodes);
+
+    if (need_async_gram) {
+      enqueue_async_grammar_record_commit(s);
+    }
+
+    enqueue_post_commit_pen_logprobs(
+        cfg,
+        M_verify,
+        logits_ptr,
+        state->hf_tree.view.d_tree_tokens,
+        state->hf_tree.view.d_accepted_tree_indices,
+        s);
+
+    GlimmerCommitContext cctx{};
+    cctx.batch_size              = 1;
+    cctx.draft_k                 = M_verify - 1;
+    cctx.n_verify_tokens         = M_verify;
+    cctx.tree_stride             = kSpecTree64Nodes;
+    cctx.emit_stride             = kSpecTree64Nodes;
+    cctx.mode                    = cfg.mode;
+    cctx.is_tree                 = true;
+    cctx.d_slot_ids              = nullptr;
+    cctx.d_prev_pos0             = state->d_prev_pos0;
+    cctx.d_new_pos0              = state->d_pos0;
+    cctx.d_n_accepted            = state->d_n_accepted;
+    cctx.d_n_committed           = state->d_round_n_emitted;
+    cctx.d_round_emitted         = state->d_round_emitted;
+    cctx.d_accepted_tree_indices = state->hf_tree.view.d_accepted_tree_indices;
+    cctx.d_stop_flag             = state->d_stop_flag;
+
+    inject_ctx_fn(cctx, s);
+
+    if (sam_pool != nullptr && slot_id >= 0 && slot_id < sam_pool->num_slots) {
+      sam_pool->enqueue_ingest_dev_count(
+          slot_id, state->d_round_emitted, state->d_round_n_emitted, M_verify, s);
+    }
+  }
+
   // Build (or reuse cached) Conditional CUDA 13.0 WHILE + IF(dflash_if) Graph for B=1.
   // NOTE: graph_lru[] strictly owns every cudaGraphExec_t; while_loop.exec_g is NEVER left
   // pointing to an LRU-owned handle at rest (prevents accidental double-free on while_loop.destroy_graph()).
@@ -1635,7 +2065,8 @@ struct GlimmerSpecDevLoopRunner {
     }
 
     const CascadeRuntimePolicy cas_pol = resolve_cascade_runtime_policy();
-    const bool use_cascade = is_cascade_eligible(cfg);
+    const bool use_cascade    = is_cascade_eligible(cfg);
+    const bool use_hyperflash = is_hyperflash_eligible(cfg);
     const glimmer_cascade::CascadeGateConfig eff_cas_cfg = make_effective_cascade_cfg(cfg, cas_pol);
 
     GraphKey key{};
@@ -1673,6 +2104,11 @@ struct GlimmerSpecDevLoopRunner {
     key.cascade_min_p_tail   = cfg.cascade_cfg.min_p_tail;
     key.cascade_hyst         = cfg.cascade_cfg.hysteresis_margin;
     key.cascade_sam_min_len  = cfg.cascade_cfg.sam_min_match_len;
+    key.hyperflash_max_hops  = use_hyperflash ? cfg.hyperflash_max_hops : 2;
+    key.hf_t_ver48_ms        = cfg.hyperflash_cfg.t_ver48_ms;
+    key.hf_t_ver64_ms        = cfg.hyperflash_cfg.t_ver64_ms;
+    key.hf_sam64_min_len     = cfg.hyperflash_cfg.sam64_min_match_len;
+    key.use_hyperlmhead_zero_mat = cfg.use_hyperlmhead_zero_mat;
     key.cascade_allow_m32    = cas_pol.allow_m32;
     key.cascade_m32_margin   = eff_cas_cfg.hysteresis_margin;
     key.cascade_min_ratio    = cas_pol.min_m32_ratio;
@@ -1765,7 +2201,324 @@ struct GlimmerSpecDevLoopRunner {
     // Detach non-owning active pointer before building so destroy_graph() NEVER frees an LRU-owned exec_g!
     while_loop.exec_g = nullptr;
 
-    if (use_cascade) {
+    if (use_hyperflash) {
+#if GLIMMER_HAS_COND_GRAPH
+      // Reflexive Multi-Hop Hyper-Flash Conditional CUDA 13.0 WHILE + Flat-Sibling IF Graph (0.000000 KL):
+      //   [seed] -> WHILE(h_while):
+      //     1) GPU SAM propose + SAM-64 bypass extend + Grace C2C mailbox poll (up to 63 toks) -> h_dflash
+      //     2) IF(h_dflash): Hop-1 DFlash-2 + sort + SAM-64/Shared-SAM tail probe + Bellman Gate(1)
+      //     3) k_glimmer_hyperflash_dispatch_hop1 -> resets h_hop3/h_hop4=0, sets h_hop2
+      //     4) IF(h_hop2): Hop-2 DFlash-2 + sort + Bellman Gate(2) -> sets h_hop3
+      //     5) IF(h_hop3): Hop-3 DFlash-2 + sort + Bellman Gate(3) -> sets h_hop4
+      //     6) IF(h_hop4): Hop-4 DFlash-2 + sort
+      //     7) k_glimmer_hyperflash_dispatch_final -> sets {h_build_t64, h_ver16, h_ver32, h_ver48, h_ver64}
+      //     8) IF(h_build_t64): k_glimmer_build_hyperflash_tree64 (PASTree pairwise branching)
+      //     9) IF(h_ver16) / IF(h_ver32) / IF(h_ver48) / IF(h_ver64): 52L Verify + 0-KL Commit + Inject + SAM
+      //    10) Loop controller node
+      while_loop.destroy_graph();
+      ce = cudaGraphCreate(&while_loop.root_g, 0);
+      if (ce != cudaSuccess) { has_cached_graph = false; return ce; }
+
+      GlimmerCondHandle_t h_hop2 = 0, h_hop3 = 0, h_hop4 = 0;
+      GlimmerCondHandle_t h_build_t64 = 0, h_ver16 = 0, h_ver32 = 0, h_ver48 = 0, h_ver64 = 0;
+      if ((ce = cudaGraphConditionalHandleCreate(&while_loop.h_while,  while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&while_loop.h_dflash, while_loop.root_g, 1u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_hop2,              while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_hop3,              while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_hop4,              while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_build_t64,         while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_ver16,             while_loop.root_g, 1u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_ver32,             while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_ver48,             while_loop.root_g, 0u, 0u)) != cudaSuccess ||
+          (ce = cudaGraphConditionalHandleCreate(&h_ver64,             while_loop.root_g, 0u, 0u)) != cudaSuccess) {
+        while_loop.destroy_graph(); has_cached_graph = false; return ce;
+      }
+
+      cudaGraphNode_t n_seed = nullptr;
+      if (d_grace_cancel_mask != nullptr) {
+        glimmer_grace::GlimmerWhileDecideState*   a_ws = state->d_while_decide_state;
+        glimmer_grace::GlimmerCoherentCancelMask* a_cm = d_grace_cancel_mask;
+        const int32_t*                            a_ms = state->d_max_rounds;
+        glimmer_grace::CondHandle_t               a_hw = while_loop.h_while;
+        void* args[] = {&a_ws, &a_cm, &a_ms, &a_hw};
+        cudaKernelNodeParams kp{};
+        kp.func = reinterpret_cast<void*>(glimmer_grace::k_glimmer_while_seed_coherent_dev);
+        kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
+        ce = cudaGraphAddKernelNode(&n_seed, while_loop.root_g, nullptr, 0, &kp);
+      } else {
+        GlimmerCondWhileCtrlBlock* a_ctrl = while_loop.d_ctrl;
+        GlimmerCondHandle_t        a_hw   = while_loop.h_while;
+        void* args[] = {&a_ctrl, &a_hw};
+        cudaKernelNodeParams kp{};
+        kp.func = reinterpret_cast<void*>(k_glimmer_cond_while_seed);
+        kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
+        ce = cudaGraphAddKernelNode(&n_seed, while_loop.root_g, nullptr, 0, &kp);
+      }
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      cudaGraphNode_t n_while = nullptr;
+      cudaGraph_t     while_body = nullptr;
+      {
+        cudaGraphNodeParams np{};
+        np.type               = cudaGraphNodeTypeConditional;
+        np.conditional.handle = while_loop.h_while;
+        np.conditional.type   = cudaGraphCondTypeWhile;
+        np.conditional.size   = 1;
+        ce = ngram_sam_detail::graph_add_node_compat(&n_while, while_loop.root_g, &n_seed, 1, &np);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+        while_body = np.conditional.phGraph_out[0];
+      }
+
+      cudaGraphNode_t prev_node = nullptr;
+      if (sam_st.valid() || d_grace_mailbox == nullptr) {
+        GlimmerNgramSamSlotState        a_st   = sam_st;
+        int32_t*                        a_out  = state->d_draft_toks;
+        int32_t*                        a_len  = state->d_draft_len;
+        int32_t                         a_mk   = kSpecMaxDraftK;
+        int32_t*                        a_byp  = state->d_bypass_flag;
+        GlimmerCondHandle_t             a_if   = (d_grace_mailbox == nullptr) ? while_loop.h_dflash : 0;
+        GlimmerNgramSamMeta*            a_meta = state->d_sam_meta;
+        int32_t                         a_mh   = cfg.sam_min_hit_bypass;
+        const GlimmerNgramSamSlotState* a_sh   = sam_shared_slot;
+        void* args[] = {&a_st, &a_out, &a_len, &a_mk, &a_byp, &a_if, &a_meta, &a_mh, &a_sh};
+        cudaKernelNodeParams kp{};
+        kp.func = reinterpret_cast<void*>(k_glimmer_ngram_sam_propose);
+        kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
+        ce = cudaGraphAddKernelNode(&prev_node, while_body, nullptr, 0, &kp);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+        if (sam_st.valid()) {
+          GlimmerNgramSamSlotState        b_st   = sam_st;
+          const GlimmerNgramSamSlotState* b_sh   = sam_shared_slot;
+          const GlimmerNgramSamMeta*      b_meta = state->d_sam_meta;
+          const int32_t*                  b_byp  = state->d_bypass_flag;
+          int32_t*                        b_out  = state->d_draft_toks;
+          int32_t*                        b_len  = state->d_draft_len;
+          void* bargs[] = {&b_st, &b_sh, &b_meta, &b_byp, &b_out, &b_len};
+          cudaKernelNodeParams bkp{};
+          bkp.func = reinterpret_cast<void*>(k_glimmer_hyperflash_sam64_extend_bypass);
+          bkp.gridDim = dim3(1u, 1u, 1u); bkp.blockDim = dim3(32u, 1u, 1u); bkp.kernelParams = bargs;
+          cudaGraphNode_t n_ext = nullptr;
+          ce = cudaGraphAddKernelNode(&n_ext, while_body, &prev_node, 1, &bkp);
+          if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+          prev_node = n_ext;
+        }
+      }
+      if (d_grace_mailbox != nullptr) {
+        glimmer_grace::GlimmerCoherentSuffixMailbox* a_mb  = d_grace_mailbox;
+        const int32_t*                               a_sid = state->d_slot_ids;
+        const int32_t*                               a_anc = state->d_anchor_tok;
+        const int32_t*                               a_pos = state->d_pos0;
+        int32_t                                      a_B   = 1;
+        int32_t                                      a_mk  = kSpecTree64Nodes - 1;
+        int32_t                                      a_str = kSpecTree64Nodes;
+        int32_t                                      a_mh  = cfg.sam_min_hit_bypass;
+        int32_t                                      a_mm  = cfg.grace_min_match_len;
+        int32_t*                                     a_out = state->d_draft_toks;
+        int32_t*                                     a_len = state->d_draft_len;
+        int32_t*                                     a_byp = state->d_bypass_flag;
+        const int32_t*                               a_eml = sam_st.valid() ? &state->d_sam_meta[0].matched_len : nullptr;
+        int32_t                                      a_mrg = sam_st.valid() ? 1 : 0;
+        glimmer_grace::CondHandle_t                  a_if  = while_loop.h_dflash;
+        glimmer_grace::GlimmerGracePollMeta*         a_gm  = state->d_grace_poll_meta;
+        void* args[] = {&a_mb, &a_sid, &a_anc, &a_pos, &a_B, &a_mk, &a_str, &a_mh, &a_mm,
+                        &a_out, &a_len, &a_byp, &a_eml, &a_mrg, &a_if, &a_gm};
+        cudaKernelNodeParams kp{};
+        kp.func = reinterpret_cast<void*>(glimmer_grace::k_glimmer_poll_grace_mailbox);
+        kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
+        cudaGraphNode_t n_grace = nullptr;
+        ce = cudaGraphAddKernelNode(&n_grace, while_body,
+                                    (prev_node != nullptr) ? &prev_node : nullptr,
+                                    (prev_node != nullptr) ? 1 : 0, &kp);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+        prev_node = n_grace;
+      }
+
+      auto add_if_node = [&](GlimmerCondHandle_t h_cond, cudaGraphNode_t dep,
+                             cudaGraphNode_t& out_node, cudaGraph_t& out_body) -> cudaError_t {
+        cudaGraphNodeParams np{};
+        np.type               = cudaGraphNodeTypeConditional;
+        np.conditional.handle = h_cond;
+        np.conditional.type   = cudaGraphCondTypeIf;
+        np.conditional.size   = 1;
+        cudaError_t err = ngram_sam_detail::graph_add_node_compat(
+            &out_node, while_body, (dep != nullptr) ? &dep : nullptr, (dep != nullptr) ? 1 : 0, &np);
+        if (err == cudaSuccess) out_body = np.conditional.phGraph_out[0];
+        return err;
+      };
+
+      cudaGraphNode_t n_if_hop1 = nullptr;
+      cudaGraph_t     g_if_hop1 = nullptr;
+      ce = add_if_node(while_loop.h_dflash, prev_node, n_if_hop1, g_if_hop1);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      ce = cudaStreamSynchronize(cap_stream);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_hop1, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_hop1_dflash(slot_id, cfg, cap_stream);
+      cudaGraph_t cap_tmp = nullptr;
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      cudaGraphNode_t n_disp1 = nullptr;
+      {
+        const int32_t*      a_byp = state->d_bypass_flag;
+        const int32_t*      a_cnt = state->d_hf_continue;
+        GlimmerCondHandle_t a_h2  = h_hop2;
+        GlimmerCondHandle_t a_h3  = h_hop3;
+        GlimmerCondHandle_t a_h4  = h_hop4;
+        void* args[] = {&a_byp, &a_cnt, &a_h2, &a_h3, &a_h4};
+        cudaKernelNodeParams kp{};
+        kp.func = reinterpret_cast<void*>(k_glimmer_hyperflash_dispatch_hop1);
+        kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
+        ce = cudaGraphAddKernelNode(&n_disp1, while_body, &n_if_hop1, 1, &kp);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      }
+
+      cudaGraphNode_t n_if_hop2 = nullptr;
+      cudaGraph_t     g_if_hop2 = nullptr;
+      ce = add_if_node(h_hop2, n_disp1, n_if_hop2, g_if_hop2);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_hop2, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_hop_n_dflash(2, cfg, h_hop3, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      cudaGraphNode_t n_if_hop3 = nullptr;
+      cudaGraph_t     g_if_hop3 = nullptr;
+      ce = add_if_node(h_hop3, n_if_hop2, n_if_hop3, g_if_hop3);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_hop3, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_hop_n_dflash(3, cfg, h_hop4, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      cudaGraphNode_t n_if_hop4 = nullptr;
+      cudaGraph_t     g_if_hop4 = nullptr;
+      ce = add_if_node(h_hop4, n_if_hop3, n_if_hop4, g_if_hop4);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_hop4, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_hop_n_dflash(4, cfg, 0, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      cudaGraphNode_t n_disp_final = nullptr;
+      {
+        const int32_t*                                  a_byp  = state->d_bypass_flag;
+        const int32_t*                                  a_anc  = state->d_anchor_tok;
+        const int32_t*                                  a_dt   = state->d_draft_toks;
+        int32_t*                                        a_dl   = state->d_draft_len;
+        int32_t                                         a_v    = cfg.vocab_size;
+        int32_t*                                        a_hm   = state->d_hf_mode;
+        int32_t*                                        a_tm   = state->d_hf_target_m;
+        glimmer_hyperflash::GlimmerHyperFlashTree64View a_ht   = state->hf_tree.view;
+        uint64_t*                                       a_hcnt = state->d_hf_step_counts;
+        uint64_t*                                       a_ccnt = state->d_cascade_step_counts;
+        GlimmerCondHandle_t                             a_hb   = h_build_t64;
+        GlimmerCondHandle_t                             a_hv16 = h_ver16;
+        GlimmerCondHandle_t                             a_hv32 = h_ver32;
+        GlimmerCondHandle_t                             a_hv48 = h_ver48;
+        GlimmerCondHandle_t                             a_hv64 = h_ver64;
+        void* args[] = {&a_byp, &a_anc, &a_dt, &a_dl, &a_v, &a_hm, &a_tm, &a_ht,
+                        &a_hcnt, &a_ccnt, &a_hb, &a_hv16, &a_hv32, &a_hv48, &a_hv64};
+        cudaKernelNodeParams kp{};
+        kp.func = reinterpret_cast<void*>(k_glimmer_hyperflash_dispatch_final);
+        kp.gridDim = dim3(1u, 1u, 1u); kp.blockDim = dim3(32u, 1u, 1u); kp.kernelParams = args;
+        ce = cudaGraphAddKernelNode(&n_disp_final, while_body, &n_if_hop4, 1, &kp);
+        if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      }
+
+      cudaGraphNode_t n_if_build = nullptr;
+      cudaGraph_t     g_if_build = nullptr;
+      ce = add_if_node(h_build_t64, n_disp_final, n_if_build, g_if_build);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_build, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_build_tree64(slot_id, cfg, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      GlimmerCondWhileCtrlBlock* ctrl_dev = (d_grace_cancel_mask == nullptr) ? while_loop.d_ctrl : nullptr;
+      cudaGraphNode_t n_if_ver16 = nullptr, n_if_ver32 = nullptr, n_if_ver48 = nullptr, n_if_ver64 = nullptr;
+      cudaGraph_t     g_if_ver16 = nullptr, g_if_ver32 = nullptr, g_if_ver48 = nullptr, g_if_ver64 = nullptr;
+
+      ce = add_if_node(h_ver16, n_if_build, n_if_ver16, g_if_ver16);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_ver16, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      if (state->d_hf_ts != nullptr) {
+        glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 2, cap_stream);
+      }
+      this->enqueue_single_post_draft(slot_id, cfg, ext_verify_logits, ctrl_dev, cap_stream, /*count_m16_step=*/false);
+      if (state->d_hf_ts != nullptr && state->d_hf_lat != nullptr) {
+        const uint32_t hf_mode_tag = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
+        glimmer_hyperflash::launch_hyperflash_telemetry_update_from_ts(
+            state->d_hf_lat, state->d_hf_ts, state->d_bypass_flag,
+            glimmer_hyperflash::kTree16Nodes, hf_mode_tag, cap_stream);
+      }
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      ce = add_if_node(h_ver32, n_if_ver16, n_if_ver32, g_if_ver32);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_ver32, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_verify_and_commit(slot_id, glimmer_hyperflash::kTree32Nodes, cfg, ext_verify_logits, ctrl_dev, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      ce = add_if_node(h_ver48, n_if_ver32, n_if_ver48, g_if_ver48);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_ver48, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_verify_and_commit(slot_id, glimmer_hyperflash::kTree48Nodes, cfg, ext_verify_logits, ctrl_dev, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      ce = add_if_node(h_ver64, n_if_ver48, n_if_ver64, g_if_ver64);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, g_if_ver64, nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      this->enqueue_hyperflash_verify_and_commit(slot_id, glimmer_hyperflash::kTree64Nodes, cfg, ext_verify_logits, ctrl_dev, cap_stream);
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      ce = cudaStreamBeginCaptureToGraph(cap_stream, while_body, &n_if_ver64, nullptr, 1,
+                                         cudaStreamCaptureModeThreadLocal);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      if (d_grace_cancel_mask != nullptr) {
+        glimmer_grace::k_glimmer_while_decide<<<1u, 32u, 0, cap_stream>>>(
+            state->d_while_decide_state, d_grace_cancel_mask,
+            state->d_bypass_flag, state->d_stop_flag, 1,
+            while_loop.h_while, state->d_slot_ids);
+      } else {
+        k_glimmer_cond_while_ctrl<<<1u, 32u, 0, cap_stream>>>(
+            while_loop.d_ctrl, state->d_bypass_flag, while_loop.h_while);
+      }
+      ce = cudaStreamEndCapture(cap_stream, &cap_tmp);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+
+      ce = cudaGraphInstantiate(&while_loop.exec_g, while_loop.root_g, 0);
+      if (ce != cudaSuccess) { while_loop.destroy_graph(); has_cached_graph = false; return ce; }
+      cudaGraphDestroy(while_loop.root_g);
+      while_loop.root_g = nullptr;
+#else
+      ce = cudaErrorNotSupported;
+#endif
+    } else if (use_cascade) {
 #if GLIMMER_HAS_COND_GRAPH
       // Wave 5+Wide64 CascadeDF2 Conditional CUDA 13.0 WHILE + Flat-Sibling IF Graph (0.000000 KL!):
       //   [seed] -> WHILE(h_while):
@@ -2299,7 +3052,8 @@ struct GlimmerSpecDevLoopRunner {
         state->d_out_count, state->d_total_accepted, state->d_anchor_tok, state->d_pos0,
         state->d_stop_flag, state->d_bypass_flag, state->d_rng_state,
         read_grace_wds ? state->d_while_decide_state : nullptr,
-        state->d_out_tokens, inline_cap, state->omni_tree64.view.d_root_p1);
+        state->d_out_tokens, inline_cap, state->omni_tree64.view.d_root_p1,
+        state->d_stats);
     cudaError_t ce = cudaMemcpyAsync(
         &hm->single_pkt, state->d_single_pkt, sizeof(GlimmerSingleReadbackPacket),
         cudaMemcpyDeviceToHost, s);
@@ -2307,6 +3061,10 @@ struct GlimmerSpecDevLoopRunner {
     if ((ce = cudaStreamSynchronize(s)) != cudaSuccess) return ce;
 
     const auto& pkt = hm->single_pkt;
+    const uint64_t prev_drafted  = state->h_last_stats_drafted;
+    const uint64_t cur_drafted   = pkt.stats_drafted;
+    const uint64_t burst_drafted = (cur_drafted >= prev_drafted) ? (cur_drafted - prev_drafted) : cur_drafted;
+    state->h_last_stats_drafted  = cur_drafted;
     const int32_t n_emit = pkt.out_count;
     if (h_out_tokens != nullptr && max_out_tokens > 0 && n_emit > 0) {
       const int32_t copy_n = (n_emit < max_out_tokens) ? n_emit : max_out_tokens;
@@ -2323,13 +3081,14 @@ struct GlimmerSpecDevLoopRunner {
     }
 
     if (out_res != nullptr) {
-      out_res->n_emitted     = n_emit;
-      out_res->n_accepted    = pkt.total_accepted;
-      out_res->last_tok      = pkt.out_anchor;
-      out_res->new_pos0      = pkt.out_pos0;
-      out_res->stopped       = pkt.stop_flag;
-      out_res->rng_state_out = pkt.out_rng_state;
-      out_res->root_p1       = pkt.root_p1;
+      out_res->n_emitted      = n_emit;
+      out_res->n_accepted     = pkt.total_accepted;
+      out_res->last_tok       = pkt.out_anchor;
+      out_res->new_pos0       = pkt.out_pos0;
+      out_res->stopped        = pkt.stop_flag;
+      out_res->rng_state_out  = pkt.out_rng_state;
+      out_res->drafts_offered = burst_drafted;
+      out_res->root_p1        = pkt.root_p1;
       if (read_grace_wds) {
         out_res->rounds_executed   = pkt.wds_steps;
         out_res->sam_bypass_rounds = pkt.wds_bypass_cnt;
@@ -2547,22 +3306,28 @@ struct GlimmerSpecDevLoopRunner {
     }
 
     bool sam_hit = false;
-    const bool use_cascade = is_cascade_eligible(cfg);
-    const bool use_gpu_sam = (sam_pool != nullptr && cfg.enable_sam_bypass &&
-                              slot_id >= 0 && slot_id < sam_pool->num_slots);
+    const bool use_cascade    = is_cascade_eligible(cfg);
+    const bool use_hyperflash = is_hyperflash_eligible(cfg);
+    const bool use_gpu_sam    = (sam_pool != nullptr && cfg.enable_sam_bypass &&
+                                 slot_id >= 0 && slot_id < sam_pool->num_slots);
     if (use_gpu_sam) {
       sam_pool->enqueue_propose(
           slot_id, state->d_draft_toks, state->d_draft_len, cfg.draft_k,
           state->d_bypass_flag, 0, state->d_sam_meta, cfg.sam_min_hit_bypass,
           user_stream, sam_shared_slot);
+      if (use_hyperflash) {
+        k_glimmer_hyperflash_sam64_extend_bypass<<<1u, 32u, 0, user_stream>>>(
+            sam_pool->slot_state(slot_id), sam_shared_slot, state->d_sam_meta,
+            state->d_bypass_flag, state->d_draft_toks, state->d_draft_len);
+      }
     }
     if (d_grace_mailbox != nullptr) {
       const bool    is_t64   = is_spec_tree64_mode(cfg.mode);
-      const int32_t poll_mk  = use_cascade
+      const int32_t poll_mk  = (use_hyperflash || use_cascade)
           ? (kSpecMaxVerifyNodes - 1)
           : (is_t64 ? std::max<int32_t>(1, std::min<int32_t>(cfg.tree64_m_budget - 1, kSpecMaxVerifyNodes - 1))
                     : cfg.draft_k);
-      const int32_t poll_str = (use_cascade || is_t64) ? kSpecMaxVerifyNodes : cfg.draft_k;
+      const int32_t poll_str = (use_hyperflash || use_cascade || is_t64) ? kSpecMaxVerifyNodes : cfg.draft_k;
       glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, user_stream>>>(
           d_grace_mailbox, state->d_slot_ids, state->d_anchor_tok, state->d_pos0,
           1, poll_mk, poll_str, cfg.sam_min_hit_bypass, cfg.grace_min_match_len,
@@ -2579,7 +3344,10 @@ struct GlimmerSpecDevLoopRunner {
       sam_hit = (state->h_meta->bypass_flag[0] != 0);
     }
 
-    if (use_cascade) {
+    if (use_hyperflash) {
+      cudaError_t ce = run_one_eager_hyperflash_round(slot_id, cfg, sam_hit, ext_verify_logits, user_stream);
+      if (ce != cudaSuccess) return ce;
+    } else if (use_cascade) {
       cudaError_t ce = run_one_eager_cascade_round(slot_id, cfg, sam_hit, ext_verify_logits, user_stream);
       if (ce != cudaSuccess) return ce;
     } else {
@@ -3184,6 +3952,73 @@ struct GlimmerSpecDevLoopRunner {
     return cudaGetLastError();
   }
 
+  // Reflexive Multi-Hop Hyper-Flash Eager Single Round (for GLIMMER_FLAG_NO_GRAPHS / fallback)
+  cudaError_t run_one_eager_hyperflash_round(
+      int32_t                       slot_id,
+      const GlimmerSpecRoundConfig& cfg,
+      bool                          sam_hit,
+      float*                        ext_verify_logits,
+      cudaStream_t                  s) {
+    cudaError_t ce = cudaSuccess;
+    if (!sam_hit) {
+      enqueue_hyperflash_hop1_dflash(slot_id, cfg, s);
+      ce = cudaMemcpyAsync(&state->h_meta->hyperflash_continue[0], state->d_hf_continue,
+                           sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+      if (ce != cudaSuccess) return ce;
+      if ((ce = cudaStreamSynchronize(s)) != cudaSuccess) return ce;
+      if (state->h_meta->hyperflash_continue[0] != 0) {
+        enqueue_hyperflash_hop_n_dflash(2, cfg, 0, s);
+        ce = cudaMemcpyAsync(&state->h_meta->hyperflash_continue[0], state->d_hf_continue,
+                             sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+        if (ce != cudaSuccess) return ce;
+        if ((ce = cudaStreamSynchronize(s)) != cudaSuccess) return ce;
+        if (state->h_meta->hyperflash_continue[0] != 0 && cfg.hyperflash_max_hops >= 3) {
+          enqueue_hyperflash_hop_n_dflash(3, cfg, 0, s);
+          ce = cudaMemcpyAsync(&state->h_meta->hyperflash_continue[0], state->d_hf_continue,
+                               sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+          if (ce != cudaSuccess) return ce;
+          if ((ce = cudaStreamSynchronize(s)) != cudaSuccess) return ce;
+          if (state->h_meta->hyperflash_continue[0] != 0 && cfg.hyperflash_max_hops >= 4) {
+            enqueue_hyperflash_hop_n_dflash(4, cfg, 0, s);
+          }
+        }
+      }
+    }
+
+    k_glimmer_hyperflash_dispatch_final<<<1u, 32u, 0, s>>>(
+        state->d_bypass_flag, state->d_anchor_tok, state->d_draft_toks,
+        state->d_draft_len, cfg.vocab_size,
+        state->d_hf_mode, state->d_hf_target_m,
+        state->hf_tree.view, state->d_hf_step_counts, state->d_cascade_step_counts,
+        0, 0, 0, 0, 0);
+
+    ce = cudaMemcpyAsync(&state->h_meta->hyperflash_mode[0], state->d_hf_mode,
+                         sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    if (ce != cudaSuccess) return ce;
+    if ((ce = cudaStreamSynchronize(s)) != cudaSuccess) return ce;
+
+    const int32_t hf_mode  = state->h_meta->hyperflash_mode[0];
+    const int32_t target_m = glimmer_hyperflash::mode_target_m(hf_mode);
+    if (target_m <= glimmer_hyperflash::kTree16Nodes) {
+      if (state->d_hf_ts != nullptr) {
+        glimmer_hyperflash::launch_hyperflash_record_ts(state->d_hf_ts, 2, s);
+      }
+      enqueue_single_post_draft(slot_id, cfg, ext_verify_logits, nullptr, s, /*count_m16_step=*/false);
+      if (state->d_hf_ts != nullptr && state->d_hf_lat != nullptr) {
+        const uint32_t hf_mode_tag = (cfg.mode == SPEC_SAMPLED_ZE) ? 1u : 0u;
+        glimmer_hyperflash::launch_hyperflash_telemetry_update_from_ts(
+            state->d_hf_lat, state->d_hf_ts, state->d_bypass_flag,
+            glimmer_hyperflash::kTree16Nodes, hf_mode_tag, s);
+      }
+      return cudaGetLastError();
+    }
+    if (!sam_hit) {
+      enqueue_hyperflash_build_tree64(slot_id, cfg, s);
+    }
+    enqueue_hyperflash_verify_and_commit(slot_id, target_m, cfg, ext_verify_logits, nullptr, s);
+    return cudaGetLastError();
+  }
+
   // Eager multi-round fallback for environments without Conditional CUDA Graphs (< 12.4)
   cudaError_t run_eager_multi_round(
       int32_t                       slot_id,
@@ -3216,23 +4051,29 @@ struct GlimmerSpecDevLoopRunner {
     int32_t bypass_rounds = 0;
     int32_t dflash_rounds = 0;
 
-    const bool use_cascade = is_cascade_eligible(cfg);
-    const bool use_gpu_sam = (sam_pool != nullptr && cfg.enable_sam_bypass &&
-                              slot_id >= 0 && slot_id < sam_pool->num_slots);
+    const bool use_cascade    = is_cascade_eligible(cfg);
+    const bool use_hyperflash = is_hyperflash_eligible(cfg);
+    const bool use_gpu_sam    = (sam_pool != nullptr && cfg.enable_sam_bypass &&
+                                 slot_id >= 0 && slot_id < sam_pool->num_slots);
     for (int32_t r = 0; r < cfg.max_rounds; ++r) {
       bool sam_hit = false;
       if (use_gpu_sam) {
         sam_pool->enqueue_propose(
             slot_id, state->d_draft_toks, state->d_draft_len, cfg.draft_k,
             state->d_bypass_flag, 0, state->d_sam_meta, cfg.sam_min_hit_bypass, s, sam_shared_slot);
+        if (use_hyperflash) {
+          k_glimmer_hyperflash_sam64_extend_bypass<<<1u, 32u, 0, s>>>(
+              sam_pool->slot_state(slot_id), sam_shared_slot, state->d_sam_meta,
+              state->d_bypass_flag, state->d_draft_toks, state->d_draft_len);
+        }
       }
       if (d_grace_mailbox != nullptr) {
         const bool    is_t64   = is_spec_tree64_mode(cfg.mode);
-        const int32_t poll_mk  = use_cascade
+        const int32_t poll_mk  = (use_hyperflash || use_cascade)
             ? (kSpecMaxVerifyNodes - 1)
             : (is_t64 ? std::max<int32_t>(1, std::min<int32_t>(cfg.tree64_m_budget - 1, kSpecMaxVerifyNodes - 1))
                       : cfg.draft_k);
-        const int32_t poll_str = (use_cascade || is_t64) ? kSpecMaxVerifyNodes : cfg.draft_k;
+        const int32_t poll_str = (use_hyperflash || use_cascade || is_t64) ? kSpecMaxVerifyNodes : cfg.draft_k;
         glimmer_grace::k_glimmer_poll_grace_mailbox<<<1u, 32u, 0, s>>>(
             d_grace_mailbox, state->d_slot_ids, state->d_anchor_tok, state->d_pos0,
             1, poll_mk, poll_str, cfg.sam_min_hit_bypass, cfg.grace_min_match_len,
@@ -3248,7 +4089,11 @@ struct GlimmerSpecDevLoopRunner {
         if (ce != cudaSuccess) return ce;
         sam_hit = (state->h_meta->bypass_flag[0] != 0);
       }
-      if (use_cascade) {
+      if (use_hyperflash) {
+        cudaError_t ce = run_one_eager_hyperflash_round(slot_id, cfg, sam_hit, ext_verify_logits, s);
+        if (ce != cudaSuccess) return ce;
+        if (!sam_hit) ++dflash_rounds; else ++bypass_rounds;
+      } else if (use_cascade) {
         cudaError_t ce = run_one_eager_cascade_round(slot_id, cfg, sam_hit, ext_verify_logits, s);
         if (ce != cudaSuccess) return ce;
         if (!sam_hit) ++dflash_rounds; else ++bypass_rounds;

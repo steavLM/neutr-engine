@@ -256,6 +256,36 @@ void k_vit_add_bias_and_pos_embed_f32(
   x[static_cast<size_t>(p) * H + c] += __ldg(patch_b + c) + pe;
 }
 
+// Zero-stack Cody-Waite FP64 range reduction + degree-7/8 minimax sincos (<= 2 ULP, 0 B stack;
+// eliminates libdevice Payne-Hanek's 32 B .local frame across sm_86/89/120a/121a).
+__device__ __forceinline__ float2 vit_sincosf_nostack(float ang) {
+  static constexpr double kInvPi2 = 0.63661977236758138243;
+  static constexpr double kPi2Hi  = 1.57079632679489655800;
+  static constexpr double kPi2Lo  = 6.12323399573676603587e-17;
+  static constexpr float  kS1     = -1.6666654611e-01f;
+  static constexpr float  kS2     =  8.3321608540e-03f;
+  static constexpr float  kS3     = -1.9515295891e-04f;
+  static constexpr float  kC1     =  4.1666641800e-02f;
+  static constexpr float  kC2     = -1.3887316300e-03f;
+  static constexpr float  kC3     =  2.4433157100e-05f;
+
+  const double ang_d = static_cast<double>(ang);
+  const double q_d   = rint(ang_d * kInvPi2);
+  const double r_d   = fma(-q_d, kPi2Lo, fma(-q_d, kPi2Hi, ang_d));
+  const float  r     = static_cast<float>(r_d);
+  const float  r2    = r * r;
+  const float  s     = fmaf(r * r2, fmaf(r2, fmaf(r2, kS3, kS2), kS1), r);
+  const float  c     = fmaf(r2 * r2, fmaf(r2, fmaf(r2, kC3, kC2), kC1), fmaf(-0.5f, r2, 1.0f));
+  const int32_t q    = static_cast<int32_t>(q_d);
+  float out_s = (q & 1) ? c : s;
+  float out_c = (q & 1) ? -s : c;
+  if (q & 2) {
+    out_s = -out_s;
+    out_c = -out_c;
+  }
+  return make_float2(out_s, out_c);
+}
+
 // 2. Precompute 2D Vision RoPE cos/sin [N_patches, head_dim / 2]
 // Matches HF `Qwen4ExpVisionRotaryEmbedding(dim = head_dim // 2, theta = 10000.0)`
 // applied to `get_vision_position_ids(grid_thw, spatial_merge_size)`:
@@ -287,13 +317,13 @@ void k_vit_precompute_rope_f32(
   const int j = (d < quarter) ? d : (d - quarter);
   const int coord = (d < quarter) ? row : col;
 
-  const double inv_freq = pow(static_cast<double>(theta),
-                              -static_cast<double>(2 * j) / static_cast<double>(half_hd));
+  const double inv_freq = (j == 0)
+      ? 1.0
+      : exp(log(static_cast<double>(theta)) * (-static_cast<double>(2 * j) / static_cast<double>(half_hd)));
   const float ang = static_cast<float>(static_cast<double>(coord) * inv_freq);
-  float s = 0.0f, c = 1.0f;
-  sincosf(ang, &s, &c);
-  d_cos[static_cast<size_t>(p) * half_hd + d] = c;
-  d_sin[static_cast<size_t>(p) * half_hd + d] = s;
+  const float2 sc = vit_sincosf_nostack(ang);
+  d_cos[static_cast<size_t>(p) * half_hd + d] = sc.y;
+  d_sin[static_cast<size_t>(p) * half_hd + d] = sc.x;
 }
 
 // Portable 64-bit double warp sum reduction (works on every CUDA and ROCm/HIP version!)
@@ -500,7 +530,9 @@ void k_vit_attn_f32(
     __syncthreads();
 
     if (q_valid) {
-      float scores[kBC];
+      // Keep the kBC=16 warp-uniform tile scores in lane registers (0 B local stack, 0 extra SMEM)
+      // and evaluate expf(score - m_new) across lanes 0..tile_n-1 in parallel!
+      float lane_score = -1e38f;
       float m_tile = -1e38f;
 
       for (int j = 0; j < tile_n; ++j) {
@@ -515,7 +547,7 @@ void k_vit_attn_f32(
           dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
         }
         const float sc = dot * scale;
-        scores[j] = sc;
+        if (lane == j) lane_score = sc;
         m_tile = fmaxf(m_tile, sc);
       }
 
@@ -525,8 +557,9 @@ void k_vit_attn_f32(
       #pragma unroll
       for (int r = 0; r < 4; ++r) o_reg[r] *= alpha;
 
+      const float my_p = (lane < tile_n) ? expf(lane_score - m_new) : 0.0f;
       for (int j = 0; j < tile_n; ++j) {
-        const float p = expf(scores[j] - m_new);
+        const float p = __shfl_sync(0xFFFFFFFFu, my_p, j);
         l_i += p;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {

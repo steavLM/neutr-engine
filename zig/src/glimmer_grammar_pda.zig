@@ -609,6 +609,88 @@ pub fn forcedSpliceCpu(
     return res;
 }
 
+// =============================================================================
+// Hyper-Grammar: Maximal Forced-Run Unroller (`0.000000 KL` exact)
+// =============================================================================
+
+pub const HYPER_GRAMMAR_DEFAULT_MAX_RUN: usize = 32;
+pub const HYPER_GRAMMAR_MAX_M: usize = 64;
+
+/// Maximal deterministic forced-token chain (`valid_tok_count == 1`) extracted in
+/// O(1) per step from a `WarpPdaTable` (`0.000000 KL` exact).
+pub const PdaForcedRun = struct {
+    tokens: [HYPER_GRAMMAR_MAX_M - 1]i32 = [_]i32{0} ** (HYPER_GRAMMAR_MAX_M - 1),
+    len: usize = 0,
+    end_cursor: WarpPdaCursor = .{ .stack = 0, .state = 0 },
+    is_terminal: bool = false,
+    truncated_at_cap: bool = false,
+    next_valid_tok_count: u32 = 0,
+
+    pub fn slice(self: *const PdaForcedRun) []const i32 {
+        return self.tokens[0..self.len];
+    }
+};
+
+/// Unrolls the maximal deterministic forced-token chain from `init_cursor` while
+/// `evalStateValidClassesCpu(...).valid_tok_count == 1`, bounded by `max_run <= 63`.
+/// Halts immediately with `len == 0` when the starting state has `valid_tok_count != 1`
+/// (exact `0.000000 KL` equivalence on stochastic states).
+pub fn unrollForcedRunCpu(
+    tbl: *const WarpPdaTable,
+    token_trans_cls: []const u8,
+    init_cursor: WarpPdaCursor,
+    max_run: usize,
+) PdaForcedRun {
+    var out = PdaForcedRun{ .end_cursor = init_cursor };
+    const cap = @min(max_run, HYPER_GRAMMAR_MAX_M - 1);
+    var cur_state = init_cursor.state;
+    var cur_stack = init_cursor.stack;
+
+    while (true) {
+        const ev = evalStateValidClassesCpu(tbl, cur_state, cur_stack);
+        if (ev.valid_tok_count != 1) {
+            out.next_valid_tok_count = ev.valid_tok_count;
+            if (ev.valid_tok_count == 0 and cur_state == tbl.accept_state and cur_stack == 0) {
+                out.is_terminal = true;
+            }
+            break;
+        }
+        if (ev.forced_tok_id < 0 or ev.forced_tok_id >= @as(i32, @intCast(token_trans_cls.len))) {
+            out.next_valid_tok_count = ev.valid_tok_count;
+            break;
+        }
+        if (out.len >= cap) {
+            out.truncated_at_cap = true;
+            out.next_valid_tok_count = 1;
+            break;
+        }
+
+        const forced_v = ev.forced_tok_id;
+        const entry: u16 = if (tbl.state_fast_forced_tok[cur_state] == forced_v)
+            tbl.state_fast_forced_entry[cur_state]
+        else blk: {
+            const cls = token_trans_cls[@intCast(forced_v)];
+            break :blk tbl.trans[cur_state][cls];
+        };
+
+        out.tokens[out.len] = forced_v;
+        out.len += 1;
+        _ = pdaApplyTransition(entry, &cur_state, &cur_stack, &tbl.ret_state_lut);
+
+        if (cur_state == tbl.accept_state and cur_stack == 0) {
+            const post_ev = evalStateValidClassesCpu(tbl, cur_state, cur_stack);
+            if (post_ev.valid_tok_count == 0) {
+                out.is_terminal = true;
+                out.next_valid_tok_count = 0;
+                break;
+            }
+        }
+    }
+
+    out.end_cursor = .{ .stack = cur_stack, .state = cur_state };
+    return out;
+}
+
 /// Exact CPU reference simulator matching Track 3's GPU k_warppda_splice_commit BYTE-FOR-BYTE!
 pub fn spliceCommitCpu(
     tbl: *const WarpPdaTable,
@@ -6028,4 +6110,67 @@ test "glimmer_grammar_pda: allowed_tools required_subset & auto_subset (with pro
     try std.testing.expectEqual(@as(u64, 1), cache.hits);
     try std.testing.expectEqual(@as(u64, 1), cache.misses);
     try std.testing.expectEqualSlices(u8, &h1.ptr().schema_sha256, &h2.ptr().schema_sha256);
+}
+
+test "Hyper-Grammar WarpPDA: JSON tool call forced-run unrolling, terminal suffix detection, and 0-KL stochastic parity" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "{",         "}",          "[",          "]",          ":",
+        ",",         "\"",         "0",          "-",          ".",
+        "true",      "false",      "null",       "name",       "input",
+        "path",      "read_file",  "write_file", "src/a.zig",  "src/b.zig",
+        "<|eot|>",
+    };
+    const is_sp = [_]bool{false} ** pieces.len;
+    var pre = try VocabPreclassifier.initFromDecodedSlices(alloc, &pieces, &is_sp);
+    defer pre.deinit();
+
+    const schema_json =
+        \\{"type":"object","properties":{"name":{"type":"string","enum":["read_file","write_file"]},"input":{"type":"object","properties":{"path":{"type":"string","enum":["src/a.zig","src/b.zig"]}},"required":["path"],"additionalProperties":false}},"required":["name","input"],"additionalProperties":false}
+    ;
+    var compiled = try compileJsonSchemaToWarpPda(alloc, &pre, schema_json);
+    defer compiled.deinit();
+
+    // 1. From start cursor, unroll forced structural prefix up to first stochastic branch (tool name)
+    const start_cur = compiled.initCursor();
+    const run0 = unrollForcedRunCpu(compiled.table, compiled.token_trans_cls, start_cur, HYPER_GRAMMAR_DEFAULT_MAX_RUN);
+    try std.testing.expect(run0.len >= 1);
+    try std.testing.expect(!run0.is_terminal);
+    try std.testing.expect(run0.next_valid_tok_count > 1);
+
+    var walk_cur = start_cur;
+    for (run0.slice()) |tid| {
+        const ev = evalStateValidClassesCpu(compiled.table, walk_cur.state, walk_cur.stack);
+        try std.testing.expectEqual(@as(u32, 1), ev.valid_tok_count);
+        try std.testing.expectEqual(tid, ev.forced_tok_id);
+        const cls = compiled.token_trans_cls[@intCast(tid)];
+        const entry = compiled.table.trans[walk_cur.state][cls];
+        try std.testing.expect(pdaApplyTransition(entry, &walk_cur.state, &walk_cur.stack, &compiled.table.ret_state_lut));
+    }
+    try std.testing.expectEqual(run0.end_cursor.state, walk_cur.state);
+    try std.testing.expectEqual(run0.end_cursor.stack, walk_cur.stack);
+
+    // 2. At stochastic choice point (`allowed > 1`), unrollForcedRunCpu MUST return len == 0 (0-KL exact!)
+    const ev_stoch = evalStateValidClassesCpu(compiled.table, run0.end_cursor.state, run0.end_cursor.stack);
+    try std.testing.expect(ev_stoch.valid_tok_count > 1);
+    const run_stoch = unrollForcedRunCpu(compiled.table, compiled.token_trans_cls, run0.end_cursor, HYPER_GRAMMAR_DEFAULT_MAX_RUN);
+    try std.testing.expectEqual(@as(usize, 0), run_stoch.len);
+    try std.testing.expectEqual(ev_stoch.valid_tok_count, run_stoch.next_valid_tok_count);
+
+    // 3. Advance past tool name (`read_file`) -> unroll interior forced run (`","input":{"path":"`)
+    var cur = run0.end_cursor;
+    const t_read = pre.findDecoded("read_file").?;
+    try std.testing.expect(compiled.advanceCursor(&cur, t_read));
+    const run_mid = unrollForcedRunCpu(compiled.table, compiled.token_trans_cls, cur, HYPER_GRAMMAR_DEFAULT_MAX_RUN);
+    try std.testing.expect(run_mid.len >= 1);
+    try std.testing.expect(!run_mid.is_terminal);
+    try std.testing.expect(run_mid.next_valid_tok_count > 1);
+
+    // 4. Advance past path value (`src/a.zig`) -> closing suffix unrolls all the way to terminal accept!
+    cur = run_mid.end_cursor;
+    const t_path = pre.findDecoded("src/a.zig").?;
+    try std.testing.expect(compiled.advanceCursor(&cur, t_path));
+    const run_term = unrollForcedRunCpu(compiled.table, compiled.token_trans_cls, cur, HYPER_GRAMMAR_DEFAULT_MAX_RUN);
+    try std.testing.expect(run_term.len >= 1);
+    try std.testing.expect(run_term.is_terminal);
 }

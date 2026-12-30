@@ -225,20 +225,21 @@ static inline bool df2_sl12_enabled() {
 }
 
 static inline bool df2_overlap_draft_enabled() {
-  static const bool en = []() {
+  static const int env_ov = []() {
     const char* no_ovl = getenv("STRATA_NO_OVERLAP_DRAFT");
-    if (no_ovl && atoi(no_ovl) != 0) return false;
+    if (no_ovl && atoi(no_ovl) != 0) return 0;
     const char* no_df2_ovl = getenv("STRATA_NO_DF2_OVERLAP");
-    if (no_df2_ovl && atoi(no_df2_ovl) != 0) return false;
+    if (no_df2_ovl && atoi(no_df2_ovl) != 0) return 0;
     const char* ev = getenv("STRATA_OVERLAP_DRAFT");
-    if (ev && ev[0]) return atoi(ev) != 0;
-#ifndef STRATA_HIP_AMD
-    return strata_cuda_num_sms() >= 80;
-#else
-    return false;
-#endif
+    if (ev && ev[0]) return (atoi(ev) != 0) ? 1 : 0;
+    return -1;
   }();
-  return en;
+  if (env_ov >= 0) return env_ov != 0;
+#ifndef STRATA_HIP_AMD
+  return strata_qwen_effective_num_sms() >= 80;
+#else
+  return false;
+#endif
 }
 
 static inline bool df2_lm_ef_enabled() {
@@ -968,7 +969,6 @@ void k_df2_lm_head_nvfp4_f16in_ef_topk16(
   const int s6_rb  = nvfp4_p6_s6_row_bytes(cols);
   const int sc_off = nvfp4_scale_off(cols);
   const int s2_off = nvfp4_s2_off(cols);
-  const uint64_t ef_pol = moe_ef ? strata_l2_evict_first_policy() : 0ULL;
 
   const int tid    = static_cast<int>(threadIdx.x);
   const int wid    = tid >> 5;
@@ -1005,9 +1005,10 @@ void k_df2_lm_head_nvfp4_f16in_ef_topk16(
       const int n_sub = (k0 + K_STEP <= nb64) ? K_STEP : (nb64 - k0);
       const int eff_rb = P6 ? q_rb : row_bytes;
       if (l_col < (n_sub << 1)) {
-        const uint64_t pol = (moe_ef && (((K_STEP == 4) ? ((k0 & 4) != 0) : ((k0 & 6) == 6)) || k0 + K_STEP >= nb64))
-            ? ef_pol : 0ULL;
-        if (pol != 0ULL) {
+        const bool use_ef = (moe_ef != 0u) &&
+            ((((K_STEP == 4) ? ((k0 & 4) != 0) : ((k0 & 6) == 6)) || k0 + K_STEP >= nb64));
+        if (use_ef) {
+          const uint64_t pol = strata_l2_evict_first_policy();
           #pragma unroll
           for (int ro = 0; ro < R_CTA; ro += L_ROWS) {
             const int r_loc = ro + l_row;
@@ -1046,6 +1047,7 @@ void k_df2_lm_head_nvfp4_f16in_ef_topk16(
         const int n_sc_u4 = (min(8, nb64 - k0) + 3) >> 2;
         if constexpr (P6) {
           const uint32_t bo4 = static_cast<uint32_t>(p6_bo) * 0x01010101u;
+          const uint8_t* const p6_sc_base = w_ptr + static_cast<size_t>(rows) * q_rb;
           const bool p6_u2_ok = (n_sc_u4 == 2) && ((s6_rb & 7) == 0) &&
                                 ((cols & 511) == 0) &&
                                 ((reinterpret_cast<uintptr_t>(w_ptr) & 7u) == 0u);
@@ -1053,30 +1055,30 @@ void k_df2_lm_head_nvfp4_f16in_ef_topk16(
             const int r_b = tid >> 2;
             const int c_s = tid & 3;
             const int grp4 = lane & ~3;
-            #pragma unroll
+            const int src0 = grp4 + ((c_s & 1) ? 1 : 0);
+            const int src1 = grp4 + ((c_s & 1) ? 2 : 1);
+            #pragma unroll 1
             for (int ro = 0; ro < R_CTA; ro += 64) {
               const int r_s = ro + r_b;
               const int sc_rg = min(r_cta + r_s, rows - 1);
               const uint2* sp2 = reinterpret_cast<const uint2*>(
-                  w_ptr + static_cast<size_t>(rows) * q_rb + static_cast<size_t>(sc_rg) * s6_rb + k0 * 3);
+                  p6_sc_base + static_cast<size_t>(sc_rg) * s6_rb + k0 * 3);
               const uint2 w = (c_s < 3) ? __ldg(sp2 + c_s) : make_uint2(0u, 0u);
-              const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, w.x, grp4 + 0);
-              const uint32_t a1 = __shfl_sync(0xFFFFFFFFu, w.y, grp4 + 0);
-              const uint32_t a2 = __shfl_sync(0xFFFFFFFFu, w.x, grp4 + 1);
-              const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, w.y, grp4 + 1);
-              const uint32_t b1 = __shfl_sync(0xFFFFFFFFu, w.x, grp4 + 2);
-              const uint32_t b2 = __shfl_sync(0xFFFFFFFFu, w.y, grp4 + 2);
-              if (c_s == 0) {
-                reinterpret_cast<uint4*>(s_as[r_s])[0 ^ ((r_s >> 2) & 1)] =
-                    nvfp4_p6_unpack16(a0, a1, a2, bo4);
-              } else if (c_s == 1) {
-                reinterpret_cast<uint4*>(s_as[r_s])[1 ^ ((r_s >> 2) & 1)] =
-                    nvfp4_p6_unpack16(b0, b1, b2, bo4);
+              const uint32_t vx0 = __shfl_sync(0xFFFFFFFFu, w.x, src0);
+              const uint32_t vy0 = __shfl_sync(0xFFFFFFFFu, w.y, src0);
+              const uint32_t vx1 = __shfl_sync(0xFFFFFFFFu, w.x, src1);
+              const uint32_t vy1 = __shfl_sync(0xFFFFFFFFu, w.y, src1);
+              if (c_s < 2) {
+                const uint32_t u0 = (c_s == 0) ? vx0 : vy0;
+                const uint32_t u1 = (c_s == 0) ? vy0 : vx1;
+                const uint32_t u2 = (c_s == 0) ? vx1 : vy1;
+                reinterpret_cast<uint4*>(s_as[r_s])[c_s ^ ((r_s >> 2) & 1)] =
+                    nvfp4_p6_unpack16(u0, u1, u2, bo4);
               }
             }
           } else if (sc_col < n_sc_u4) {
             const int sc_rg = min(r_cta + sc_row, rows - 1);
-            const uint8_t* sc_rp = w_ptr + static_cast<size_t>(rows) * q_rb + static_cast<size_t>(sc_rg) * s6_rb;
+            const uint8_t* sc_rp = p6_sc_base + static_cast<size_t>(sc_rg) * s6_rb;
             const uint32_t* sp3 = reinterpret_cast<const uint32_t*>(sc_rp + k0 * 3 + sc_col * 12);
             reinterpret_cast<uint4*>(s_as[sc_row])[sc_col ^ ((sc_row >> 2) & 1)] =
                 nvfp4_p6_unpack16(__ldg(sp3), __ldg(sp3 + 1), __ldg(sp3 + 2), bo4);
@@ -2953,14 +2955,20 @@ __device__ __forceinline__ void df2_eval_silu_4_exact(
     if (in1) d1 = __ldg(dir + min(max(__float2int_rz((x1 - meta.k_min) * meta.inv_bw), 0), kFastHintBuckets - 1));
     if (in2) d2 = __ldg(dir + min(max(__float2int_rz((x2 - meta.k_min) * meta.inv_bw), 0), kFastHintBuckets - 1));
     if (in3) d3 = __ldg(dir + min(max(__float2int_rz((x3 - meta.k_min) * meta.inv_bw), 0), kFastHintBuckets - 1));
-    if (__builtin_expect(in0 && x0 >= d0.x && x0 < d0.w, 1)) y0 = x0 * fmaf(x0 - d0.x, d0.z, d0.y);
-    else                                                     y0 = eval_silu(1, tbl, x0, ex_acc, tl_acc);
-    if (__builtin_expect(in1 && x1 >= d1.x && x1 < d1.w, 1)) y1 = x1 * fmaf(x1 - d1.x, d1.z, d1.y);
-    else                                                     y1 = eval_silu(1, tbl, x1, ex_acc, tl_acc);
-    if (__builtin_expect(in2 && x2 >= d2.x && x2 < d2.w, 1)) y2 = x2 * fmaf(x2 - d2.x, d2.z, d2.y);
-    else                                                     y2 = eval_silu(1, tbl, x2, ex_acc, tl_acc);
-    if (__builtin_expect(in3 && x3 >= d3.x && x3 < d3.w, 1)) y3 = x3 * fmaf(x3 - d3.x, d3.z, d3.y);
-    else                                                     y3 = eval_silu(1, tbl, x3, ex_acc, tl_acc);
+    const bool hit0 = in0 && (x0 >= d0.x && x0 < d0.w);
+    const bool hit1 = in1 && (x1 >= d1.x && x1 < d1.w);
+    const bool hit2 = in2 && (x2 >= d2.x && x2 < d2.w);
+    const bool hit3 = in3 && (x3 >= d3.x && x3 < d3.w);
+    if (__builtin_expect(hit0, 1)) y0 = x0 * fmaf(x0 - d0.x, d0.z, d0.y);
+    if (__builtin_expect(hit1, 1)) y1 = x1 * fmaf(x1 - d1.x, d1.z, d1.y);
+    if (__builtin_expect(hit2, 1)) y2 = x2 * fmaf(x2 - d2.x, d2.z, d2.y);
+    if (__builtin_expect(hit3, 1)) y3 = x3 * fmaf(x3 - d3.x, d3.z, d3.y);
+    if (__builtin_expect(!(hit0 && hit1 && hit2 && hit3), 0)) {
+      if (!hit0) y0 = eval_silu(1, tbl, x0, ex_acc, tl_acc);
+      if (!hit1) y1 = eval_silu(1, tbl, x1, ex_acc, tl_acc);
+      if (!hit2) y2 = eval_silu(1, tbl, x2, ex_acc, tl_acc);
+      if (!hit3) y3 = eval_silu(1, tbl, x3, ex_acc, tl_acc);
+    }
     return;
   }
 #endif
@@ -2972,7 +2980,7 @@ __device__ __forceinline__ void df2_eval_silu_4_exact(
 
 // High-occupancy vectorized float4 / uint2(half2x2) SwiGLU (0-ULP bit-exact, fills all SMs at M=8!).
 // Replaces grid=M (8 CTAs, 95% idle SMs on RTX 5090) + scalar loads + serial eval_silu + unconditional CTA barrier.
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 4)
 void k_df2_swiglu_f32_vec4(
     float* __restrict__ gate_io,
     const float* __restrict__ up,
@@ -2988,6 +2996,7 @@ void k_df2_swiglu_f32_vec4(
 
   strata_pdl_wait();
   float ex = 0.0f, tl = 0.0f;
+  #pragma unroll 1
   for (int64_t idx = base; idx < total_f4; idx += stride) {
     const float4 g = gp4[idx];
     const float4 u = __ldg(up4 + idx);
@@ -11311,7 +11320,7 @@ struct DFlash2State {
         if (use_fuse_topk) {
           const int32_t eff_kstep = (M <= 16 && lm_k4) ? 4 : 2;
           const int32_t ctas_pref = df2_lm_fuse_ctas_pref();
-          const int32_t n_sms = strata_cuda_num_sms();
+          const int32_t n_sms = strata_qwen_effective_num_sms();
           int32_t n_blks = (ctas_pref > 0)
               ? ctas_pref
               : ((n_sms > 0) ? ((eff_kstep == 4 ? 2 : 3) * n_sms) : 256);

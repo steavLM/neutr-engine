@@ -26,6 +26,9 @@ using glimmer_warp_pda::warp_eval_state_valid_classes;
 #define GLIMMER_WARPPDA_HAS_COND_GRAPH 0
 #endif
 
+// Fixed M=16 CUDA Graph capture shape for single-hop DFlash-2 (K=15) grammar verification
+// (preserves the 128-byte WarpPdaCommitPacket ABI & <= 256-CTA graph footprint; eager and
+// Hyper-Flash Tree-32/48/64 sparse grammar rounds use WarpPdaSparseLmWorkspace kWarpPdaMaxM=64!).
 static constexpr int32_t  kGraphVerifyM      = 16;          // Fixed M=16 CUDA Graph shape (TP=1/2/4!)
 static constexpr int32_t  kVerifyCtasPerRow  = 16;          // 16 CTAs/row x 16 rows = 256 CTAs max
 static constexpr int32_t  kMaxEosIds         = 16;          // Max on-GPU EOS token IDs

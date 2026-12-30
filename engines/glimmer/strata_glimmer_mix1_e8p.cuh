@@ -2766,7 +2766,7 @@ static inline void fused_gate_up_swiglu_mix1(
   const bool u1b = (W_gu.up.fmt   == GLIMMER_MIX1_FMT_E8P1B_3125);
 
   if (M == 1) {
-    const int32_t sms  = glimmer_hw::glimmer_device_profile().num_sms;
+    const int32_t sms  = glimmer_hw::glimmer_device_profile().effective_sms();
     const int32_t grid = std::max<int32_t>(1, (m1_ctas > 0) ? m1_ctas : (sms * 2));
     auto dispatch_m1 = [&](auto g_tag, auto u_tag) {
       constexpr bool G1 = decltype(g_tag)::value;
@@ -2848,7 +2848,7 @@ static inline void down_proj_mix1(
   const bool d1b = (W_dn.fmt == GLIMMER_MIX1_FMT_E8P1B_3125);
 
   if (M == 1) {
-    const int32_t sms  = glimmer_hw::glimmer_device_profile().num_sms;
+    const int32_t sms  = glimmer_hw::glimmer_device_profile().effective_sms();
     const int32_t grid = std::max<int32_t>(1, (m1_ctas > 0) ? m1_ctas : sms);
     if (d1b) {
       detail::k_glimmer_mix1_down_gemv_m1<true><<<grid, 256, 0, stream>>>(

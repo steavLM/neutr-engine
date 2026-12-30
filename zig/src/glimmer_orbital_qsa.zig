@@ -3451,7 +3451,18 @@ pub const DenseSlab = struct {
         self: *const DenseSlab,
         query_vec: []const f32,
         records: []const OrbitalRecord,
-        as_of_tokens: ?u32,
+        as_of_tokens: ?u64,
+        out_hits: []DenseHit,
+    ) usize {
+        return self.scoreTopKAsOfAbs(query_vec, records, null, as_of_tokens, out_hits);
+    }
+
+    pub fn scoreTopKAsOfAbs(
+        self: *const DenseSlab,
+        query_vec: []const f32,
+        records: []const OrbitalRecord,
+        record_abs_end_tok: ?[]const u64,
+        as_of_tokens: ?u64,
         out_hits: []DenseHit,
     ) usize {
         if (as_of_tokens == null and records.len == 0) return self.scoreTopK(query_vec, out_hits);
@@ -3509,7 +3520,7 @@ pub const DenseSlab = struct {
                 const rid = self.recordIdForRow(r + k);
                 if (rid < records.len and
                     (records[rid].flags & RecordFlags.TOMBSTONED) == 0 and
-                    (as_of_tokens == null or records[rid].start_tok < as_of_tokens.?) and
+                    (as_of_tokens == null or recordAbsStartPos(records, rid, record_abs_end_tok) < as_of_tokens.?) and
                     std.math.isFinite(sc) and (heap_len < cap or sc > out_hits[0].score))
                 {
                     heapPushTopK(out_hits, &heap_len, cap, .{
@@ -3526,7 +3537,7 @@ pub const DenseSlab = struct {
             if (rid >= records.len) continue;
             if ((records[rid].flags & RecordFlags.TOMBSTONED) != 0) continue;
             if (as_of_tokens) |lim| {
-                if (records[rid].start_tok >= lim) continue;
+                if (recordAbsStartPos(records, rid, record_abs_end_tok) >= lim) continue;
             }
             const s = dotProductSimd(self.rowSlice(r), query_vec[0..dim]);
             if (std.math.isFinite(s) and (heap_len < cap or s > out_hits[0].score)) {
@@ -3655,11 +3666,29 @@ pub const RetrieveConfig = struct {
     enable_mmr: bool = true,
     mmr_lambda: f32 = 0.72,
     recall_mmr_min_gain: f32 = 0.0,
-    // Optional strict temporal cutoff applied BEFORE scoring, RRF, and MMR
-    as_of_tokens: ?u32 = null,
+    // Optional strict 64-bit monotonic temporal cutoff applied BEFORE scoring, RRF, and MMR
+    as_of_tokens: ?u64 = null,
+    // Optional monotonic 64-bit per-record absolute end token table (required for wrapped >100M sessions)
+    record_abs_end_tok: ?[]const u64 = null,
     // Optional record IDs to exclude before final candidate pool & MMR (for delta recall)
     exclude_record_ids: ?[]const u32 = null,
 };
+
+/// Computes the monotonic 64-bit start token position of `rid` when `abs_end_tok` is supplied,
+/// falling back to `records[rid].start_tok` for legacy non-wrapped indices.
+pub fn recordAbsStartPos(records: []const OrbitalRecord, rid: u32, abs_end_tok: ?[]const u64) u64 {
+    const rec = &records[rid];
+    if (abs_end_tok) |ae| {
+        if (rid < ae.len) {
+            const abs_e = ae[rid];
+            if (abs_e > 0) {
+                const tok_len: u64 = @max(@as(u64, 1), @as(u64, rec.end_tok -| rec.start_tok));
+                return abs_e -| tok_len;
+            }
+        }
+    }
+    return @as(u64, rec.start_tok);
+}
 
 pub const RetrievalHit = struct {
     record_id: u32,
@@ -4774,7 +4803,16 @@ pub const OrbitalIndex = struct {
     }
 
     /// Follows a record's `superseded_by` chain forward WITHOUT crossing `as_of_tokens`.
-    pub fn followSupersedeUpTo(self: *const OrbitalIndex, record_id: u32, as_of_tokens: ?u32) u32 {
+    pub fn followSupersedeUpTo(self: *const OrbitalIndex, record_id: u32, as_of_tokens: ?u64) u32 {
+        return self.followSupersedeUpToAbs(record_id, as_of_tokens, null);
+    }
+
+    pub fn followSupersedeUpToAbs(
+        self: *const OrbitalIndex,
+        record_id: u32,
+        as_of_tokens: ?u64,
+        record_abs_end_tok: ?[]const u64,
+    ) u32 {
         const lim = as_of_tokens orelse return self.followSupersedeToLatest(record_id);
         if (record_id >= self.records.items.len) return record_id;
         var cur = record_id;
@@ -4783,7 +4821,7 @@ pub const OrbitalIndex = struct {
         while (hops < MAX_SUPERSEDE_HOPS and cur < self.records.items.len) : (hops += 1) {
             const nxt = self.records.items[cur].superseded_by;
             if (nxt == NO_SUPERSEDE or nxt >= self.records.items.len or nxt <= cur) break;
-            if (self.records.items[nxt].start_tok >= lim) break;
+            if (recordAbsStartPos(self.records.items, nxt, record_abs_end_tok) >= lim) break;
             cur = nxt;
             if ((self.records.items[cur].flags & RecordFlags.TOMBSTONED) == 0) last_live = cur;
         }
@@ -4792,12 +4830,21 @@ pub const OrbitalIndex = struct {
 
     /// Returns true iff `record_id` has been superseded by a live revision strictly before
     /// `as_of_tokens` (or by any live revision when `as_of_tokens == null`).
-    pub fn isSupersededAsOf(self: *const OrbitalIndex, record_id: u32, as_of_tokens: ?u32) bool {
+    pub fn isSupersededAsOf(self: *const OrbitalIndex, record_id: u32, as_of_tokens: ?u64) bool {
+        return self.isSupersededAsOfAbs(record_id, as_of_tokens, null);
+    }
+
+    pub fn isSupersededAsOfAbs(
+        self: *const OrbitalIndex,
+        record_id: u32,
+        as_of_tokens: ?u64,
+        record_abs_end_tok: ?[]const u64,
+    ) bool {
         if (record_id >= self.records.items.len) return false;
         const nxt = self.records.items[record_id].superseded_by;
         if (nxt == NO_SUPERSEDE or nxt >= self.records.items.len) return false;
         if ((self.records.items[nxt].flags & RecordFlags.TOMBSTONED) != 0) return false;
-        if (as_of_tokens) |lim| return self.records.items[nxt].start_tok < lim;
+        if (as_of_tokens) |lim| return recordAbsStartPos(self.records.items, nxt, record_abs_end_tok) < lim;
         return true;
     }
 
@@ -4894,7 +4941,7 @@ pub const OrbitalIndex = struct {
                         const rec = &self.records.items[pe.record_id];
                         if ((rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
                         if (as_of_lim) |lim| {
-                            if (rec.start_tok >= lim) continue;
+                            if (recordAbsStartPos(self.records.items, pe.record_id, cfg.record_abs_end_tok) >= lim) continue;
                         }
                         const dl: f32 = @floatFromInt(rec.term_count);
                         const tf_f: f32 = @floatFromInt(pe.tf);
@@ -4917,7 +4964,7 @@ pub const OrbitalIndex = struct {
                         const rec = &self.records.items[pe.record_id];
                         if ((rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
                         if (as_of_lim) |lim| {
-                            if (rec.start_tok >= lim) continue;
+                            if (recordAbsStartPos(self.records.items, pe.record_id, cfg.record_abs_end_tok) >= lim) continue;
                         }
                         const dl: f32 = @floatFromInt(rec.term_count);
                         const tf_f: f32 = @floatFromInt(pe.tf);
@@ -4947,7 +4994,7 @@ pub const OrbitalIndex = struct {
                             const rrec = &self.records.items[rid];
                             if ((rrec.flags & RecordFlags.TOMBSTONED) != 0) continue;
                             if (as_of_lim) |lim| {
-                                if (rrec.start_tok >= lim) continue;
+                                if (recordAbsStartPos(self.records.items, rid, cfg.record_abs_end_tok) >= lim) continue;
                             }
                             try scratch.addLexicalScore(rid, boost, 0);
                         }
@@ -4976,11 +5023,11 @@ pub const OrbitalIndex = struct {
 
             for (hop0_seeds[0..n_seeds]) |seed| {
                 // Follow supersede chain up to `as_of_tokens` so we expand from active truth only
-                const active_seed = self.followSupersedeUpTo(seed.record_id, as_of_lim);
+                const active_seed = self.followSupersedeUpToAbs(seed.record_id, as_of_lim, cfg.record_abs_end_tok);
                 const seed_rec = &self.records.items[active_seed];
                 if ((seed_rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
                 if (as_of_lim) |lim| {
-                    if (seed_rec.start_tok >= lim) continue;
+                    if (recordAbsStartPos(self.records.items, active_seed, cfg.record_abs_end_tok) >= lim) continue;
                 }
                 const ents = self.recordEntitiesSlice(seed_rec);
                 for (ents) |eh| {
@@ -4995,12 +5042,12 @@ pub const OrbitalIndex = struct {
                         for (ch.record_ids[0..ch.len]) |nb_raw| {
                             if ((self.records.items[nb_raw].flags & RecordFlags.TOMBSTONED) != 0) continue;
                             if (as_of_lim) |lim| {
-                                if (self.records.items[nb_raw].start_tok >= lim) continue;
+                                if (recordAbsStartPos(self.records.items, nb_raw, cfg.record_abs_end_tok) >= lim) continue;
                             }
-                            const nb = self.followSupersedeUpTo(nb_raw, as_of_lim);
+                            const nb = self.followSupersedeUpToAbs(nb_raw, as_of_lim, cfg.record_abs_end_tok);
                             if ((self.records.items[nb].flags & RecordFlags.TOMBSTONED) != 0) continue;
                             if (as_of_lim) |lim| {
-                                if (self.records.items[nb].start_tok >= lim) continue;
+                                if (recordAbsStartPos(self.records.items, nb, cfg.record_abs_end_tok) >= lim) continue;
                             }
                             if (nb == seed.record_id or nb == active_seed) continue;
                             try scratch.maxLexicalScore(nb, hop1_boost, 1);
@@ -5056,12 +5103,12 @@ pub const OrbitalIndex = struct {
                         for (ch.record_ids[0..ch.len]) |nb_raw| {
                             if ((self.records.items[nb_raw].flags & RecordFlags.TOMBSTONED) != 0) continue;
                             if (as_of_lim) |lim| {
-                                if (self.records.items[nb_raw].start_tok >= lim) continue;
+                                if (recordAbsStartPos(self.records.items, nb_raw, cfg.record_abs_end_tok) >= lim) continue;
                             }
-                            const nb = self.followSupersedeUpTo(nb_raw, as_of_lim);
+                            const nb = self.followSupersedeUpToAbs(nb_raw, as_of_lim, cfg.record_abs_end_tok);
                             if ((self.records.items[nb].flags & RecordFlags.TOMBSTONED) != 0) continue;
                             if (as_of_lim) |lim| {
-                                if (self.records.items[nb].start_tok >= lim) continue;
+                                if (recordAbsStartPos(self.records.items, nb, cfg.record_abs_end_tok) >= lim) continue;
                             }
                             if (nb == h1.rec.record_id) continue;
                             // Skip already-scored Hop-0 anchors so Hop-2 mass flows forward
@@ -5081,9 +5128,9 @@ pub const OrbitalIndex = struct {
         const initial_touched = scratch.touched.items.len;
         for (0..initial_touched) |ti| {
             const rid = scratch.touched.items[ti];
-            if (self.isSupersededAsOf(rid, as_of_lim)) {
+            if (self.isSupersededAsOfAbs(rid, as_of_lim, cfg.record_abs_end_tok)) {
                 const stale_score = scratch.score_val.items[rid];
-                const latest_id = self.followSupersedeUpTo(rid, as_of_lim);
+                const latest_id = self.followSupersedeUpToAbs(rid, as_of_lim, cfg.record_abs_end_tok);
                 if (latest_id != rid) {
                     // Use max (not +=) so long supersede chains never inflate latest_id by N×.
                     try scratch.maxLexicalScore(latest_id, stale_score * cfg.supersede_forward_boost, scratch.score_hop.items[rid]);
@@ -5321,23 +5368,24 @@ pub const OrbitalIndex = struct {
         pool: []const RetrievalHit,
         used: []bool,
         out_hits: []RetrievalHit,
+        record_abs_end_tok: ?[]const u64,
     ) void {
         for (out_hits) |*sel| {
-            const sel_rec = &self.records.items[sel.record_id];
+            const sel_pos = recordAbsStartPos(self.records.items, sel.record_id, record_abs_end_tok);
             var best_ci: ?usize = null;
-            var best_tok: u32 = sel_rec.start_tok;
+            var best_pos: u64 = sel_pos;
             var best_rid: u32 = sel.record_id;
             for (pool, 0..) |cand, ci| {
                 if (used[ci]) continue;
-                const cand_rec = &self.records.items[cand.record_id];
-                if (cand_rec.start_tok <= sel_rec.start_tok) continue;
+                const cand_pos = recordAbsStartPos(self.records.items, cand.record_id, record_abs_end_tok);
+                if (cand_pos <= sel_pos) continue;
                 if (cand.score < sel.score * 0.45) continue;
                 if (!self.isNearDuplicateUpdate(cand.record_id, sel.record_id)) continue;
-                if (best_ci == null or cand_rec.start_tok > best_tok or
-                    (cand_rec.start_tok == best_tok and cand.record_id > best_rid))
+                if (best_ci == null or cand_pos > best_pos or
+                    (cand_pos == best_pos and cand.record_id > best_rid))
                 {
                     best_ci = ci;
-                    best_tok = cand_rec.start_tok;
+                    best_pos = cand_pos;
                     best_rid = cand.record_id;
                 }
             }
@@ -5393,7 +5441,7 @@ pub const OrbitalIndex = struct {
             if (self.dense_slab) |slab| {
                 if (query_vecs) |qvs| {
                     if (qi < qvs.len and qvs[qi].len >= slab.dim) {
-                        const n_d = slab.scoreTopKAsOf(qvs[qi], self.records.items, cfg.as_of_tokens, dense_buf[0..dense_cap]);
+                        const n_d = slab.scoreTopKAsOfAbs(qvs[qi], self.records.items, cfg.record_abs_end_tok, cfg.as_of_tokens, dense_buf[0..dense_cap]);
                         for (dense_buf[0..n_d], 0..) |dh, rank0| {
                             if (dh.score < cfg.dense_min_score) break;
                             if (dh.record_id >= n_recs) continue;
@@ -5401,8 +5449,8 @@ pub const OrbitalIndex = struct {
                             // Forward-propagate superseded dense hits up to `as_of_tokens`!
                             // Do NOT pre-multiply `dh.record_id` by `superseded_penalty` here because
                             // the unified post-RRF penalty pass below applies it exactly once!
-                            if (self.isSupersededAsOf(dh.record_id, cfg.as_of_tokens)) {
-                                const latest_id = self.followSupersedeUpTo(dh.record_id, cfg.as_of_tokens);
+                            if (self.isSupersededAsOfAbs(dh.record_id, cfg.as_of_tokens, cfg.record_abs_end_tok)) {
+                                const latest_id = self.followSupersedeUpToAbs(dh.record_id, cfg.as_of_tokens, cfg.record_abs_end_tok);
                                 try scratch.addRrf(latest_id, contrib * cfg.supersede_forward_boost, 0.0, dh.score, 0);
                                 try scratch.addRrf(dh.record_id, contrib, 0.0, dh.score, 0);
                             } else {
@@ -5424,7 +5472,7 @@ pub const OrbitalIndex = struct {
             const rec = &self.records.items[rid];
             if ((rec.flags & RecordFlags.TOMBSTONED) != 0) continue;
             if (cfg.as_of_tokens) |lim| {
-                if (rec.start_tok >= lim) continue;
+                if (recordAbsStartPos(self.records.items, rid, cfg.record_abs_end_tok) >= lim) continue;
             }
             if (cfg.exclude_record_ids) |excl| {
                 var skip_ex = false;
@@ -5438,7 +5486,7 @@ pub const OrbitalIndex = struct {
             }
             var score = scratch.rrf_val.items[rid];
             // Apply superseded penalty exactly ONCE after RRF fusion (respecting `as_of_tokens`)
-            if (self.isSupersededAsOf(rid, cfg.as_of_tokens) and (have_dense or n_q > 1)) {
+            if (self.isSupersededAsOfAbs(rid, cfg.as_of_tokens, cfg.record_abs_end_tok) and (have_dense or n_q > 1)) {
                 score *= cfg.superseded_penalty;
             }
             if (!std.math.isFinite(score) or score <= 0.0) continue;
@@ -5475,11 +5523,12 @@ pub const OrbitalIndex = struct {
         for (0..pool_len) |i| {
             const ri = &self.records.items[pool[i].record_id];
             if ((ri.flags & RecordFlags.HAS_UPDATE_CUE) == 0) continue;
+            const pos_i = recordAbsStartPos(self.records.items, pool[i].record_id, cfg.record_abs_end_tok);
             var best_old_score: f32 = 0.0;
             for (0..pool_len) |j| {
                 if (i == j) continue;
-                const rj = &self.records.items[pool[j].record_id];
-                if (ri.start_tok <= rj.start_tok) continue;
+                const pos_j = recordAbsStartPos(self.records.items, pool[j].record_id, cfg.record_abs_end_tok);
+                if (pos_i <= pos_j) continue;
                 if (self.recordsShareFactKey(pool[i].record_id, pool[j].record_id) or
                     self.sharesSelectiveEntity(pool[i].record_id, pool[j].record_id, 16))
                 {
@@ -5506,7 +5555,7 @@ pub const OrbitalIndex = struct {
         if (!cfg.enable_mmr or target_k <= 1) {
             @memcpy(out_hits[0..target_k], pool[0..target_k]);
             for (0..target_k) |i| used[i] = true;
-            self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..target_k]);
+            self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..target_k], cfg.record_abs_end_tok);
             return target_k;
         }
 
@@ -5549,7 +5598,7 @@ pub const OrbitalIndex = struct {
         }
 
         // Upgrade any selected older near-duplicate to its strictly newer unselected revision.
-        self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..selected]);
+        self.upgradeSelectedToNewestNearDuplicates(pool[0..pool_len], used[0..pool_len], out_hits[0..selected], cfg.record_abs_end_tok);
         return selected;
     }
 
@@ -8473,4 +8522,63 @@ test "orbital_qsa: 3-version and 5-version varied-phrasing updates + GDPR forget
     try idx.supersedeRecord(v1, v5);
     try std.testing.expectEqual(v5, idx.followSupersedeToLatest(v1));
     try std.testing.expectEqual(v1, idx.followSupersedeUpTo(v1, 200_000));
+}
+
+test "orbital_qsa: 64-bit record_abs_end_tok recency boost and near-duplicate upgrade across 100M wrap seam" {
+    const alloc = std.testing.allocator;
+    var idx = try OrbitalIndex.init(alloc, .{
+        .write_gate = .{ .bypass_gate = true },
+        .max_tokens = MAX_100M_TOKENS,
+    });
+    defer idx.deinit();
+
+    // Older record sits at 99_900_000 (high u32 start_tok); newer update wraps around 100M to
+    // u32 start_tok = 200 while its true monotonic 64-bit abs_end_tok is 5_000_000_220 (> 5B).
+    const r_old = (try idx.ingestStatement(
+        .user,
+        1,
+        1,
+        "Project Helios lead architect is Alice Vance.",
+        99_900_000,
+        99_900_020,
+        tokToL1Blk(99_900_000),
+        5.0,
+    )).?;
+    const r_new = (try idx.ingestStatement(
+        .user,
+        2,
+        2,
+        "Update: Marcus Reid now leads Project Helios architecture.",
+        200,
+        220,
+        tokToL1Blk(200),
+        5.0,
+    )).?;
+
+    const abs_ends = [_]u64{ 99_900_020, 5_000_000_220 };
+    var scratch = QueryScratch.init(alloc);
+    defer scratch.deinit();
+    var hits: [4]RetrievalHit = undefined;
+
+    // With record_abs_end_tok supplied, top_k=1 MUST rank the wrapped 5B update (r_new) above r_old!
+    const n_latest = try idx.retrieveWithScratch(
+        "Who is the Project Helios lead architect?",
+        null,
+        .{ .top_k = 1, .record_abs_end_tok = &abs_ends },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n_latest);
+    try std.testing.expectEqual(r_new, hits[0].record_id);
+
+    // And historical as_of_tokens = 100_000_000 MUST return r_old and never leak r_new!
+    const n_hist = try idx.retrieveWithScratch(
+        "Who is the Project Helios lead architect?",
+        null,
+        .{ .top_k = 4, .as_of_tokens = 100_000_000, .record_abs_end_tok = &abs_ends },
+        &scratch,
+        &hits,
+    );
+    try std.testing.expectEqual(@as(usize, 1), n_hist);
+    try std.testing.expectEqual(r_old, hits[0].record_id);
 }

@@ -270,13 +270,14 @@ case "$CABI_CHECK_MODE" in
 esac
 
 # Optional PTX/SASS spill audit (STRATA_SPILL_AUDIT=off|report|ratchet|strict|hot-strict).
-# Measured sm_121a (CUDA 13.0.88) baseline on main@d33ef06: audited=1829 spilling=80 max_stack=1872B
-# (top: k_df2_selector_walk_batch_bf16 1872B, k_mtp_top16_pick_batch 192B, k_ple_conv_add_batch* 176B/160B).
+# Verified v1.7.0 strict 0 B spills across all 4 supported NVIDIA desktop architectures:
+#   sm_120a: 2734 kernels, 0 spilling (0B) | sm_121a: 2734 kernels, 0 spilling (0B)
+#   sm_89:   2706 kernels, 0 spilling (0B) | sm_86:   2706 kernels, 0 spilling (0B)
 # Note: callers using `cuobjdump ... | grep ... | head -n ...` under pipefail should use awk to avoid SIGPIPE (141).
 AUDIT_SCRIPT="$ROOT_DIR/tools/audit_ptx_spills.py"
 CUOBJDUMP_BIN="$(cd "$(dirname "$NVCC")" && pwd)/cuobjdump"
 AUDIT_MODE="${STRATA_SPILL_AUDIT:-off}"
-DEFAULT_QWEN_MAX_SPILLS=80
+DEFAULT_QWEN_MAX_SPILLS=0
 MAX_SPILLS="${STRATA_SPILL_AUDIT_MAX_SPILLS:-}"
 
 case "$AUDIT_MODE" in

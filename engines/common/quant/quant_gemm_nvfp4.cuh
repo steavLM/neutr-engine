@@ -1596,6 +1596,20 @@ void k_moe_gate_up_swiglu_nvfp4_mma(
     const float* __restrict__ gate_p6_s2 = nullptr, const uint8_t* __restrict__ gate_p6_bo = nullptr,
     const float* __restrict__ up_p6_s2 = nullptr,   const uint8_t* __restrict__ up_p6_bo = nullptr,
     uint8_t moe_ef = 0u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+  // Blackwell sm_120a/sm_121a native mxf4nvf4 MMA kernel (mma_m16n8k64_nvfp4 is a no-op below sm_1200;
+  // host dispatch requires has_blackwell_fp4_tc). Early-return avoids dead sm_86/sm_89 register spills.
+  (void)gate_base; (void)gate_rb; (void)gate_exp_bytes;
+  (void)up_base; (void)up_rb; (void)up_exp_bytes;
+  (void)grp_gate_ptrs; (void)grp_up_ptrs; (void)d_n_unique;
+  (void)grp_eid; (void)grp_off; (void)grp_cnt; (void)sorted_entry;
+  (void)K_exp; (void)inter; (void)hidden; (void)x_nv; (void)act_f32;
+  (void)is_neutr; (void)tbl; (void)d_ex; (void)d_tl;
+  (void)min_cnt; (void)act_f16; (void)act_nv; (void)direct_nv_s2;
+  (void)gate_p6_s2; (void)gate_p6_bo; (void)up_p6_s2; (void)up_p6_bo;
+  (void)moe_ef;
+  return;
+#else
   const int g = blockIdx.y;
   if (g >= *d_n_unique) return;
   const int r_cta = blockIdx.x * 64;
@@ -1905,6 +1919,7 @@ void k_moe_gate_up_swiglu_nvfp4_mma(
     if (base + 64 < cnt) __syncthreads();
   }
   if (is_neutr) cta_record_telemetry<8>(ex, tl, d_ex, d_tl, CH_MOE_MLP);
+#endif
 }
 
 // Native Blackwell sm_121a MoE Down Projection NVFP4 MMA Prefill (256 thr = 128x64/128x32, 2-stage cp.async + 128B-coalesced L2 atomicAdd epilogue!)

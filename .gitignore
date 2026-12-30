@@ -10,6 +10,7 @@
 # Compiled test binaries
 tests/glimmer/test_glimmer_*
 !tests/glimmer/test_glimmer_*.cu
+!tests/glimmer/test_glimmer_*.cpp
 tests/qwen/test_*
 !tests/qwen/test_*.cu
 !tests/qwen/test_*.cpp

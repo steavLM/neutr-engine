@@ -4,21 +4,23 @@
 
 NeuTR Engine is a native CUDA, ROCm/HIP, and Zig LLM inference engine built for
 local desktop and workstation AI accelerators — with **zero Python in the serving
-path**, **PTX/SASS register-spill audits** (`0 B` strict on Glimmer; per-arch
-ratchet on Qwen), and **machine-checked Lean 4 formal specification certificates**
-(mathematical model proofs, distinct from empirical GPU kernel parity tests).
+path**, **strict `0 B` PTX/SASS register-spill audits** across both Glimmer and
+Qwen on all four supported NVIDIA desktop architectures, and **7 machine-checked
+Lean 4 formal specification certificates** (mathematical model proofs, distinct
+from empirical GPU kernel parity tests).
 
 Drop-in compatible with OpenAI (`/v1/chat/completions`, `/v1/completions`,
 `/v1/responses`) and Anthropic (`/v1/messages`) clients.
 
 ---
 
-## What's New (`v1.3` → `v1.6`)
+## What's New (`v1.3` → `v1.7`)
 
 High-level release highlights — see [CHANGELOG.md](CHANGELOG.md) for full details and benchmarks.
 
 | Release | Highlights |
 | --- | --- |
+| **`v1.7.0`** | **Strict `0 B` PTX register spills across all 4 NVIDIA desktop architectures** (`sm_120a`/`sm_121a`/`sm_89`/`sm_86`, Glimmer + Qwen4 = `22,436/22,436` audited kernel builds), **7th Lean 4.35 formal certificate** (`NeuTRGlimmerOutputCert.lean`), opt-in `:8086` exact fractional output certification (`σ_𝒴`/`σ_𝒪`, sharp `tanh(Δ/4)`, subspace-split IR+ortho RoPE envelope, anytime cold-block pull) & greedy argmax margin gates, Reflexive Multi-Hop Hyper-Flash (`1x..4x` Tree-64 Cascade + `M64_SAM_EXTEND` + `spec_draft_hint`), Glimmer `WarpPDA M=64` + Hyper-Grammar singleton sentinels & forced-run splicing, Glimmer Hyper-LMHead Tier A/B & Hyper-Prefill (`MultiQ-32` + `QSA-4M`), Qwen4 Hyper-MoE / Hyper-Loop (100% Knowledge+Reasoning parity) / Hyper-LMHead / QSA cold-start hardening, opt-in `:8086` Desktop Coherence Suite (IR-band Pre-RoPE QSA scoring, `PR_*` Adaptive Top-K, Zero-Embedder IR `ORB1` boundary cuts w/ local cosine-minimum snap, Attention Lock/Mirror monitor), Hyper-Prefix VoI `O_DIRECT` NVMe prefetch, 1T-lifetime circular `ORB1` Era Compaction (`meta.bin` v3 + `era_chronicle.orb1`), Qwen BF16 Split-K + desktop Blackwell TMA Reduce, hardware Green Context SM quotas, and NVFP4 precision recovery + Hadamard W3/W4, balanced SVD residual, & dead-head ridge repair CLI. |
 | **`v1.6.0`** | Standalone C++20 Knowledge Cartridges (`NCRT0002`), 25 starter packs, drop-in multi-source OpenAI router proxy (`neutr-cartridge serve`), native lossless BF16 `lm_head` on-GPU `WHILE` CUDA Graph loop (`lm_qt=30`), cross-arch `ptxas` `"cutlass"` prefill/MMA speedups, CUDA Graph capture hardening, Qwen4 `v4_s4` `W>16` fix, and fresh max-watt 4-GPU benchmarks. |
 | **`v1.5.1`** | Bit-exact GPU lossless KV & GDN compression (`NTLK`), async mid-graph arbitrary grammar delivery (`W > 1`), fail-closed `require_exact_prefix`, and calibrated ModelOpt MoE `input_scale` auto-loading. |
 | **`v1.5.0`** | Lossless Shadow Suffix (`W=16/32/64`), exact `T > 0` Exponential-Race speculative verification, Qwen4 `NVFP4_SH9` shared-expert fusion, zero-recapture VMM GPU sleep/wake, streaming prefill (`POST /v1/prefill`), and grammar-only `allowed_tools`. |
@@ -46,46 +48,63 @@ accelerator behind a minimal native Zig server.
 | **Kernel & cache discipline** | Generic mixed-precision loads | Native NVFP4 / WMMA, `L2::evict_first`, **PTX/SASS spill audits** |
 | **Speculation & grammar** | Separate draft path / CPU masks | **0.0 KL** DFlash-2 + fused on-GPU **WarpPDA** |
 | **Long-context KV** | Fixed contiguous RAM cache | Hybrid SWA/NoPE, VMM NVFP4 KV, **RadixCoW + NVMe** |
-| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** 6 **Lean 4.35** formal specification certificates |
+| **Verification** | Empirical tests only | Empirical GPU parity tests **plus** **7 Lean 4.35** formal specification certificates |
 
 ---
 
 ## Performance
 
-### NeuTR Engine `v1.6.0` Max-Watt Multi-GPU Benchmarks (2026-12-27)
+### NeuTR Engine `v1.7.0` Max-Watt Multi-GPU Benchmarks (2026-12-29)
 
 Fresh standalone `:8085` Lossless (`--hyperdrive lossless`) benchmarks across all
-four supported NVIDIA desktop/workstation GPUs at maximum factory/enforced TDP,
+four supported NVIDIA desktop/workstation GPUs at maximum enforced TDP,
 CUDA 13.0, prefix cache off (`prefix_cache_hits = 0`), temperature `0`, medians
 of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
 `unsafe_excess_total = 0.0` verified before and after every workload.
 
-**Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (`0 B` PTX register spills across all 4 archs; `5/5` valid tool calls & `1/1` needle PASS on every GPU):**
+**Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (`0 B` strict PTX register spills across all 4 archs — `1,350/1,350` lossless & `1,539/1,539` superluminal on `sm_120a`; `5/5` valid tool calls & `1/1` needle PASS on every GPU):**
 
 | GPU (Arch, TDP) | Prose | Code | Math | Tool call | JSON | Raw decode | TTFT prose | TTFT tool | Prefill 1K | Prefill 8K |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 5090** (`sm_120a`, 600W/600W) | **270.1** | **321.5** | **531.8** | **762.9** | **1,143.2** | **97.5** | **49.1 ms** | **197.7 ms** | **8.62K** | **9.60K** |
-| **RTX 4090** (`sm_89`, 600W/600W) | 129.6 | 138.9 | 250.9 | 323.6 | 491.4 | 58.2 | 142.7 ms | 729.5 ms | 2.13K | 2.65K |
-| **RTX 3090** (`sm_86`, 420W/450W) | 133.8 | 147.4 | 235.2 | 317.0 | 481.7 | 51.5 | 176.3 ms | 951.9 ms | 1.62K | 1.88K |
-| **DGX Spark GB10** (`sm_121a`, UMA SoC) | 53.9 | 53.4 | 97.2 | 119.8 | 175.9 | 16.4 | 189.1 ms | 728.9 ms | 2.48K | 2.78K |
+| **RTX 5090** (`sm_120a`, 600W/600W) | **282.3** | **347.5** | **564.2** | **799.5** | **1,130.3** | **97.8** | **47.8 ms** | **191.7 ms** | **9.00K** | **9.88K** |
+| **RTX 4090** (`sm_89`, 500W/600W) | 169.1 | 173.8 | 303.5 | 394.3 | 612.7 | 59.3 | 105.3 ms | 494.9 ms | 2.96K | 3.92K |
+| **RTX 3090** (`sm_86`, 350W/350W) | 114.1 | 121.3 | 217.3 | 274.1 | 432.0 | 48.1 | 198.0 ms | 1,110.1 ms | 1.40K | 1.57K |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | 53.2 | 58.3 | 89.8 | 114.0 | 174.8 | 16.3 | 186.0 ms | 745.9 ms | 2.45K | 2.73K |
 
-**Qwen4-35B-A3B-NVFP4 + DFlash-2 (native exact BF16 `lm_head` + on-GPU `WHILE` `lm_qt=30`, `0` spill regressions across all 4 archs; `1/1` 2K needle PASS & bit-exact parity on every GPU):**
+**Qwen4-35B-A3B-NVFP4 + DFlash-2 (native exact BF16 `lm_head` + on-GPU `WHILE` `lm_qt=30`, **`0 B` strict PTX register spills** across all 4 archs — `2,734` on `sm_120a`/`sm_121a` & `2,706` on `sm_89`/`sm_86`; `1/1` 2K needle PASS & `unsafe_excess = 0.0` on every GPU):**
 
 | GPU (Arch, TDP) | Placement (`--exec-mode`) | Raw decode | Prose | Code | Math | Prefill 2K | TTFT | Needle |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **177.3** | **294.6** | **537.3** | **448.7** | **14.87K** | **28.4 ms** | PASS |
-| **RTX 4090** (`sm_89`, 600W/600W) | `strata_tiered_cache` (24 GiB) | 94.1 | 62.3 | 63.5 | 90.5 | 2.31K | 58.8 ms | PASS |
-| **RTX 3090** (`sm_86`, 420W/450W) | `strata_tiered_cache` (24 GiB) | 87.6 | 115.2 | 130.1 | 179.4 | 732 | 150.6 ms | PASS |
-| **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 41.6 | 68.0 | 109.3 | 123.3 | 4.62K | 96.5 ms | PASS |
+| **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **182.2** | **309.8** | **485.2** | **498.6** | **16.33K** | **24.3 ms** | PASS (`569.9`) |
+| **RTX 4090** (`sm_89`, 500W/600W) | `strata_tiered_cache` (24 GiB) | 111.4 | 160.5 | 219.9 | 337.4 | 2.26K | 61.2 ms | PASS (`227.7`) |
+| **RTX 3090** (`sm_86`, 350W/350W) | `strata_tiered_cache` (24 GiB) | 79.3 | 99.8 | 135.5 | 137.8 | 695 | 157.8 ms | PASS (`81.0`) |
+| **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 40.2 | 66.9 | 113.4 | 110.6 | 4.16K | 101.4 ms | PASS (`103.6`) |
 
-- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090) with 100% unquantized exact BF16 target `lm_head` (`lm_qt=30` inside the zero-sync on-GPU `WHILE` CUDA Graph on `all_in_vram` GPUs: RTX 5090 needle `561.8 tok/s`, GB10 needle `125.9 tok/s`). Drivers: Glimmer `580.178.04` (5090/GB10), `610.57.04` (4090), `620.73.04` (3090); Qwen4 `580.173.02` (5090), `580.196.07` (GB10), `610.57.04` (4090), `620.85.02` (3090); RTX 3090 ran at its full 420 W factory TDP (450 W VBIOS ceiling locked inside unprivileged container).
-- **24 GiB Qwen4 tiered-cache behavior:** Because Qwen4-35B-A3B `all_in_vram` needs ~27.7 GiB VRAM, 24 GiB cards (`RTX 4090`, `RTX 3090`) automatically fall back to lossless `strata_tiered_cache` (~8,480–8,560 hot expert slots in VRAM + hybrid CPU-cold MoE overlap; on-GPU `WHILE` activates on `>= 32 GiB` `all_in_vram` GPUs). Decode throughput in tiered mode depends strongly on host CPU/RAM bandwidth and cache warmup (the 3090 test host used an EPYC 7R13 vs. an EPYC 7K62 on the 4090 host), whereas GPU-bound `Prefill 2K` (`2.31K` vs. `732`) and `TTFT` (`58.8 ms` vs. `150.6 ms`) reflect raw GPU compute.
+**Looped Qwen4-35B-A3B Knowledge (`n=30` multi-domain STEM/CS/Law/History MCQ) & Reasoning (`n=15` exact math/logic/code) Non-Regression Ablation (RTX 5090 600W, `T = 0.0`, `unsafe_excess = 0.0`):**
+
+| Mode | Port / Tier | Knowledge (`n=30`) | Reasoning (`n=15`) | 256-tok Decode | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Unlooped Baseline (`T = 1`)** | `:8085` Lossless | **30/30 (100.0%)** | **14/15 (93.3%)** | 283.6 tok/s | Stock `Qwen4-35B-A3B-NVFP4` |
+| **Fixed Looped (`T = 2`, `--loop-pack`)** | `:8085` Lossless | **30/30 (100.0%)** | **14/15 (93.3%)** | 213.1 tok/s | Zero knowledge or reasoning regression |
+| **Fixed Looped (`T = 3`, `--loop-pack`)** | `:8085` Lossless | **30/30 (100.0%)** | **14/15 (93.3%)** | 158.1 tok/s | Zero knowledge or reasoning regression |
+| **`STRATA_HYPERLOOP=1` Clean (`T = 2`, `ULOOP=0, EARLY_TOPK=8`)** | `:8086` Opt-In | **30/30 (100.0%)** | **14/15 (93.3%)** | **233.5 tok/s** (`+9.6%` vs `T=2`) | **100% item-for-item parity with `base_t2`** |
+| **`STRATA_HYPERLOOP=1` + `ATTN_MONITOR=1` (`T = 2`, `ULOOP=0, EARLY_TOPK=8`)** | `:8086` Opt-In | **30/30 (100.0%)** | **14/15 (93.3%)** | **232.8 tok/s** (`+9.3%` vs `T=2`) | `<0.3%` Lock/Mirror monitor overhead |
+| **`STRATA_HYPERLOOP=1` Clean (`T = 3`, `ULOOP=0, EARLY_TOPK=8`)** | `:8086` Opt-In | **30/30 (100.0%)** | **14/15 (93.3%)** | **167.1 tok/s** (`+5.7%` / `+27.3%` R) | Zero regression across `T = 3` reasoning |
+| **`STRATA_HYPERLOOP=1` Default (`T = 2`, `ULOOP=1, EARLY_TOPK=4`)** | `:8086` Opt-In | 28/30 (93.3%) | **14/15 (93.3%)** | **225.7 tok/s** (`+5.9%` vs `T=2`) | Faster Knowledge (`112.7 tok/s`), 2-item trade-off |
+
+- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090) with 100% unquantized exact BF16 target `lm_head` (`lm_qt=30`). Drivers: `595.99.02` (RTX 5090, 600W/600W), `610.57.04` (RTX 4090, 500W enforced / 600W max), `595.112.07` (RTX 3090, 350W/350W), `620.85.02` (DGX Spark GB10, CUDA 13.5 driver API).
+- **Opt-in `:8086` Hyper-Suite & hardware tests (`prefix_cache_hits = 0`, `unsafe_excess = 0.0`):**
+  - On RTX 5090 600W (`:8086`), Qwen4 Hyper-Suite (`STRATA_HYPERMOE_TREE_CTRL=1`, `STRATA_HYPERMOE_MASS_EPS=0.05`, `STRATA_HYPERLMHEAD_SHORTLIST=1`, `STRATA_TMA_SPLITK_REDUCE=1`) reached **`514.5 tok/s`** Math (`+3.2%`) and **`17.25K tok/s`** Prefill 2K (`+5.7%`, TTFT `23.2 ms`); Glimmer Hyper-Suite (`orbital-qsa` + Tier A/B + `QSA-4M`) reached **`286.3`** Prose / **`807.5`** Tool (`3/3` PASS) / **`1,138.6`** JSON / **`9.98K`** Prefill 8K, with Zero-Mat `T = 0.7` sampled decode at **`237.6 tok/s`** and Hyper-Grammar strict JSON at **`513.3 tok/s` (`5/5` PASS)**.
+  - On DGX Spark GB10 (`:8086`), Qwen4 Hyper-Suite reached **`122.1 tok/s`** Code (`+7.7%`), **`4.67K tok/s`** Prefill 2K (`+12.2%`), and **`157.6 tok/s`** Needle (`+52.1%`, `1/1` PASS); Glimmer Hyper-Suite reached **`101.0 tok/s`** Math (`+12.5%`) and **`2.74K tok/s`** Prefill 1K (`+12.2%`).
+  - Hardware-isolated Green Context SM quotas (`STRATA_SM_QUOTA_PCT=50`) verified live on both RTX 5090 (`88/170 SMs`) and DGX Spark GB10 (`24/48 SMs`, CUDA 13.5 driver `13050`), alongside `test_nvfp4_precision.cu` (ResServe `NMSE 0.0296 -> 0.0155`, SpliceGEMM `0.0041`) and `test_param_graph_locality.cu` (`499/499` PASS on all 4 NVIDIA desktop architectures).
+- **0 B strict Qwen4 spill-elimination parity check (same-host RTX 5090, 600W/600W, CUDA 13.0):** Eliminating all remaining Qwen4 PTX register spills across all 4 architectures (`DEFAULT_QWEN_MAX_SPILLS=0`, `0/2,734` on `sm_120a`/`sm_121a`, `0/2,706` on `sm_89`/`sm_86`) matched or beat the pre-fix build head-to-head: raw decode `182.6 -> 182.9 tok/s` (`+0.13%`), prose `285.2 -> 313.9 tok/s` (`+10.08%`), math `444.2 -> 487.6 tok/s` (`+9.77%`), back-to-back 5-run 2K prefill `16.73K -> 16.97K tok/s` (`+1.38%`), `unsafe_excess = 0.0`, `needle 1/1 PASS`.
+- **24 GiB Qwen4 tiered-cache behavior:** Because Qwen4-35B-A3B `all_in_vram` needs ~27.7 GiB VRAM, 24 GiB cards (`RTX 4090`, `RTX 3090`) automatically fall back to lossless `strata_tiered_cache` (~8,480–8,560 hot expert slots in VRAM + hybrid CPU-cold MoE overlap; on-GPU `WHILE` activates on `>= 32 GiB` `all_in_vram` GPUs).
 
 ### Same-Machine Cross-Engine Baseline (`v1.3.0`, 2026-12-25)
 
 **Four engines on one RTX 5090 (400 W).** Muse Glimmer 1.5 30B, one request at a time,
 prefix and prompt caches off, each engine run in turn on the same machine
-(2026-12-25; kept as our apples-to-apples cross-engine reference — `v1.6.0` numbers
+(2026-12-25; kept as our apples-to-apples cross-engine reference — `v1.7.0` numbers
 above are standalone max-watt runs on different prompts). Decode speed in tok/s;
 lower is better for first token.
 
@@ -184,6 +203,11 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `--vision-cache-mb <0..16384>` / `NEUTR_VISION_CACHE_MB` | `0` (off) | Opt-in host-RAM SHA-256 VisionCache (`0 B` persistent GPU VRAM); skips dynamic ViT staging and 50L ViT-G/14 encode on repeat media with bit-exact `0.000000 KL` BF16 output. |
 | `--lossless-kv-compression off\|cpu\|gpu` / `NEUTR_KV_CODEC` | `off` | Bit-exact `0.000000 KL` `NTLK` lossless KV and GDN recurrent-state prefix codec (permitted on `:8085` and `:8086`); pair GPU mode with `--kv-codec-green-ctx` (`NEUTR_KV_CODEC_GREEN_CTX`) and `--kv-codec-sms <1..256>` (`NEUTR_KV_CODEC_SMS`, default `8`) for disjoint CUDA 13 Green Context SM partitioning. |
 | `--async-grammar off\|auto\|on` / `NEUTR_ASYNC_GRAMMAR` | `auto` | Async mid-graph `MappedHost` grammar delivery at full `W > 1` speculative width for arbitrary regex, Lark/GBNF CFG, and JSON Schema constraints with zero prompt mutation (`on` also routes Qwen XML tools and Glimmer `B > 1` WarpPDA through the mailbox; fail-closed watchdog via `NEUTR_GRAMMAR_TIMEOUT_MS`). |
+| `NEUTR_HYPER_GRAMMAR=1` / `NEUTR_HYPER_GRAMMAR_SINGLETON=1` | `0` (off) | Lossless (`0.000000 KL`) Hyper-Grammar forced-run prefix splicing (up to `NEUTR_HYPER_GRAMMAR_MAX_RUN=32` tokens) and zero-byte mailbox singleton sentinels (`-(3 + tok_id)`), paired with `WarpPDA M=64` on Glimmer. |
+| `NEUTR_HYPER_PREFIX_PREFETCH=1` | `0` (off) | Lossless (`0.000000 KL`) Value-of-Information (VoI)-gated tool-turn `O_DIRECT` NVMe prefix prefetch with background `NTLK` staging and strict `1.25x` VMM headroom guard. |
+| `GLIMMER_HYPERFLASH_MAX_HOPS=<1..4>` | `2` | Bellman-gated Reflexive Multi-Hop Hyper-Flash cascade (`3`/`4` opts into `Tree-64` 3/4-hop cascade + `M64_SAM_EXTEND` + `spec_draft_hint` shared-SAM seeding; `0.000000 KL` across greedy and `T > 0` ZE). |
+| `STRATA_HYPERLMHEAD_ZERO_MAT=1` / `GLIMMER_HYPERPREFILL_MULTIQ32=1` | `0` (off) | Lossless (`0.000000 KL`) Glimmer Hyper-LMHead Tier A zero-materialization `Tree-64` online ZE epilogue and `MultiQ-32` (`32 Q/CTA`) Global NoPE prefill (`8x` lower Global KV DRAM traffic). |
+| `STRATA_HYPERMOE_TREE_CTRL=1` | `0` (off) | Lossless (`0.000000 KL`) Qwen4 Hyper-MoE Mode A Coupon-Collector Bellman tree-width controller (`M* in {4, 8, 16, 24, 32}`) paired with `kGdnMaxPendS=32` deferred GDN ring. |
 | `require_exact_prefix` / `parent_prefix_id` / `require_exact_prefix_tokens` (JSON) | `false` / unset | Fail-closed KV prefix reuse contract across OpenAI and Anthropic routes: guarantees cached prefix reuse or returns HTTP `409 Conflict` without burning redundant prefill compute. |
 
 ### `:8086` Superluminal (`--hyperdrive superluminal`, rejected on `:8085`)
@@ -196,11 +220,14 @@ Every `:8086`-only mode or env var fails closed if passed to `:8085`.
 | `--kv-mode narmer-nope` | Fixed O(1) GPU KV memory | Fixed `7.72 MiB` O(1) GPU frame for Glimmer 1.5 (`7.67 MB` KV + `0.43 MB` meta = `8.09 MB`). | `:8086`-only; evicts older non-sink context without NVMe recall. |
 | `--kv-mode qsa` / `orbital-qsa` | Sparse long-context recall | Exact `32`-token block query-aware recall past `--qsa-threshold` (default `65536`; `orbital-qsa` spills cold blocks to NVMe up to `4M` tokens). | `:8086`-only; recall quality depends on `--qsa-threshold` and block scoring. |
 | `--mflash-kv` | Flash-paged KV / EXL3 (`:8086`) | Optional `--mflash-kv-pages` (default `4096`), `--mflash-lookahead-weights`, `--mflash-exl3-dir`, `--mflash-tq2`. | Default OFF; strictly isolated to `:8086`. |
-| `--selective-kv` | Certified selective global KV (`:8086`) | Live GPU block summaries (`strata_glimmer_selective_kv.cuh`, `block_size` `16`\|`64`, Top-`p` + rotating RR cold selection) with per-head Edmundson-Madansky KL certificate `L_g = log(Z^+ / Z_hat)` and inline fail-closed exact fallback (`--selective-kv-kl-budget 0.05`, `--selective-kv-top-p 32`); verified by `NeuTRGlimmerSelectiveKvCert.lean`. | Default OFF; `:8086` single-GPU `full-vmm` linear decode/verify (`M=1..16`, non-tree, provenance bias off); rejected on `:8085` and TP. |
+| `--selective-kv` | Certified selective global KV (`:8086`) | Live GPU block summaries (`strata_glimmer_selective_kv.cuh`, `block_size` `16`\|`64`, Top-`p` + rotating RR cold selection) with per-head Edmundson-Madansky KL certificate `L_g = log(Z^+ / Z_hat)`, opt-in exact fractional output certification (`σ_𝒴`/`σ_𝒪`, sharp `tanh(Δ/4)` Dobrushin bound, subspace-split IR+ortho RoPE envelope, anytime incremental cold-block pull via `GLIMMER_SELECTIVE_KV_OUTPUT_CERT=1`, `GLIMMER_SELECTIVE_KV_ANYTIME_PULLS`), and inline fail-closed exact fallback (`--selective-kv-kl-budget 0.05`, `--selective-kv-top-p 32`); verified by `NeuTRGlimmerSelectiveKvCert.lean` and `NeuTRGlimmerOutputCert.lean`. | Default OFF; `:8086` single-GPU `full-vmm` linear decode/verify (`M=1..16`, non-tree, provenance bias off); rejected on `:8085` and TP. |
 | `--wave8-turboquant` / `--wave8-lexhash` / `--wave8-thought-gate` | Experimental Wave 8 speed/memory | Opt-in bitflags for TurboQuant KV, LexHash QSA indexing, and dynamic ThoughtGate control. | Default OFF; strictly rejected on `:8085`. |
 | `STRATA_SPERLING_RING=1` | Retroactive KV rescue | Opt-in Sperling ring buffer (`STRATA_SPERLING_RING_TOK`, `STRATA_SPERLING_TTL`, `STRATA_SPERLING_KEEP_PCT`). | Default OFF; hard-rejected (`-8085`) on lossless port. |
 | `STRATA_PROV_BIAS_PATH=<file>` | Provenance attention bias | Loads `"NEUTRPRV"` binary table (`v1`: `n_tags=5`, `33,280 B`; `v2`: `n_tags=6`, `39,936 B`, tag `5 = PROV_RECALLED_STALE_KV`). | Default OFF; hard-rejected (`-8085`) on lossless port; strict CRC32 check. |
 | `--enable-somatic-telemetry` | Per-step confidence telemetry | Emits opt-in `choices[0].message.somatic_signals` (also request-level `include_somatic_signals: true`). | Default OFF; adds response payload metadata only when enabled. |
+| `STRATA_HYPERMOE_MASS_EPS=<F>` / `STRATA_HYPERLOOP=1` | Qwen4 MoE bandwidth & adaptive loop depth | Depth-aware router-mass expert pruning restricted to the 24 audited safe middle GDN layers (`STRATA_HYPERMOE_MIN_K`), plus single-horizon Bellman reflexive loop depth (`STRATA_HYPERLOOP_*`; `ULOOP=0, EARLY_TOPK=8` matches fixed `T=2`/`T=3` 100% on Knowledge+Reasoning at `+9.6%` decode / `+27.3%` `T=3` reasoning speedup). | Default OFF; strictly blocked on `:8085` lossless tier. |
+| `STRATA_QSA_IR_BAND=1` / `STRATA_QSA_PR_TOPK=1` / `STRATA_ORB1_IR_CUT=1` / `STRATA_HYPERLOOP_ATTN_MONITOR=1` | Long-context QSA coherence, adaptive sparse top-K, zero-embedder `ORB1` cuts, & Lock/Mirror monitor | Mean-centered Infrared-band Pre-RoPE QSA scoring (`GLIMMER_QSA_IR_BAND=1` on Glimmer), Participation-Ratio adaptive top-K (`GLIMMER_QSA_PR_TOPK=1`), zero-embedder IR boundary cuts for `ORB1` Era Compaction (`STRATA_QSA_IR_CUT=1`), and training-free Lock/Mirror loop escalation (`<0.3%` overhead). | Default OFF; strictly `:8086`-only (`0`-bit diff on `:8085`, `0 B` spills). |
+| `STRATA_HYPERLMHEAD_SHORTLIST=1` / `STRATA_HYPERLMHEAD_TIERB=1` / `GLIMMER_HYPERPREFILL_QSA4M=1` | Large-vocab LM-head & sparse 4M prefill | Ancestral tree-walk `32K + 1K DynCtx` shortlist with row-compacted complement fallback (`Qwen4` & `Glimmer`), opt-in Band 6 exact greedy argmax certification gates (`GLIMMER_HYPERLMHEAD_ARGMAX_CERT=1`, `STRATA_HYPERLMHEAD_ARGMAX_CERT=1`, `STRATA_HYPERLOOP_ARGMAX_CERT=1`), and Centroid-Radius Cauchy-Schwarz mass-certified `QSA-4M` sparse Global NoPE prefill (`Glimmer`). | Default OFF; strictly isolated to `:8086` fast mode. |
 | `STRATA_SHEXP_PARITY_UNFUSED=1` | Shared-expert numeric parity (`Qwen`) | Forces unfused shared-expert dispatch for `M < 256` to remove the fused-vs-unfused cliff (`engines/qwen/qwen_moe.cu`). | Default OFF; slower than fused Qwen dispatch. |
 
 ### Launch Examples
@@ -272,10 +299,11 @@ STRATA_GLIMMER_NVME_DIR=/path/to/nvme_spill STRATA_GLIMMER_NVME_MAX_GB=64 \
 - **Strict Dual-Port Isolation:** Hard firewall separating lossless (`:8085`)
   from experimental high-speed tiers (`:8086`) — experimental features fail
   closed on lossless endpoints.
-- **Machine-Checked Formal Specification Certificates:** Six pure Lean 4.35
+- **Machine-Checked Formal Specification Certificates:** Seven pure Lean 4.35
   formal specification proofs (`Init` only, zero `sorry`, standard axioms only)
   certifying mathematical models of spline bounds, speculative parity,
-  deterministic TP reductions, grammar soundness, and tier isolation alongside
+  deterministic TP reductions, grammar soundness, selective-KV KL and exact
+  fractional output / greedy argmax bounds, and tier isolation alongside
   empirical GPU kernel parity tests.
 
 ---
@@ -340,15 +368,15 @@ below.
 
 ```bash
 # Detects OS, arch, and GPU; checks CUDA 13 runtime; verifies SHA256SUMS.txt before installing to ~/.local
-sh install.sh --version v1.6.0
+sh install.sh --version v1.7.0
 ```
 
 ### Docker (CUDA 13.0, `sm_120a` / `sm_121a`)
 
 ```bash
-docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.6.0 .
+docker build --build-arg CUDA_ARCH=sm_120a -t neutr-engine:1.7.0 .
 docker run --gpus all -p 8085:8085 -v /path/to/models:/models:ro \
-  neutr-engine:1.6.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  neutr-engine:1.7.0 --arch glimmer --model-dir /models/Muse-Glimmer-1.5-30B-NVFP4 \
   --lib-path /usr/local/lib/neutr/libstrata_glimmer_cuda.so \
   --splines-dir /usr/local/share/neutr/splines --host 0.0.0.0 --port 8085
 ```
@@ -365,18 +393,18 @@ make zig-build && make zig-test
 # Override Zig CPU target when building for other machines or pre-AVX2 CPUs:
 #   make zig-build ZIG_CPU=x86_64_v3   # portable AVX2 (release default, no AVX-512)
 #   make zig-build ZIG_CPU=baseline    # pure x86_64 SSE2 (no AVX/AVX2 required)
-#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.6.0 .
+#   docker build --build-arg CUDA_ARCH=sm_120a --build-arg ZIG_CPU=baseline -t neutr-engine:1.7.0 .
 
 # Build Muse Glimmer 1.5 CUDA backend (strict 0B spill audit)
 # Supported CUDA_ARCH values: sm_121a, sm_120a, sm_89, sm_86
 make glimmer-cuda         CUDA_ARCH=sm_120a  # :8085 lossless default
 make glimmer-superluminal CUDA_ARCH=sm_120a  # enables :8086 superluminal headers
 
-# Build Qwen 3.8 / Qwen 4 backends (strict C ABI + per-arch spill ratchet)
+# Build Qwen 3.8 / Qwen 4 backends (strict C ABI + strict 0B spill audit)
 make qwen-cuda    CUDA_ARCH=sm_120a   # sm_86, sm_89, sm_120a, sm_121a
 make qwen-hip     HIP_ARCH=gfx1151    # AMD Strix Halo
 
-# Run full local preflight (hygiene, env-var/split-plan audits, 22 host C++20 tests, Zig, Lean 4)
+# Run full local preflight (hygiene, env-var/split-plan audits, 31 host C++20 tests, Zig, 7 Lean 4 certs)
 make preflight
 
 # Build and self-test the standalone C++20 Knowledge Cartridge CLI
@@ -458,7 +486,7 @@ PDF, arXiv LaTeX sources, and GitHub Markdown—are indexed in
 engines/     CUDA (glimmer, qwen), ROCm/HIP (qwen), and shared headers (common)
 zig/         Native Zig HTTP server, scheduler, caches, grammar, and C ABI loader
 cartridges/  Standalone C++20 Knowledge Cartridge engine (NCRT0002), CLI, and 25 starter packs
-formal/      6 Lean 4.35 formal specification certificates
+formal/      7 Lean 4.35 formal specification certificates
 tests/       CUDA, ROCm/HIP, and host C++20 test suites
 tools/       Zero-spill auditor, hygiene gate, calibrators, and quantizer helpers
 docs/        Architecture reference, cartridge spec, comparison diagrams, and technical reports

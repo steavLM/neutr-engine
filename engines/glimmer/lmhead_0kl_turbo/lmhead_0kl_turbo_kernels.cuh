@@ -2092,8 +2092,8 @@ void k_warppda_sparse_scatter_plan_stage1(
   if (tid < kWarpPdaMaxM) {
     s_row_needs[tid] = (tid < M) ? row_needs_mask[tid] : 0u;
   }
-  if (tid < M * 8) {
-    s_cls_masks[tid >> 3][tid & 7] = valid_cls_masks[tid];
+  for (int i = tid; i < M * 8; i += NTHR) {
+    s_cls_masks[i >> 3][i & 7] = valid_cls_masks[i];
   }
   __syncthreads();
 
@@ -2157,15 +2157,15 @@ void k_warppda_sparse_scatter_plan_stage1(
       const uint32_t cls = static_cast<uint32_t>(__ldg(token_trans_cls + tok_id));
       const int cw = static_cast<int>(cls >> 5);
       const uint32_t cb = 1u << (cls & 31u);
-      uint32_t rm = 0u;
+      uint64_t rm = 0ULL;
       for (int32_t m = 0; m < M; ++m) {
         if (s_row_needs[m] != 0u && ((s_cls_masks[m][cw] & cb) != 0u)) {
-          rm |= (1u << m);
+          rm |= (1ULL << m);
         }
       }
-      while (rm != 0u) {
-        const int m = __ffs(static_cast<int>(rm)) - 1;
-        rm &= (rm - 1u);
+      while (rm != 0ULL) {
+        const int m = __ffsll(static_cast<long long>(rm)) - 1;
+        rm &= (rm - 1ULL);
         const uint4* gx4 = reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(m) * K);
         float acc = 0.0f;
         for (int32_t b = lane; b < n_blk16; b += 32) {
@@ -3020,7 +3020,7 @@ __host__ __device__ __forceinline__ void lm0kl_lse_combine_f64(
 // Zero-Spill Bitmask-Aware Online MMA Argmax (M = 1..16, eliminates M=1 >4096 spill!)
 // -----------------------------------------------------------------------------
 template <WeightLayout LAYOUT, int NT>
-__global__ __launch_bounds__(128, (NT == 1 ? 4 : 2))
+__global__ __launch_bounds__(128, (NT <= 2 ? 2 : 1))
 void k_fused_bitmask_argmax_mma_stage1(
     const uint8_t*  __restrict__ q_ptr,
     const uint8_t*  __restrict__ s_ptr,
@@ -3037,7 +3037,8 @@ void k_fused_bitmask_argmax_mma_stage1(
     const uint32_t* __restrict__ valid_bitmask,  // [ceil(bitmask_V/32)]
     int32_t                      bitmask_V,
     ValIdx*         __restrict__ d_partials) {   // [M, gridDim.x]
-  static_assert(NT == 1 || NT == 2, "Bitmask online argmax supports M <= 16 (NT = 1 or 2)");
+  static_assert(NT == 1 || NT == 2 || NT == 4 || NT == 6 || NT == 8,
+                "Bitmask online argmax supports M <= 64 (NT in {1,2,4,6,8})");
   constexpr int WARPS  = 4;
   constexpr int NTHR   = WARPS * 32;
   constexpr int M_TILE = NT * 8;
@@ -3237,13 +3238,13 @@ void k_fused_bitmask_argmax_mma_stage1(
 }
 
 // -----------------------------------------------------------------------------
-// Zero-Spill WarpPDA Greedy Masked Online MMA (M = 1..16, 0B [16,202K] Spill!)
+// Zero-Spill WarpPDA Greedy Masked Online MMA (M = 1..64, 0B [64,202K] Spill!)
 //   - Tile-level 64-row union-class skip (0 weight loads on inactive tiles!)
 //   - Instant exit on 100% ForcedSplice rounds (0 weight loads, < 1 us!)
 //   - Exact per-row 256-bit class mask applied directly in registers!
 // -----------------------------------------------------------------------------
 template <WeightLayout LAYOUT, int NT>
-__global__ __launch_bounds__(128, (NT == 1 ? 4 : 2))
+__global__ __launch_bounds__(128, (NT <= 2 ? 2 : 1))
 void k_warppda_fused_masked_argmax_mma_stage1(
     const uint8_t*  __restrict__ q_ptr,
     const uint8_t*  __restrict__ s_ptr,
@@ -3261,7 +3262,8 @@ void k_warppda_fused_masked_argmax_mma_stage1(
     const uint32_t* __restrict__ valid_cls_masks,  // [M, 8]
     const uint8_t*  __restrict__ token_trans_cls,  // [V] L2-pinned
     ValIdx*         __restrict__ d_partials) {     // [M, gridDim.x]
-  static_assert(NT == 1 || NT == 2, "WarpPDA fused greedy supports M <= 16 (NT = 1 or 2)");
+  static_assert(NT == 1 || NT == 2 || NT == 4 || NT == 6 || NT == 8,
+                "WarpPDA fused greedy supports M <= 64 (NT in {1,2,4,6,8})");
   constexpr int WARPS  = 4;
   constexpr int NTHR   = WARPS * 32;
   constexpr int M_TILE = NT * 8;
@@ -3308,9 +3310,9 @@ void k_warppda_fused_masked_argmax_mma_stage1(
   __syncthreads();
 
   const int32_t n_act = s_n_act;
-  if (tid < n_act * 8) {
-    const int mc = tid >> 3;
-    const int cw = tid & 7;
+  for (int i = tid; i < n_act * 8; i += NTHR) {
+    const int mc = i >> 3;
+    const int cw = i & 7;
     s_act_cls_masks[mc][cw] = __ldg(valid_cls_masks + s_act_orig_m[mc] * 8 + cw);
   }
   __syncthreads();
@@ -3467,28 +3469,34 @@ void k_warppda_fused_masked_argmax_mma_stage1(
             }
           }
         } else {
-          float tacc[1][4];
-          tacc[0][0] = 0.0f; tacc[0][1] = 0.0f; tacc[0][2] = 0.0f; tacc[0][3] = 0.0f;
-          mma_k32_f16_step<1>(tacc, q0.x, q0.y,
+          float tacc[NT][4];
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            tacc[t][0] = 0.0f; tacc[t][1] = 0.0f; tacc[t][2] = 0.0f; tacc[t][3] = 0.0f;
+          }
+          mma_k32_f16_step<NT>(tacc, q0.x, q0.y,
               static_cast<uint8_t>(s0_r0),       static_cast<uint8_t>(s0_r8),
               static_cast<uint8_t>(s0_r0 >> 8),  static_cast<uint8_t>(s0_r8 >> 8),
               s_b[st], 0, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q0.z, q0.w,
+          mma_k32_f16_step<NT>(tacc, q0.z, q0.w,
               static_cast<uint8_t>(s0_r0 >> 16), static_cast<uint8_t>(s0_r8 >> 16),
               static_cast<uint8_t>(s0_r0 >> 24), static_cast<uint8_t>(s0_r8 >> 24),
               s_b[st], 1, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q1.x, q1.y,
+          mma_k32_f16_step<NT>(tacc, q1.x, q1.y,
               static_cast<uint8_t>(s1_r0),       static_cast<uint8_t>(s1_r8),
               static_cast<uint8_t>(s1_r0 >> 8),  static_cast<uint8_t>(s1_r8 >> 8),
               s_b[st], 2, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q1.z, q1.w,
+          mma_k32_f16_step<NT>(tacc, q1.z, q1.w,
               static_cast<uint8_t>(s1_r0 >> 16), static_cast<uint8_t>(s1_r8 >> 16),
               static_cast<uint8_t>(s1_r0 >> 24), static_cast<uint8_t>(s1_r8 >> 24),
               s_b[st], 3, lane, grp, t4);
-          acc[0][0] = __fadd_rn(acc[0][0], tacc[0][0]);
-          acc[0][1] = __fadd_rn(acc[0][1], tacc[0][1]);
-          acc[0][2] = __fadd_rn(acc[0][2], tacc[0][2]);
-          acc[0][3] = __fadd_rn(acc[0][3], tacc[0][3]);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            acc[t][0] = __fadd_rn(acc[t][0], tacc[t][0]);
+            acc[t][1] = __fadd_rn(acc[t][1], tacc[t][1]);
+            acc[t][2] = __fadd_rn(acc[t][2], tacc[t][2]);
+            acc[t][3] = __fadd_rn(acc[t][3], tacc[t][3]);
+          }
         }
 
         if (has_next_k) {
@@ -3518,8 +3526,9 @@ void k_warppda_fused_masked_argmax_mma_stage1(
       const uint32_t cb8 = 1u << (c8 & 31u);
       const int t_lim = half_tile ? 1 : NT;
 
-      #pragma unroll 1
-      for (int t = 0; t < t_lim; ++t) {
+      #pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        if (t >= t_lim) break;
         #pragma unroll
         for (int pair = 0; pair < 2; ++pair) {
           const int mc     = (t << 3) + (t4 << 1) + pair;
@@ -3527,14 +3536,8 @@ void k_warppda_fused_masked_argmax_mma_stage1(
           const bool ok0   = mc_ok && (r0 < V) && ((s_act_cls_masks[mc][cw0] & cb0) != 0u);
           const bool ok8   = mc_ok && (r8 < V) && ((s_act_cls_masks[mc][cw8] & cb8) != 0u);
           const float sc   = mc_ok ? s_act_sc[mc] : 0.0f;
-          float raw0 = 0.0f, raw8 = 0.0f;
-          if (t == 0) {
-            raw0 = (pair == 0) ? acc[0][0] : acc[0][1];
-            raw8 = (pair == 0) ? acc[0][2] : acc[0][3];
-          } else if constexpr (NT == 2) {
-            raw0 = (pair == 0) ? acc[1][0] : acc[1][1];
-            raw8 = (pair == 0) ? acc[1][2] : acc[1][3];
-          }
+          const float raw0 = acc[t][pair];
+          const float raw8 = acc[t][pair + 2];
           float   bv = ok0 ? (raw0 * sc) : kNegInfSentinel;
           int32_t bi = ok0 ? r0 : -1;
           const float   v8 = ok8 ? (raw8 * sc) : kNegInfSentinel;
@@ -3680,8 +3683,9 @@ void k_warppda_fused_masked_sample_mma_stage1(
     const int32_t*    __restrict__ d_pos0,            // [1]
     const float*      __restrict__ d_temperature,     // [1]
     WarpPdaSampleOut* __restrict__ d_stage1_partials, // [M, gridDim.x]
-    const int32_t*    __restrict__ row_depth = nullptr) { // optional [M] tree depth (nullptr -> m)
-  static_assert(NT == 1 || NT == 2, "WarpPDA fused sampled supports M <= 16 (NT = 1 or 2)");
+    const int32_t*    __restrict__ row_depth = nullptr, // optional [M] tree depth (nullptr -> m + m_base_offset)
+    int32_t                        m_base_offset = 0) {
+  static_assert(NT == 1 || NT == 2, "WarpPDA fused sampled chunk uses NT = 1 or 2");
   constexpr int WARPS  = 4;
   constexpr int NTHR   = WARPS * 32;
   constexpr int M_TILE = NT * 8;
@@ -3733,7 +3737,7 @@ void k_warppda_fused_masked_sample_mma_stage1(
         s_act_orig_m[na]   = m;
         s_act_sc[na]       = x_row_scale[m] * scale_mult;
         s_act_plan_tok[na] = __ldg(plan_tokens + m);
-        s_act_depth[na]    = (row_depth != nullptr) ? __ldg(row_depth + m) : m;
+        s_act_depth[na]    = (row_depth != nullptr) ? __ldg(row_depth + m) : (m + m_base_offset);
         ++na;
       }
     }
@@ -3742,9 +3746,9 @@ void k_warppda_fused_masked_sample_mma_stage1(
   __syncthreads();
 
   const int32_t n_act = s_n_act;
-  if (tid < n_act * 8) {
-    const int mc = tid >> 3;
-    const int cw = tid & 7;
+  for (int i = tid; i < n_act * 8; i += NTHR) {
+    const int mc = i >> 3;
+    const int cw = i & 7;
     s_act_cls_masks[mc][cw] = __ldg(valid_cls_masks + s_act_orig_m[mc] * 8 + cw);
   }
   __syncthreads();
@@ -3906,28 +3910,34 @@ void k_warppda_fused_masked_sample_mma_stage1(
             }
           }
         } else {
-          float tacc[1][4];
-          tacc[0][0] = 0.0f; tacc[0][1] = 0.0f; tacc[0][2] = 0.0f; tacc[0][3] = 0.0f;
-          mma_k32_f16_step<1>(tacc, q0.x, q0.y,
+          float tacc[NT][4];
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            tacc[t][0] = 0.0f; tacc[t][1] = 0.0f; tacc[t][2] = 0.0f; tacc[t][3] = 0.0f;
+          }
+          mma_k32_f16_step<NT>(tacc, q0.x, q0.y,
               static_cast<uint8_t>(s0_r0),       static_cast<uint8_t>(s0_r8),
               static_cast<uint8_t>(s0_r0 >> 8),  static_cast<uint8_t>(s0_r8 >> 8),
               s_b[st], 0, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q0.z, q0.w,
+          mma_k32_f16_step<NT>(tacc, q0.z, q0.w,
               static_cast<uint8_t>(s0_r0 >> 16), static_cast<uint8_t>(s0_r8 >> 16),
               static_cast<uint8_t>(s0_r0 >> 24), static_cast<uint8_t>(s0_r8 >> 24),
               s_b[st], 1, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q1.x, q1.y,
+          mma_k32_f16_step<NT>(tacc, q1.x, q1.y,
               static_cast<uint8_t>(s1_r0),       static_cast<uint8_t>(s1_r8),
               static_cast<uint8_t>(s1_r0 >> 8),  static_cast<uint8_t>(s1_r8 >> 8),
               s_b[st], 2, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q1.z, q1.w,
+          mma_k32_f16_step<NT>(tacc, q1.z, q1.w,
               static_cast<uint8_t>(s1_r0 >> 16), static_cast<uint8_t>(s1_r8 >> 16),
               static_cast<uint8_t>(s1_r0 >> 24), static_cast<uint8_t>(s1_r8 >> 24),
               s_b[st], 3, lane, grp, t4);
-          acc[0][0] = __fadd_rn(acc[0][0], tacc[0][0]);
-          acc[0][1] = __fadd_rn(acc[0][1], tacc[0][1]);
-          acc[0][2] = __fadd_rn(acc[0][2], tacc[0][2]);
-          acc[0][3] = __fadd_rn(acc[0][3], tacc[0][3]);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            acc[t][0] = __fadd_rn(acc[t][0], tacc[t][0]);
+            acc[t][1] = __fadd_rn(acc[t][1], tacc[t][1]);
+            acc[t][2] = __fadd_rn(acc[t][2], tacc[t][2]);
+            acc[t][3] = __fadd_rn(acc[t][3], tacc[t][3]);
+          }
         }
 
         if (has_next_k) {
@@ -4185,8 +4195,9 @@ void k_warppda_fused_masked_topk_lse_mma_stage1(
     const float*             __restrict__ d_temperature,     // [1]
     ValIdx*                  __restrict__ d_topk_partials,   // [M, gridDim.x, kWarpPdaFilterTopK]
     WarpPdaFilterLsePartial* __restrict__ d_lse_partials,    // [M, gridDim.x]
-    int32_t*                 __restrict__ d_any_uncertified) {// [1] zeroed by CTA 0 tid 0
-  static_assert(NT == 1 || NT == 2, "WarpPDA fused filtered supports M <= 16 (NT = 1 or 2)");
+    int32_t*                 __restrict__ d_any_uncertified, // [1] zeroed by CTA 0 tid 0 when reset_uncert != 0
+    int32_t                               reset_uncert = 1) {
+  static_assert(NT == 1 || NT == 2, "WarpPDA fused filtered chunk uses NT = 1 or 2");
   constexpr int WARPS  = 4;
   constexpr int NTHR   = WARPS * 32;
   constexpr int M_TILE = NT * 8;
@@ -4227,7 +4238,7 @@ void k_warppda_fused_masked_topk_lse_mma_stage1(
 
   pdl_wait();
 
-  if (blockIdx.x == 0 && tid == 0 && d_any_uncertified != nullptr) {
+  if (reset_uncert != 0 && blockIdx.x == 0 && tid == 0 && d_any_uncertified != nullptr) {
     *d_any_uncertified = 0;
   }
   if (tid < M_TILE) {
@@ -4253,9 +4264,9 @@ void k_warppda_fused_masked_topk_lse_mma_stage1(
   __syncthreads();
 
   const int32_t n_act = s_n_act;
-  if (tid < n_act * 8) {
-    const int mc = tid >> 3;
-    const int cw = tid & 7;
+  for (int i = tid; i < n_act * 8; i += NTHR) {
+    const int mc = i >> 3;
+    const int cw = i & 7;
     s_act_cls_masks[mc][cw] = __ldg(valid_cls_masks + s_act_orig_m[mc] * 8 + cw);
   }
   __syncthreads();
@@ -4417,28 +4428,34 @@ void k_warppda_fused_masked_topk_lse_mma_stage1(
             }
           }
         } else {
-          float tacc[1][4];
-          tacc[0][0] = 0.0f; tacc[0][1] = 0.0f; tacc[0][2] = 0.0f; tacc[0][3] = 0.0f;
-          mma_k32_f16_step<1>(tacc, q0.x, q0.y,
+          float tacc[NT][4];
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            tacc[t][0] = 0.0f; tacc[t][1] = 0.0f; tacc[t][2] = 0.0f; tacc[t][3] = 0.0f;
+          }
+          mma_k32_f16_step<NT>(tacc, q0.x, q0.y,
               static_cast<uint8_t>(s0_r0),       static_cast<uint8_t>(s0_r8),
               static_cast<uint8_t>(s0_r0 >> 8),  static_cast<uint8_t>(s0_r8 >> 8),
               s_b[st], 0, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q0.z, q0.w,
+          mma_k32_f16_step<NT>(tacc, q0.z, q0.w,
               static_cast<uint8_t>(s0_r0 >> 16), static_cast<uint8_t>(s0_r8 >> 16),
               static_cast<uint8_t>(s0_r0 >> 24), static_cast<uint8_t>(s0_r8 >> 24),
               s_b[st], 1, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q1.x, q1.y,
+          mma_k32_f16_step<NT>(tacc, q1.x, q1.y,
               static_cast<uint8_t>(s1_r0),       static_cast<uint8_t>(s1_r8),
               static_cast<uint8_t>(s1_r0 >> 8),  static_cast<uint8_t>(s1_r8 >> 8),
               s_b[st], 2, lane, grp, t4);
-          mma_k32_f16_step<1>(tacc, q1.z, q1.w,
+          mma_k32_f16_step<NT>(tacc, q1.z, q1.w,
               static_cast<uint8_t>(s1_r0 >> 16), static_cast<uint8_t>(s1_r8 >> 16),
               static_cast<uint8_t>(s1_r0 >> 24), static_cast<uint8_t>(s1_r8 >> 24),
               s_b[st], 3, lane, grp, t4);
-          acc[0][0] = __fadd_rn(acc[0][0], tacc[0][0]);
-          acc[0][1] = __fadd_rn(acc[0][1], tacc[0][1]);
-          acc[0][2] = __fadd_rn(acc[0][2], tacc[0][2]);
-          acc[0][3] = __fadd_rn(acc[0][3], tacc[0][3]);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            acc[t][0] = __fadd_rn(acc[t][0], tacc[t][0]);
+            acc[t][1] = __fadd_rn(acc[t][1], tacc[t][1]);
+            acc[t][2] = __fadd_rn(acc[t][2], tacc[t][2]);
+            acc[t][3] = __fadd_rn(acc[t][3], tacc[t][3]);
+          }
         }
 
         if (has_next_k) {
@@ -4644,7 +4661,8 @@ void k_warppda_fused_filter_certify_m16(
     int32_t                                     partials_stride,    // kVerifyCtasPerRow (16)
     WarpPdaSampleOut*              __restrict__ out_sample_partials,// [M, partials_stride]
     int32_t*                       __restrict__ d_any_uncertified,  // [1]
-    const int32_t*                 __restrict__ d_row_depth = nullptr) { // optional [M] tree depth
+    const int32_t*                 __restrict__ d_row_depth = nullptr, // optional [M] tree depth
+    int32_t                                     m_base_offset = 0) {
   constexpr int TOP_K = kWarpPdaFilterTopK;
   pdl_wait();
   const int m    = static_cast<int>(blockIdx.x);
@@ -4936,7 +4954,7 @@ void k_warppda_fused_filter_certify_m16(
       } else {
         const int32_t  draft_tok = __ldg(plan_tokens + m);
         const uint64_t rng_seed  = __ldg(d_rng_seed);
-        const int32_t  row_d     = (d_row_depth != nullptr) ? __ldg(d_row_depth + m) : m;
+        const int32_t  row_d     = (d_row_depth != nullptr) ? __ldg(d_row_depth + m) : (m + m_base_offset);
         const uint32_t abs_pos   = static_cast<uint32_t>(__ldg(d_pos0) + row_d);
 
         double   ms64 = -INFINITY;

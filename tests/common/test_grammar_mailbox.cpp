@@ -373,8 +373,8 @@ static void test_unconstrained_and_fail_closed() {
   ri[0] = NEUTR_GM_MASK_UNCONSTRAINED;  // -1
   ri[1] = 0;                            // valid all-ones mask
   ri[2] = NEUTR_GM_MASK_FAIL_CLOSED;    // -2
-  ri[3] = -3;                           // arbitrary negative -> fail-closed
-  ri[4] = INT32_MIN;                    // extreme negative -> fail-closed
+  ri[3] = -(3 + V);                     // out-of-range singleton (tok == V) -> fail-closed
+  ri[4] = INT32_MIN;                    // extreme negative singleton -> fail-closed
   ri[5] = max_cmp;                      // exact out-of-range -> fail-closed
   ri[6] = max_cmp + 19;                 // larger out-of-range -> fail-closed
   ri[7] = NEUTR_GM_MASK_UNCONSTRAINED;  // -1
@@ -1029,6 +1029,26 @@ static void test_slot_override_unit_stride_and_shared_cta_tile() {
         }
         if (s_fc == 0u && s_mask_idx == NEUTR_GM_MASK_UNCONSTRAINED) continue;
 
+        if (s_fc == 0u && s_mask_idx <= NEUTR_GM_MASK_SINGLETON_BASE) {
+          const int64_t forced_tok = -static_cast<int64_t>(s_mask_idx) - 3LL;
+          if (forced_tok < 0 || forced_tok >= static_cast<int64_t>(V)) {
+            if (bx == 0) cta_fc_latch |= 1u;
+            for (int32_t tid = 0; tid < 256; ++tid) {
+              const int32_t v = cta_v0 + tid;
+              if (v < V) cta_logits[static_cast<size_t>(by * stride + v)] = neg_inf;
+            }
+          } else {
+            const int32_t keep_v = static_cast<int32_t>(forced_tok);
+            for (int32_t tid = 0; tid < 256; ++tid) {
+              const int32_t v = cta_v0 + tid;
+              if (v < V && v != keep_v) {
+                cta_logits[static_cast<size_t>(by * stride + v)] = neg_inf;
+              }
+            }
+          }
+          continue;
+        }
+
         const int32_t s_max_cmp    = hdr->max_compact_rows;
         const int32_t s_mask_words = hdr->mask_words;
         if (s_fc != 0u || s_mask_idx < -1 || s_mask_idx >= s_max_cmp) {
@@ -1070,6 +1090,148 @@ static void test_slot_override_unit_stride_and_shared_cta_tile() {
   }
 }
 
+// =============================================================================
+// 8. Zero-Byte Hyper-Grammar Singleton Sentinel (`NEUTR_GM_MASK_SINGLETON_BASE`)
+// =============================================================================
+
+static void test_singleton_sentinel() {
+  static_assert(NEUTR_GM_MASK_SINGLETON_BASE == -3,
+                "NEUTR_GM_MASK_SINGLETON_BASE must match Zig protocol (-3)");
+
+  constexpr int32_t V        = 130;
+  constexpr int32_t stride   = 160;
+  constexpr int32_t max_rows = 8;
+  constexpr int32_t max_cmp  = 2;
+  const NeutrGmLayout lay = compute_layout(V, max_rows, max_cmp);
+  AlignedArena arena(lay.total_bytes);
+  TEST_CHECK(init_header(arena.ptr, V, max_rows, max_cmp, 50000000ULL));
+
+  NeutrGmHeader* hdr = arena_header(arena.ptr);
+  const uint64_t epoch = 5ULL;  // frame 1
+  int32_t*       ri    = arena_row_index(arena.ptr, *hdr, 1u);
+  uint32_t*      masks = arena_masks(arena.ptr, *hdr, 1u);
+  // Leave all compact masks all-zero to prove valid singletons perform ZERO mask reads.
+  std::memset(masks, 0,
+              static_cast<size_t>(max_cmp) * static_cast<size_t>(hdr->mask_words) * sizeof(uint32_t));
+
+  ri[0] = NEUTR_GM_MASK_SINGLETON_BASE - 0;        // -(3 + 0)       -> keep tok 0
+  ri[1] = NEUTR_GM_MASK_SINGLETON_BASE - 42;       // -(3 + 42)      -> keep tok 42
+  ri[2] = NEUTR_GM_MASK_SINGLETON_BASE - (V - 1);  // -(3 + (V - 1)) -> keep tok V-1
+  ri[3] = NEUTR_GM_MASK_SINGLETON_BASE - V;        // -(3 + V)       -> OOB -> fail-closed
+  ri[4] = INT32_MIN;                               // extreme neg    -> OOB -> fail-closed
+  ri[5] = NEUTR_GM_MASK_FAIL_CLOSED;               // -2             -> reserved fail-closed
+  ri[6] = NEUTR_GM_MASK_UNCONSTRAINED;             // -1             -> untouched
+
+  const float neg_inf      = -std::numeric_limits<float>::infinity();
+  const float pad_sentinel = 123.25f;
+
+  // (a) Valid singletons (rows 0..2) must preserve exact logit bits for keep_tok,
+  //     mask all other v < V to neg_inf, keep stride padding untouched, and leave latch 0.
+  {
+    std::vector<float> logits(static_cast<size_t>(3 * stride), pad_sentinel);
+    for (int32_t r = 0; r < 3; ++r) {
+      for (int32_t v = 0; v < V; ++v) {
+        logits[static_cast<size_t>(r * stride + v)] = static_cast<float>(r * 1000 + v) * 0.25f;
+      }
+    }
+    // Place special IEEE-754 bit pattern (-0.0f) at row 0 tok 0.
+    logits[0] = bits_float(0x80000000u);
+
+    uint32_t latch = 0u;
+    const int32_t touched = host_apply_compact_masks_f32(
+        logits.data(), V, stride, 3, /*row_base=*/0, arena.ptr, epoch, 0u, neg_inf, &latch);
+    TEST_CHECK(touched == 3);
+    TEST_CHECK(latch == 0u);
+
+    const int32_t expected_keep[3] = {0, 42, V - 1};
+    for (int32_t r = 0; r < 3; ++r) {
+      for (int32_t v = 0; v < V; ++v) {
+        const uint32_t got = float_bits(logits[static_cast<size_t>(r * stride + v)]);
+        if (v == expected_keep[r]) {
+          const uint32_t exp_bits =
+              (r == 0 && v == 0) ? 0x80000000u
+                                 : float_bits(static_cast<float>(r * 1000 + v) * 0.25f);
+          TEST_CHECK(got == exp_bits);
+        } else {
+          TEST_CHECK(got == float_bits(neg_inf));
+        }
+      }
+      for (int32_t v = V; v < stride; ++v) {
+        TEST_CHECK(float_bits(logits[static_cast<size_t>(r * stride + v)]) ==
+                   float_bits(pad_sentinel));
+      }
+    }
+  }
+
+  // (b) Out-of-range singletons (-(3+V), INT32_MIN) and reserved -2 fail closed and latch 1.
+  for (int32_t bad_row : {3, 4, 5}) {
+    std::vector<float> logits(static_cast<size_t>(stride), pad_sentinel);
+    for (int32_t v = 0; v < V; ++v) logits[static_cast<size_t>(v)] = 2.0f;
+    uint32_t latch = 0u;
+    const int32_t touched = host_apply_compact_masks_f32(
+        logits.data(), V, stride, 1, /*row_base=*/bad_row, arena.ptr, epoch, 0u, neg_inf, &latch);
+    TEST_CHECK(touched == 1);
+    TEST_CHECK(latch == 1u);
+    for (int32_t v = 0; v < V; ++v) {
+      TEST_CHECK(float_bits(logits[static_cast<size_t>(v)]) == float_bits(neg_inf));
+    }
+    for (int32_t v = V; v < stride; ++v) {
+      TEST_CHECK(float_bits(logits[static_cast<size_t>(v)]) == float_bits(pad_sentinel));
+    }
+  }
+
+  // (c) Global fail_closed == 1 overrides valid singleton -(3+0).
+  {
+    std::vector<float> logits(static_cast<size_t>(V), 4.0f);
+    uint32_t latch = 0u;
+    const int32_t touched = host_apply_compact_masks_f32(
+        logits.data(), V, V, 1, /*row_base=*/0, arena.ptr, epoch, /*fail_closed=*/1u, neg_inf, &latch);
+    TEST_CHECK(touched == 1);
+    TEST_CHECK(latch == 1u);
+    for (int32_t v = 0; v < V; ++v) {
+      TEST_CHECK(float_bits(logits[static_cast<size_t>(v)]) == float_bits(neg_inf));
+    }
+  }
+
+  // (d) Multi-row & multi-chunk isolation: row 1 failing closed (-2 or OOB singleton)
+  //     must NEVER poison sibling row 0 (valid singleton) or a subsequent chunk (row 2)!
+  for (int32_t bad_mask : {NEUTR_GM_MASK_FAIL_CLOSED, NEUTR_GM_MASK_SINGLETON_BASE - V}) {
+    ri[0] = NEUTR_GM_MASK_SINGLETON_BASE - 17;  // valid singleton (tok 17)
+    ri[1] = bad_mask;                           // per-row fail-closed
+    ri[2] = NEUTR_GM_MASK_SINGLETON_BASE - 99;  // valid singleton in next chunk (tok 99)
+
+    // Pass 1 (rows 0..1 together in one batch) + Pass 2 (subsequent row_base=2 chunk)
+    // Epoch-wide fail_closed stays read-only 0 across both chunks!
+    const uint32_t epoch_fc = 0u;
+    std::vector<float> chunk0(static_cast<size_t>(2 * stride), pad_sentinel);
+    std::vector<float> chunk1(static_cast<size_t>(1 * stride), pad_sentinel);
+    for (int32_t v = 0; v < V; ++v) {
+      chunk0[static_cast<size_t>(0 * stride + v)] = 10.0f + static_cast<float>(v) * 0.5f;
+      chunk0[static_cast<size_t>(1 * stride + v)] = 20.0f + static_cast<float>(v) * 0.5f;
+      chunk1[static_cast<size_t>(0 * stride + v)] = 30.0f + static_cast<float>(v) * 0.5f;
+    }
+
+    uint32_t obs_fc0 = 0u, obs_fc1 = 0u;
+    TEST_CHECK(host_apply_compact_masks_f32(
+                   chunk0.data(), V, stride, 2, /*row_base=*/0, arena.ptr, epoch,
+                   epoch_fc, neg_inf, &obs_fc0) == 2);
+    TEST_CHECK(obs_fc0 == 1u);
+    TEST_CHECK(host_apply_compact_masks_f32(
+                   chunk1.data(), V, stride, 1, /*row_base=*/2, arena.ptr, epoch,
+                   epoch_fc, neg_inf, &obs_fc1) == 1);
+    TEST_CHECK(obs_fc1 == 0u);
+
+    // Row 0 keeps tok 17 exact; Row 1 is all -inf; Row 2 (chunk 1) keeps tok 99 exact!
+    for (int32_t v = 0; v < V; ++v) {
+      const float exp0 = (v == 17) ? (10.0f + static_cast<float>(v) * 0.5f) : neg_inf;
+      const float exp2 = (v == 99) ? (30.0f + static_cast<float>(v) * 0.5f) : neg_inf;
+      TEST_CHECK(float_bits(chunk0[static_cast<size_t>(0 * stride + v)]) == float_bits(exp0));
+      TEST_CHECK(float_bits(chunk0[static_cast<size_t>(1 * stride + v)]) == float_bits(neg_inf));
+      TEST_CHECK(float_bits(chunk1[static_cast<size_t>(0 * stride + v)]) == float_bits(exp2));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1080,6 +1242,7 @@ int main() {
   test_commit_carryover_idempotency_and_tree();
   test_concurrent_stress_1000_frames();
   test_slot_override_unit_stride_and_shared_cta_tile();
+  test_singleton_sentinel();
   std::printf("test_grammar_mailbox: PASS (all checks + 1000-frame concurrent stress)\n");
   return 0;
 }

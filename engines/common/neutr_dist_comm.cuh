@@ -101,9 +101,11 @@ void k_dist_p2p_wait_slot(const uint32_t* __restrict__ d_my_seq, P2PFlagPtrs don
   if (threadIdx.x != 0) return;
   const uint32_t next_s = *d_my_seq + 1u;
   const uint32_t need_done = next_s - 1u;
-  for (int32_t r = 0; r < world_size; ++r) {
-    if (r == my_rank) continue;
-    while (static_cast<int32_t>(ld_acquire_sys_u32(done_flags.ptr[r]) - need_done) < 0) {}
+  #pragma unroll
+  for (int32_t r = 0; r < kMaxWorldSize; ++r) {
+    if (r < world_size && r != my_rank) {
+      while (static_cast<int32_t>(ld_acquire_sys_u32(done_flags.ptr[r]) - need_done) < 0) {}
+    }
   }
 }
 
@@ -118,6 +120,32 @@ void k_dist_p2p_stage_pp(const float* __restrict__ src, float* __restrict__ stg0
   dst[idx] = src[idx];
 }
 
+// Constant-offset param selector for P2PFlagPtrs: prevents LLVM/cicc from re-folding a
+// switch/select over f.ptr[0..7] back into dynamic f.ptr[rank] (which forces a 64 B .local copy!).
+__device__ __forceinline__ uint32_t* p2p_select_flag_ptr(const P2PFlagPtrs& f, int32_t rank) {
+  uint64_t p0 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[0]));
+  uint64_t p1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[1]));
+  uint64_t p2 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[2]));
+  uint64_t p3 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[3]));
+  uint64_t p4 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[4]));
+  uint64_t p5 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[5]));
+  uint64_t p6 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[6]));
+  uint64_t p7 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f.ptr[7]));
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+  asm("" : "+l"(p0), "+l"(p1), "+l"(p2), "+l"(p3));
+  asm("" : "+l"(p4), "+l"(p5), "+l"(p6), "+l"(p7));
+#endif
+  uint64_t out = (rank == 0) ? p0 : 0ULL;
+  if (rank == 1) out = p1;
+  if (rank == 2) out = p2;
+  if (rank == 3) out = p3;
+  if (rank == 4) out = p4;
+  if (rank == 5) out = p5;
+  if (rank == 6) out = p6;
+  if (rank == 7) out = p7;
+  return reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(out));
+}
+
 // 3. Publish monotonic seq to our ready_flag and wait until all peers have published >= seq.
 __global__ __launch_bounds__(32)
 void k_dist_p2p_sync_ready(uint32_t* __restrict__ d_my_seq, P2PFlagPtrs ready_flags,
@@ -126,10 +154,15 @@ void k_dist_p2p_sync_ready(uint32_t* __restrict__ d_my_seq, P2PFlagPtrs ready_fl
   const uint32_t s = *d_my_seq + 1u;
   *d_my_seq = s;
   __threadfence_system();
-  st_release_sys_u32(ready_flags.ptr[my_rank], s);
-  for (int32_t r = 0; r < world_size; ++r) {
-    if (r == my_rank) continue;
-    while (static_cast<int32_t>(ld_acquire_sys_u32(ready_flags.ptr[r]) - s) < 0) {}
+  uint32_t* my_flag = p2p_select_flag_ptr(ready_flags, my_rank);
+  if (my_flag != nullptr) {
+    st_release_sys_u32(my_flag, s);
+  }
+  #pragma unroll
+  for (int32_t r = 0; r < kMaxWorldSize; ++r) {
+    if (r < world_size && r != my_rank) {
+      while (static_cast<int32_t>(ld_acquire_sys_u32(ready_flags.ptr[r]) - s) < 0) {}
+    }
   }
 }
 
@@ -139,13 +172,23 @@ void k_dist_allreduce_det_f32_pp(float* __restrict__ dst, P2PPtrs src0, P2PPtrs 
                                  const uint32_t* __restrict__ d_my_seq, int32_t world_size, size_t n) {
   const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
   if (idx >= n) return;
-  const uint32_t s = *d_my_seq;
-  const P2PPtrs& src = (s & 1u) ? src1 : src0;
-  float acc = src.ptr[0][idx];
-  #pragma unroll
-  for (int32_t r = 1; r < kMaxWorldSize; ++r) {
-    if (r < world_size) {
-      acc += src.ptr[r][idx];
+  const bool use1 = ((*d_my_seq) & 1u) != 0u;
+  float acc;
+  if (use1) {
+    acc = src1.ptr[0][idx];
+    #pragma unroll
+    for (int32_t r = 1; r < kMaxWorldSize; ++r) {
+      if (r < world_size) {
+        acc += src1.ptr[r][idx];
+      }
+    }
+  } else {
+    acc = src0.ptr[0][idx];
+    #pragma unroll
+    for (int32_t r = 1; r < kMaxWorldSize; ++r) {
+      if (r < world_size) {
+        acc += src0.ptr[r][idx];
+      }
     }
   }
   dst[idx] = acc;
@@ -157,7 +200,10 @@ void k_dist_p2p_signal_done(const uint32_t* __restrict__ d_my_seq, P2PFlagPtrs d
   if (threadIdx.x != 0) return;
   const uint32_t s = *d_my_seq;
   __threadfence_system();
-  st_release_sys_u32(done_flags.ptr[my_rank], s);
+  uint32_t* my_flag = p2p_select_flag_ptr(done_flags, my_rank);
+  if (my_flag != nullptr) {
+    st_release_sys_u32(my_flag, s);
+  }
 }
 
 // Optional runtime-dlopen NCCL symbols (zero compile-time dependency!)

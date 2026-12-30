@@ -70,49 +70,65 @@ __device__ __forceinline__ void partial_dp4a_q8_1_row_bm(
       const int is_hi = u8 & 1;
       const int l0 = is_hi << 4;
       const int sub0 = (h << 3) + (pair << 1) + is_hi;
-      const int sub2 = sub0 + 4;
       const uint8_t* bp = row_ptr + b * 210;
+      uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+      {
+        const uint8_t* qlp = bp + (h << 6) + (pair << 5) + l0;
+        const uint8_t* qhp = bp + 128 + (h << 5) + l0;
+        const int hsh0 = pair << 1;
+        const int hsh2 = hsh0 + 4;
+        {
+          const uint32_t ql = ldg_u32(qlp + 0), qh = ldg_u32(qhp + 0);
+          a0 = __vsub4((ql & 0x0F0F0F0Fu) | (((qh >> hsh0) & 0x03030303u) << 4), 0x20202020u);
+          b0 = __vsub4(((ql >> 4) & 0x0F0F0F0Fu) | (((qh >> hsh2) & 0x03030303u) << 4), 0x20202020u);
+        }
+        {
+          const uint32_t ql = ldg_u32(qlp + 4), qh = ldg_u32(qhp + 4);
+          a1 = __vsub4((ql & 0x0F0F0F0Fu) | (((qh >> hsh0) & 0x03030303u) << 4), 0x20202020u);
+          b1 = __vsub4(((ql >> 4) & 0x0F0F0F0Fu) | (((qh >> hsh2) & 0x03030303u) << 4), 0x20202020u);
+        }
+        {
+          const uint32_t ql = ldg_u32(qlp + 8), qh = ldg_u32(qhp + 8);
+          a2 = __vsub4((ql & 0x0F0F0F0Fu) | (((qh >> hsh0) & 0x03030303u) << 4), 0x20202020u);
+          b2 = __vsub4(((ql >> 4) & 0x0F0F0F0Fu) | (((qh >> hsh2) & 0x03030303u) << 4), 0x20202020u);
+        }
+        {
+          const uint32_t ql = ldg_u32(qlp + 12), qh = ldg_u32(qhp + 12);
+          a3 = __vsub4((ql & 0x0F0F0F0Fu) | (((qh >> hsh0) & 0x03030303u) << 4), 0x20202020u);
+          b3 = __vsub4(((ql >> 4) & 0x0F0F0F0Fu) | (((qh >> hsh2) & 0x03030303u) << 4), 0x20202020u);
+        }
+      }
       const float d = fp16_bits_to_fp32(ldg_u16(bp + 208));
       const int sc0 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(bp + 192 + sub0)));
-      const int sc2 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(bp + 192 + sub2)));
-      const uint8_t* qlp = bp + (h << 6) + (pair << 5) + l0;
-      const uint8_t* qhp = bp + 128 + (h << 5) + l0;
-      const int hsh0 = pair << 1;
-      const int hsh2 = (pair + 2) << 1;
-      const uint32_t ql0 = ldg_u32(qlp + 0),  ql1 = ldg_u32(qlp + 4);
-      const uint32_t ql2 = ldg_u32(qlp + 8),  ql3 = ldg_u32(qlp + 12);
-      const uint32_t qh0 = ldg_u32(qhp + 0),  qh1 = ldg_u32(qhp + 4);
-      const uint32_t qh2 = ldg_u32(qhp + 8),  qh3 = ldg_u32(qhp + 12);
-      const uint32_t a0 = __vsub4((ql0 & 0x0F0F0F0Fu) | (((qh0 >> hsh0) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t a1 = __vsub4((ql1 & 0x0F0F0F0Fu) | (((qh1 >> hsh0) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t a2 = __vsub4((ql2 & 0x0F0F0F0Fu) | (((qh2 >> hsh0) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t a3 = __vsub4((ql3 & 0x0F0F0F0Fu) | (((qh3 >> hsh0) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t b0 = __vsub4(((ql0 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> hsh2) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t b1 = __vsub4(((ql1 >> 4) & 0x0F0F0F0Fu) | (((qh1 >> hsh2) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t b2 = __vsub4(((ql2 >> 4) & 0x0F0F0F0Fu) | (((qh2 >> hsh2) & 0x03030303u) << 4), 0x20202020u);
-      const uint32_t b3 = __vsub4(((ql3 >> 4) & 0x0F0F0F0Fu) | (((qh3 >> hsh2) & 0x03030303u) << 4), 0x20202020u);
+      const int sc2 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(bp + 196 + sub0)));
       const int blk16_0 = (b << 4) + sub0;
-      const int blk16_2 = blk16_0 + 4;
-      const int blk32_0 = blk16_0 >> 1;
-      const int blk32_2 = blk16_2 >> 1;
       #pragma unroll
       for (int m = 0; m < BM; ++m) {
-        const uint4 xv0 = xq16[m * stride16 + blk16_0];
-        const uint4 xv2 = xq16[m * stride16 + blk16_2];
-        const float xd0 = x_ds_base[m * stride32 + blk32_0].x;
-        const float xd2 = x_ds_base[m * stride32 + blk32_2].x;
-        const int si0 = dp4a_s8(a0, xv0.x, dp4a_s8(a1, xv0.y, dp4a_s8(a2, xv0.z, dp4a_s8(a3, xv0.w, 0))));
-        const int si2 = dp4a_s8(b0, xv2.x, dp4a_s8(b1, xv2.y, dp4a_s8(b2, xv2.z, dp4a_s8(b3, xv2.w, 0))));
-        float f0 = static_cast<float>(si0 * sc0);
-        float f2 = static_cast<float>(si2 * sc2);
-        if (x_qlo_base) {
-          const uint4 xl0 = xqlo16[m * stride16 + blk16_0];
-          const uint4 xl2 = xqlo16[m * stride16 + blk16_2];
-          const int si0_lo = dp4a_s8(a0, xl0.x, dp4a_s8(a1, xl0.y, dp4a_s8(a2, xl0.z, dp4a_s8(a3, xl0.w, 0))));
-          const int si2_lo = dp4a_s8(b0, xl2.x, dp4a_s8(b1, xl2.y, dp4a_s8(b2, xl2.z, dp4a_s8(b3, xl2.w, 0))));
-          f0 = combine_q8x2_i32(si0 * sc0, si0_lo * sc0);
-          f2 = combine_q8x2_i32(si2 * sc2, si2_lo * sc2);
+        float f0;
+        {
+          const uint4 xv0 = xq16[m * stride16 + blk16_0];
+          const int si0 = dp4a_s8(a0, xv0.x, dp4a_s8(a1, xv0.y, dp4a_s8(a2, xv0.z, dp4a_s8(a3, xv0.w, 0))));
+          f0 = static_cast<float>(si0 * sc0);
+          if (x_qlo_base) {
+            const uint4 xl0 = xqlo16[m * stride16 + blk16_0];
+            const int si0_lo = dp4a_s8(a0, xl0.x, dp4a_s8(a1, xl0.y, dp4a_s8(a2, xl0.z, dp4a_s8(a3, xl0.w, 0))));
+            f0 = combine_q8x2_i32(si0 * sc0, si0_lo * sc0);
+          }
         }
+        float f2;
+        {
+          const uint4 xv2 = xq16[m * stride16 + blk16_0 + 4];
+          const int si2 = dp4a_s8(b0, xv2.x, dp4a_s8(b1, xv2.y, dp4a_s8(b2, xv2.z, dp4a_s8(b3, xv2.w, 0))));
+          f2 = static_cast<float>(si2 * sc2);
+          if (x_qlo_base) {
+            const uint4 xl2 = xqlo16[m * stride16 + blk16_0 + 4];
+            const int si2_lo = dp4a_s8(b0, xl2.x, dp4a_s8(b1, xl2.y, dp4a_s8(b2, xl2.z, dp4a_s8(b3, xl2.w, 0))));
+            f2 = combine_q8x2_i32(si2 * sc2, si2_lo * sc2);
+          }
+        }
+        const int blk32_0 = blk16_0 >> 1;
+        const float xd0 = x_ds_base[m * stride32 + blk32_0].x;
+        const float xd2 = x_ds_base[m * stride32 + blk32_0 + 2].x;
         acc[m] = fmaf(d, fmaf(f0, xd0, f2 * xd2), acc[m]);
       }
     }
@@ -141,19 +157,29 @@ __device__ __forceinline__ void partial_dp4a_q8_1_row_bm(
       const int blk16 = blk32 << 1;
       #pragma unroll
       for (int m = 0; m < BM; ++m) {
-        const uint4 xlo = xq16[m * stride16 + blk16];
-        const uint4 xhi = xq16[m * stride16 + blk16 + 1];
-        const float xd  = x_ds_base[m * stride32 + blk32].x;
-        int si = dp4a_s8(wl0, xlo.x, dp4a_s8(wl1, xlo.y, dp4a_s8(wl2, xlo.z, dp4a_s8(wl3, xlo.w, 0))));
-        si = dp4a_s8(wh0, xhi.x, dp4a_s8(wh1, xhi.y, dp4a_s8(wh2, xhi.z, dp4a_s8(wh3, xhi.w, si))));
+        int si;
+        {
+          const uint4 xlo = xq16[m * stride16 + blk16];
+          si = dp4a_s8(wl0, xlo.x, dp4a_s8(wl1, xlo.y, dp4a_s8(wl2, xlo.z, dp4a_s8(wl3, xlo.w, 0))));
+        }
+        {
+          const uint4 xhi = xq16[m * stride16 + blk16 + 1];
+          si = dp4a_s8(wh0, xhi.x, dp4a_s8(wh1, xhi.y, dp4a_s8(wh2, xhi.z, dp4a_s8(wh3, xhi.w, si))));
+        }
         float sf = static_cast<float>(si);
         if (x_qlo_base) {
-          const uint4 llo = xqlo16[m * stride16 + blk16];
-          const uint4 lhi = xqlo16[m * stride16 + blk16 + 1];
-          int sil = dp4a_s8(wl0, llo.x, dp4a_s8(wl1, llo.y, dp4a_s8(wl2, llo.z, dp4a_s8(wl3, llo.w, 0))));
-          sil = dp4a_s8(wh0, lhi.x, dp4a_s8(wh1, lhi.y, dp4a_s8(wh2, lhi.z, dp4a_s8(wh3, lhi.w, sil))));
+          int sil;
+          {
+            const uint4 llo = xqlo16[m * stride16 + blk16];
+            sil = dp4a_s8(wl0, llo.x, dp4a_s8(wl1, llo.y, dp4a_s8(wl2, llo.z, dp4a_s8(wl3, llo.w, 0))));
+          }
+          {
+            const uint4 lhi = xqlo16[m * stride16 + blk16 + 1];
+            sil = dp4a_s8(wh0, lhi.x, dp4a_s8(wh1, lhi.y, dp4a_s8(wh2, lhi.z, dp4a_s8(wh3, lhi.w, sil))));
+          }
           sf = combine_q8x2_i32(si, sil);
         }
+        const float xd = x_ds_base[m * stride32 + blk32].x;
         acc[m] = fmaf(sf, dl * xd, acc[m]);
       }
     }
@@ -403,43 +429,68 @@ __device__ __forceinline__ void partial_dp4a_q8_1_row_bm(
       const uint8_t* bp = row_ptr + b * 144;
       const float d = fp16_bits_to_fp32(ldg_u16(bp));
       const float dmin = fp16_bits_to_fp32(ldg_u16(bp + 2));
-      float sc[8], mn[8];
-      decode_kquant_scales(bp + 4, sc, mn);
+      // Decode only the active pair's (j0, j1) scales directly in registers (eliminates 64 B dynamically-indexed sc[8]/mn[8] local stack!).
       const int j0 = 2 * pair, j1 = 2 * pair + 1;
-      const float dl0 = d * sc[j0], ml0 = dmin * mn[j0];
-      const float dl1 = d * sc[j1], ml1 = dmin * mn[j1];
+      const uint8_t* sp = bp + 4;
+      const int p2 = (pair & 1) << 1;
+      uint32_t sc0_u, mn0_u, sc1_u, mn1_u;
+      if (pair < 2) {
+        sc0_u = static_cast<uint32_t>(__ldg(sp + p2)) & 63u;
+        mn0_u = static_cast<uint32_t>(__ldg(sp + p2 + 4)) & 63u;
+        sc1_u = static_cast<uint32_t>(__ldg(sp + p2 + 1)) & 63u;
+        mn1_u = static_cast<uint32_t>(__ldg(sp + p2 + 5)) & 63u;
+      } else {
+        const uint32_t b8 = static_cast<uint32_t>(__ldg(sp + p2 + 8));
+        const uint32_t b9 = static_cast<uint32_t>(__ldg(sp + p2 + 9));
+        sc0_u = (b8 & 15u) | ((static_cast<uint32_t>(__ldg(sp + p2)) >> 2) & 48u);
+        mn0_u = (b8 >> 4)  | ((static_cast<uint32_t>(__ldg(sp + p2 + 4)) >> 2) & 48u);
+        sc1_u = (b9 & 15u) | ((static_cast<uint32_t>(__ldg(sp + p2 + 1)) >> 2) & 48u);
+        mn1_u = (b9 >> 4)  | ((static_cast<uint32_t>(__ldg(sp + p2 + 5)) >> 2) & 48u);
+      }
+      const float dl0 = d * static_cast<float>(sc0_u), ml0 = dmin * static_cast<float>(mn0_u);
+      const float dl1 = d * static_cast<float>(sc1_u), ml1 = dmin * static_cast<float>(mn1_u);
       const uint8_t* qp = bp + 16 + pair * 32 + (half << 4);
       const uint32_t q0 = ldg_u32_4a(qp + 0), q1 = ldg_u32_4a(qp + 4);
       const uint32_t q2 = ldg_u32_4a(qp + 8), q3 = ldg_u32_4a(qp + 12);
-      const uint32_t wl0 = q0 & 0x0F0F0F0Fu, wl1 = q1 & 0x0F0F0F0Fu, wl2 = q2 & 0x0F0F0F0Fu, wl3 = q3 & 0x0F0F0F0Fu;
-      const uint32_t wh0 = (q0 >> 4) & 0x0F0F0F0Fu, wh1 = (q1 >> 4) & 0x0F0F0F0Fu, wh2 = (q2 >> 4) & 0x0F0F0F0Fu, wh3 = (q3 >> 4) & 0x0F0F0F0Fu;
-      const int blk32_lo = (b << 3) + j0, blk32_hi = (b << 3) + j1;
-      const int blk16_lo = (blk32_lo << 1) + half, blk16_hi = (blk32_hi << 1) + half;
-      #pragma unroll
-      for (int m = 0; m < BM; ++m) {
-        const uint4 xlo = xq16[m * stride16 + blk16_lo];
-        const float2 ds_l = x_ds_base[m * stride32 + blk32_lo];
-        int il = dp4a_s8(wl0, xlo.x, dp4a_s8(wl1, xlo.y, dp4a_s8(wl2, xlo.z, dp4a_s8(wl3, xlo.w, 0))));
-        float fl = static_cast<float>(il);
-        if (x_qlo_base) {
-          const uint4 llo = xqlo16[m * stride16 + blk16_lo];
-          int ill = dp4a_s8(wl0, llo.x, dp4a_s8(wl1, llo.y, dp4a_s8(wl2, llo.z, dp4a_s8(wl3, llo.w, 0))));
-          fl = combine_q8x2_i32(il, ill);
+      const int blk32_lo = (b << 3) + j0;
+      const int blk16_lo = (blk32_lo << 1) + half;
+      {
+        const uint32_t wl0 = q0 & 0x0F0F0F0Fu, wl1 = q1 & 0x0F0F0F0Fu;
+        const uint32_t wl2 = q2 & 0x0F0F0F0Fu, wl3 = q3 & 0x0F0F0F0Fu;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          const uint4 xlo = xq16[m * stride16 + blk16_lo];
+          const float2 ds_l = x_ds_base[m * stride32 + blk32_lo];
+          int il = dp4a_s8(wl0, xlo.x, dp4a_s8(wl1, xlo.y, dp4a_s8(wl2, xlo.z, dp4a_s8(wl3, xlo.w, 0))));
+          float fl = static_cast<float>(il);
+          if (x_qlo_base) {
+            const uint4 llo = xqlo16[m * stride16 + blk16_lo];
+            int ill = dp4a_s8(wl0, llo.x, dp4a_s8(wl1, llo.y, dp4a_s8(wl2, llo.z, dp4a_s8(wl3, llo.w, 0))));
+            fl = combine_q8x2_i32(il, ill);
+          }
+          acc[m] = fmaf(dl0 * ds_l.x, fl, acc[m]);
+          if (half == 0) acc[m] = fmaf(-ml0, ds_l.y, acc[m]);
         }
-        acc[m] = fmaf(dl0 * ds_l.x, fl, acc[m]);
-        if (half == 0) acc[m] = fmaf(-ml0, ds_l.y, acc[m]);
-
-        const uint4 xhi = xq16[m * stride16 + blk16_hi];
-        const float2 ds_h = x_ds_base[m * stride32 + blk32_hi];
-        int ih = dp4a_s8(wh0, xhi.x, dp4a_s8(wh1, xhi.y, dp4a_s8(wh2, xhi.z, dp4a_s8(wh3, xhi.w, 0))));
-        float fh = static_cast<float>(ih);
-        if (x_qlo_base) {
-          const uint4 lhi = xqlo16[m * stride16 + blk16_hi];
-          int ihl = dp4a_s8(wh0, lhi.x, dp4a_s8(wh1, lhi.y, dp4a_s8(wh2, lhi.z, dp4a_s8(wh3, lhi.w, 0))));
-          fh = combine_q8x2_i32(ih, ihl);
+      }
+      {
+        const uint32_t wh0 = (q0 >> 4) & 0x0F0F0F0Fu, wh1 = (q1 >> 4) & 0x0F0F0F0Fu;
+        const uint32_t wh2 = (q2 >> 4) & 0x0F0F0F0Fu, wh3 = (q3 >> 4) & 0x0F0F0F0Fu;
+        const int blk32_hi = (b << 3) + j1;
+        const int blk16_hi = (blk32_hi << 1) + half;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+          const uint4 xhi = xq16[m * stride16 + blk16_hi];
+          const float2 ds_h = x_ds_base[m * stride32 + blk32_hi];
+          int ih = dp4a_s8(wh0, xhi.x, dp4a_s8(wh1, xhi.y, dp4a_s8(wh2, xhi.z, dp4a_s8(wh3, xhi.w, 0))));
+          float fh = static_cast<float>(ih);
+          if (x_qlo_base) {
+            const uint4 lhi = xqlo16[m * stride16 + blk16_hi];
+            int ihl = dp4a_s8(wh0, lhi.x, dp4a_s8(wh1, lhi.y, dp4a_s8(wh2, lhi.z, dp4a_s8(wh3, lhi.w, 0))));
+            fh = combine_q8x2_i32(ih, ihl);
+          }
+          acc[m] = fmaf(dl1 * ds_h.x, fh, acc[m]);
+          if (half == 0) acc[m] = fmaf(-ml1, ds_h.y, acc[m]);
         }
-        acc[m] = fmaf(dl1 * ds_h.x, fh, acc[m]);
-        if (half == 0) acc[m] = fmaf(-ml1, ds_h.y, acc[m]);
       }
     }
   }
@@ -484,11 +535,11 @@ __device__ __forceinline__ void partial_fp32_row_bm(
           #pragma unroll
           for (int m = 0; m < BM; ++m) {
             const float4 a0 = __ldg(x4 + static_cast<size_t>(m) * cols4 + i4 + 0);
-            const float4 a1 = __ldg(x4 + static_cast<size_t>(m) * cols4 + i4 + 1);
             float d = f0.x * a0.x;
             d = fmaf(f0.y, a0.y, d);
             d = fmaf(f1.x, a0.z, d);
             d = fmaf(f1.y, a0.w, d);
+            const float4 a1 = __ldg(x4 + static_cast<size_t>(m) * cols4 + i4 + 1);
             d = fmaf(f2.x, a1.x, d);
             d = fmaf(f2.y, a1.y, d);
             d = fmaf(f3.x, a1.z, d);
@@ -524,11 +575,11 @@ __device__ __forceinline__ void partial_fp32_row_bm(
           #pragma unroll
           for (int m = 0; m < BM; ++m) {
             const float4 a0 = __ldg(x4 + static_cast<size_t>(m) * cols4 + i4 + 0);
-            const float4 a1 = __ldg(x4 + static_cast<size_t>(m) * cols4 + i4 + 1);
             float d = f0.x * a0.x;
             d = fmaf(f0.y, a0.y, d);
             d = fmaf(f1.x, a0.z, d);
             d = fmaf(f1.y, a0.w, d);
+            const float4 a1 = __ldg(x4 + static_cast<size_t>(m) * cols4 + i4 + 1);
             d = fmaf(f2.x, a1.x, d);
             d = fmaf(f2.y, a1.y, d);
             d = fmaf(f3.x, a1.z, d);
@@ -553,7 +604,13 @@ __device__ __forceinline__ void partial_fp32_row_bm(
 // =============================================================================
 
 template <int32_t QTYPE, int WARPS, int BM, bool USE_SMEM>
-__global__ __launch_bounds__(WARPS * 32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__global__ __launch_bounds__(WARPS * 32,
+    (WARPS >= 8) ? ((BM >= 8) ? 2 : 3) : ((WARPS >= 4) ? ((BM >= 8) ? 2 : 6) : 8))
+#else
+__global__ __launch_bounds__(WARPS * 32,
+    (WARPS >= 8) ? ((BM >= 8) ? 2 : 3) : ((WARPS >= 4) ? ((BM >= 8) ? 4 : 6) : 8))
+#endif
 void k_gemm_q8_1_typed(
     const uint8_t* __restrict__ w_ptr, int32_t rows, int32_t cols, int32_t row_bytes,
     Q8_1Mat xq, int32_t m_off, int32_t m_cnt,
@@ -601,7 +658,11 @@ void k_gemm_q8_1_typed(
 }
 
 template <int32_t QTYPE, int BM>
-__global__ __launch_bounds__(256)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__global__ __launch_bounds__(256, (BM >= 8 && QTYPE == GGML_Q4_K) ? 1 : 2)
+#else
+__global__ __launch_bounds__(256, 2)
+#endif
 void k_gemm_small_q8_1_typed(
     const uint8_t* __restrict__ w_ptr, int32_t rows, int32_t cols, int32_t row_bytes,
     Q8_1Mat xq, int32_t m_off, int32_t m_cnt,

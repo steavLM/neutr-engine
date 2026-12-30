@@ -143,6 +143,20 @@ __device__ __forceinline__ float dl_dequant_elem(int32_t qtype, const uint8_t* r
   return 0.0f;
 }
 
+// Exact division-free 64-by-32 unsigned modulo (`x % d`, d > 0): avoids PTX `rem.u64`/`rem.u32`
+// GPR spikes (~8 GPRs total!) so 512-thread PLE lookup kernels fit strictly under Blackwell's 40-reg tier (0 B spill!).
+__device__ __forceinline__ uint64_t dl_mod_u64_u32(uint64_t x, uint32_t d) {
+  const uint64_t d64 = static_cast<uint64_t>(d);
+  uint64_t rem = 0ULL;
+  #pragma unroll 1
+  for (int b = 0; b < 64; ++b) {
+    rem = (rem << 1) | (x >> 63);
+    x <<= 1;
+    if (rem >= d64) rem -= d64;
+  }
+  return rem;
+}
+
 // Vectorized 16-byte (8x BF16 -> 2x float4) coalesced row gather for native BF16 Engram/PLE tables
 // (exact bit-for-bit match with scalar dl_dequant_elem(GGML_BF16, ...); 8x fewer C2C/HBM transactions!).
 __device__ __forceinline__ void dl_dequant_row(
@@ -154,76 +168,93 @@ __device__ __forceinline__ void dl_dequant_row(
     const int32_t n_vec = hd >> 3;
     const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(row);
     float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst);
+    #pragma unroll 1
     for (int32_t v = tid; v < n_vec; v += stride) {
       const uint4 raw = __ldg(src4 + v);
-      float4 f0, f1;
+      float4 f0;
       f0.x = __uint_as_float((raw.x & 0xFFFFu) << 16);
       f0.y = __uint_as_float(raw.x & 0xFFFF0000u);
       f0.z = __uint_as_float((raw.y & 0xFFFFu) << 16);
       f0.w = __uint_as_float(raw.y & 0xFFFF0000u);
+      dst4[v * 2 + 0] = f0;
+      float4 f1;
       f1.x = __uint_as_float((raw.z & 0xFFFFu) << 16);
       f1.y = __uint_as_float(raw.z & 0xFFFF0000u);
       f1.z = __uint_as_float((raw.w & 0xFFFFu) << 16);
       f1.w = __uint_as_float(raw.w & 0xFFFF0000u);
-      dst4[v * 2 + 0] = f0;
       dst4[v * 2 + 1] = f1;
     }
     return;
   }
+  #pragma unroll 1
   for (int32_t col = tid; col < hd; col += stride) {
     dst[col] = dl_dequant_elem(qtype, row, hd, col);
   }
 }
 
 // Device-side Layer-1 PLE N-gram hash + history update + row dequantization (bit-exact with CPU lookup_ple_host_ram).
-__global__ __launch_bounds__(512)
+__global__ __launch_bounds__(512, 2)
 void k_dl_ple_lookup(const int32_t* __restrict__ d_step_toks, DevLoopCtl* __restrict__ ctl,
                      const DevLoopPleCfg* __restrict__ pcfg, const uint8_t* __restrict__ d_ple_table,
                      float* __restrict__ d_ple_emb) {
   __shared__ uint64_t s_rows[32];
-  const int n_heads = pcfg->n_heads;
-  const int hd = pcfg->head_dim;
+  __shared__ uint64_t s_mixed[8];
+
+  // Pass 1 (lane 0): incremental N-gram XOR hash directly into s_mixed[] (zero ctx[8] local array!).
   if (threadIdx.x == 0) {
     const int32_t tok = d_step_toks[0];
-    const int n_gram = pcfg->ngram_size;
-    const int per_gram = pcfg->heads_per_ngram;
+    const int n_gram = (pcfg->ngram_size <= 8) ? pcfg->ngram_size : 8;
     const int64_t eos = static_cast<int64_t>(pcfg->eos_token_id);
-    int64_t ctx[8];
-    ctx[0] = static_cast<int64_t>(tok);
+    uint64_t mixed = static_cast<uint64_t>(static_cast<int64_t>(tok)) * pcfg->multipliers[0];
     bool cut = false;
     const int hlen = ctl->ple_hist_len;
+    #pragma unroll 1
     for (int s = 1; s < n_gram; ++s) {
       const int32_t prev_t = (cut || hlen < s) ? -1 : ctl->ple_hist[s - 1];
       cut = cut || (prev_t < 0) || (prev_t == eos);
-      ctx[s] = cut ? eos : static_cast<int64_t>(prev_t);
+      const int64_t ctx_s = cut ? eos : static_cast<int64_t>(prev_t);
+      mixed ^= static_cast<uint64_t>(ctx_s) * pcfg->multipliers[s];
+      s_mixed[s - 1] = mixed;
     }
+    #pragma unroll 1
     for (int k = 7; k >= 1; --k) ctl->ple_hist[k] = ctl->ple_hist[k - 1];
     ctl->ple_hist[0] = tok;
     if (ctl->ple_hist_len < 8) ctl->ple_hist_len += 1;
+  }
+  __syncthreads();
 
-    for (int n = 2; n <= n_gram; ++n) {
-      uint64_t mixed = static_cast<uint64_t>(ctx[0]) * pcfg->multipliers[0];
-      for (int j = 1; j < n; ++j) {
-        mixed ^= static_cast<uint64_t>(ctx[j]) * pcfg->multipliers[j];
+  // Pass 2: parallel per-head low-reg 64-by-32 modulo across first (n_gram - 1) * per_gram lanes (0 B spill!).
+  {
+    const int n_gram = (pcfg->ngram_size <= 8) ? pcfg->ngram_size : 8;
+    const int per_gram = pcfg->heads_per_ngram;
+    const int raw_total_h = (n_gram > 1 && per_gram > 0) ? ((n_gram - 1) * per_gram) : 0;
+    const int n_total_h = (raw_total_h < 32) ? raw_total_h : 32;
+    const int h_i = static_cast<int>(threadIdx.x);
+    if (h_i < n_total_h) {
+      int idx_m = 0;
+      int rem_h = h_i;
+      #pragma unroll 1
+      while (rem_h >= per_gram) {
+        rem_h -= per_gram;
+        ++idx_m;
       }
-      const int base = (n - 2) * per_gram;
-      for (int g = 0; g < per_gram; ++g) {
-        const int h_i = base + g;
-        s_rows[h_i] = (mixed % static_cast<uint64_t>(pcfg->head_vocab_sizes[h_i])) +
-                      static_cast<uint64_t>(pcfg->head_offsets[h_i]);
-      }
+      s_rows[h_i] = dl_mod_u64_u32(s_mixed[idx_m], pcfg->head_vocab_sizes[h_i]) +
+                    static_cast<uint64_t>(pcfg->head_offsets[h_i]);
     }
   }
   __syncthreads();
 
   // Assign 1 warp (32 lanes) per PLE head so all 16 random row fetches overlap in parallel!
+  const int n_heads = pcfg->n_heads;
+  const int hd = pcfg->head_dim;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int n_warps = blockDim.x >> 5;
   const int32_t qtype = pcfg->qtype;
-  const size_t row_bytes = static_cast<size_t>(pcfg->row_bytes);
+  const uint32_t row_bytes = static_cast<uint32_t>(pcfg->row_bytes);
+  #pragma unroll 1
   for (int h_i = wid; h_i < n_heads; h_i += n_warps) {
-    const uint8_t* row = d_ple_table + static_cast<size_t>(s_rows[h_i]) * row_bytes;
+    const uint8_t* row = d_ple_table + static_cast<size_t>(s_rows[h_i]) * static_cast<size_t>(row_bytes);
     float* dst = d_ple_emb + h_i * hd;
     dl_dequant_row(qtype, row, dst, hd, lane, 32);
   }
