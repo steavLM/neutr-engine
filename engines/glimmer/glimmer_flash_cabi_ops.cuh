@@ -1475,8 +1475,13 @@ GLIMMER_API int32_t glimmer_set_cascade_df2(void* h_raw, int32_t enable) {
   auto* h = static_cast<GlimmerHandle*>(h_raw);
   if (!h) return GLIMMER_ERR_INVALID_ARG;
   const int32_t want = (enable != 0) ? 1 : 0;
-  if (h->cascade_df2_enabled != want) {
+  const int32_t want_hops = glimmer_hf_policy::resolve_default_hyperflash_max_hops(
+      glimmer_hw::glimmer_device_profile().effective_sms(),
+      want,
+      strata_env_int("GLIMMER_HYPERFLASH_MAX_HOPS", 0, 0, 4));
+  if (h->cascade_df2_enabled != want || h->hyperflash_max_hops != want_hops) {
     h->cascade_df2_enabled = want;
+    h->hyperflash_max_hops = want_hops;
     h->invalidate_graphs();
   }
   return GLIMMER_OK;

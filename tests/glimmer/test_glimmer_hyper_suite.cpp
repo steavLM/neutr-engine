@@ -1710,6 +1710,27 @@ void test_glimmer_tierb_argmax_margin_cert() {
   }
 }
 
+void test_hyperflash_default_hops_sm_policy() {
+  using namespace glimmer_hf_policy;
+  // <=64 SMs (e.g. 48-SM DGX Spark GB10): default to 1 hop when unset to avoid 2-hop graph overhead
+  TEST_CHECK(resolve_default_hyperflash_max_hops(48, 1, 0) == 1);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(64, 1, 0) == 1);
+  // >64 SMs (RTX 3090 82 SMs, RTX 4090 128 SMs, RTX 5090 170 SMs): preserve 2-hop default
+  TEST_CHECK(resolve_default_hyperflash_max_hops(65, 1, 0) == 2);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(82, 1, 0) == 2);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(128, 1, 0) == 2);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(170, 1, 0) == 2);
+  // Explicit GLIMMER_HYPERFLASH_MAX_HOPS=1..4 always wins when cascade_df2 is enabled
+  TEST_CHECK(resolve_default_hyperflash_max_hops(48, 1, 2) == 2);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(48, 1, 4) == 4);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(170, 1, 1) == 1);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(170, 1, 3) == 3);
+  // cascade_df2=0 ALWAYS clamps max_hops to 1 regardless of SM count or env override
+  TEST_CHECK(resolve_default_hyperflash_max_hops(170, 0, 0) == 1);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(170, 0, 4) == 1);
+  TEST_CHECK(resolve_default_hyperflash_max_hops(48, 0, 2) == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -1722,6 +1743,7 @@ int main() {
   test_second_pass_audit_hardening();
   test_qsa4m_ir_coherence_and_pr_topk();
   test_glimmer_tierb_argmax_margin_cert();
+  test_hyperflash_default_hops_sm_policy();
 
   std::printf("[test_glimmer_hyper_suite] checks=%d failed=%d\n", g_tests_run, g_tests_failed);
   return (g_tests_failed == 0) ? 0 : 1;
