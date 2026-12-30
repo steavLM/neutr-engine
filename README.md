@@ -54,21 +54,22 @@ accelerator behind a minimal native Zig server.
 
 ## Performance
 
-### NeuTR Engine `v1.7.0` Max-Watt Multi-GPU Benchmarks (2026-12-29)
+### NeuTR Engine `v1.7.0` Max-Watt Multi-GPU Benchmarks (2026-12-30)
 
 Fresh standalone `:8085` Lossless (`--hyperdrive lossless`) benchmarks across all
-four supported NVIDIA desktop/workstation GPUs at maximum enforced TDP,
-CUDA 13.0, prefix cache off (`prefix_cache_hits = 0`), temperature `0`, medians
-of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
-`unsafe_excess_total = 0.0` verified before and after every workload.
+four supported NVIDIA desktop/workstation GPUs at matched maximum enforced TDP
+(`0` HW/SW thermal slowdowns verified via 1 Hz power/clock traces on RTX 4090 &
+RTX 3090), CUDA 13.0, prefix cache off (`prefix_cache_hits = 0`), temperature `0`,
+medians of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs),
+with `unsafe_excess_total = 0.0` verified before and after every workload.
 
 **Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (`0 B` strict PTX register spills across all 4 archs — `1,350/1,350` lossless & `1,539/1,539` superluminal on `sm_120a`; `5/5` valid tool calls & `1/1` needle PASS on every GPU):**
 
 | GPU (Arch, TDP) | Prose | Code | Math | Tool call | JSON | Raw decode | TTFT prose | TTFT tool | Prefill 1K | Prefill 8K |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **RTX 5090** (`sm_120a`, 600W/600W) | **282.3** | **347.5** | **564.2** | **799.5** | **1,130.3** | **97.8** | **47.8 ms** | **191.7 ms** | **9.00K** | **9.88K** |
-| **RTX 4090** (`sm_89`, 500W/600W) | 169.1 | 173.8 | 303.5 | 394.3 | 612.7 | 59.3 | 105.3 ms | 494.9 ms | 2.96K | 3.92K |
-| **RTX 3090** (`sm_86`, 350W/350W) | 114.1 | 121.3 | 217.3 | 274.1 | 432.0 | 48.1 | 198.0 ms | 1,110.1 ms | 1.40K | 1.57K |
+| **RTX 4090** (`sm_89`, 600W/600W) | 153.0 | 171.1 | 314.9 | 377.5 | 598.3 | 58.7 | 101.8 ms | 508.5 ms | 3.11K | 3.84K |
+| **RTX 3090** (`sm_86`, 430W/520W) | 141.0 | 145.3 | 248.1 | 321.3 | 490.6 | 51.9 | 173.9 ms | 932.3 ms | 1.67K | 1.89K |
 | **DGX Spark GB10** (`sm_121a`, UMA SoC) | 53.2 | 58.3 | 89.8 | 114.0 | 174.8 | 16.3 | 186.0 ms | 745.9 ms | 2.45K | 2.73K |
 
 **Qwen4-35B-A3B-NVFP4 + DFlash-2 (native exact BF16 `lm_head` + on-GPU `WHILE` `lm_qt=30`, **`0 B` strict PTX register spills** across all 4 archs — `2,734` on `sm_120a`/`sm_121a` & `2,706` on `sm_89`/`sm_86`; `1/1` 2K needle PASS & `unsafe_excess = 0.0` on every GPU):**
@@ -76,8 +77,8 @@ of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
 | GPU (Arch, TDP) | Placement (`--exec-mode`) | Raw decode | Prose | Code | Math | Prefill 2K | TTFT | Needle |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
 | **RTX 5090** (`sm_120a`, 600W/600W) | `all_in_vram` (32 GiB) | **182.2** | **309.8** | **485.2** | **498.6** | **16.33K** | **24.3 ms** | PASS (`569.9`) |
-| **RTX 4090** (`sm_89`, 500W/600W) | `strata_tiered_cache` (24 GiB) | 111.4 | 160.5 | 219.9 | 337.4 | 2.26K | 61.2 ms | PASS (`227.7`) |
-| **RTX 3090** (`sm_86`, 350W/350W) | `strata_tiered_cache` (24 GiB) | 79.3 | 99.8 | 135.5 | 137.8 | 695 | 157.8 ms | PASS (`81.0`) |
+| **RTX 4090** (`sm_89`, 600W/600W) | `strata_tiered_cache` (24 GiB) | 110.2 | 167.6 | 274.0 | 318.6 | 2.02K | 71.3 ms | PASS (`231.9`) |
+| **RTX 3090** (`sm_86`, 430W/520W) | `strata_tiered_cache` (24 GiB) | 91.0 | 131.9 | 185.4 | 194.2 | 1.20K | 102.1 ms | PASS (`173.1`) |
 | **DGX Spark GB10** (`sm_121a`, UMA SoC) | `all_in_vram` (128 GiB UMA) | 40.2 | 66.9 | 113.4 | 110.6 | 4.16K | 101.4 ms | PASS (`103.6`) |
 
 **Looped Qwen4-35B-A3B Knowledge (`n=30` multi-domain STEM/CS/Law/History MCQ) & Reasoning (`n=15` exact math/logic/code) Non-Regression Ablation (RTX 5090 600W, `T = 0.0`, `unsafe_excess = 0.0`):**
@@ -92,7 +93,7 @@ of 5 decode runs / 3 prefill runs (raw decode: `--no-dflash`, 5 runs), with
 | **`STRATA_HYPERLOOP=1` Clean (`T = 3`, `ULOOP=0, EARLY_TOPK=8`)** | `:8086` Opt-In | **30/30 (100.0%)** | **14/15 (93.3%)** | **167.1 tok/s** (`+5.7%` / `+27.3%` R) | Zero regression across `T = 3` reasoning |
 | **`STRATA_HYPERLOOP=1` Default (`T = 2`, `ULOOP=1, EARLY_TOPK=4`)** | `:8086` Opt-In | 28/30 (93.3%) | **14/15 (93.3%)** | **225.7 tok/s** (`+5.9%` vs `T=2`) | Faster Knowledge (`112.7 tok/s`), 2-item trade-off |
 
-- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090) with 100% unquantized exact BF16 target `lm_head` (`lm_qt=30`). Drivers: `595.99.02` (RTX 5090, 600W/600W), `610.57.04` (RTX 4090, 500W enforced / 600W max), `595.112.07` (RTX 3090, 350W/350W), `620.85.02` (DGX Spark GB10, CUDA 13.5 driver API).
+- **Notes & provenance:** All decode speeds in tok/s (`512` max tokens; `256` for raw decode; Glimmer JSON throughput measured over 512-token greedy schema output). Glimmer ran `--kv-mode full-vmm` (`--max-context 131072` on 5090/GB10, `32768` on 4090/3090); Qwen4 ran `--max-slots 1 --chat-template qwen4` (`--max-context 16384` on 5090/GB10, `8192` on 4090/3090) with 100% unquantized exact BF16 target `lm_head` (`lm_qt=30`). Drivers & verified TDP: `595.99.02` (RTX 5090, 600W/600W), `595.99.02` (RTX 4090, 600W/600W, Ryzen 9 9950X, peak 457.5 W, rock-solid 2,490 MHz, 0 thermal slowdowns), `620.73.04` (RTX 3090, 430W/520W, Ryzen 7 5800XT, peak 428.7 W, max 51.2°C, 0 thermal slowdowns), `620.85.02` (DGX Spark GB10, CUDA 13.5 driver API). Matched-TDP `v1.7.0` vs `v1.6.0` deltas: RTX 4090 Glimmer `+16.7%` to `+25.5%` decode & `+44.9%` to `+45.9%` prefill, Qwen4 `+17.2%` raw & `+169%` to `+331%` speculative decode; RTX 3090 Glimmer `+0.8%` to `+5.5%` decode (and `+14%` to `+24%` over the initial 350W cap), Qwen4 `+3.9%` raw, `+8.3%` to `+42.5%` speculative decode & `+64.4%` prefill 2K.
 - **Opt-in `:8086` Hyper-Suite & hardware tests (`prefix_cache_hits = 0`, `unsafe_excess = 0.0`):**
   - On RTX 5090 600W (`:8086`), Qwen4 Hyper-Suite (`STRATA_HYPERMOE_TREE_CTRL=1`, `STRATA_HYPERMOE_MASS_EPS=0.05`, `STRATA_HYPERLMHEAD_SHORTLIST=1`, `STRATA_TMA_SPLITK_REDUCE=1`) reached **`514.5 tok/s`** Math (`+3.2%`) and **`17.25K tok/s`** Prefill 2K (`+5.7%`, TTFT `23.2 ms`); Glimmer Hyper-Suite (`orbital-qsa` + Tier A/B + `QSA-4M`) reached **`286.3`** Prose / **`807.5`** Tool (`3/3` PASS) / **`1,138.6`** JSON / **`9.98K`** Prefill 8K, with Zero-Mat `T = 0.7` sampled decode at **`237.6 tok/s`** and Hyper-Grammar strict JSON at **`513.3 tok/s` (`5/5` PASS)**.
   - On DGX Spark GB10 (`:8086`), Qwen4 Hyper-Suite reached **`122.1 tok/s`** Code (`+7.7%`), **`4.67K tok/s`** Prefill 2K (`+12.2%`), and **`157.6 tok/s`** Needle (`+52.1%`, `1/1` PASS); Glimmer Hyper-Suite reached **`101.0 tok/s`** Math (`+12.5%`) and **`2.74K tok/s`** Prefill 1K (`+12.2%`).
