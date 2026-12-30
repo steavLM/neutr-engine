@@ -132,6 +132,7 @@ pub const Config = struct {
     orbital_embed_model: []const u8 = "",
     orbital_persist_dir: []const u8 = "",
     cascade_df2: bool = true,
+    cascade_df2_explicit: bool = false,
     qsa_threshold: i32 = std.math.maxInt(i32),
     wave8_cfg: wave8.Wave8Config = .{},
     // Wave 11 (:8086 Superluminal ONLY) opt-in MFlashKV + Lookahead + EXL3 + TQ2
@@ -452,12 +453,18 @@ pub fn initWave5ForEngine(
     const w5_max_ctx: u32 = @max(min_ctx_u32, raw_ctx_u32);
     const w5_slots: usize = @max(@as(usize, 1), @min(wave5.MAX_SLOTS, clamped_slots));
 
+    const eff_cascade_df2 = resolveEffectiveCascadeDf2(
+        cfg.cascade_df2,
+        cfg.cascade_df2_explicit,
+        std.posix.getenv("STRATA_GLIMMER_CASCADE_DF2"),
+    );
+
     var w5_cfg = wave5.Wave5Config{
         .is_lossless = is_lossless,
         .kv_mode = if (is_lossless) .full_vmm else cfg.kv_mode,
         .qsa_threshold = if (is_lossless) std.math.maxInt(i32) else cfg.qsa_threshold,
         .radix_prefix_enabled = true,
-        .cascade_df2_enabled = cfg.cascade_df2,
+        .cascade_df2_enabled = eff_cascade_df2,
         .max_context = w5_max_ctx,
         .max_slots = w5_slots,
         .tier_commit_sha256 = parseCommitHexToBytes(commit_hex),
@@ -520,7 +527,7 @@ pub fn initWave5ForEngine(
 
     // DFlash-2 Cascade is strictly 0.000000 KL: enable/disable cleanly on BOTH tiers
     if (lib.glimmer_set_cascade_df2) |set_df2| {
-        const df2_i: i32 = if (cfg.cascade_df2) 1 else 0;
+        const df2_i: i32 = if (eff_cascade_df2) 1 else 0;
         const rc_df2 = set_df2(eng, df2_i);
         if (rc_df2 != cabi.GLIMMER_OK) {
             std.log.warn("[GLIMMER-ZIG] glimmer_set_cascade_df2({d}) returned rc={d}", .{ df2_i, rc_df2 });
@@ -532,6 +539,24 @@ pub fn initWave5ForEngine(
     std.debug.assert(ctrl.tier_commit_hash == tier_commit_hash_64);
     ctrl.updateHostAndVramTelemetry(0, readProcessRssBytes());
     return ctrl;
+}
+
+/// Resolves effective Cascade DFlash-2 state without clobbering `STRATA_GLIMMER_CASCADE_DF2=0`:
+/// explicit CLI (`--cascade-df2` / `--no-cascade-df2`) wins over env; otherwise honor env if set;
+/// otherwise fall back to `cfg_cascade_df2` (default `true`).
+pub fn resolveEffectiveCascadeDf2(
+    cfg_cascade_df2: bool,
+    cfg_explicit: bool,
+    env_val: ?[]const u8,
+) bool {
+    if (cfg_explicit) return cfg_cascade_df2;
+    if (env_val) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            return isTruthyOptStr(trimmed);
+        }
+    }
+    return cfg_cascade_df2;
 }
 
 /// Evaluates whether an env var value (`GLIMMER_MFLASH_KV`) is truthy (`1`/`true`/`on`/`yes`).
@@ -20472,6 +20497,17 @@ test "glimmer_server: Wave 5 fail-closed :8085 guard, :8086 C2C ring binding, /m
     try std.testing.expect(!w5_8085.config.qsa_enabled);
     try std.testing.expect(!w5_8085.config.orbital_enabled);
     try std.testing.expect(w5_8085.getOrbitalRingPtr() == null);
+
+    // 2b. resolveEffectiveCascadeDf2: STRATA_GLIMMER_CASCADE_DF2=0|off|false|no honored unless CLI explicitly overrides
+    try std.testing.expect(resolveEffectiveCascadeDf2(true, false, null));
+    try std.testing.expect(resolveEffectiveCascadeDf2(true, false, ""));
+    try std.testing.expect(!resolveEffectiveCascadeDf2(true, false, "0"));
+    try std.testing.expect(!resolveEffectiveCascadeDf2(true, false, "off"));
+    try std.testing.expect(!resolveEffectiveCascadeDf2(true, false, "false"));
+    try std.testing.expect(!resolveEffectiveCascadeDf2(true, false, "no"));
+    try std.testing.expect(resolveEffectiveCascadeDf2(true, false, "1"));
+    try std.testing.expect(resolveEffectiveCascadeDf2(true, true, "0")); // explicit --cascade-df2 wins
+    try std.testing.expect(!resolveEffectiveCascadeDf2(false, true, "1")); // explicit --no-cascade-df2 wins
 
     // 3. :8086 superluminal orbital-qsa binds CUDA's 64B-aligned mapped ring directly
     MockW5State.reset();

@@ -42,18 +42,22 @@ GLIMMER_API GlimmerHandle* glimmer_create(
   h->use_lm_shortlist  = (flags & GLIMMER_FLAG_NO_LM_SHORTLIST) == 0u;
   { const char* pe = std::getenv("GLIMMER_PROFILE"); h->profile_enabled = (pe && std::atoi(pe) != 0); }
   { const char* te = std::getenv("GLIMMER_TC_FLASH_PREFILL"); h->use_tc_flash_prefill = (te == nullptr || std::atoi(te) != 0); }
+  const auto& dev_prof = glimmer_hw::glimmer_device_profile();
   h->cascade_df2_enabled = 1;
   if (const char* ce = std::getenv("STRATA_GLIMMER_CASCADE_DF2")) {
-    if (std::strcmp(ce, "0") == 0 || std::strcmp(ce, "off") == 0 || std::strcmp(ce, "false") == 0) {
+    if (std::strcmp(ce, "0") == 0 || std::strcmp(ce, "off") == 0 ||
+        std::strcmp(ce, "false") == 0 || std::strcmp(ce, "no") == 0) {
       h->cascade_df2_enabled = 0;
     } else {
       h->cascade_df2_enabled = 1;
     }
   }
-  // Default 2 preserves existing CascadeDF2 M=32 behavior; set GLIMMER_HYPERFLASH_MAX_HOPS=3|4 to opt into 3/4-hop Tree-64.
-  h->hyperflash_max_hops = h->cascade_df2_enabled
-                               ? strata_env_int("GLIMMER_HYPERFLASH_MAX_HOPS", 2, 1, 4)
-                               : 1;
+  // Default 2 on >64-SM GPUs (RTX 3090/4090/5090) and 1 on <=64-SM GPUs (48-SM GB10);
+  // set GLIMMER_HYPERFLASH_MAX_HOPS=1..4 to override explicitly.
+  h->hyperflash_max_hops = glimmer_hf_policy::resolve_default_hyperflash_max_hops(
+      dev_prof.effective_sms(),
+      h->cascade_df2_enabled,
+      strata_env_int("GLIMMER_HYPERFLASH_MAX_HOPS", 0, 0, 4));
 #if STRATA_ENABLE_SUPERLUMINAL_ENABLED
   h->qsa4m_threshold   = GlimmerHandle::resolve_qsa4m_threshold_env();
 #endif
@@ -63,7 +67,6 @@ GLIMMER_API GlimmerHandle* glimmer_create(
   h->graph_hd_mode     = h->hyperdrive_mode;
   h->graph_kv_mode     = h->kv_mode;
 
-  const auto& dev_prof = glimmer_hw::glimmer_device_profile();
   // H6: Preserve caller W4A4_MLP intent BEFORE clamping precision_mode to W4A16 on !has_sm12x_fp4_mma!
   h->requested_w4a4_mlp = (flags & GLIMMER_FLAG_NVFP4_W4A4_MLP) != 0u;
   const bool want_sm120_lt =

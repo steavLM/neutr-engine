@@ -534,6 +534,25 @@ struct SmQuotaProfileState {
   }
 };
 
+// Default Hyper-Flash max_hops policy:
+// On <=64-SM SoCs (e.g. 48-SM DGX Spark GB10), M=32 Hop-2 verification is
+// compute-saturated and takes 0 Hop-2 steps while still paying +1.0..2.8 ms/rnd
+// of 2-hop graph scaffolding overhead. Default to 1 hop on <=64 SMs and 2 hops
+// on >64 SMs (RTX 3090/4090/5090), while honoring explicit env overrides (1..4)
+// whenever cascade_df2 is enabled.
+GLIMMER_HF_HD int32_t resolve_default_hyperflash_max_hops(
+    int32_t effective_sms,
+    int32_t cascade_df2_enabled,
+    int32_t env_override) noexcept {
+  if (cascade_df2_enabled == 0) {
+    return 1;
+  }
+  if (env_override >= 1 && env_override <= 4) {
+    return env_override;
+  }
+  return (effective_sms > 64) ? 2 : 1;
+}
+
 }  // namespace glimmer_hf_policy
 
 #endif  // STRATA_GLIMMER_HYPERFLASH_POLICY_H

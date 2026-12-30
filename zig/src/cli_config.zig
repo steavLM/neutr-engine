@@ -41,6 +41,7 @@ pub const Wave5CliError = error{
 pub const Wave5CliOptions = struct {
     kv_mode: glimmer_wave5.Wave5KvMode = .full_vmm,
     cascade_df2: bool = true,
+    cascade_df2_explicit: bool = false,
     qsa_threshold: i32 = glimmer_wave5.DEFAULT_QSA_THRESHOLD,
     qsa_threshold_explicit: bool = false,
     port: u16 = 0, // 0 => unspecified; 8085 strictly forbids lossy tiers
@@ -1238,8 +1239,10 @@ pub fn parseCliArgs(allocator: std.mem.Allocator, args: []const []const u8, opts
             opts.orbital_persist_dir = try nextArgVal(args, &i);
         } else if (std.mem.eql(u8, a, "--cascade-df2")) {
             opts.wave5_cli.cascade_df2 = true;
+            opts.wave5_cli.cascade_df2_explicit = true;
         } else if (std.mem.eql(u8, a, "--no-cascade-df2")) {
             opts.wave5_cli.cascade_df2 = false;
+            opts.wave5_cli.cascade_df2_explicit = true;
         } else if (std.mem.eql(u8, a, "--qsa-threshold")) {
             const raw_qt = try nextArgVal(args, &i);
             const qt_v = std.fmt.parseInt(i32, raw_qt, 10) catch {
